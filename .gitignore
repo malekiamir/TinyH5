@@ -1,0 +1,24 @@
+# Generated test data (hundreds of MB to tens of GB)
+fixtures/
+tests/.fixtures/
+
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Build output (PyInstaller spec files under packaging/ are committed)
+dist/
+build/
+junit-*.xml
+*.partial
+
+# OS noise
+.DS_Store
+Thumbs.db

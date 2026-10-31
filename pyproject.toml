@@ -1,0 +1,126 @@
+[project]
+name = "tinyh5"
+version = "0.1.0"
+description = "Read-only HDF5 viewer that never loads more than it can afford."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.12,<3.14"
+authors = [{ name = "Amir Maleki" }]
+keywords = ["hdf5", "h5py", "viewer", "netcdf", "qt", "pyside6"]
+classifiers = [
+  "Development Status :: 2 - Pre-Alpha",
+  "Environment :: X11 Applications :: Qt",
+  "Intended Audience :: Science/Research",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Visualization",
+]
+# Runtime dependencies are pinned exactly: they are the application's ABI surface
+# (HDF5 build, Qt build) and uv.lock pins everything transitive.
+dependencies = [
+  "h5py==3.16.0",               # BSD-3; wheels bundle HDF5 2.0
+  "hdf5plugin==7.1.0",          # MIT (+ bundled filter licenses); built for HDF5 2.0
+  "numpy==2.5.4",               # BSD-3
+  "PySide6-Essentials==6.9.3",  # LGPL-3.0; last line with macOS 12 / glibc 2.28 wheels
+  "pyqtgraph==0.14.0",          # MIT
+  "platformdirs==4.14.0",       # MIT
+]
+
+[dependency-groups]
+dev = [
+  "pytest==9.2.0",
+  "pytest-qt==4.5.0",
+  "pytest-timeout==2.4.0",
+  "ruff==0.17.3",
+  "mypy==2.4.1",
+  "psutil==7.2.2",
+  "types-psutil",
+]
+# Only the fixture generator's child process imports these (PyTables bundles its own HDF5).
+fixtures = [
+  "pandas==3.1.0",
+  "tables==3.11.1",
+]
+build = [
+  "pyinstaller==6.22.3",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+required-version = ">=0.8"
+
+[build-system]
+requires = ["uv_build>=0.8,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-root = ""
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+extend-exclude = ["fixtures", "build", "dist"]
+
+[tool.ruff.lint]
+select = [
+  "E", "W", "F", "I", "B", "UP", "N", "SIM", "C4", "PT", "RUF", "PL", "T20",
+  "PTH", "ARG", "PERF", "S", "ISC", "PIE", "RET", "TC", "LOG", "G",
+]
+ignore = [
+  "PLR0911", "PLR0912", "PLR0913", "PLR0915",  # complexity counts; reviewed by hand
+  "PLR2004",                                   # magic numbers are fine in geometry code
+  "ISC001",                                    # conflicts with the formatter
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "ARG001", "S311", "PLC0415"]
+"scripts/**" = ["T201", "S311", "S603", "S607", "PLC0415"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["tinyh5"]
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.mypy]
+python_version = "3.12"
+files = ["tinyh5", "tests", "scripts"]
+mypy_path = ["scripts"]
+strict = true
+warn_unreachable = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
+exclude = ["^fixtures/", "^build/", "^dist/"]
+
+[[tool.mypy.overrides]]
+# The Qt layer is typed best-effort: PySide6 stubs are incomplete.
+module = "tinyh5.ui.*"
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+warn_return_any = false
+disallow_any_generics = false
+
+[[tool.mypy.overrides]]
+module = [
+  "h5py", "h5py.*", "hdf5plugin", "hdf5plugin.*", "pyqtgraph", "pyqtgraph.*",
+  "tables", "tables.*", "pandas", "pandas.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+minversion = "9.0"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers --strict-config"
+qt_api = "pyside6"
+timeout = 300
+timeout_method = "thread"
+xfail_strict = true
+markers = [
+  "slow: takes more than 10 s",
+  "large_fixtures: needs fixtures generated with --profile full; skipped in CI",
+  "gui: instantiates Qt widgets (CI sets QT_QPA_PLATFORM=offscreen)",
+  "memory: RSS / cgroup session test; run on its own",
+]
