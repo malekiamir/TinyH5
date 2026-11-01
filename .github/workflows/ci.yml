@@ -1,0 +1,138 @@
+# Lint and test TinyH5 on Linux, Windows and macOS (Apple silicon; Intel is experimental).
+#
+# Action versions (checked on their GitHub release and tag pages, 2026-10-31):
+#   actions/checkout@v7, actions/cache@v6, actions/upload-artifact@v7 are the current majors and
+#   carry moving major tags. astral-sh/setup-uv publishes immutable releases without a major tag
+#   (no "v10" tag exists), so it is pinned to v10.3.0, the newest release older than two weeks.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONFAULTHANDLER: "1"
+  QT_QPA_PLATFORM: offscreen
+  UV_NO_PROGRESS: "1"
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Check that uv.lock matches pyproject.toml
+        run: uv lock --check
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+      - name: mypy
+        run: uv run mypy
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        experimental: [false]
+        include:
+          # Intel macOS matters for later packaging; failures there do not fail the run.
+          - os: macos-15-intel
+            experimental: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Install Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 \
+            libglib2.0-0t64 \
+            libxkbcommon-x11-0 libx11-xcb1 libxcb1 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 \
+            libxcb-xkb1
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      # Per-test limits (pyproject.toml has the local ones): pytest-timeout fails a test after
+      # 900 s, and faulthandler dumps every thread's stack at 840 s first, for hangs inside C code
+      # that the timeout signal cannot interrupt (on Windows the timeout ends the whole run).
+      - name: Run tests
+        run: >-
+          uv run pytest
+          -m "not large_fixtures and not memory"
+          --timeout=900
+          -o faulthandler_timeout=840
+          --junitxml="junit-${{ matrix.os }}.xml"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.os }}
+          path: |
+            junit-${{ matrix.os }}.xml
+            fixtures/manifest.json
+          if-no-files-found: warn
+          retention-days: 14

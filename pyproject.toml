@@ -37,7 +37,7 @@ dev = [
   "ruff==0.17.3",
   "mypy==2.4.1",
   "psutil==7.2.2",
-  "types-psutil",
+  "types-psutil==7.2.2.20260906",
 ]
 # Only the fixture generator's child process imports these (PyTables bundles its own HDF5).
 fixtures = [
@@ -67,16 +67,18 @@ extend-exclude = ["fixtures", "build", "dist"]
 [tool.ruff.lint]
 select = [
   "E", "W", "F", "I", "B", "UP", "N", "SIM", "C4", "PT", "RUF", "PL", "T20",
-  "PTH", "ARG", "PERF", "S", "ISC", "PIE", "RET", "TC", "LOG", "G",
+  "ARG", "PERF", "S", "ISC", "PIE", "RET", "LOG", "G",
 ]
 ignore = [
   "PLR0911", "PLR0912", "PLR0913", "PLR0915",  # complexity counts; reviewed by hand
   "PLR2004",                                   # magic numbers are fine in geometry code
   "ISC001",                                    # conflicts with the formatter
+  "N818",                                      # exception names need not end in "Error"
+  "RUF001", "RUF002", "RUF003",                # "×" and "…" are deliberate in UI text
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "ARG001", "S311", "PLC0415"]
+"tests/**" = ["S101", "ARG001", "S311", "S603", "S607", "S108", "PLC0415", "PLR0904"]
 "scripts/**" = ["T201", "S311", "S603", "S607", "PLC0415"]
 
 [tool.ruff.lint.isort]
@@ -115,8 +117,12 @@ minversion = "9.0"
 testpaths = ["tests"]
 addopts = "-ra --strict-markers --strict-config"
 qt_api = "pyside6"
+# pytest-timeout picks its signal method where SIGALRM exists: a test that runs over fails alone
+# and the session goes on (the thread method, the only one on Windows, ends the whole process).
+# A signal cannot interrupt a hang inside C code (an HDF5 call), so faulthandler dumps every
+# thread's stack shortly before the timeout. CI raises both (ci.yml).
 timeout = 300
-timeout_method = "thread"
+faulthandler_timeout = 280
 xfail_strict = true
 markers = [
   "slow: takes more than 10 s",

@@ -1,0 +1,603 @@
+"""Static half of the architecture guard: import direction and the read rule, checked on source.
+
+``check_source(relpath, source)`` checks one module of the ``tinyh5`` package and
+``check_tree(root)`` checks every ``tinyh5/**/*.py`` under a repository root. Both return
+:class:`Violation` records; ``str(violation)`` is ``path:line: [rule] message``.
+
+Rules (``relpath`` is relative to the repository root; backslashes are accepted):
+
+* **R1** ``h5py`` and ``hdf5plugin`` are imported only under ``tinyh5/core/``.
+* **R2** No Qt module (PySide6, shiboken6, PyQt5, PyQt6, qtpy, pyqtgraph, and the older
+  PySide2, shiboken2, PyQt4) is imported under ``tinyh5/core/``.
+* **R3** Layering: ``tinyh5.core`` never imports ``tinyh5.services`` or ``tinyh5.ui`` and
+  ``tinyh5.services`` never imports ``tinyh5.ui`` (absolute or relative imports).
+* **R4** Outside ``tinyh5/core/slicer.py``: no call to an attribute named ``read_direct``,
+  ``read_direct_chunk``, ``fields`` or ``asstr`` (any reference to ``read_direct``,
+  ``read_direct_chunk`` or ``asstr`` counts; ``fields`` only when called, because
+  ``numpy.dtype.fields`` is metadata); no reference to ``_selector``, ``_fast_reader`` or
+  ``h5py._selector``; no ``.id.read``; no ``.read`` on a name containing ``dsid`` or bound
+  from ``<expr>.id`` / ``h5d.open(...)``; no reference to ``h5d.DatasetID.read``. Under
+  ``tinyh5/core/``, where h5py objects live, no ``.read`` at all (called or referenced) unless
+  its receiver is known to be harmless: an attribute id (bound from ``h5a.open(...)`` or a
+  parameter named ``aid``), an open file (``open(...)``, ``io.open``, ``io.BytesIO``,
+  ``io.FileIO``, ``os.fdopen``), the Slicer (``Slicer(...)`` or a parameter named ``slicer``)
+  or ``self`` / ``cls``. A name counts only if every binding of it in the module is of one of
+  these kinds; a name bound from another name inherits that name's bindings, and a name also
+  bound by a loop, an unpacking, an import or any other call is not harmless. Helpers such as
+  ``h5o.open`` or ``nodeinfo._open_typed`` return DatasetIDs under any name.
+
+Imports are resolved through aliases (``import h5py as h``, ``from h5py import h5d as d``),
+relative imports are resolved against the module's package, ``importlib.import_module`` /
+``__import__`` with constant names count as imports, and ``getattr(obj, "name")`` with a
+constant name counts as ``obj.name``. Imports under ``if TYPE_CHECKING:`` count too: the
+layering is about dependencies, not only about what runs.
+
+Files outside ``tinyh5/`` (tests, scripts) are not subject to these rules: they may import h5py,
+and the runtime guard (``tests/guard.py``) covers their reads.
+
+``unpinned_requirements(pyproject_text)`` checks a project rule rather than a source rule: every
+dependency is pinned to one version (PROMPT.md section 9).
+"""
+
+from __future__ import annotations
+
+import ast
+import io
+import tokenize
+import tomllib
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+from typing import Any, Final
+
+from packaging.requirements import InvalidRequirement, Requirement
+
+PACKAGE: Final = "tinyh5"
+CORE_PREFIX: Final = "tinyh5/core/"
+SLICER_RELPATH: Final = "tinyh5/core/slicer.py"
+
+#: Top-level modules that only ``tinyh5/core/`` may import (R1).
+HDF5_MODULES: Final = frozenset({"h5py", "hdf5plugin"})
+#: Top-level Qt modules that ``tinyh5/core/`` must never import (R2).
+QT_MODULES: Final = frozenset(
+    {"PySide6", "shiboken6", "PyQt5", "PyQt6", "qtpy", "pyqtgraph", "PySide2", "shiboken2", "PyQt4"}
+)
+#: Packages each layer must not import (R3).
+FORBIDDEN_LAYERS: Final[dict[str, tuple[str, ...]]] = {
+    "tinyh5.core": ("tinyh5.services", "tinyh5.ui"),
+    "tinyh5.services": ("tinyh5.ui",),
+}
+#: Attributes whose mere reference is a read path (R4).
+READ_ATTRS: Final = frozenset({"read_direct", "read_direct_chunk", "asstr"})
+#: Attributes that read values when called (R4); ``fields`` is also ``numpy.dtype.fields``.
+READ_CALL_ATTRS: Final = READ_ATTRS | {"fields"}
+#: h5py's Cython fast read path (R4).
+FAST_PATH_NAMES: Final = frozenset({"_selector", "_fast_reader"})
+
+#: Modules whose ``fields()`` function is metadata, not a dataset read.
+FIELDS_FUNCTION_MODULES: Final = frozenset({"dataclasses"})
+
+_IMPORT_FUNCS: Final = frozenset({"importlib.import_module", "__import__", "builtins.__import__"})
+_H5D_OPEN: Final = "h5d.open"
+_H5A_OPEN: Final = "h5a.open"
+
+# What a name in tinyh5/core/ may hold when ``.read`` is called on it (R4).
+_ATTRIBUTE_ID: Final = "attribute id"
+_FILE: Final = "file"
+_SLICER: Final = "slicer"
+_SELF: Final = "self"
+_OTHER: Final = "other"
+#: Receivers whose ``.read`` reads no dataset values (R4 under tinyh5/core/).
+HARMLESS_READ_KINDS: Final = frozenset({_ATTRIBUTE_ID, _FILE, _SLICER, _SELF})
+#: Calls that return an open file (R4).
+FILE_OPENERS: Final = frozenset(
+    {"open", "builtins.open", "io.open", "io.BytesIO", "io.FileIO", "os.fdopen"}
+)
+#: The Slicer class: the one reader of dataset values (R4).
+SLICER_CLASS: Final = "tinyh5.core.slicer.Slicer"
+#: Parameters whose name says what they hold (R4); any other parameter may hold anything.
+PARAM_KINDS: Final[dict[str, str]] = {
+    "aid": _ATTRIBUTE_ID,
+    "slicer": _SLICER,
+    "self": _SELF,
+    "cls": _SELF,
+}
+_MAX_SNIPPET: Final = 100
+
+
+@dataclass(frozen=True, slots=True)
+class Violation:
+    """One broken rule at ``path:line``."""
+
+    path: str
+    line: int
+    rule: str
+    message: str
+
+    def __str__(self) -> str:
+        return f"{self.path}:{self.line}: [{self.rule}] {self.message}"
+
+
+def normalize_relpath(relpath: str) -> str:
+    """``relpath`` with forward slashes and without a leading ``./``."""
+    parts = PurePosixPath(relpath.replace("\\", "/")).parts
+    return "/".join(p for p in parts if p != ".")
+
+
+def _module_parts(relpath: str) -> list[str] | None:
+    """``["tinyh5", "core", "util"]`` for ``tinyh5/core/util.py`` (``None`` outside tinyh5/)."""
+    parts = normalize_relpath(relpath).split("/")
+    if len(parts) < 2 or parts[0] != PACKAGE or not parts[-1].endswith(".py"):
+        return None
+    stem = parts[-1][: -len(".py")]
+    return parts[:-1] if stem == "__init__" else [*parts[:-1], stem]
+
+
+def module_name(relpath: str) -> str | None:
+    """Dotted module name of a ``tinyh5/**.py`` path (``None`` for other paths and for file
+    names that are not importable, such as ``my-tool.py``)."""
+    names = _module_parts(relpath)
+    if names is None or not all(n.isidentifier() for n in names):
+        return None
+    return ".".join(names)
+
+
+def _package_of(relpath: str, module: str) -> str:
+    """The package that relative imports in ``relpath`` are resolved against."""
+    if normalize_relpath(relpath).endswith("/__init__.py"):
+        return module
+    return module.rpartition(".")[0]
+
+
+def _resolve_relative(package: str, level: int, name: str | None) -> str | None:
+    """Absolute module for ``from <level dots><name> import ...`` inside ``package``."""
+    if level == 0:
+        return name
+    base = package.split(".")
+    if level - 1 >= len(base):
+        return None  # beyond the top-level package: an ImportError at run time
+    kept = base[: len(base) - (level - 1)]
+    return ".".join([*kept, name] if name else kept)
+
+
+def _under(module: str, root: str) -> bool:
+    return module == root or module.startswith(root + ".")
+
+
+def _snippet(node: ast.AST) -> str:
+    text = " ".join(ast.unparse(node).split())
+    return text if len(text) <= _MAX_SNIPPET else text[: _MAX_SNIPPET - 1] + "…"
+
+
+def _dotted(expr: ast.expr) -> list[str] | None:
+    """``a.b.c`` as ``["a", "b", "c"]``; ``None`` unless it is a plain attribute chain."""
+    parts: list[str] = []
+    while isinstance(expr, ast.Attribute):
+        parts.append(expr.attr)
+        expr = expr.value
+    if not isinstance(expr, ast.Name):
+        return None
+    parts.append(expr.id)
+    parts.reverse()
+    return parts
+
+
+def _terminal_name(expr: ast.expr) -> str | None:
+    """The identifier an expression ends in: ``x`` for ``x``, ``self._x``, ``x[0]``."""
+    while isinstance(expr, ast.Subscript):
+        expr = expr.value
+    if isinstance(expr, ast.Name):
+        return expr.id
+    if isinstance(expr, ast.Attribute):
+        return expr.attr
+    return None
+
+
+def _other_bindings(node: ast.AST, known: set[int]) -> Iterator[str]:
+    """Names ``node`` binds to a value R4 cannot see (targets in ``known`` are seen)."""
+    if isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Store):
+        if id(node) not in known:
+            yield node.id if isinstance(node, ast.Name) else node.attr
+    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        yield node.name
+    elif isinstance(node, ast.alias):
+        yield node.asname or node.name.partition(".")[0]
+    elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        if node.name is not None:
+            yield node.name
+    elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+        yield node.rest
+
+
+def _const_str(node: ast.expr | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _const_int(node: ast.expr | None) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return node.value
+    return None
+
+
+def _keyword(call: ast.Call, name: str) -> ast.expr | None:
+    for kw in call.keywords:
+        if kw.arg == name:
+            return kw.value
+    return None
+
+
+def _arg(call: ast.Call, index: int, name: str) -> ast.expr | None:
+    if len(call.args) > index and not any(isinstance(a, ast.Starred) for a in call.args):
+        return call.args[index]
+    return _keyword(call, name)
+
+
+class _Checker:
+    """Checks one parsed module of the tinyh5 package."""
+
+    def __init__(self, relpath: str, module: str, tree: ast.Module) -> None:
+        self.relpath = relpath
+        self.module = module
+        self.package = _package_of(relpath, module)
+        self.tree = tree
+        self.in_core = relpath.startswith(CORE_PREFIX)
+        self.is_slicer = relpath == SLICER_RELPATH
+        self.layer: str | None = None
+        self.forbidden_layers: tuple[str, ...] = ()
+        for layer, forbidden in FORBIDDEN_LAYERS.items():
+            if _under(module, layer):
+                self.layer, self.forbidden_layers = layer, forbidden
+        self.found: set[Violation] = set()
+        self.aliases: dict[str, str] = {}
+        self.dataset_id_names: set[str] = set()
+        self.call_funcs: set[int] = set()
+        # R4 under tinyh5/core/: what each name is bound to, directly or through other names.
+        self.bound_kinds: dict[str, set[str]] = {}
+        self.bound_from: dict[str, set[str]] = {}
+
+    # -- collection ------------------------------------------------------------------------
+
+    def _collect(self) -> None:
+        """Import aliases, call targets, names bound to dataset ids and what every name is bound
+        to (whole module)."""
+        for node in ast.walk(self.tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.asname is not None:
+                        self.aliases[alias.asname] = alias.name
+                    else:
+                        top = alias.name.partition(".")[0]
+                        self.aliases[top] = top
+            elif isinstance(node, ast.ImportFrom):
+                base = _resolve_relative(self.package, node.level, node.module)
+                if base is None:
+                    continue
+                for alias in node.names:
+                    if alias.name != "*":
+                        self.aliases[alias.asname or alias.name] = f"{base}.{alias.name}"
+            elif isinstance(node, ast.Call):
+                self.call_funcs.add(id(node.func))
+        # A second walk: bindings need the complete alias table.
+        bound: set[int] = set()  # Name / Attribute targets whose value is known
+        for node in ast.walk(self.tree):
+            targets: list[ast.expr] = []
+            value: ast.expr | None = None
+            if isinstance(node, ast.Assign):
+                targets, value = list(node.targets), node.value
+            elif isinstance(node, (ast.AnnAssign, ast.NamedExpr)):
+                targets, value = [node.target], node.value
+            elif isinstance(node, ast.withitem) and node.optional_vars is not None:
+                targets, value = [node.optional_vars], node.context_expr
+            elif isinstance(node, ast.arguments):
+                for arg in (*node.posonlyargs, *node.args, *node.kwonlyargs):
+                    self._bind_kind(arg.arg, PARAM_KINDS.get(arg.arg, _OTHER))
+                for packed in (node.vararg, node.kwarg):  # *args, **kwargs: a tuple, a dict
+                    if packed is not None:
+                        self._bind_kind(packed.arg, _OTHER)
+            if value is None:
+                continue
+            is_dataset_id = self._is_dataset_id_expr(value)
+            for target in targets:
+                name = _terminal_name(target)
+                if name is None:
+                    continue
+                if is_dataset_id:
+                    self.dataset_id_names.add(name)
+                if isinstance(target, (ast.Name, ast.Attribute)):
+                    bound.add(id(target))
+                    self._bind(name, value)
+        # Every other binding (loop and comprehension targets, unpacking, augmented assignment,
+        # imports, except clauses, definitions, match captures) may hold anything.
+        for node in ast.walk(self.tree):
+            for name in _other_bindings(node, bound):
+                self._bind_kind(name, _OTHER)
+
+    def _bind_kind(self, name: str, kind: str) -> None:
+        self.bound_kinds.setdefault(name, set()).add(kind)
+
+    def _bind(self, name: str, value: ast.expr) -> None:
+        """Record that ``name`` is bound to ``value`` (R4 under tinyh5/core/)."""
+        source = _terminal_name(value) if isinstance(value, (ast.Name, ast.Attribute)) else None
+        if source is not None and not self._is_dataset_id_expr(value):
+            self.bound_from.setdefault(name, set()).add(source)
+        else:
+            self._bind_kind(name, self._value_kind(value))
+
+    def _value_kind(self, value: ast.expr) -> str:
+        """What a call returns, as far as R4 is concerned."""
+        if not isinstance(value, ast.Call):
+            return _OTHER
+        name = self._qualified(value.func)
+        if name is None:
+            return _OTHER
+        if name == _H5A_OPEN or name.endswith("." + _H5A_OPEN):
+            return _ATTRIBUTE_ID
+        if name in FILE_OPENERS:
+            return _FILE
+        if name == SLICER_CLASS:
+            return _SLICER
+        return _OTHER
+
+    def _kinds_of(self, name: str) -> set[str]:
+        """Every kind of value ``name`` is bound to in the module, following name-to-name
+        bindings; a name bound nowhere in the module (a builtin, a global) may hold anything."""
+        kinds: set[str] = set()
+        seen: set[str] = set()
+        pending = [name]
+        while pending:
+            current = pending.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            direct = self.bound_kinds.get(current, set())
+            sources = self.bound_from.get(current, set())
+            if not direct and not sources:
+                kinds.add(_OTHER)
+            kinds |= direct
+            pending.extend(sources)
+        return kinds
+
+    def _reads_harmlessly(self, receiver: ast.expr) -> bool:
+        """``receiver.read`` reads an attribute or a file, goes through the Slicer or is a method
+        of the instance itself (R4)."""
+        if isinstance(receiver, ast.Call):
+            return self._value_kind(receiver) in HARMLESS_READ_KINDS
+        if isinstance(receiver, ast.Name):
+            return self._kinds_of(receiver.id) <= HARMLESS_READ_KINDS
+        if isinstance(receiver, ast.Attribute):
+            return self._kinds_of(receiver.attr) <= HARMLESS_READ_KINDS
+        return False  # a subscript, an operator, ...: anything
+
+    def _qualified(self, expr: ast.expr) -> str | None:
+        parts = _dotted(expr)
+        if parts is None:
+            return None
+        return ".".join([self.aliases.get(parts[0], parts[0]), *parts[1:]])
+
+    def _is_dataset_id_expr(self, expr: ast.expr) -> bool:
+        """``<expr>.id`` or ``h5d.open(...)``: values that may be an h5py DatasetID."""
+        if isinstance(expr, ast.Attribute) and expr.attr == "id":
+            return True
+        if isinstance(expr, ast.Call):
+            name = self._qualified(expr.func)
+            return name is not None and (name == _H5D_OPEN or name.endswith("." + _H5D_OPEN))
+        return False
+
+    # -- reporting -------------------------------------------------------------------------
+
+    def _add(self, node: ast.AST, rule: str, message: str) -> None:
+        line = int(getattr(node, "lineno", 1))
+        self.found.add(Violation(self.relpath, line, rule, message))
+
+    # -- imports (R1, R2, R3, fast path of R4) ---------------------------------------------
+
+    def _import_targets(self, node: ast.Import | ast.ImportFrom) -> list[str]:
+        if isinstance(node, ast.Import):
+            return [alias.name for alias in node.names]
+        base = _resolve_relative(self.package, node.level, node.module)
+        if base is None:
+            return []
+        return [base, *(f"{base}.{a.name}" for a in node.names if a.name != "*")]
+
+    def _dynamic_import_target(self, call: ast.Call) -> str | None:
+        """The module named by ``importlib.import_module("x")`` / ``__import__("x")``."""
+        func = self._qualified(call.func)
+        if func not in _IMPORT_FUNCS:
+            return None
+        name = _const_str(_arg(call, 0, "name"))
+        if name is None:
+            return None
+        if func == "importlib.import_module":
+            stripped = name.lstrip(".")
+            level = len(name) - len(stripped)
+            if level == 0:
+                return name
+            package = _const_str(_arg(call, 1, "package"))
+            if package is None:
+                return None
+            return _resolve_relative(package, level, stripped or None)
+        level = _const_int(_arg(call, 4, "level")) or 0
+        return _resolve_relative(self.package, level, name)
+
+    def _check_import(self, node: ast.AST, targets: Iterable[str]) -> None:
+        text = _snippet(node)
+        for target in targets:
+            top = target.partition(".")[0]
+            if top in HDF5_MODULES and not self.in_core:
+                self._add(node, "R1", f"{top} may be imported only under {CORE_PREFIX}: `{text}`")
+            if top in QT_MODULES and self.in_core:
+                self._add(node, "R2", f"Qt module {top} imported under {CORE_PREFIX}: `{text}`")
+            for forbidden in self.forbidden_layers:
+                if _under(target, forbidden):
+                    self._add(node, "R3", f"{self.layer} must not import {forbidden}: `{text}`")
+            fast = [p for p in target.split(".") if p in FAST_PATH_NAMES]
+            if fast and not self.is_slicer:
+                message = f"h5py's fast read path ({fast[0]}) outside {SLICER_RELPATH}: `{text}`"
+                self._add(node, "R4", message)
+
+    # -- read path (R4) --------------------------------------------------------------------
+
+    def _check_attribute(
+        self, node: ast.AST, value: ast.expr, attr: str, *, called: bool, text: str, load: bool
+    ) -> None:
+        where = SLICER_RELPATH
+        if attr == "fields" and self._qualified(value) in FIELDS_FUNCTION_MODULES:
+            return  # dataclasses.fields(obj)
+        if attr in READ_ATTRS or (called and attr in READ_CALL_ATTRS):
+            what = "call to" if called else "reference to"
+            self._add(node, "R4", f"{what} .{attr} reads dataset values outside {where}: `{text}`")
+        if attr in FAST_PATH_NAMES:
+            self._add(node, "R4", f"h5py's fast read path ({attr}) outside {where}: `{text}`")
+        if attr != "read":
+            return
+        owner = _terminal_name(value)
+        qualified = self._qualified(value)
+        if isinstance(value, ast.Attribute) and value.attr == "id":
+            reason = ".id.read"
+        elif owner is not None and ("dsid" in owner.lower() or owner in self.dataset_id_names):
+            reason = f"DatasetID.read through {owner!r}"
+        elif qualified is not None and qualified.rpartition(".")[2] == "DatasetID":
+            reason = "h5d.DatasetID.read"
+        elif self.in_core and load and not self._reads_harmlessly(value):
+            what = "call to" if called else "reference to"
+            self._add(
+                node,
+                "R4",
+                f"{what} .read on what may be an h5py DatasetID outside {where} (in "
+                f"{CORE_PREFIX} only attribute ids, open files, the Slicer and self are read): "
+                f"`{text}`",
+            )
+            return
+        else:
+            return
+        self._add(node, "R4", f"{reason} reads dataset values outside {where}: `{text}`")
+
+    def _check_getattr(self, call: ast.Call) -> None:
+        """``getattr(obj, "name")`` counts as ``obj.name`` (called if the result is called)."""
+        if not (isinstance(call.func, ast.Name) and call.func.id == "getattr"):
+            return
+        if len(call.args) < 2 or any(isinstance(a, ast.Starred) for a in call.args):
+            return
+        name = _const_str(call.args[1])
+        if name is not None:
+            called = id(call) in self.call_funcs
+            self._check_attribute(
+                call, call.args[0], name, called=called, text=_snippet(call), load=True
+            )
+
+    # -- driver ----------------------------------------------------------------------------
+
+    def run(self) -> list[Violation]:
+        self._collect()
+        for node in ast.walk(self.tree):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                self._check_import(node, self._import_targets(node))
+            elif isinstance(node, ast.Call):
+                target = self._dynamic_import_target(node)
+                if target is not None:
+                    self._check_import(node, [target])
+                if not self.is_slicer:
+                    self._check_getattr(node)
+            elif self.is_slicer:
+                continue
+            elif isinstance(node, ast.Attribute):
+                called = id(node) in self.call_funcs
+                self._check_attribute(
+                    node,
+                    node.value,
+                    node.attr,
+                    called=called,
+                    text=_snippet(node),
+                    load=isinstance(node.ctx, ast.Load),
+                )
+            elif isinstance(node, ast.Name) and node.id in FAST_PATH_NAMES:
+                self._add(
+                    node,
+                    "R4",
+                    f"h5py's fast read path ({node.id}) outside {SLICER_RELPATH}: `{node.id}`",
+                )
+        return sorted(self.found, key=lambda v: (v.line, v.rule, v.message))
+
+
+def check_source(relpath: str, source: str) -> list[Violation]:
+    """Violations in ``source``, the text of ``relpath`` (a path relative to the repository).
+
+    Paths outside ``tinyh5/`` are not checked. Files inside it are checked even when their
+    name is not importable (``tinyh5/core/my-tool.py``). A module that does not parse is
+    reported as rule ``parse``.
+    """
+    path = normalize_relpath(relpath)
+    parts = _module_parts(path)
+    if parts is None:
+        return []
+    module = ".".join(parts)
+    try:
+        tree = ast.parse(source, filename=path)
+    except (SyntaxError, ValueError, RecursionError) as exc:  # ValueError: NUL bytes
+        line = int(getattr(exc, "lineno", None) or 1)
+        return [Violation(path, line, "parse", f"cannot parse: {exc}")]
+    return _Checker(path, module, tree).run()
+
+
+def _decode(data: bytes) -> str:
+    """Python source bytes as text, honouring a BOM or an encoding cookie."""
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(data).readline)
+    return data.decode(encoding)
+
+
+def iter_package_files(root: str | Path) -> Iterator[Path]:
+    """Every ``tinyh5/**/*.py`` under repository ``root``, sorted."""
+    package_dir = Path(root) / PACKAGE
+    if not package_dir.is_dir():
+        raise FileNotFoundError(f"no {PACKAGE}/ package under {root}")
+    for path in sorted(package_dir.rglob("*.py")):
+        if path.is_file():
+            yield path
+
+
+def check_tree(root: str | Path) -> list[Violation]:
+    """Violations in every ``tinyh5/**/*.py`` under the repository ``root``."""
+    root_path = Path(root)
+    violations: list[Violation] = []
+    for path in iter_package_files(root_path):
+        relpath = path.relative_to(root_path).as_posix()
+        try:
+            source = _decode(path.read_bytes())
+        except (OSError, SyntaxError, UnicodeDecodeError) as exc:
+            violations.append(Violation(relpath, 1, "parse", f"cannot read: {exc}"))
+            continue
+        violations.extend(check_source(relpath, source))
+    return violations
+
+
+def _pinned(requirement: str) -> bool:
+    """``name[extras]==version`` (an environment marker may follow): exactly one version."""
+    try:
+        specifiers = list(Requirement(requirement).specifier)
+    except InvalidRequirement:
+        return False
+    return (
+        len(specifiers) == 1
+        and specifiers[0].operator in {"==", "==="}
+        and "*" not in specifiers[0].version
+    )
+
+
+def unpinned_requirements(pyproject: str) -> list[str]:
+    """Requirements of ``[project].dependencies`` and of every ``[dependency-groups]`` list in
+    the text of a ``pyproject.toml`` that are not pinned to one version, as ``"<list>: <req>"``.
+    Group includes (``{include-group = ...}``) name no package and are skipped."""
+    data: dict[str, Any] = tomllib.loads(pyproject)
+    lists: dict[str, list[Any]] = {
+        "project.dependencies": data.get("project", {}).get("dependencies", [])
+    }
+    for group, requirements in data.get("dependency-groups", {}).items():
+        lists[f"dependency-groups.{group}"] = requirements
+    return [
+        f"{where}: {requirement}"
+        for where, requirements in lists.items()
+        for requirement in requirements
+        if isinstance(requirement, str) and not _pinned(requirement)
+    ]
