@@ -29,6 +29,9 @@ dependencies = [
   "platformdirs==4.14.0",       # MIT
 ]
 
+[project.scripts]
+tinyh5 = "tinyh5.app:main"
+
 [dependency-groups]
 dev = [
   "pytest==9.2.0",
@@ -106,6 +109,20 @@ warn_return_any = false
 disallow_any_generics = false
 
 [[tool.mypy.overrides]]
+# Qt-using services modules and the Qt test helpers get the same relaxations as the UI layer;
+# every Qt-free services module stays fully strict.
+module = [
+  "tinyh5.services.io_service", "tinyh5.services.budget_bridge", "tinyh5.services.browse",
+  "tinyh5.services.worker_client", "tinyh5.services.tasks", "tinyh5.services.settings",
+  "tests.ui.*", "tests.fakes.*",
+]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+warn_return_any = false
+disallow_any_generics = false
+
+[[tool.mypy.overrides]]
 module = [
   "h5py", "h5py.*", "hdf5plugin", "hdf5plugin.*", "pyqtgraph", "pyqtgraph.*",
   "tables", "tables.*", "pandas", "pandas.*",
@@ -117,6 +134,18 @@ minversion = "9.0"
 testpaths = ["tests"]
 addopts = "-ra --strict-markers --strict-config"
 qt_api = "pyside6"
+qt_qapp_name = "TinyH5-tests"
+# Any Qt warning fails the test that caused it, except benign platform-plugin noise. The lead
+# extends this list with each OS's benign messages from the first CI run of tests/ui/test_canary.py.
+# The offscreen plugin cannot raise a window or grab the keyboard/mouse, and says so whenever a
+# Qt.Popup (value popup, task/gauge popups, QMenu.popup) is shown (wave-2 integration).
+qt_log_level_fail = "WARNING"
+qt_log_ignore = [
+  "propagateSizeHints",
+  "Populating font family aliases",
+  "This plugin does not support raise\\(\\)",
+  "This plugin does not support grabbing the (keyboard|mouse)",
+]
 # pytest-timeout picks its signal method where SIGALRM exists: a test that runs over fails alone
 # and the session goes on (the thread method, the only one on Windows, ends the whole process).
 # A signal cannot interrupt a hang inside C code (an HDF5 call), so faulthandler dumps every
@@ -124,9 +153,13 @@ qt_api = "pyside6"
 timeout = 300
 faulthandler_timeout = 280
 xfail_strict = true
+# The canary, scenario and robustness tests attach their numbers to the JUnit XML that CI
+# uploads (record_property); pytest's default family xunit2 warns on every such test.
+junit_family = "xunit1"
 markers = [
   "slow: takes more than 10 s",
   "large_fixtures: needs fixtures generated with --profile full; skipped in CI",
   "gui: instantiates Qt widgets (CI sets QT_QPA_PLATFORM=offscreen)",
   "memory: RSS / cgroup session test; run on its own",
+  "allow_logged_errors: the test logs ERROR records from tinyh5.* loggers on purpose",
 ]

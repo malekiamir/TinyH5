@@ -75,6 +75,8 @@ jobs:
     env:
       TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
       TINYH5_FIXTURE_PROFILE: ci
+      # macOS runners have a window server: one launch test also runs on cocoa there.
+      TINYH5_NATIVE_GUI: ${{ startsWith(matrix.os, 'macos') && '1' || '0' }}
     defaults:
       run:
         shell: bash
@@ -94,6 +96,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --all-groups
 
+      # The PySide6 wheels ship no fonts; offscreen Qt on a bare runner needs at least one.
       - name: Install Qt runtime libraries (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -104,7 +107,8 @@ jobs:
             libxkbcommon-x11-0 libx11-xcb1 libxcb1 libxcb-cursor0 libxcb-icccm4 \
             libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
             libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 \
-            libxcb-xkb1
+            libxcb-xkb1 \
+            fonts-dejavu-core
 
       - name: Restore generated fixtures
         uses: actions/cache@v6

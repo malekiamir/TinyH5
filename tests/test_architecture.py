@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from tests.architecture import (
+    QT_FREE_SERVICES,
     QT_MODULES,
     Violation,
     check_source,
@@ -568,6 +569,347 @@ def test_r4_a_dataset_read_added_to_nodeinfo_is_refused(name: str) -> None:
     violations = check_source(relpath, patched)
     assert leak_line in [v.line for v in violations]
     assert {v.rule for v in violations} == {"R4"}
+
+
+# -- R5: the UI never touches HDF5 through core ---------------------------------------------
+
+UI_TO_HDF5 = [
+    "from tinyh5.core.filehandle import LocalH5File",
+    "from tinyh5.core.filehandle import MDC_CEILING",
+    "import tinyh5.core.slicer",
+    "import tinyh5.core.blockcache as bc",
+    "from tinyh5.core import selection",
+    "from tinyh5.core import cost as c",
+    "from ..core.filehandle import FileHandle",
+    "from ..core import filehandle",
+    "from tinyh5.core.nodeinfo import NodeInfo, inspect_node",
+    "from tinyh5.core.nodeinfo import child_names",
+    "from tinyh5.core.nodeinfo import child_links as links",
+    "from tinyh5.core.nodeinfo import child_entries",
+    "from tinyh5.core.nodeinfo import count_children",
+    "from tinyh5.core.nodeinfo import list_attrs",
+    "from tinyh5.core.nodeinfo import read_attr",
+    "from tinyh5.core.nodeinfo import locate_child",
+    "from tinyh5.core.nodeinfo import count_allocated_chunks",
+    "from tinyh5.core.filehandle import open_file",
+    "from ..core.nodeinfo import inspect_node",
+    "from tinyh5.core import LocalH5File",
+    "import tinyh5.core.nodeinfo\ninfo = tinyh5.core.nodeinfo.inspect_node(h, '/')",
+    "from tinyh5.core import nodeinfo\nnodeinfo.list_attrs(h, '/')",
+    "from tinyh5.core import nodeinfo as ni\ncall = ni.read_attr",
+    "import importlib\nimportlib.import_module('tinyh5.core.filehandle')",
+    "if TYPE_CHECKING:\n    from tinyh5.core.filehandle import FileHandle",
+    "def lazy():\n    from tinyh5.core.nodeinfo import inspect_node\n    return inspect_node",
+]
+
+
+@pytest.mark.parametrize("relpath", [UI, "tinyh5/ui/__init__.py"])
+@pytest.mark.parametrize("source", UI_TO_HDF5)
+def test_r5_ui_hdf5_access_is_refused(relpath: str, source: str) -> None:
+    violations = found(relpath, source)
+    assert "R5" in [v.rule for v in violations], violations
+    assert {v.rule for v in violations} == {"R5"}, violations
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from ...core.nodeinfo import inspect_node",
+        "from ...core import filehandle",
+        "from tinyh5.core.nodeinfo import read_attr",
+    ],
+)
+def test_r5_nested_ui_modules_are_checked(source: str) -> None:
+    assert rules("tinyh5/ui/tree/model.py", source) == ["R5"]
+    # Two dots from tinyh5/ui/tree/ name tinyh5.ui.core, which is not core.
+    two_dots = source.replace("...", "..")
+    expected = [] if two_dots != source else ["R5"]
+    assert rules("tinyh5/ui/tree/model.py", two_dots) == expected
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from tinyh5.core.nodeinfo import NodeInfo, NodeKind, Layout, LinkTarget",
+        "from tinyh5.core.nodeinfo import normalize_path",
+        "from tinyh5.core import errors, util, budget, dtypes, filters",
+        "from tinyh5.core.errors import TinyH5Error, FileGoneError",
+        "from tinyh5.core.util import fmt_bytes, fmt_count",
+        "from tinyh5.core.budget import MemoryBudget, BudgetLease",
+        "from tinyh5.core.dtypes import DtypeInfo",
+        "from tinyh5.core.filters import FilterInfo",
+        "from ..core.nodeinfo import NodeInfo",
+        "from tinyh5.core import nodeinfo\nkind = nodeinfo.NodeKind.GROUP",
+        "from tinyh5.services.browse import BrowseService",
+        "self.browse.read_attr(view, fid, path, name)",
+        "browse.list_attrs(view, fid, path)",
+        "def inspect_node(x):\n    return x",  # a UI function of that name is not core's
+        "from tinyh5.services.page_cost import PAGE_SIZE",
+    ],
+)
+def test_r5_allowed_ui_imports(source: str) -> None:
+    assert rules(UI, source) == []
+
+
+@pytest.mark.parametrize("relpath", [SERVICES, TOP, "tinyh5/app.py", CORE])
+def test_r5_applies_only_to_the_ui(relpath: str) -> None:
+    source = "from tinyh5.core.nodeinfo import inspect_node\nfrom tinyh5.core import filehandle\n"
+    assert "R5" not in rules(relpath, source)
+
+
+def test_r5_messages_name_the_module_or_function() -> None:
+    (module,) = found(UI, "from tinyh5.core import filehandle\n")
+    assert "tinyh5.core.filehandle" in module.message
+    (function,) = found(UI, "from tinyh5.core.nodeinfo import inspect_node\n")
+    assert "inspect_node" in function.message
+    assert function.message.endswith("`from tinyh5.core.nodeinfo import inspect_node`")
+
+
+# -- R6: Qt-free services modules ---------------------------------------------------------------
+
+QT_FREE_EXAMPLES = sorted(QT_FREE_SERVICES)
+
+
+@pytest.mark.parametrize("relpath", QT_FREE_EXAMPLES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from PySide6.QtCore import QObject",
+        "import PySide6",
+        "import shiboken6",
+        "import pyqtgraph as pg",
+        "if TYPE_CHECKING:\n    from PySide6.QtCore import Signal",
+        "import importlib\nimportlib.import_module('PySide6.QtWidgets')",
+    ],
+)
+def test_r6_qt_in_qt_free_services_is_refused(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == ["R6"]
+
+
+def test_r6_lists_the_documented_modules() -> None:
+    names = {Path(p).stem for p in QT_FREE_SERVICES}
+    assert names == {
+        "types", "requests", "errorinfo", "ports", "io_context", "badges", "runtime",
+        "page_cost", "worker_protocol", "worker_main", "recent", "statprobe", "cli", "paths",
+        "sample", "codegen", "describe", "navigation", "latency",
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        "tinyh5/services/io_service.py",
+        "tinyh5/services/browse.py",
+        "tinyh5/services/worker_client.py",
+        "tinyh5/services/settings.py",
+        "tinyh5/services/tasks.py",
+        "tinyh5/services/budget_bridge.py",
+        UI,
+        TOP,
+    ],
+)
+def test_r6_qt_using_modules_may_import_qt(relpath: str) -> None:
+    assert rules(relpath, "from PySide6.QtCore import QObject, Signal\n") == []
+
+
+def test_r6_clean_qt_free_module() -> None:
+    source = "from tinyh5.core.util import fmt_bytes\nfrom tinyh5.services.types import Kind\n"
+    assert rules("tinyh5/services/describe.py", source) == []
+
+
+# -- R7-R10: Qt call rules ----------------------------------------------------------------------
+
+ANYWHERE = [CORE, SERVICES, UI, TOP, "tinyh5/app.py", "tinyh5/services/describe.py"]
+
+
+@pytest.mark.parametrize("relpath", ANYWHERE)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "QCoreApplication.processEvents()",
+        "QApplication.instance().processEvents()",
+        "app.processEvents(QEventLoop.AllEvents, 50)",
+        "from PySide6.QtWidgets import QApplication as A\nA.processEvents()",
+        "getattr(app, 'processEvents')()",
+    ],
+)
+def test_r7_process_events_is_refused(relpath: str, source: str) -> None:
+    assert "R7" in rules(relpath, source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def processEvents():\n    pass",  # a definition is not a call
+        "name = 'processEvents'",
+        "events.process()",
+        "obj.processEventsLater()",
+    ],
+)
+def test_r7_other_names_are_allowed(source: str) -> None:
+    assert rules(UI, source) == []
+
+
+@pytest.mark.parametrize("relpath", ANYWHERE)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "QSettings()",
+        "from PySide6.QtCore import QSettings\ns = QSettings()",
+        "from PySide6 import QtCore\ns = QtCore.QSettings()",
+        "from PySide6.QtCore import QSettings as S\ns = S()",
+        "s = QSettings(parent=self)",
+    ],
+)
+def test_r8_default_qsettings_is_refused(relpath: str, source: str) -> None:
+    assert "R8" in rules(relpath, source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "QSettings(path, QSettings.Format.IniFormat)",
+        "from PySide6.QtCore import QSettings\nQSettings(str(ini), QSettings.IniFormat)",
+        "QSettings(*args)",
+        "QSettings.setPath(fmt, scope, path)",
+        "settings = MySettings()",
+    ],
+)
+def test_r8_explicit_qsettings_is_allowed(source: str) -> None:
+    assert rules(SERVICES, source) == []
+
+
+@pytest.mark.parametrize("relpath", [UI, "tinyh5/ui/tree/view.py"])
+@pytest.mark.parametrize(
+    "source",
+    ["self.repaint()", "self.viewport().repaint()", "w.repaint(rect)", "getattr(w, 'repaint')()"],
+)
+def test_r9_repaint_in_the_ui_is_refused(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == ["R9"]
+
+
+@pytest.mark.parametrize(
+    "source", ["self.update()", "self.viewport().update(rect)", "def repaint(self):\n    pass"]
+)
+def test_r9_update_is_allowed(source: str) -> None:
+    assert rules(UI, source) == []
+
+
+@pytest.mark.parametrize("relpath", [SERVICES, CORE, TOP, "tinyh5/app.py"])
+def test_r9_applies_only_to_the_ui(relpath: str) -> None:
+    assert "R9" not in rules(relpath, "w.repaint()\n")
+
+
+@pytest.mark.parametrize("relpath", [SERVICES, UI, "tinyh5/ui/tree/model.py"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "changed = Signal(int)",
+        "changed = Signal(int, str)",
+        "from PySide6.QtCore import Signal\nclass A:\n    changed = Signal(int)",
+        "from PySide6 import QtCore\nchanged = QtCore.Signal(int, name='changed')",
+        "from PySide6.QtCore import Signal as S\nchanged = S(int)",
+        "changed = Signal([int], [str])",
+        "changed = Signal((int, int))",
+        "import builtins\nchanged = Signal(builtins.int)",
+    ],
+)
+def test_r10_int_signals_are_refused(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == ["R10"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "changed = Signal(object)",
+        "changed = Signal()",
+        "changed = Signal(str, int)",  # only the first argument is checked
+        "changed = Signal(bool)",
+        "changed = Signal(object, object)",
+        "changed = Signal([object], [str])",
+        "value = int(text)",
+    ],
+)
+def test_r10_other_signals_are_allowed(source: str) -> None:
+    assert rules(UI, source) == []
+
+
+@pytest.mark.parametrize("relpath", [CORE, TOP, "tinyh5/app.py"])
+def test_r10_applies_to_services_and_ui_only(relpath: str) -> None:
+    assert "R10" not in rules(relpath, "changed = Signal(int)\n")
+
+
+def test_new_rules_report_lines_and_snippets() -> None:
+    source = """\
+        from PySide6.QtCore import QSettings, Signal
+
+        class Model:
+            changed = Signal(int)
+
+            def refresh(self, app):
+                app.processEvents()
+                self.repaint()
+                return QSettings()
+        """
+    violations = found("tinyh5/ui/tree/model.py", source)
+    assert [(v.line, v.rule) for v in violations] == [(4, "R10"), (7, "R7"), (8, "R9"), (9, "R8")]
+    assert violations[0].message.endswith("`Signal(int)`")
+
+
+# -- run time: importing the Qt-free services modules loads no Qt -------------------------------
+
+_IMPORT_QT_FREE_SCRIPT = """
+import importlib, json, sys
+
+qt_roots = set(json.loads(sys.argv[1]))
+imported, errors = [], []
+for name in json.loads(sys.argv[2]):
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        errors.append(f"{name}: {exc!r}")
+    else:
+        imported.append(name)
+qt = sorted(m for m in sys.modules if m.partition(".")[0] in qt_roots)
+print(json.dumps({"imported": imported, "errors": errors, "qt": qt}))
+"""
+
+
+def _qt_free_modules_on_disk() -> list[str]:
+    names = []
+    for relpath in sorted(QT_FREE_SERVICES):
+        if (REPO_ROOT / relpath).is_file():
+            name = module_name(relpath)
+            assert name is not None
+            names.append(name)
+    return names
+
+
+def test_importing_qt_free_services_loads_no_qt(tmp_path: Path) -> None:
+    """R6 checks each module's own imports; this checks what they import transitively (the
+    worker child runs them and must not load Qt)."""
+    modules = _qt_free_modules_on_disk()
+    assert "tinyh5.services.describe" in modules
+    script = tmp_path / "import_qt_free.py"
+    script.write_text(_IMPORT_QT_FREE_SCRIPT, encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(REPO_ROOT), *filter(None, [env.get("PYTHONPATH")])])
+    proc = subprocess.run(
+        [sys.executable, str(script), json.dumps(sorted(QT_MODULES)), json.dumps(modules)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout}\n{proc.stderr}"
+    result = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert result["errors"] == [], "Qt-free modules failed to import:\n" + "\n".join(
+        result["errors"]
+    )
+    assert result["imported"] == modules
+    assert result["qt"] == [], f"Qt-free services modules loaded Qt: {result['qt']}"
 
 
 # -- check_tree ---------------------------------------------------------------------------------

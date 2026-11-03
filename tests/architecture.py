@@ -26,6 +26,25 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   bound by a loop, an unpacking, an import or any other call is not harmless. Helpers such as
   ``h5o.open`` or ``nodeinfo._open_typed`` return DatasetIDs under any name.
 
+* **R5** Under ``tinyh5/ui/``: no import of ``tinyh5.core.filehandle``, ``tinyh5.core.slicer``,
+  ``tinyh5.core.blockcache``, ``tinyh5.core.selection`` or ``tinyh5.core.cost``, and no import
+  (or attribute reference through an imported core module) of the core functions and classes
+  that touch HDF5: ``inspect_node``, ``child_names``, ``child_links``, ``child_entries``,
+  ``count_children``, ``list_attrs``, ``read_attr``, ``locate_child``,
+  ``count_allocated_chunks``, ``open_file``, ``LocalH5File``, ``FileHandle``. The UI may import
+  core records and formatters (``nodeinfo`` dataclasses and enums, ``errors``, ``util``,
+  ``budget``, ``dtypes``, ``filters``): every HDF5 call runs on the I/O thread or in the worker.
+* **R6** The Qt-free services modules (:data:`QT_FREE_SERVICES`) import no Qt module (R2's
+  list): they run on the I/O thread and in the spawned worker, which must not load Qt.
+* **R7** No call to an attribute named ``processEvents`` anywhere under ``tinyh5/``
+  (re-entrant event processing; the code synchronises through signals).
+* **R8** No ``QSettings()`` call without positional arguments under ``tinyh5/``: settings live
+  in one INI file whose path is passed explicitly.
+* **R9** No call to an attribute named ``repaint`` under ``tinyh5/ui/`` (``update()`` only).
+* **R10** No ``Signal(int, ...)`` under ``tinyh5/services/`` and ``tinyh5/ui/`` (a first
+  argument ``int``, also inside an overload list): PySide6 wraps values of 2**31 and more
+  silently; ``Signal(object)`` carries any Python int.
+
 Imports are resolved through aliases (``import h5py as h``, ``from h5py import h5d as d``),
 relative imports are resolved against the module's package, ``importlib.import_module`` /
 ``__import__`` with constant names count as imports, and ``getattr(obj, "name")`` with a
@@ -62,6 +81,64 @@ HDF5_MODULES: Final = frozenset({"h5py", "hdf5plugin"})
 QT_MODULES: Final = frozenset(
     {"PySide6", "shiboken6", "PyQt5", "PyQt6", "qtpy", "pyqtgraph", "PySide2", "shiboken2", "PyQt4"}
 )
+#: The UI layer (R5, R9) and the layers R10 covers.
+UI_PREFIX: Final = "tinyh5/ui/"
+SIGNAL_PREFIXES: Final = ("tinyh5/services/", "tinyh5/ui/")
+#: Core modules the UI must not import (R5).
+UI_FORBIDDEN_CORE_MODULES: Final = frozenset(
+    {
+        "tinyh5.core.filehandle",
+        "tinyh5.core.slicer",
+        "tinyh5.core.blockcache",
+        "tinyh5.core.selection",
+        "tinyh5.core.cost",
+    }
+)
+#: Core names that touch HDF5, which the UI must not import from ``tinyh5.core.*`` (R5).
+UI_FORBIDDEN_CORE_NAMES: Final = frozenset(
+    {
+        "inspect_node",
+        "child_names",
+        "child_links",
+        "child_entries",
+        "count_children",
+        "list_attrs",
+        "read_attr",
+        "locate_child",
+        "count_allocated_chunks",
+        "open_file",
+        "LocalH5File",
+        "FileHandle",
+    }
+)
+#: Services modules that must stay Qt-free (R6): they run on the I/O thread or in the worker.
+QT_FREE_SERVICES: Final = frozenset(
+    f"tinyh5/services/{name}.py"
+    for name in (
+        "types",
+        "requests",
+        "errorinfo",
+        "ports",
+        "io_context",
+        "badges",
+        "runtime",
+        "page_cost",
+        "worker_protocol",
+        "worker_main",
+        "recent",
+        "statprobe",
+        "cli",
+        "paths",
+        "sample",
+        "codegen",
+        "describe",
+        "navigation",
+        "latency",
+    )
+)
+#: Signal factories R10 looks at (the last component of the called name).
+SIGNAL_FACTORIES: Final = frozenset({"Signal", "pyqtSignal"})
+
 #: Packages each layer must not import (R3).
 FORBIDDEN_LAYERS: Final[dict[str, tuple[str, ...]]] = {
     "tinyh5.core": ("tinyh5.services", "tinyh5.ui"),
@@ -243,6 +320,9 @@ class _Checker:
         self.package = _package_of(relpath, module)
         self.tree = tree
         self.in_core = relpath.startswith(CORE_PREFIX)
+        self.in_ui = relpath.startswith(UI_PREFIX)
+        self.qt_free = relpath in QT_FREE_SERVICES
+        self.checks_signals = relpath.startswith(SIGNAL_PREFIXES)
         self.is_slicer = relpath == SLICER_RELPATH
         self.layer: str | None = None
         self.forbidden_layers: tuple[str, ...] = ()
@@ -429,6 +509,10 @@ class _Checker:
                 self._add(node, "R1", f"{top} may be imported only under {CORE_PREFIX}: `{text}`")
             if top in QT_MODULES and self.in_core:
                 self._add(node, "R2", f"Qt module {top} imported under {CORE_PREFIX}: `{text}`")
+            if top in QT_MODULES and self.qt_free:
+                self._add(node, "R6", f"Qt module {top} imported by a Qt-free module: `{text}`")
+            if self.in_ui:
+                self._check_ui_core_reference(node, target, text)
             for forbidden in self.forbidden_layers:
                 if _under(target, forbidden):
                     self._add(node, "R3", f"{self.layer} must not import {forbidden}: `{text}`")
@@ -436,6 +520,77 @@ class _Checker:
             if fast and not self.is_slicer:
                 message = f"h5py's fast read path ({fast[0]}) outside {SLICER_RELPATH}: `{text}`"
                 self._add(node, "R4", message)
+
+    # -- UI and core (R5) -------------------------------------------------------------------
+
+    def _check_ui_core_reference(self, node: ast.AST, target: str, text: str) -> None:
+        """R5: ``target`` (an imported or referenced dotted name) must not reach the core
+        modules and functions that touch HDF5."""
+        if not _under(target, "tinyh5.core"):
+            return
+        for module in UI_FORBIDDEN_CORE_MODULES:
+            if _under(target, module):
+                self._add(node, "R5", f"the UI must not use {module} (HDF5 access): `{text}`")
+                return
+        name = target.rpartition(".")[2]
+        if name in UI_FORBIDDEN_CORE_NAMES:
+            self._add(
+                node,
+                "R5",
+                f"the UI must not call core's {name} (HDF5 access runs off the UI thread): "
+                f"`{text}`",
+            )
+
+    # -- Qt calls (R7-R10) ----------------------------------------------------------------
+
+    def _called_attr(self, call: ast.Call) -> str | None:
+        """The attribute name a call ends in: ``x.f()`` gives ``"f"``; ``getattr(x, "f")()``
+        too (a constant name counts as the attribute)."""
+        func = call.func
+        if isinstance(func, ast.Attribute):
+            return func.attr
+        if (
+            isinstance(func, ast.Call)
+            and isinstance(func.func, ast.Name)
+            and func.func.id == "getattr"
+            and len(func.args) >= 2
+        ):
+            return _const_str(func.args[1])
+        return None
+
+    def _check_qt_call(self, call: ast.Call) -> None:
+        attr = self._called_attr(call)
+        text = _snippet(call)
+        if attr == "processEvents":
+            self._add(call, "R7", f"processEvents() re-enters the event loop: `{text}`")
+        if attr == "repaint" and self.in_ui:
+            self._add(call, "R9", f"repaint() paints synchronously; use update(): `{text}`")
+        name = self._qualified(call.func)
+        last = name.rpartition(".")[2] if name is not None else None
+        if last == "QSettings" and not call.args:
+            self._add(
+                call,
+                "R8",
+                f"QSettings() without arguments ignores the app's INI file; pass its path: "
+                f"`{text}`",
+            )
+        if (
+            last in SIGNAL_FACTORIES
+            and self.checks_signals
+            and call.args
+            and self._is_int_type(call.args[0])
+        ):
+            self._add(
+                call,
+                "R10",
+                f"Signal(int) wraps values of 2**31 and more; use Signal(object): `{text}`",
+            )
+
+    def _is_int_type(self, arg: ast.expr) -> bool:
+        """``int`` (or ``builtins.int``), also as the first type of an overload list."""
+        if isinstance(arg, (ast.List, ast.Tuple)):
+            return bool(arg.elts) and self._is_int_type(arg.elts[0])
+        return self._qualified(arg) in {"int", "builtins.int"}
 
     # -- read path (R4) --------------------------------------------------------------------
 
@@ -500,9 +655,14 @@ class _Checker:
                     self._check_import(node, [target])
                 if not self.is_slicer:
                     self._check_getattr(node)
+                self._check_qt_call(node)
             elif self.is_slicer:
                 continue
             elif isinstance(node, ast.Attribute):
+                if self.in_ui:
+                    qualified = self._qualified(node)
+                    if qualified is not None:
+                        self._check_ui_core_reference(node, qualified, _snippet(node))
                 called = id(node) in self.call_funcs
                 self._check_attribute(
                     node,

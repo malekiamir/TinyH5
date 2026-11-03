@@ -1017,11 +1017,8 @@ def test_metadata_cache_lease(h5file: Path, budget: MemoryBudget) -> None:
     assert budget.used(HDF5_CACHES) == 0
 
 
-def test_metadata_cache_is_capped_at_its_maximum(
-    h5file: Path, budget: MemoryBudget, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(fh_mod, "MDC_MAX_SIZE", 16 * MiB)
-    with open_file(h5file, budget) as handle:
+def test_metadata_cache_is_capped_at_its_maximum(h5file: Path, budget: MemoryBudget) -> None:
+    with open_file(h5file, budget, metadata_cache_max=16 * MiB) as handle:
         assert int(handle.h5().id.get_mdc_config().max_size) == 16 * MiB
         assert budget.used(HDF5_CACHES) == FILE_OVERHEAD + MDC_INITIAL_SIZE
 
@@ -1044,7 +1041,11 @@ def test_metadata_reservation_follows_the_cache(
         fid = handle.h5().id  # every h5() call measures the cache again
         max_size, _, cur_size, _ = (int(v) for v in fid.get_mdc_size())
         assert max_size > MDC_INITIAL_SIZE  # measured: 6,134,135 bytes
-        assert handle.metadata_cache_bytes == FILE_OVERHEAD + max(max_size, cur_size)
+        # Bytes cached above the 2 MiB starting size count twice (section 7.1 of the M2
+        # contract: the 44 MiB heap of the 2,000,004-link group raised RSS by 88 MB).
+        assert handle.metadata_cache_bytes == (
+            FILE_OVERHEAD + max(max_size, cur_size) + max(0, cur_size - MDC_INITIAL_SIZE)
+        )
         assert budget.used(HDF5_CACHES) == handle.metadata_cache_bytes > start
         # HDF5 shrinks the cache again when it is little used; so does the reservation, at the
         # next dataset_for_read (or h5) call.
@@ -1072,7 +1073,7 @@ def test_metadata_measurement_failure_keeps_the_reservation(
 def test_failing_metadata_cache_cap_does_not_fail_the_open(
     h5file: Path, budget: MemoryBudget, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken(fid: Any) -> None:
+    def broken(fid: Any, max_size: int) -> None:
         raise RuntimeError("set_mdc_config failed")
 
     monkeypatch.setattr(fh_mod, "_cap_metadata_cache", broken)
@@ -1738,6 +1739,7 @@ def test_modified_after_mtime_change_and_append(h5file: Path, budget: MemoryBudg
 
 
 # ------------------------------------------------------------------------------- listeners
+@pytest.mark.allow_logged_errors  # the failing listener is logged on purpose
 def test_close_listeners_are_called_once(h5file: Path, budget: MemoryBudget) -> None:
     handle = open_file(h5file, budget)
 

@@ -55,8 +55,17 @@ Facts measured on HDF5 2.0.0 (h5py 3.16, macOS arm64) that shape this module
   maximum (32 MiB); a large entry makes it grow at once (listing the first page of a group of
   200,000 links took it from 2 MiB to 7.2 MiB). Reserving the 32 MiB maximum for every open
   file let eight small files fill a 256 MB budget and refuse an 8-byte read, so each file
-  reserves what ``get_mdc_size()`` reports now, plus :data:`FILE_OVERHEAD`, measured again
-  whenever the file is used.
+  reserves what its cache holds now (see :func:`_metadata_cache_bytes`), plus
+  :data:`FILE_OVERHEAD`, measured again whenever the file is used.
+* The cache costs more memory than it reports once it holds large entries: the first page of
+  the 2,000,004-link old-style group (a 44 MiB local heap, ``get_mdc_size`` cur 44.0 MiB)
+  raised RSS by 88 MB at every cap from 32 to 128 MiB, and freed metadata memory was not
+  returned (RSS stayed up after eviction). The reservation therefore counts the bytes cached
+  above the 2 MiB starting size twice (86.5-90.5 MB for that heap). A heap larger than the cap
+  is reloaded for every object looked up through its group (28-30 ms per child at 32 MiB,
+  0.07-0.3 ms at 48 MiB or more), so the services raise a file's cap with
+  :meth:`LocalH5File.raise_metadata_cache` (up to :data:`MDC_CEILING`, HDF5's own limit) when
+  an entry outgrows it.
 * A chunk cache costs more than its chunks: HDF5 keeps an entry record per cached chunk and a
   table of slots (:func:`rdcc_footprint`). With 40,000 cached 8-byte chunks and 100,003 slots,
   RSS stayed 15.6 MiB above a 0-byte cache, where 4 MiB had been reserved.
@@ -118,6 +127,23 @@ FILE_RDCC_W0: Final = 0.75
 #: Largest metadata cache HDF5 may keep for one open file: HDF5 2.0's default maximum
 #: (``get_mdc_config().max_size``), which open() also enforces.
 MDC_MAX_SIZE: Final = 32 * MiB
+#: Largest metadata-cache maximum HDF5 2.0 accepts: ``set_mdc_config`` refuses 134,217,729
+#: bytes ("max_size too big"). The local heap of an old-style group outgrows it at link
+#: 5,767,168 (``docs/PERFORMANCE.md``).
+MDC_CEILING: Final = 128 * MiB
+#: Room left above an entry larger than the cap when :meth:`LocalH5File.raise_metadata_cache`
+#: is asked to keep it (the services round ``cur_size + MDC_HEADROOM`` up to 4 MiB: 48 MiB for
+#: the 44 MiB heap of the 2,000,004-link group).
+MDC_HEADROOM: Final = 4 * MiB
+#: Metadata cap of the background worker's handles. Counting the 2,000,004-link group in a
+#: fresh process: 345 ms and +4.5 MB RSS at 1 MiB, 351 ms and +14.5 MB at 4 MiB, 365 ms and
+#: +28 MB at 8 MiB, 375 ms and +108 MB at 32 MiB.
+WORKER_MDC_MAX: Final = 4 * MiB
+#: Extra bytes each worker handle reserves (``metadata_slack``): B-tree nodes cost about 3.4x
+#: their nominal size in RSS, so a 4 MiB cache full of them holds about 14 MB.
+WORKER_MDC_SLACK: Final = 10 * MiB
+#: Smallest maximum HDF5 accepts: 512 bytes fails with "min_size too small", 1 KiB works.
+_MDC_SMALLEST_MAX: Final = 1 * KiB
 #: Size HDF5 2.0's adaptive metadata cache starts at (``get_mdc_config().initial_size``),
 #: reserved before a file is opened and corrected from ``get_mdc_size()`` once it is.
 MDC_INITIAL_SIZE: Final = 2 * MiB
@@ -188,6 +214,19 @@ _KIND_NAMES: Final = {
     int(h5py.h5o.TYPE_GROUP): "group",
     int(h5py.h5o.TYPE_NAMED_DATATYPE): "named datatype",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class MdcStatus:
+    """A file's metadata cache now (:meth:`LocalH5File.metadata_cache_status`)."""
+
+    max_size: int  #: HDF5's current adaptive maximum (``get_mdc_size()[0]``)
+    min_clean: int
+    cur_size: int  #: bytes cached now
+    entries: int
+    #: The maximum this handle applies: its ``metadata_cache_max``, or what
+    #: :meth:`LocalH5File.raise_metadata_cache` raised it to.
+    configured_max: int
 
 
 # ---------------------------------------------------------------------------------- identity
@@ -1193,24 +1232,29 @@ def raise_open_file_limit_once() -> None:
         log.info("raised the open-file limit from %s to %s", before, after)
 
 
-def _cap_metadata_cache(fid: Any) -> None:
-    """Keep HDF5's adaptive metadata cache within :data:`MDC_MAX_SIZE` (a no-op with HDF5 2.0's
-    defaults, whose maximum is exactly 32 MiB)."""
+def _cap_metadata_cache(fid: Any, max_size: int) -> None:
+    """Set the maximum of HDF5's adaptive metadata cache to ``max_size``, lowering or raising
+    it, with its minimum and starting sizes lowered to fit under it. Nothing is called when the
+    maximum is already ``max_size`` (HDF5 2.0's default is 32 MiB, :data:`MDC_MAX_SIZE`): every
+    ``set_mdc_config`` restarts HDF5's resize epoch."""
     config = fid.get_mdc_config()
-    if int(config.max_size) <= MDC_MAX_SIZE:
+    if int(config.max_size) == max_size:
         return
-    config.max_size = MDC_MAX_SIZE
-    config.min_size = min(int(config.min_size), MDC_MAX_SIZE)
-    config.initial_size = min(int(config.initial_size), MDC_MAX_SIZE)
+    config.max_size = max_size
+    config.min_size = min(int(config.min_size), max_size)
+    config.initial_size = min(int(config.initial_size), max_size)
     fid.set_mdc_config(config)
 
 
 def _metadata_cache_bytes(fid: Any) -> int:
-    """What the open file's metadata cache may hold now, plus :data:`FILE_OVERHEAD`: HDF5's
-    current adaptive maximum (``get_mdc_size()``), or the bytes cached if more (entries in use
-    may exceed it for a while)."""
-    max_size, _min_clean, cur_size, _entries = fid.get_mdc_size()
-    return FILE_OVERHEAD + max(int(max_size), int(cur_size))
+    """Memory the open file's metadata cache holds now, plus :data:`FILE_OVERHEAD`: HDF5's
+    current adaptive maximum (``get_mdc_size()``) or the bytes cached if more (entries in use
+    may exceed it for a while), plus the bytes cached above :data:`MDC_INITIAL_SIZE` once more.
+    Measured: the 44 MiB local heap of the 2,000,004-link group raised RSS by 88 MB, where the
+    first two terms alone reserve 44.5 MB and all three 86.5-90.5 MB; files whose cache holds at
+    most 2 MiB reserve what the first two terms give."""
+    max_size, _min_clean, cur_size, _entries = (int(v) for v in fid.get_mdc_size())
+    return FILE_OVERHEAD + max(max_size, cur_size) + max(0, cur_size - MDC_INITIAL_SIZE)
 
 
 def _close_file_quietly(file: Any, path: str) -> None:
@@ -1267,11 +1311,29 @@ class LocalH5File(FileHandle):
         budget: MemoryBudget,
         *,
         max_open_datasets: int = MAX_OPEN_DATASETS,
+        metadata_cache_max: int = MDC_MAX_SIZE,
+        metadata_slack: int = 0,
     ) -> None:
+        """``metadata_cache_max`` caps HDF5's metadata cache for this file (applied after every
+        open and refresh; :data:`WORKER_MDC_MAX` in the background worker), between 1 KiB and
+        :data:`MDC_CEILING`. ``metadata_slack`` bytes are reserved on top of what the cache
+        holds (:data:`WORKER_MDC_SLACK` in the worker)."""
         super().__init__(path, budget)
         if max_open_datasets < 1:
             raise ValueError(f"max_open_datasets must be at least 1, got {max_open_datasets}")
+        if not _MDC_SMALLEST_MAX <= metadata_cache_max <= MDC_CEILING:
+            raise ValueError(
+                f"metadata_cache_max must be within [{_MDC_SMALLEST_MAX}, {MDC_CEILING}], "
+                f"got {metadata_cache_max}"
+            )
+        if metadata_slack < 0:
+            raise ValueError(f"metadata_slack must be non-negative, got {metadata_slack}")
         self._max_open = max_open_datasets
+        self._mdc_configured = int(metadata_cache_max)
+        #: The cap applied: ``_mdc_configured`` or a raise, kept across refresh().
+        self._mdc_applied = self._mdc_configured
+        self._metadata_slack = int(metadata_slack)
+        self._locking = True
         self._lock = threading.RLock()
         self._share = _share_for(budget)
         self._file: Any = None
@@ -1286,10 +1348,58 @@ class LocalH5File(FileHandle):
     @property
     def metadata_cache_bytes(self) -> int:
         """Bytes reserved in ``hdf5_caches`` for this file's metadata cache: what HDF5's
-        adaptive cache may hold, plus :data:`FILE_OVERHEAD`, as last measured (every
-        :meth:`h5` and :meth:`dataset_for_read` call measures again); 0 when closed."""
+        adaptive cache holds (see :func:`_metadata_cache_bytes`) plus ``metadata_slack``, as
+        last measured (every :meth:`h5`, :meth:`dataset_for_read`,
+        :meth:`metadata_cache_status` and :meth:`raise_metadata_cache` call measures again);
+        0 when closed."""
         lease = self._mdc_lease
         return lease.nbytes if lease is not None else 0
+
+    @property
+    def locking(self) -> bool:
+        """Whether the open used HDF5's file locking: ``False`` when another program's lock
+        made it retry with ``locking=False`` (see :attr:`notice`). ``True`` before the first
+        open."""
+        return self._locking
+
+    def metadata_cache_status(self) -> MdcStatus:
+        """HDF5's metadata-cache sizes for this file now; the reservation is measured again
+        too (as by :meth:`h5`). Raises :class:`TinyH5Error` if the file is closed."""
+        with self._lock:
+            file = self._require_file()
+            self._sync_metadata_locked()
+            try:
+                max_size, min_clean, cur_size, entries = (int(v) for v in file.id.get_mdc_size())
+            except Exception as exc:
+                raise translate_hdf5_error(exc, path=self._path) from exc
+            return MdcStatus(max_size, min_clean, cur_size, entries, self._mdc_applied)
+
+    def raise_metadata_cache(self, max_size: int) -> int:
+        """Raise this file's metadata-cache maximum to ``max_size``, clamped to
+        ``[metadata_cache_max, MDC_CEILING]``; never lowers it. Only the maximum changes (HDF5's
+        minimum and starting sizes stay). The cap is applied again after every :meth:`refresh`
+        (a :meth:`close` returns to ``metadata_cache_max``), and the reservation is measured
+        again. Returns the maximum applied now. Raises :class:`TinyH5Error` if the file is
+        closed or HDF5 refuses the change (the cap then stays as it was)."""
+        with self._lock:
+            file = self._require_file()
+            target = clamp(int(max_size), self._mdc_configured, MDC_CEILING)
+            if target > self._mdc_applied:
+                try:
+                    config = file.id.get_mdc_config()
+                    config.max_size = target
+                    file.id.set_mdc_config(config)
+                except Exception as exc:
+                    raise translate_hdf5_error(exc, path=self._path) from exc
+                log.info(
+                    "raised the metadata cache of %s from %s to %s",
+                    self._path,
+                    fmt_bytes(self._mdc_applied),
+                    fmt_bytes(target),
+                )
+                self._mdc_applied = target
+            self._sync_metadata_locked()
+            return self._mdc_applied
 
     @property
     def pool(self) -> DatasetPool:
@@ -1314,6 +1424,7 @@ class LocalH5File(FileHandle):
             key = self.key
             self._teardown_locked()
             self._generation += 1
+            self._mdc_applied = self._mdc_configured
         self._emit(self._listeners_snapshot(close=True), key)
 
     def refresh(self) -> None:
@@ -1330,6 +1441,7 @@ class LocalH5File(FileHandle):
                 self._open_locked()
             except Exception as exc:
                 error = exc
+                self._mdc_applied = self._mdc_configured  # closed now, as after close()
             finally:
                 self._generation += 1
         self._emit(self._listeners_snapshot(close=error is not None), old_key)
@@ -1421,13 +1533,13 @@ class LocalH5File(FileHandle):
             version, flags = read_superblock_status(os_path, userblock)
         except (OSError, ValueError) as exc:
             raise _os_open_error(self._path, exc) from exc
-        lease = self._reserve_metadata(FILE_OVERHEAD + MDC_INITIAL_SIZE)
+        lease = self._reserve_metadata(FILE_OVERHEAD + MDC_INITIAL_SIZE + self._metadata_slack)
         file: Any = None
         opened = False
         try:
             file, attempt = self._open_hdf5(os_path, version, flags)
             try:
-                _cap_metadata_cache(file.id)
+                _cap_metadata_cache(file.id, self._mdc_applied)
             except Exception:
                 log.warning("could not cap the metadata cache of %s", self._path, exc_info=True)
             pool = DatasetPool(
@@ -1451,6 +1563,7 @@ class LocalH5File(FileHandle):
         self._userblock = userblock
         self._swmr_capable = version is not None and version >= 3
         self._is_swmr = attempt.swmr
+        self._locking = attempt.locking
         self._notice = attempt.notice
         self._unsubscribe = _subscribe_weakly(self)
         self._sync_metadata_locked()
@@ -1471,7 +1584,7 @@ class LocalH5File(FileHandle):
         if file is None or lease is None:
             return
         try:
-            nbytes = _metadata_cache_bytes(file.id)
+            nbytes = _metadata_cache_bytes(file.id) + self._metadata_slack
         except Exception:
             log.debug("could not measure the metadata cache of %s", self._path, exc_info=True)
             return
@@ -1480,8 +1593,7 @@ class LocalH5File(FileHandle):
         elif nbytes > lease.nbytes:
             with self._share.lock:
                 self._share.make_room(self._budget, nbytes - lease.nbytes)
-                lease.release()
-                self._mdc_lease = self._budget.reserve(HDF5_CACHES, nbytes, force=True)
+                lease.grow(nbytes - lease.nbytes, force=True)
 
     def _teardown_locked(self) -> None:
         if self._unsubscribe is not None:

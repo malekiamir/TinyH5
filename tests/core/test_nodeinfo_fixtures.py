@@ -16,6 +16,7 @@ import pytest
 
 from tests import guard
 from tests.conftest import FixtureStore
+from tinyh5.core import nodeinfo as ni
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.errors import CorruptFileError, TinyH5Error
 from tinyh5.core.filehandle import LocalH5File, rdcc_params
@@ -31,7 +32,7 @@ from tinyh5.core.nodeinfo import (
     list_attrs,
     read_attr,
 )
-from tinyh5.core.util import TiB, fmt_count
+from tinyh5.core.util import TiB, fmt_count, iprod
 
 #: First page of a 20,004-link old-style group (measured: 2.3 ms on an M-series Mac).
 FIRST_PAGE_LIMIT_S = 0.050
@@ -267,6 +268,50 @@ def test_zoo_attributes(fixtures: FixtureStore, zoo: LocalH5File, budget: Memory
     with read_attr(zoo, "/attrs/on_dataset", "big_f8", budget) as read:
         np.testing.assert_array_equal(read.value, np.arange(100_000, dtype="<f8"))
         assert read.nbytes >= info["attributes"]["big_f8_bytes"]
+
+
+def test_zoo_attributes_without_variable_length_reads(
+    fixtures: FixtureStore, zoo: LocalH5File, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``list_attrs(read_vlen=False)`` (the UI process's listing) reads no value holding
+    variable-length data on any zoo object and lists everything else exactly as the default
+    listing does."""
+    objects: dict[str, dict[str, Any]] = fixtures.info("zoo")["objects"]
+    vlen_reads: list[str] = []
+    real = ni._read_attr_value
+
+    def spying(aid: Any, dtype_info: Any, shape: tuple[int, ...]) -> Any:
+        if dtype_info.has_vlen and iprod(shape) > 0:
+            vlen_reads.append(ni._decode(aid.name))
+        return real(aid, dtype_info, shape)
+
+    skipped: set[tuple[str, str]] = set()
+    for path in objects:
+        if inspect_node(zoo, path).kind is NodeKind.BROKEN_LINK:
+            continue
+        everything = list_attrs(zoo, path)
+        monkeypatch.setattr(ni, "_read_attr_value", spying)
+        fixed = list_attrs(zoo, path, read_vlen=False)
+        monkeypatch.setattr(ni, "_read_attr_value", real)
+        assert [a.name for a in fixed] == [a.name for a in everything], path
+        for a, b in zip(fixed, everything, strict=True):
+            assert (a.dtype, a.shape, a.storage_bytes, a.error) == (
+                b.dtype,
+                b.shape,
+                b.storage_bytes,
+                b.error,
+            ), (path, a.name)
+            if a.dtype is not None and a.dtype.has_vlen and a.shape is not None and iprod(a.shape):
+                assert (a.value, a.truncated) == (None, True), (path, a.name)
+                skipped.add((path, a.name))
+            else:
+                assert a.truncated == b.truncated, (path, a.name)
+                assert type(a.value) is type(b.value), (path, a.name)
+                assert repr(a.value) == repr(b.value), (path, a.name)
+    assert vlen_reads == []
+    for path in ("/attrs/on_dataset", "/attrs/on_group"):  # strings, sequences of references
+        assert {(path, name) for name in ("vlen_utf8", "vlen_ascii", "str_array")} <= skipped
+    assert ("/netcdf/temperature", "DIMENSION_LIST") in skipped
 
 
 def test_zoo_committed_types(zoo: LocalH5File) -> None:

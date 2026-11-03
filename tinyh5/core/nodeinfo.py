@@ -4,8 +4,10 @@
 (group, dataset, named datatype, soft/external/broken link), its shape, type, layout, chunks,
 filters, logical and storage sizes, fill value, dimension scales, virtual sources and external
 raw files. :func:`child_names` / :func:`child_links` page through a group's links,
-:func:`count_children` counts them, :func:`list_attrs` lists attributes with bounded values,
-:func:`read_attr` reads one attribute against the memory budget and
+:func:`child_entries` pages names with each link's kind and address for the object tree,
+:func:`locate_child` finds a name's position, :func:`count_children` counts links,
+:func:`list_attrs` lists attributes with bounded values, :func:`read_attr` reads one attribute
+against the memory budget, :func:`storage_size` sizes a dataset's stored data and
 :func:`count_allocated_chunks` walks a chunk index.
 
 Rules this module keeps:
@@ -29,8 +31,9 @@ Rules this module keeps:
   broken, and such a virtual source as :attr:`VirtualSource.cwd_path`. Only the last path
   component is checked; a path that crosses such a link earlier is followed as HDF5 does.
 * Groups are paged with ``ITER_NATIVE`` on the creation-order index when it is tracked and
-  indexed, else on the name index: native order is name order for old-style groups and hash
-  order for dense groups, and any other order makes HDF5 build a table of every link first.
+  indexed, else on the name index: native order is name order for old-style groups, header
+  message order for compact groups (not always creation order, even when it is tracked) and
+  index order for dense groups; any other order makes HDF5 build a table of every link first.
 
 Measured on HDF5 2.0.0 / h5py 3.16 (macOS arm64), warm unless noted:
 
@@ -51,17 +54,28 @@ Measured on HDF5 2.0.0 / h5py 3.16 (macOS arm64), warm unless noted:
   ``get_num_objs`` 0.12 ms warm (3.3). HDF5 walks a symbol-table group's B-tree from its
   first link for every page, warm or not, so late pages never get cheap: the last page of the
   full profile's 2,000,004 links costs 346 ms warm (``docs/PERFORMANCE.md``).
-* ``H5Dget_storage_size`` and ``H5Dget_num_chunks`` both walk the whole chunk index: 21 ms for a
-  v1 B-tree of 400,000 chunks. ``storage_bytes`` pays this on every :func:`inspect_node`; the
-  chunk count is only computed by :func:`count_allocated_chunks`.
+* ``H5Dget_storage_size`` and ``H5Dget_num_chunks`` both walk the whole chunk index, holding
+  Python's GIL throughout (fresh handle, v1 B-tree of 1-element chunks): 25,000 chunks
+  3.8-8.4 ms, 50,000 12.1-13.4 ms, 100,000 20-24 ms, 400,000 32-56 ms, 1.6 million
+  95-112 ms; an extensible-array index of 50,000 chunks 14.9-15.4 ms. ``storage_bytes`` pays
+  this in :func:`inspect_node` unless ``storage_size_max_chunks`` skips datasets with more
+  chunks (the caller then asks :func:`storage_size` where a long GIL hold does not matter);
+  the chunk count is only computed by :func:`count_allocated_chunks`.
+* The object tree needs every child's kind with its name. Read by name after the page, a kind
+  cost about 14 ms per child in the 2,000,004-link group (its local heap reloaded each time at
+  the 32 MiB metadata cap); ``H5Gget_objinfo`` inside the iteration callback costs 4 µs per
+  child (first 1,000 entries: 26.6 ms cold, 4.3 ms warm), so :func:`child_entries` reads it
+  there.
 * Opening the attributes of a 300-attribute (dense storage) object by index costs 0.1 ms each
   (HDF5 sorts the whole set per open); iterating the names once and opening by name lists all
   300 with values in 5.4 ms (6.4 ms cold).
 * HDF5 cannot size an attribute's variable-length data before reading it, and ``H5Aread``
   holds several times its size while converting it, whatever the memory type (a 24 MiB string
-  raised the high-water RSS by 132 MiB, read whole or through a 64-byte fixed-length string).
-  Values whose size is known are never read past the limits; see :func:`list_attrs` and
-  :func:`read_attr` for variable-length ones.
+  raised the high-water RSS by 132 MiB, read whole or through a 64-byte fixed-length string),
+  holding the GIL throughout: listing a scalar 60 MiB string (16 bytes of storage) took
+  44-88 ms on a background thread, stalled a 1 ms ticker 41-77 ms and kept 330 MB of RSS
+  after the value was dropped. Values whose size is known are never read past the limits;
+  see :func:`list_attrs` (``read_vlen``) and :func:`read_attr` for variable-length ones.
 * HDF5 2.0's ``H5DSis_scale`` leaves the ``CLASS`` attribute and its datatype open when
   ``CLASS`` is not ``DIMENSION_SCALE`` (one leaked pair per call, the datatype outliving the
   file), so the attribute is checked here instead.
@@ -74,6 +88,7 @@ Measured on HDF5 2.0.0 / h5py 3.16 (macOS arm64), warm unless noted:
 
 from __future__ import annotations
 
+import array
 import functools
 import logging
 import os
@@ -105,16 +120,33 @@ from tinyh5.core.errors import (
 from tinyh5.core.filehandle import VIRTUAL_RDCC, FileHandle, hdf5_path
 from tinyh5.core.filters import FilterInfo, filters_of
 from tinyh5.core.sniff import sniff_format
-from tinyh5.core.util import KiB, MiB, fmt_count, fmt_shape, iprod, measure_object_bytes
+from tinyh5.core.util import (
+    KiB,
+    MiB,
+    ceil_div,
+    fmt_count,
+    fmt_shape,
+    iprod,
+    measure_object_bytes,
+)
 
 __all__ = [
     "DEFAULT_MAX_ATTRS",
     "DEFAULT_TOTAL_LIMIT",
     "DEFAULT_VALUE_LIMIT",
+    "ENTRY_DATASET",
+    "ENTRY_DATATYPE",
+    "ENTRY_EXTERNAL",
+    "ENTRY_GROUP",
+    "ENTRY_SOFT",
+    "ENTRY_UNKNOWN",
+    "ENTRY_USER",
     "MAX_CHECKED_SOURCE_FILES",
     "MAX_VIRTUAL_SOURCES",
+    "STORAGE_SIZE_IO_MAX_CHUNKS",
     "AttrInfo",
     "AttrRead",
+    "ChildEntries",
     "ChildLink",
     "ExternalFile",
     "FillInfo",
@@ -125,14 +157,17 @@ __all__ = [
     "ObjectAddress",
     "ScaleRef",
     "VirtualSource",
+    "child_entries",
     "child_links",
     "child_names",
     "count_allocated_chunks",
     "count_children",
     "inspect_node",
     "list_attrs",
+    "locate_child",
     "normalize_path",
     "read_attr",
+    "storage_size",
 ]
 
 log = logging.getLogger(__name__)
@@ -165,6 +200,26 @@ MAX_VIRTUAL_SOURCES: Final = 1024
 #: (files missing) or 154 ms (files there; 104 ms before the first 1,024 were checked), 40 ms of
 #: either HDF5 copying the creation property list.
 MAX_CHECKED_SOURCE_FILES: Final = 4096
+#: Default chunk limit for ``inspect_node(storage_size_max_chunks=...)`` on a thread that must
+#: not hold the GIL for long: ``H5Dget_storage_size`` took 3.8-8.4 ms for a v1 B-tree of 25,000
+#: chunks and 12.1-13.4 ms for 50,000 (an extensible array of 50,000: 14.9-15.4 ms).
+STORAGE_SIZE_IO_MAX_CHUNKS: Final = 25_000
+
+#: Entry kinds reported by :func:`child_entries`, one byte per link (plain ints: the services
+#: layer maps them onto its own enum, and core cannot import it).
+ENTRY_UNKNOWN: Final = 0  #: hard link whose object type could not be read (damaged header)
+ENTRY_GROUP: Final = 1
+ENTRY_DATASET: Final = 2
+ENTRY_DATATYPE: Final = 3
+ENTRY_SOFT: Final = 4
+ENTRY_EXTERNAL: Final = 5
+ENTRY_USER: Final = 7  #: user-defined link type
+#: :func:`child_entries` asks its ``cancelled`` callback once per this many links, and
+#: :func:`locate_child` once per :data:`_LOCATE_CANCEL_EVERY`.
+_ENTRIES_CANCEL_EVERY: Final = 1_000
+_LOCATE_CANCEL_EVERY: Final = 10_000
+#: Largest address an ``array("q")`` holds; HDF5's undefined address (all ones) is not one.
+_MAX_ADDR: Final = (1 << 63) - 1
 
 type FillStatus = Literal["undefined", "default", "user"]
 type FillTime = Literal["ifset", "alloc", "never"]
@@ -231,6 +286,15 @@ _UNLIMITED: Final = int(h5s.UNLIMITED)
 _HSIZE_MAX: Final = (1 << 64) - 1
 _CRT_TRACKED: Final = int(h5p.CRT_ORDER_TRACKED)
 _CRT_TRACKED_INDEXED: Final = int(h5p.CRT_ORDER_TRACKED) | int(h5p.CRT_ORDER_INDEXED)
+#: ``H5Gget_objinfo`` object types (``H5G_GROUP``, ``H5G_DATASET``, ``H5G_TYPE``) as entry kinds.
+_ENTRY_OF_OBJECT: Final[Mapping[int, int]] = {
+    int(h5g.GROUP): ENTRY_GROUP,
+    int(h5g.DATASET): ENTRY_DATASET,
+    int(h5g.TYPE): ENTRY_DATATYPE,
+}
+_LINK_HARD: Final = int(h5l.TYPE_HARD)
+_LINK_SOFT: Final = int(h5l.TYPE_SOFT)
+_LINK_EXTERNAL: Final = int(h5l.TYPE_EXTERNAL)
 _ORIGIN: Final = b"${ORIGIN}"
 _ORIGIN_TEXT: Final = "${ORIGIN}"
 #: Folders HDF5 searches first for virtual-dataset sources and external-link files.
@@ -349,8 +413,9 @@ class AttrInfo:
     shape: tuple[int, ...] | None  #: ``None`` for an empty (null dataspace) attribute
     storage_bytes: int
     value: Any = None  #: read only when small enough (see :func:`list_attrs`)
-    #: The value was not kept by the listing (too large, or the listing already holds its
-    #: total); :func:`read_attr` reads it ("show more").
+    #: The value was not kept by the listing (too large, the listing already holds its total,
+    #: or variable-length data listed with ``read_vlen=False``); :func:`read_attr` reads it
+    #: ("show more").
     truncated: bool = False
     error: str | None = None  #: why the attribute (or its value) could not be read
 
@@ -362,6 +427,18 @@ class ChildLink:
     name: str
     link_type: LinkType
     address: int | None  #: object address for hard links
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ChildEntries:
+    """One page of a group's links as :func:`child_entries` reads them (compared by identity:
+    pages are large). Holds only plain values, so it may cross threads and processes."""
+
+    names: list[str]  #: in native order; undecodable bytes kept as surrogates
+    kinds: bytes  #: one ``ENTRY_*`` per name
+    addrs: array.array[int]  #: typecode ``"q"``: object address of hard links, else -1
+    index_type: IndexType  #: the index iterated: ``"name"`` or ``"creation_order"``
+    exhausted: bool  #: fewer than ``count`` links were returned: the group has no more
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -438,6 +515,12 @@ class NodeInfo:
     external_files: tuple[ExternalFile, ...] = ()
     child_count: int | None = None  #: only with ``count_children=True``
     index_type: IndexType | None = None  #: groups: the index children are paged by
+    #: Chunked datasets: chunks in the chunk grid, ``prod(ceil(shape[i] / chunks[i]))`` (read
+    #: from the creation properties, free); an upper bound of the chunks allocated.
+    chunk_grid: int | None = None
+    #: ``storage_bytes`` was not computed (``storage_size_max_chunks`` of
+    #: :func:`inspect_node`) and reads 0; :func:`storage_size` gives it.
+    storage_pending: bool = False
 
     # ------------------------------------------------------------------ properties
     @property
@@ -490,8 +573,9 @@ class NodeInfo:
 
     @property
     def compression_ratio(self) -> float | None:
-        """``logical_bytes / storage_bytes`` for filtered datasets with stored data."""
-        if not self.filters or self.storage_bytes <= 0:
+        """``logical_bytes / storage_bytes`` for filtered datasets with stored data; ``None``
+        while :attr:`storage_pending`."""
+        if not self.filters or self.storage_pending or self.storage_bytes <= 0:
             return None
         return self.logical_bytes / self.storage_bytes
 
@@ -906,7 +990,12 @@ def _source_problem(path: str) -> str | None:
 
 # ---------------------------------------------------------------------------- inspection
 def inspect_node(
-    handle: FileHandle, path: str, *, resolve_links: bool = True, count_children: bool = False
+    handle: FileHandle,
+    path: str,
+    *,
+    resolve_links: bool = True,
+    count_children: bool = False,
+    storage_size_max_chunks: int | None = None,
 ) -> NodeInfo:
     """Describe the object at ``path`` (metadata only; nothing stays open afterwards).
 
@@ -915,16 +1004,23 @@ def inspect_node(
     (missing object, link loop, missing or unreadable external file) gives a
     ``BROKEN_LINK`` record with ``broken_reason``. ``resolve_links=False`` never opens the
     target. ``count_children`` fills ``child_count`` for groups (slow for huge old-style
-    groups: 350 ms for 2 million links). Raises :class:`ObjectNotFoundError` if nothing exists
-    at ``path``, or another :class:`TinyH5Error`.
+    groups: 350 ms for 2 million links). With ``storage_size_max_chunks`` set, a chunked
+    dataset whose :attr:`~NodeInfo.chunk_grid` exceeds it is not sized (``H5Dget_storage_size``
+    walks its chunk index holding the GIL: 95-112 ms for 1.6 million chunks): ``storage_bytes``
+    is 0 and ``storage_pending`` True (:func:`storage_size` computes it); ``None`` always sizes
+    it. Raises :class:`ObjectNotFoundError` if nothing exists at ``path``, or another
+    :class:`TinyH5Error`.
     """
+    if storage_size_max_chunks is not None and storage_size_max_chunks < 0:
+        raise ValueError(
+            f"storage_size_max_chunks must be None or non-negative, got {storage_size_max_chunks}"
+        )
     norm = normalize_path(path)
     fid = handle.h5().id
+    opts = _FieldOptions(count_children, storage_size_max_chunks)
     with _guard(handle, norm):
         if norm == "/":
-            kind, fields = _object_fields(
-                handle, fid, fid, b"/", path="/", count_children=count_children
-            )
+            kind, fields = _object_fields(handle, fid, fid, b"/", path="/", opts=opts)
             return NodeInfo(norm, "/", kind, **fields)
         parent_path, name = _split(norm)
         bname = _encode(name, norm)
@@ -939,9 +1035,18 @@ def inspect_node(
                 bname=bname,
                 resolve_links=resolve_links,
                 count_children=count_children,
+                storage_size_max_chunks=storage_size_max_chunks,
             )
         finally:
             _close(parent)
+
+
+@dataclass(frozen=True, slots=True)
+class _FieldOptions:
+    """What :func:`inspect_node` was asked to compute beyond the cheap fields."""
+
+    count_children: bool
+    storage_size_max_chunks: int | None
 
 
 def _inspect_child(
@@ -954,16 +1059,16 @@ def _inspect_child(
     bname: bytes,
     resolve_links: bool,
     count_children: bool,
+    storage_size_max_chunks: int | None = None,
 ) -> NodeInfo:
+    opts = _FieldOptions(count_children, storage_size_max_chunks)
     if not parent.links.exists(bname):
         if not _alive(handle):  # deleted or replaced: say so rather than "not found"
             raise FileGoneError(handle.path, detail=f"{handle.path} no longer names the file.")
         raise ObjectNotFoundError(norm)
     ltype = int(parent.links.get_info(bname).type)
     if ltype == h5l.TYPE_HARD:
-        kind, fields = _object_fields(
-            handle, fid, parent, bname, path=norm, count_children=count_children
-        )
+        kind, fields = _object_fields(handle, fid, parent, bname, path=norm, opts=opts)
         return NodeInfo(norm, name, kind, **fields)
     link = _link_target(parent, bname, ltype)
     if link is None:
@@ -981,9 +1086,7 @@ def _inspect_child(
         if stray is not None:
             return NodeInfo(norm, name, NodeKind.BROKEN_LINK, link=link, broken_reason=stray)
     try:
-        target_kind, fields = _object_fields(
-            handle, fid, parent, bname, path=norm, count_children=count_children
-        )
+        target_kind, fields = _object_fields(handle, fid, parent, bname, path=norm, opts=opts)
     except Exception as exc:
         if _fatal(handle, fid, parent):
             raise
@@ -1029,7 +1132,7 @@ def _broken_reason(exc: BaseException, link: LinkTarget) -> str:
 
 
 def _object_fields(
-    handle: FileHandle, fid: Any, loc: Any, bname: bytes, *, path: str, count_children: bool
+    handle: FileHandle, fid: Any, loc: Any, bname: bytes, *, path: str, opts: _FieldOptions
 ) -> tuple[NodeKind, dict[str, Any]]:
     """Kind and NodeInfo fields of the object ``loc/bname`` reaches (links followed)."""
     otype, fileno, address = _object_info(loc, bname)
@@ -1042,18 +1145,22 @@ def _object_fields(
             "num_attrs": num_attrs,
         }
         if kind is NodeKind.DATASET:
-            fields.update(_dataset_fields(handle, fid, obj, num_attrs))
-        elif kind is NodeKind.GROUP:
-            fields["index_type"] = (
-                "creation_order" if _link_index(obj) == h5.INDEX_CRT_ORDER else "name"
+            fields.update(
+                _dataset_fields(handle, fid, obj, num_attrs, opts.storage_size_max_chunks)
             )
-            if count_children:
+        elif kind is NodeKind.GROUP:
+            fields["index_type"] = _index_type(_link_index(obj))
+            if opts.count_children:
                 fields["child_count"] = int(obj.get_num_objs())
         else:
             fields["dtype_info"] = describe_type(obj)
     finally:
         _close(obj)
     return kind, fields
+
+
+def _index_type(index: int) -> IndexType:
+    return "creation_order" if index == h5.INDEX_CRT_ORDER else "name"
 
 
 def _link_index(gid: Any) -> int:
@@ -1066,7 +1173,16 @@ def _link_index(gid: Any) -> int:
     return int(h5.INDEX_CRT_ORDER) if tracked_and_indexed else int(h5.INDEX_NAME)
 
 
-def _dataset_fields(handle: FileHandle, fid: Any, dsid: Any, num_attrs: int) -> dict[str, Any]:
+def _chunk_grid(shape: tuple[int, ...] | None, chunks: tuple[int, ...] | None) -> int | None:
+    """Chunks in the grid of a chunked dataset (``None`` if it is not chunked)."""
+    if chunks is None or shape is None or len(chunks) != len(shape):
+        return None
+    return iprod(ceil_div(s, c) for s, c in zip(shape, chunks, strict=True) if c > 0)
+
+
+def _dataset_fields(
+    handle: FileHandle, fid: Any, dsid: Any, num_attrs: int, max_chunks: int | None
+) -> dict[str, Any]:
     tid = dsid.get_type()
     try:
         dtype_info = describe_type(tid)
@@ -1079,17 +1195,20 @@ def _dataset_fields(handle: FileHandle, fid: Any, dsid: Any, num_attrs: int) -> 
         layout = _LAYOUTS.get(code)
         if layout is None:
             raise TinyH5Error(f"This dataset uses a storage layout TinyH5 does not know ({code}).")
+        chunks = tuple(int(c) for c in dcpl.get_chunk()) if layout is Layout.CHUNKED else None
+        grid = _chunk_grid(shape, chunks)
+        pending = grid is not None and max_chunks is not None and grid > max_chunks
         fields: dict[str, Any] = {
             "shape": shape,
             "maxshape": maxshape,
             "is_empty": shape is None,
             "dtype_info": dtype_info,
             "layout": layout,
-            "chunks": (
-                tuple(int(c) for c in dcpl.get_chunk()) if layout is Layout.CHUNKED else None
-            ),
+            "chunks": chunks,
             "filters": filters_of(dcpl),
-            "storage_bytes": int(dsid.get_storage_size()),
+            "storage_bytes": 0 if pending else int(dsid.get_storage_size()),
+            "chunk_grid": grid,
+            "storage_pending": pending,
             "fill": _optional(handle, fid, lambda: _fill_info(dcpl, dtype_info), None),
         }
         if num_attrs:
@@ -1336,9 +1455,11 @@ def count_children(handle: FileHandle, path: str) -> int:
 
 def child_names(handle: FileHandle, path: str, start: int, count: int) -> list[str]:
     """Up to ``count`` link names of the group at ``path`` from position ``start`` in the
-    group's native order (name order for old-style groups, creation order when it is tracked
-    and indexed, hash order otherwise). ``[]`` past the end or for ``count == 0``. Names that
-    are not valid UTF-8 keep their bytes as surrogates (``surrogateescape``)."""
+    group's native order (name order for old-style groups; for new-style groups the order of
+    the storage HDF5 iterates: header message order for a compact group, which is not always
+    creation order, and index order for a dense one). ``[]`` past the end or for
+    ``count == 0``. Names that are not valid UTF-8 keep their bytes as surrogates
+    (``surrogateescape``)."""
     names: list[str] = []
 
     def visit(raw: bytes) -> bool | None:
@@ -1364,6 +1485,195 @@ def child_links(handle: FileHandle, path: str, start: int, count: int) -> list[C
     return links
 
 
+def child_entries(
+    handle: FileHandle,
+    path: str,
+    start: int,
+    count: int,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> ChildEntries:
+    """Up to ``count`` links of the group at ``path`` from position ``start`` in native order
+    (as :func:`child_names`), each with its kind (``ENTRY_*``) and, for hard links, the object
+    address (equal addresses: the same object, e.g. a hard-link cycle back to an ancestor).
+
+    One ``H5Literate`` call: a hard link's object type is read inside the iteration callback
+    (``H5Gget_objinfo`` without following links, 4 µs per child), so the group's local heap is
+    loaded once per page. Soft and external links are never resolved. A child whose object
+    header cannot be read gets :data:`ENTRY_UNKNOWN` instead of failing the page. Past the end
+    the result is empty and ``exhausted``. ``cancelled`` is called before iterating and once per
+    1,000 links; when it returns True the iteration stops and :class:`InterruptedError` is
+    raised (an exception ``cancelled`` raises is raised as it is). Other failures raise
+    :class:`TinyH5Error` (:class:`ObjectNotFoundError` when ``path`` is not a group).
+    """
+    if start < 0 or count < 0:
+        raise ValueError(f"start and count must be non-negative, got {start} and {count}")
+    norm = normalize_path(path)
+    names: list[str] = []
+    kinds = bytearray()
+    addrs: array.array[int] = array.array("q")
+    failure: list[BaseException] = []
+    stop = _CancelCheck(cancelled, _ENTRIES_CANCEL_EVERY)
+    fid = handle.h5().id
+    with _guard(handle, norm):
+        gid = _open_group(handle, fid, norm)
+        try:
+            index = _link_index(gid)
+
+            def visit(raw: bytes, linfo: Any) -> bool | None:
+                # Nothing may escape into h5py: an exception raised in an iteration callback
+                # comes back as a SystemError. Failures stop the walk and are raised after it.
+                try:
+                    n = len(names)
+                    if n and stop.due(n):
+                        return True
+                    ltype = int(linfo.type)
+                    addr = -1
+                    if ltype == _LINK_HARD:
+                        kind = _hard_entry_kind(handle, fid, gid, raw)
+                        addr = int(linfo.u)
+                        if not 0 <= addr <= _MAX_ADDR:
+                            addr = -1
+                    elif ltype == _LINK_SOFT:
+                        kind = ENTRY_SOFT
+                    elif ltype == _LINK_EXTERNAL:
+                        kind = ENTRY_EXTERNAL
+                    else:
+                        kind = ENTRY_USER
+                    names.append(_decode(raw))
+                    kinds.append(kind)
+                    addrs.append(addr)
+                except BaseException as exc:
+                    failure.append(exc)
+                    return True
+                return True if n + 1 >= count else None
+
+            if count and start < _HSIZE_MAX and not stop.due(0):
+                _iterate_links(gid, visit, index, start, info=True)
+            if failure:
+                raise failure[0]
+        finally:
+            _close(gid)
+    stop.raise_if_stopped(f"listing the links of '{norm}' was cancelled")
+    return ChildEntries(names, bytes(kinds), addrs, _index_type(index), len(names) < count)
+
+
+class _CancelCheck:
+    """Asks a walk's ``cancelled`` callback every ``every`` links and remembers the answer (or
+    the exception it raised), so the walk stops inside h5py's callback and raises afterwards,
+    outside the error translation."""
+
+    __slots__ = ("callback", "error", "every", "interrupted")
+
+    def __init__(self, callback: Callable[[], bool] | None, every: int) -> None:
+        self.callback = callback
+        self.every = every
+        self.interrupted = False
+        self.error: BaseException | None = None
+
+    def due(self, n: int) -> bool:
+        """Whether the walk must stop before link ``n``."""
+        if self.callback is None or n % self.every:
+            return False
+        try:
+            self.interrupted = bool(self.callback())
+        except BaseException as exc:
+            self.error = exc
+            return True
+        return self.interrupted
+
+    def raise_if_stopped(self, message: str) -> None:
+        if self.error is not None:
+            error, self.error = self.error, None
+            raise error
+        if self.interrupted:
+            raise InterruptedError(message)
+
+
+def _hard_entry_kind(handle: FileHandle, fid: Any, gid: Any, raw: bytes) -> int:
+    """Entry kind of the object a hard link reaches; :data:`ENTRY_UNKNOWN` when its header
+    cannot be read, unless the file itself is gone or closed (then the error is raised)."""
+    try:
+        stat = h5g.get_objinfo(gid, raw, follow_link=False)
+    except Exception:
+        if _fatal(handle, fid, gid):
+            raise
+        log.debug("object type of link %r unreadable", raw, exc_info=True)
+        return ENTRY_UNKNOWN
+    return _ENTRY_OF_OBJECT.get(int(stat.type), ENTRY_UNKNOWN)
+
+
+def locate_child(
+    handle: FileHandle,
+    path: str,
+    name: str,
+    *,
+    cancelled: Callable[[], bool] | None = None,
+) -> int | None:
+    """Position of the link ``name`` in the group at ``path``, in the native order that
+    :func:`child_entries` pages (0-based), or ``None`` if the group has no such link.
+
+    Walks names only from the first link and stops at ``name`` (compared as bytes): about
+    0.35 µs per link, 0.7-0.8 s for 2 million, holding the GIL; meant for the background
+    worker. An absent name is answered by ``H5Lexists`` without walking. ``cancelled`` is
+    called before walking and once per 10,000 links; when it returns True the walk stops and
+    :class:`InterruptedError` is raised. Raises :class:`TinyH5Error` as :func:`child_entries`.
+    """
+    norm = normalize_path(path)
+    target: bytes | None = None
+    if name and "/" not in name and name != ".":
+        try:
+            target = _encode(name, norm)
+        except ObjectNotFoundError:  # NUL or unencodable: no HDF5 link has that name
+            target = None
+    position = -1
+    seen = 0
+    failure: list[BaseException] = []
+    stop = _CancelCheck(cancelled, _LOCATE_CANCEL_EVERY)
+    fid = handle.h5().id
+    with _guard(handle, norm):
+        gid = _open_group(handle, fid, norm)
+        try:
+            if target is None or not gid.links.exists(target):
+                return None
+
+            def visit(raw: bytes) -> bool | None:
+                nonlocal position, seen
+                try:
+                    if seen and stop.due(seen):
+                        return True
+                    if raw == target:
+                        position = seen
+                        return True
+                    seen += 1
+                except BaseException as exc:
+                    failure.append(exc)
+                    return True
+                return None
+
+            if not stop.due(0):
+                _iterate_links(gid, visit, _link_index(gid), 0, info=False)
+            if failure:
+                raise failure[0]
+        finally:
+            _close(gid)
+    stop.raise_if_stopped(f"looking for '{name}' in '{norm}' was cancelled")
+    return position if position >= 0 else None
+
+
+def _iterate_links(
+    gid: Any, visit: Callable[..., bool | None], index: int, start: int, *, info: bool
+) -> None:
+    """``H5Literate`` in native order from ``start``; a start past the last link visits
+    nothing."""
+    try:
+        gid.links.iterate(visit, idx_type=index, order=h5.ITER_NATIVE, idx=int(start), info=info)
+    except Exception as exc:
+        if any(marker in _message(exc).lower() for marker in _PAST_END_MARKERS):
+            return
+        raise
+
+
 def _page(
     handle: FileHandle,
     path: str,
@@ -1382,15 +1692,7 @@ def _page(
         try:
             if count == 0 or start >= _HSIZE_MAX:
                 return
-            idx_type = _link_index(gid)
-            try:
-                gid.links.iterate(
-                    visit, idx_type=idx_type, order=h5.ITER_NATIVE, idx=int(start), info=info
-                )
-            except Exception as exc:
-                if any(marker in _message(exc).lower() for marker in _PAST_END_MARKERS):
-                    return
-                raise
+            _iterate_links(gid, visit, _link_index(gid), start, info=info)
         finally:
             _close(gid)
 
@@ -1403,6 +1705,7 @@ def list_attrs(
     value_limit: int = DEFAULT_VALUE_LIMIT,
     max_attrs: int = DEFAULT_MAX_ATTRS,
     total_limit: int = DEFAULT_TOTAL_LIMIT,
+    read_vlen: bool = True,
 ) -> tuple[AttrInfo, ...]:
     """The attributes of the object at ``path`` (links followed), in creation order when the
     object tracks it, else in name order; at most ``max_attrs``.
@@ -1416,6 +1719,10 @@ def list_attrs(
     (pointers, empty objects) fits, measured, and dropped (``truncated``) if larger: reading a
     huge string costs HDF5 several times its size for the duration of the read (measured: the
     high-water RSS rose 132 MiB for a 24 MiB string), the one cost this function cannot bound.
+    That read also holds the GIL throughout (module notes), so with ``read_vlen=False`` a
+    value with variable-length data anywhere in its type is never read (unless it has no
+    elements) and comes back ``truncated``: for threads that must not hold the GIL for long,
+    which leave such values to another process.
     An attribute that cannot be read (HDF5 TIME, damaged data) gets ``error`` instead of
     raising; empty attributes have ``shape None`` and no value. Raises
     :class:`~tinyh5.core.errors.BrokenLinkError` if ``path`` is a broken link.
@@ -1433,7 +1740,9 @@ def list_attrs(
             infos: list[AttrInfo] = []
             room = total_limit
             for raw in _attr_names(obj, max_attrs):
-                info, held = _attr_info(handle, fid, obj, raw, min(value_limit, room))
+                info, held = _attr_info(
+                    handle, fid, obj, raw, min(value_limit, room), read_vlen=read_vlen
+                )
                 room -= held
                 infos.append(info)
             return tuple(infos)
@@ -1512,10 +1821,11 @@ def _attr_meta(aid: Any) -> tuple[DtypeInfo, tuple[int, ...] | None, int]:
 
 
 def _attr_info(
-    handle: FileHandle, fid: Any, obj: Any, raw: bytes, limit: int
+    handle: FileHandle, fid: Any, obj: Any, raw: bytes, limit: int, *, read_vlen: bool
 ) -> tuple[AttrInfo, int]:
     """The listing record of one attribute and the bytes its value holds; the value is kept
-    only if it takes at most ``limit`` bytes, and not read if it is known to take more."""
+    only if it takes at most ``limit`` bytes, and not read if it is known to take more (or,
+    without ``read_vlen``, if it holds variable-length data)."""
     name = _decode(raw)
     try:
         aid = h5a.open(obj, raw)
@@ -1532,7 +1842,9 @@ def _attr_info(
             return AttrInfo(name, None, None, 0, error=describe_exception(exc)), 0
         if shape is None:
             return AttrInfo(name, dtype_info, None, storage), 0
-        if max(storage, _attr_estimate(dtype_info, shape)) > limit:
+        if max(storage, _attr_estimate(dtype_info, shape)) > limit or (
+            not read_vlen and dtype_info.has_vlen and iprod(shape) > 0
+        ):
             return AttrInfo(name, dtype_info, shape, storage, truncated=True), 0
         try:
             value = _read_attr_value(aid, dtype_info, shape)
@@ -1744,6 +2056,23 @@ def _read_attr_leased(aid: Any, budget: MemoryBudget, allowance: int) -> AttrRea
 
 
 # ---------------------------------------------------------------------------- chunks
+def storage_size(handle: FileHandle, path: str) -> int:
+    """Bytes the dataset at ``path`` stores in the file (``H5Dget_storage_size``, the call
+    :func:`inspect_node` skips when ``storage_pending``; links followed). Walks the chunk index
+    of a chunked dataset holding the GIL: 95-112 ms for 1.6 million chunks. Raises like
+    :func:`inspect_node`, and :class:`NotADatasetError` for other objects."""
+    norm = normalize_path(path)
+    fid = handle.h5().id
+    with _guard(handle, norm):
+        obj, kind = _open_path(handle, fid, norm)
+        try:
+            if kind is not NodeKind.DATASET:
+                raise NotADatasetError(norm, _KIND_WORDS[kind])
+            return int(obj.get_storage_size())
+        finally:
+            _close(obj)
+
+
 def count_allocated_chunks(handle: FileHandle, path: str) -> int:
     """Chunks with storage allocated in the dataset at ``path`` (0 for other layouts). Walks
     the chunk index: 21 ms for 400,000 chunks."""

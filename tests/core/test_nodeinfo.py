@@ -1186,6 +1186,57 @@ def test_list_attrs_skips_vlen_values_whose_fixed_part_is_too_large(
             assert list(everything.value) == ["x"] * 4_000
 
 
+def test_list_attrs_can_leave_variable_length_values_unread(
+    tmp_path: Path, budget: MemoryBudget, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A scalar 32 MiB string takes 16 bytes of storage, so the size checks let the listing
+    read it whole (``H5Aread`` holding the GIL throughout) before measuring and dropping it.
+    With ``read_vlen=False`` no value with variable-length data anywhere in its type is read:
+    such rows come back truncated with their metadata, and the rest is listed as before."""
+    path = tmp_path / "vlen_values.h5"
+    text = h5py.string_dtype()
+    sequences = np.empty(2, dtype=object)
+    sequences[0], sequences[1] = np.array([1, 2], "<i4"), np.array([], "<i4")
+    with h5py.File(path, "w", libver="latest") as f:
+        f.create_group("big").attrs.create("doc", "d" * (32 * MiB), dtype=text)
+        a = f.create_group("g").attrs
+        a.create("short", "héllo", dtype=text)
+        a.create("lines", np.array(["z" * 20_000] * 100, dtype=object), dtype=text)
+        a.create("sequences", sequences, dtype=h5py.vlen_dtype("<i4"))
+        a.create("record", np.array((1, "x"), dtype=[("n", "<i4"), ("s", text)]))
+        a.create("none", np.empty(0, dtype=object), dtype=text)  # no elements: nothing to hold
+        a["number"] = np.float64(0.5)
+        a["fixed"] = np.bytes_(b"fixed")
+    variable = {"short", "lines", "sequences", "record"}
+    read = _count_value_reads(monkeypatch)
+    with LocalH5File(path, budget) as h:
+        (doc,) = list_attrs(h, "/big", read_vlen=False)
+        assert read == []
+        assert (doc.name, doc.shape, doc.storage_bytes) == ("doc", (), 16)
+        assert (doc.value, doc.truncated, doc.error) == (None, True, None)
+        assert doc.dtype is not None
+        assert doc.dtype.has_vlen
+        attrs = _attrs(h, "/g", read_vlen=False)
+        assert sorted(read) == ["fixed", "none", "number"]
+        meta = _attrs(h, "/g", value_limit=0)  # metadata only: the same types, shapes, sizes
+        for name, info in attrs.items():
+            assert info.dtype is not None
+            assert info.dtype.has_vlen == (name in variable | {"none"}), name
+            assert (info.shape, info.storage_bytes) == (meta[name].shape, meta[name].storage_bytes)
+            assert info.error is None
+        assert all(attrs[n].value is None and attrs[n].truncated for n in variable)
+        assert attrs["none"].value.shape == (0,)
+        assert not attrs["none"].truncated
+        assert (attrs["number"].value, attrs["fixed"].value) == (0.5, b"fixed")
+        read.clear()
+        listed = _attrs(h, "/g")  # read_vlen=True (the default) reads what fits
+        assert variable <= set(read)
+        assert listed["short"].value == "héllo"
+        assert [list(v) for v in listed["sequences"].value] == [[1, 2], []]
+        assert listed["lines"].truncated  # 2 MB, measured after reading it
+    assert budget.used() == 0
+
+
 def test_read_attr_reserves_before_reading(
     handle: LocalH5File, monkeypatch: pytest.MonkeyPatch
 ) -> None:

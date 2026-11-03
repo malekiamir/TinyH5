@@ -1,17 +1,21 @@
 """Small helpers shared by the core layer: byte and count formatting, exact integer math,
-memory measurement of numpy arrays that hold Python objects and of Python object graphs, and
-the process's open-file limit."""
+memory measurement of numpy arrays that hold Python objects and of Python object graphs, the
+process's open-file limit, and the versions of the libraries TinyH5 runs on."""
 
 from __future__ import annotations
 
 import contextlib
 import enum
+import importlib
+import importlib.metadata
 import os
+import platform
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any, Final
 
+import h5py
 import numpy as np
 
 if sys.platform != "win32":
@@ -278,3 +282,36 @@ def raise_open_file_limit(wanted: int = OPEN_FILES_WANTED) -> int | None:
         with contextlib.suppress(OSError, ValueError):
             resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
     return open_file_limit()
+
+
+#: What :func:`library_versions` reports for a library that cannot be imported.
+NOT_INSTALLED: Final = "not installed"
+
+
+def _optional_version(module_name: str) -> str:
+    """Version of an optional library, or :data:`NOT_INSTALLED` if it cannot be imported."""
+    try:
+        module = importlib.import_module(module_name)
+    except Exception:  # absent, or broken in a way only its import reveals
+        return NOT_INSTALLED
+    version = getattr(module, "version", None) or getattr(module, "__version__", None)
+    if isinstance(version, str):
+        return version
+    try:
+        return importlib.metadata.version(module_name)
+    except importlib.metadata.PackageNotFoundError:
+        return NOT_INSTALLED
+
+
+def library_versions() -> dict[str, str]:
+    """Versions for the About dialog and "Copy Details": ``python``, ``numpy``, ``h5py``,
+    ``hdf5`` (the library h5py is built with), ``hdf5plugin`` (:data:`NOT_INSTALLED` if it
+    cannot be imported) and ``platform``, in that order. Any thread."""
+    return {
+        "python": platform.python_version(),
+        "numpy": str(np.__version__),
+        "h5py": str(h5py.version.version),
+        "hdf5": str(h5py.version.hdf5_version),
+        "hdf5plugin": _optional_version("hdf5plugin"),
+        "platform": platform.platform(),
+    }

@@ -431,6 +431,7 @@ def test_unsubscribe_removes_only_its_own_registration(budget: MemoryBudget) -> 
     assert len(events) == 1
 
 
+@pytest.mark.allow_logged_errors  # the listener failure is logged on purpose
 def test_a_raising_listener_is_logged_and_later_listeners_still_run(
     budget: MemoryBudget, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -775,3 +776,192 @@ def test_snapshot_and_account_lookup(budget: MemoryBudget) -> None:
 def test_budget_repr(budget: MemoryBudget) -> None:
     assert budget.try_reserve(WORKER, 1234)
     assert repr(budget) == f"MemoryBudget(total={TOTAL}, used=1234)"
+
+
+# ---------------------------------------------------------------------------- lease growth
+
+
+def test_lease_grow_within_the_account(budget: MemoryBudget) -> None:
+    lease = budget.reserve(READ_SCRATCH, 1 * MiB)
+    assert lease.grow(2 * MiB)
+    assert lease.nbytes == budget.used(READ_SCRATCH) == budget.used() == 3 * MiB
+    assert budget.peak(READ_SCRATCH) == 3 * MiB
+    assert lease.grow(0)  # nothing to add always fits
+    assert lease.nbytes == 3 * MiB
+    lease.release()
+    assert budget.used() == 0
+
+
+def test_lease_grow_over_the_account_changes_nothing(budget: MemoryBudget) -> None:
+    limit = budget.limit(DECODED_STRINGS)
+    lease = budget.reserve(DECODED_STRINGS, limit - 10)
+    assert not lease.grow(11)
+    assert lease.nbytes == budget.used(DECODED_STRINGS) == limit - 10
+    assert lease.grow(10)  # exactly up to the limit fits
+    assert lease.nbytes == limit
+    assert budget.snapshot().over_limit == ()
+
+
+def test_lease_grow_borrow_ignores_the_account_but_not_the_total(budget: MemoryBudget) -> None:
+    lease = budget.reserve(DECODED_STRINGS, budget.limit(DECODED_STRINGS))
+    assert not lease.grow(1)
+    assert lease.grow(1 * MiB, borrow=True)
+    assert budget.snapshot().over_limit == (DECODED_STRINGS,)
+    free = budget.available()
+    assert not lease.grow(free + 1, borrow=True)  # the total still binds
+    assert lease.grow(free, borrow=True)
+    assert budget.used() == TOTAL
+    assert budget.available() == 0
+
+
+def test_lease_grow_force_ignores_every_limit(budget: MemoryBudget) -> None:
+    lease = budget.reserve(WORKER, 0)
+    assert lease.grow(2 * TOTAL, force=True)
+    assert lease.nbytes == budget.used(WORKER) == 2 * TOTAL
+    assert budget.snapshot().over_limit == (WORKER, "total")
+    lease.release()
+    assert budget.used() == 0
+    assert budget.snapshot().over_limit == ()
+
+
+def test_lease_grow_rejects_a_released_lease_and_negative_amounts(budget: MemoryBudget) -> None:
+    lease = budget.reserve(READ_SCRATCH, 10)
+    with pytest.raises(ValueError, match="negative"):
+        lease.grow(-1)
+    assert lease.nbytes == 10
+    lease.release()
+    with pytest.raises(ValueError, match="released"):
+        lease.grow(1)
+    with pytest.raises(ValueError, match="released"):
+        lease.grow(0)
+    assert budget.used() == 0
+
+
+def test_lease_grow_notifies_listeners(budget: MemoryBudget) -> None:
+    events = Events()
+    budget.add_listener(events)
+    lease = budget.reserve(READ_SCRATCH, 0)
+    events.clear()
+    assert lease.grow(STEP // 2)
+    assert len(events) == 0  # below a 1 % step, as for reservations
+    assert lease.grow(STEP)
+    assert len(events) == 1
+    assert events.last.used == STEP + STEP // 2
+    events.clear()
+    assert lease.grow(budget.limit(READ_SCRATCH), borrow=True)  # over its limit now
+    assert events.last_over_limit() == (READ_SCRATCH,)
+
+
+def test_lease_grow_is_returned_by_release_and_by_the_gc_backstop(budget: MemoryBudget) -> None:
+    lease = budget.reserve(READ_SCRATCH, 1 * MiB)
+    assert lease.grow(1 * MiB)
+    lease.shrink(512 * 1024)
+    assert budget.used(READ_SCRATCH) == 512 * 1024
+    assert lease.grow(3 * MiB)
+    del lease
+    gc.collect()
+    assert budget.used(READ_SCRATCH) == budget.used() == 0
+    held = budget.reserve(READ_SCRATCH, 1)
+    assert held.grow(5 * MiB)
+    _Cycle(held)
+    del held
+    gc.collect()
+    assert budget.used() == 0
+
+
+def test_concurrent_lease_growth_never_exceeds_the_total() -> None:
+    budget = MemoryBudget(total=TOTAL)
+    events = Events()
+    budget.add_listener(events)
+    barrier = threading.Barrier(4)
+    failures: list[BaseException] = []
+    grown = [0] * 4
+    leases = [budget.reserve(BLOCK_CACHE if k % 2 else WORKER, 0) for k in range(4)]
+
+    def worker(index: int) -> None:
+        lease = leases[index]
+        try:
+            barrier.wait()
+            for _ in range(20_000):
+                if lease.grow(4096, borrow=True):
+                    grown[index] += 4096
+                    assert budget.used() <= TOTAL
+        except BaseException as exc:
+            failures.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(120)
+    assert not any(thread.is_alive() for thread in threads)
+    assert failures == []
+    # 80,000 tries of 4 KiB (312 MiB) against 100 MiB: the budget filled up exactly.
+    assert budget.used() == sum(grown) == sum(lease.nbytes for lease in leases)
+    assert TOTAL - 4096 < budget.used() <= TOTAL
+    assert "total" not in budget.snapshot().over_limit
+    for lease in leases:
+        lease.release()
+    assert budget.used() == 0
+
+
+def test_concurrent_grow_and_release_of_one_lease_keep_the_books(budget: MemoryBudget) -> None:
+    """A grow racing the lease's release either lands first (and is returned with it) or sees
+    the lease released: no byte stays reserved."""
+
+    def grow(target: BudgetLease, barrier: threading.Barrier, outcome: list[object]) -> None:
+        barrier.wait()
+        try:
+            outcome.append(target.grow(64))
+        except ValueError as exc:
+            outcome.append(exc)
+
+    for _ in range(200):
+        lease = budget.reserve(READ_SCRATCH, 64)
+        barrier = threading.Barrier(2)
+        outcome: list[object] = []
+        thread = threading.Thread(target=grow, args=(lease, barrier, outcome))
+        thread.start()
+        barrier.wait()
+        lease.release()
+        thread.join(30)
+        assert not thread.is_alive()
+        assert len(outcome) == 1
+        assert budget.used() == 0
+
+
+def test_lease_resize_shrinks_and_grows(budget: MemoryBudget) -> None:
+    lease = budget.reserve(WORKER, 10 * MiB)
+    lease.resize(4 * MiB)
+    assert lease.nbytes == budget.used(WORKER) == 4 * MiB
+    lease.resize(4 * MiB)  # no change
+    assert lease.nbytes == 4 * MiB
+    lease.resize(2 * TOTAL)  # force by default: the worker's mirror lease shows what it uses
+    assert lease.nbytes == budget.used(WORKER) == 2 * TOTAL
+    assert budget.snapshot().over_limit == (WORKER, "total")
+    lease.resize(0)
+    assert (lease.nbytes, lease.released, budget.used()) == (0, False, 0)
+
+
+def test_lease_resize_without_force_refuses_what_does_not_fit(budget: MemoryBudget) -> None:
+    limit = budget.limit(WORKER)
+    lease = budget.reserve(WORKER, 1 * MiB)
+    with pytest.raises(BudgetExceededError) as info:
+        lease.resize(limit + 1, force=False)
+    assert info.value.account == WORKER
+    assert lease.nbytes == budget.used(WORKER) == 1 * MiB  # unchanged
+    lease.resize(limit, force=False)
+    assert lease.nbytes == limit
+    lease.resize(10, force=False)  # shrinking always works
+    assert lease.nbytes == 10
+
+
+def test_lease_resize_rejects_a_released_lease_and_negative_sizes(budget: MemoryBudget) -> None:
+    lease = budget.reserve(WORKER, 10)
+    with pytest.raises(ValueError, match="negative"):
+        lease.resize(-1)
+    lease.release()
+    for size in (0, 10, 20):
+        with pytest.raises(ValueError, match="released"):
+            lease.resize(size)
+    assert budget.used() == 0

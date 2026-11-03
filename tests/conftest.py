@@ -9,6 +9,10 @@
   and full fixtures take longer than the per-test timeout, so a test that needs one that is
   missing or stale fails with the ``make_fixtures.py --profile`` command to run first.
 * Tests marked ``large_fixtures`` run only when ``TINYH5_FIXTURE_PROFILE=full``.
+* Qt runs offscreen (``QT_QPA_PLATFORM=offscreen``) unless the variable is already set.
+* Logged errors fail tests: every UI callback and Qt override catches and logs its exceptions,
+  so a test fails at teardown when a ``tinyh5.*`` logger recorded anything at ``ERROR`` or above
+  during it, unless the test is marked ``@pytest.mark.allow_logged_errors``.
 """
 
 from __future__ import annotations
@@ -17,6 +21,7 @@ import contextlib
 import dataclasses
 import importlib.util
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -27,6 +32,10 @@ from typing import Any
 import pytest
 
 from tests import guard
+
+# Qt tests run offscreen unless the developer asks for a platform plugin explicitly (CI sets the
+# same value); set before anything imports Qt.
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -48,6 +57,52 @@ def _read_path_guard() -> Iterator[None]:
         yield
     finally:
         guard.uninstall()
+
+
+class _ErrorRecords(logging.Handler):
+    """Collects ``ERROR`` and worse records (thread-safe: ``Handler.handle`` takes a lock)."""
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.ERROR)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+
+
+def _describe_record(record: logging.LogRecord) -> str:
+    try:
+        message = record.getMessage()
+    except Exception as exc:  # a broken format string must still be reported
+        message = f"{record.msg!r} (unformattable: {exc!r})"
+    text = f"{record.levelname} {record.name} [{record.threadName}]: {message}"
+    if record.exc_info and record.exc_info[1] is not None:
+        text += "\n" + "".join(logging.Formatter().formatException(record.exc_info))
+    elif record.exc_text:
+        text += "\n" + record.exc_text
+    return text
+
+
+@pytest.fixture(autouse=True)
+def _fail_on_logged_errors(request: pytest.FixtureRequest) -> Iterator[None]:
+    """Fail the test if a ``tinyh5.*`` logger recorded ``ERROR`` or worse while it ran."""
+    handler = _ErrorRecords()
+    logger = logging.getLogger("tinyh5")
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+    if handler.records and request.node.get_closest_marker("allow_logged_errors") is None:
+        details = "\n\n".join(_describe_record(r) for r in handler.records[:20])
+        more = len(handler.records) - 20
+        if more > 0:
+            details += f"\n\n... and {more} more"
+        pytest.fail(
+            f"{len(handler.records)} ERROR record(s) were logged by tinyh5 loggers (mark the "
+            f"test allow_logged_errors if this is deliberate):\n\n{details}",
+            pytrace=False,
+        )
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

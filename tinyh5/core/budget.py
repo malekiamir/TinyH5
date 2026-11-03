@@ -126,23 +126,57 @@ class BudgetLease:
 
     def release(self) -> None:
         """Return the reserved bytes to the budget. Idempotent."""
-        if self._finalizer.detach() is None:  # already released
-            return
-        nbytes = self._remaining[0]
-        self._remaining[0] = 0
+        # Under the budget's lock, so a concurrent grow() either lands before (and is
+        # returned here) or sees the lease released.
+        with self._budget._lock:
+            if self._finalizer.detach() is None:  # already released
+                return
+            nbytes = self._remaining[0]
+            self._remaining[0] = 0
         if nbytes:
             self._budget.release(self._account, nbytes)
 
     def shrink(self, new_nbytes: int) -> None:
         """Keep only ``new_nbytes`` reserved and return the rest."""
-        if self.released:
-            raise ValueError("cannot shrink a released lease")
-        current = self._remaining[0]
-        if new_nbytes < 0 or new_nbytes > current:
-            raise ValueError(f"shrink target {new_nbytes} outside [0, {current}]")
-        self._remaining[0] = new_nbytes
+        with self._budget._lock:
+            if self.released:
+                raise ValueError("cannot shrink a released lease")
+            current = self._remaining[0]
+            if new_nbytes < 0 or new_nbytes > current:
+                raise ValueError(f"shrink target {new_nbytes} outside [0, {current}]")
+            self._remaining[0] = new_nbytes
         if current - new_nbytes:
             self._budget.release(self._account, current - new_nbytes)
+
+    def grow(self, nbytes: int, *, borrow: bool = False, force: bool = False) -> bool:
+        """Add ``nbytes`` to this lease if they fit, atomically (under the budget's lock), by
+        the rules of :meth:`MemoryBudget.try_reserve`: the account limit unless ``borrow``,
+        the total unless ``force``. Returns whether it grew; nothing changes otherwise.
+        Listeners are notified as for a reservation. Any thread.
+
+        Releasing and reserving again instead is racy: another thread can take the bytes in
+        between. Raises :class:`ValueError` on a released lease or a negative ``nbytes``."""
+        if nbytes < 0:
+            raise ValueError(f"cannot grow a lease by a negative amount ({nbytes})")
+        return self._budget._grow_lease(self, nbytes, borrow=borrow, force=force)
+
+    def resize(self, nbytes: int, *, force: bool = True) -> None:
+        """Keep exactly ``nbytes`` reserved: shrink, or grow by the difference (``force``:
+        past the account limit and the total, as the worker's mirror lease does). A growth
+        that does not fit without ``force`` raises :class:`BudgetExceededError` and leaves the
+        lease as it was. Raises :class:`ValueError` on a released lease or a negative
+        ``nbytes``. Any thread."""
+        if nbytes < 0:
+            raise ValueError(f"cannot resize a lease to a negative amount ({nbytes})")
+        if self.released:
+            raise ValueError("cannot resize a released lease")
+        current = self._remaining[0]
+        if nbytes < current:
+            self.shrink(nbytes)
+        elif nbytes > current and not self.grow(nbytes - current, force=force):
+            raise BudgetExceededError(
+                nbytes - current, self._budget.available(self._account), account=self._account
+            )
 
     def __enter__(self) -> BudgetLease:
         return self
@@ -315,6 +349,28 @@ class MemoryBudget:
                 nbytes, self.available(account, borrow=borrow), account=account
             )
         return BudgetLease(self, account, nbytes)
+
+    def _grow_lease(self, lease: BudgetLease, nbytes: int, *, borrow: bool, force: bool) -> bool:
+        """:meth:`BudgetLease.grow`: the fit check and both counters change under the lock."""
+        with self._lock:
+            if lease.released:
+                raise ValueError("cannot grow a released lease")
+            account = lease.account
+            self._reclaim_locked()
+            used = self._used[account]
+            if not force and nbytes:
+                if self._used_total + nbytes > self._total:
+                    return False
+                if not borrow and used + nbytes > self._limits[account]:
+                    return False
+            self._used[account] = used + nbytes
+            self._used_total += nbytes
+            self._peak[account] = max(self._peak[account], self._used[account])
+            lease._remaining[0] += nbytes
+            pending = self._pending_notification_locked(force_notify=False)
+        if pending:
+            self._notify()
+        return True
 
     def release(self, account: str, nbytes: int) -> None:
         """Return ``nbytes`` to ``account``. Never raises on over-release (it clamps and logs)."""
