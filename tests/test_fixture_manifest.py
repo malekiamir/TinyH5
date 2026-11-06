@@ -23,12 +23,13 @@ import pytest
 
 from tests import guard
 from tests.conftest import FixtureStore
+from tests.timing import limit
 
 _SCRIPTS_DIR = str(Path(__file__).resolve().parents[1] / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from fixturegen import common  # noqa: E402  (needs scripts/ on sys.path)
+from fixturegen import cli, common  # noqa: E402  (needs scripts/ on sys.path)
 
 LAYOUTS = {0: "compact", 1: "contiguous", 2: "chunked", 3: "virtual"}
 KIND_CLASSES: dict[str, type] = {
@@ -107,6 +108,38 @@ def test_manifest_entry_is_fresh_and_complete(fixtures: FixtureStore, name: str)
     assert isinstance(seconds, (int, float))
     assert math.isfinite(seconds)
     assert seconds >= 0
+
+
+MiB = 1 << 20
+#: Upper bound of the whole ci set (contract 9, wave 1-0: "make_fixtures.py --ci stays under
+#: about 5 s and 52 MB"). Measured after Milestone 3's additions: 56,379,099 B (53.8 MiB) in 25
+#: files, against 51.0 MiB before them; the 52 MB target is missed by the two 1 MiB
+#: variable-length values the contract asks for (``/dtypes/long_text``, ``/dtypes/vlen_f8_big``),
+#: which HDF5 keeps unfiltered in the global heap. The bound stops further growth going unnoticed.
+CI_SET_MAX_BYTES = 56 * MiB
+#: Generator seconds of the whole ci set, strict locally (median 4.38-4.54 s, max 4.72 s over
+#: 10 runs of ``make_fixtures.py --ci``, swap 2.8 of 4 GB used, load 2-4).
+CI_SET_SECONDS = (5.0, 25.0)
+
+
+def test_ci_set_stays_small_and_quick(fixtures: FixtureStore) -> None:
+    """The ci set: each fixture within the size estimate the disk-space check uses,
+    huge_sparse.h5 under 64 MiB (the v1 B-tree grid stays sparse), the whole set within
+    :data:`CI_SET_MAX_BYTES` and generated within :data:`CI_SET_SECONDS`."""
+    if fixtures.profile != "ci":
+        pytest.skip("checks the ci profile's fixtures")
+    entries = {name: fixtures.entry(name) for name in common.FIXTURE_NAMES}
+    larger = sorted(name for name, entry in entries.items() if entry["profile"] != "ci")
+    if larger:
+        pytest.skip(f"{', '.join(larger)} generated at a larger profile")
+    for name, entry in entries.items():
+        estimate = cli.estimate_bytes(name, common.PROFILES["ci"])
+        assert entry["bytes"] <= estimate, f"{name}: {entry['bytes']:,} B > estimate {estimate:,}"
+    assert entries["huge_sparse"]["bytes"] < 64 * MiB
+    total = sum(int(entry["bytes"]) for entry in entries.values())
+    assert total <= CI_SET_MAX_BYTES, f"the ci set is {total:,} B"
+    seconds = sum(float(entry["seconds"]) for entry in entries.values())
+    assert seconds <= limit(*CI_SET_SECONDS), f"the ci set took {seconds:.2f} s to generate"
 
 
 def test_store_paths_resolve_to_manifest_files(fixtures: FixtureStore) -> None:

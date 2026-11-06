@@ -10,6 +10,14 @@
     ``/bigchunk_128m`` and ``/bigchunk_2g``: one constant 128 MiB / 2 GiB chunk each, written
     with ``write_direct_chunk`` from a zlib stream fed 1 MiB at a time, so the chunk itself is
     never in memory.
+    ``/grid_1e10x1e6``: int64, shape ``(10**10, 10**6)`` (80 PB logical), chunks
+    ``(1024, 1024)``, shuffle + gzip 1, fill value -1; the same 12 chunks in every profile (the
+    four corners, the middle and its two neighbours, then five more, :data:`GRID_WRITTEN`), every
+    written element holding ``row * 10**6 + col`` (at most ``10**16 - 1``, exact in int64). The
+    file keeps h5py's default ``libver`` (earliest), so the chunk index is a version 1 B-tree:
+    a Fixed Array index (``libver="latest"``) made a 190,858,942,357-byte sparse file and failed
+    the write ("chunk index must be less than 2^32"); the apparent-size check below (< 64 MiB)
+    catches that.
 ``huge_contig.h5``
     Contiguous datasets of 100 to 400 GB that are never written: storage stays 0 and every read
     returns the fill value. Never write to them (one element would allocate everything).
@@ -72,6 +80,41 @@ FIXED_CHUNKS: Final[tuple[tuple[int, int], ...]] = (
 #: Bytes fed to zlib per call while streaming a constant big chunk.
 PIECE_BYTES: Final = _MIB
 BIGCHUNK_GZIP_LEVEL: Final = 1
+
+GRID_NAME: Final = "grid_1e10x1e6"
+GRID_PATH: Final = "/grid_1e10x1e6"
+GRID_SHAPE: Final = (10**10, 10**6)
+GRID_CHUNKS: Final = (1024, 1024)
+GRID_FILL: Final = -1
+GRID_GZIP_LEVEL: Final = 1
+#: ``value(row, col) = row * GRID_ROW_SCALE + col``.
+GRID_ROW_SCALE: Final = 10**6
+GRID_FORMULA: Final = "row * 10**6 + col"
+#: Chunk-grid shape of ``/grid_1e10x1e6``: 9,765,625 full chunk rows (10**10 is a multiple of
+#: 1024) and 977 chunk columns, the last one partial (576 columns).
+GRID_CHUNK_GRID: Final = (
+    -(-GRID_SHAPE[0] // GRID_CHUNKS[0]),
+    -(-GRID_SHAPE[1] // GRID_CHUNKS[1]),
+)
+#: The chunks written into ``/grid_1e10x1e6``, in every profile: the four corners, the middle,
+#: its neighbours below and to the right, then (1, 1), the one before the last corner, a chunk
+#: near the start, one a third of the way down and one in the middle of the last chunk row.
+GRID_WRITTEN: Final[tuple[tuple[int, int], ...]] = (
+    (0, 0),
+    (0, GRID_CHUNK_GRID[1] - 1),
+    (GRID_CHUNK_GRID[0] - 1, 0),
+    (GRID_CHUNK_GRID[0] - 1, GRID_CHUNK_GRID[1] - 1),
+    (GRID_CHUNK_GRID[0] // 2, GRID_CHUNK_GRID[1] // 2),
+    (GRID_CHUNK_GRID[0] // 2 + 1, GRID_CHUNK_GRID[1] // 2),
+    (GRID_CHUNK_GRID[0] // 2, GRID_CHUNK_GRID[1] // 2 + 1),
+    (1, 1),
+    (GRID_CHUNK_GRID[0] - 2, GRID_CHUNK_GRID[1] - 2),
+    (12_345, 17),
+    (GRID_CHUNK_GRID[0] // 3, GRID_CHUNK_GRID[1] // 7),
+    (GRID_CHUNK_GRID[0] - 1, GRID_CHUNK_GRID[1] // 2),
+)
+#: A chunk of ``/grid_1e10x1e6`` that is never written (it reads the fill value).
+GRID_UNWRITTEN: Final = (2, 2)
 
 
 @dataclass(frozen=True)
@@ -183,6 +226,25 @@ def constant_zlib_stream(value: float, nbytes: int, *, level: int = BIGCHUNK_GZI
     return b"".join(parts)
 
 
+def grid_chunk_bounds(ci: int, cj: int) -> tuple[int, int, int, int]:
+    """``(row0, row1, col0, col1)`` of chunk ``(ci, cj)`` of ``/grid_1e10x1e6``, clipped to its
+    shape."""
+    r0 = ci * GRID_CHUNKS[0]
+    c0 = cj * GRID_CHUNKS[1]
+    return (
+        r0,
+        min(r0 + GRID_CHUNKS[0], GRID_SHAPE[0]),
+        c0,
+        min(c0 + GRID_CHUNKS[1], GRID_SHAPE[1]),
+    )
+
+
+def grid_values(r0: int, r1: int, c0: int, c1: int) -> np.ndarray[Any, np.dtype[np.int64]]:
+    """The values of ``/grid_1e10x1e6[r0:r1, c0:c1]`` wherever they were written."""
+    rows = np.arange(r0, r1, dtype=np.int64) * GRID_ROW_SCALE
+    return rows[:, None] + np.arange(c0, c1, dtype=np.int64)[None, :]
+
+
 def _filter_ids(dcpl: Any) -> list[int]:
     return [int(dcpl.get_filter(i)[0]) for i in range(int(dcpl.get_nfilters()))]
 
@@ -223,6 +285,23 @@ def _write_sparse(f: h5py.File, written: Sequence[tuple[int, int]]) -> None:
     for ci, cj in written:
         r0, r1, c0, c1 = chunk_bounds(ci, cj)
         dset[r0:r1, c0:c1] = sparse_values(r0, r1, c0, c1)
+
+
+def _write_grid(f: h5py.File) -> None:
+    dset = f.create_dataset(
+        GRID_PATH,
+        shape=GRID_SHAPE,
+        dtype="<i8",
+        chunks=GRID_CHUNKS,
+        shuffle=True,
+        compression="gzip",
+        compression_opts=GRID_GZIP_LEVEL,
+        fillvalue=GRID_FILL,
+        track_times=False,
+    )
+    for ci, cj in GRID_WRITTEN:
+        r0, r1, c0, c1 = grid_chunk_bounds(ci, cj)
+        dset[r0:r1, c0:c1] = grid_values(r0, r1, c0, c1)
 
 
 def _write_bigchunk(f: h5py.File, spec: BigChunkSpec) -> bytes:
@@ -284,6 +363,50 @@ def _verify_sparse(f: h5py.File, written: Sequence[tuple[int, int]]) -> None:
         _check(float(dset[r0, c0]) == SPARSE_FILL, f"unwritten chunk {probe} does not read fill")
 
 
+def _verify_grid(f: h5py.File) -> None:
+    dset = f[GRID_PATH]
+    dsid = dset.id
+    _check(tuple(int(s) for s in dset.shape) == GRID_SHAPE, f"{GRID_PATH} shape {dset.shape}")
+    _check(dset.dtype == np.dtype("<i8"), f"{GRID_PATH} dtype {dset.dtype}")
+    _check(tuple(dset.chunks) == GRID_CHUNKS, f"{GRID_PATH} chunks {dset.chunks}")
+    dcpl = dsid.get_create_plist()
+    _check(_filter_ids(dcpl) == [2, 1], f"{GRID_PATH} filters {_filter_ids(dcpl)}")
+    _check(int(dcpl.get_alloc_time()) == h5py.h5d.ALLOC_TIME_INCR, f"{GRID_PATH} alloc time")
+    fill = np.zeros((), dtype="<i8")
+    dcpl.get_fill_value(fill)
+    _check(int(fill) == GRID_FILL, f"{GRID_PATH} fill value {fill}")
+    expected = {(ci * GRID_CHUNKS[0], cj * GRID_CHUNKS[1]) for ci, cj in GRID_WRITTEN}
+    stored = {
+        tuple(int(x) for x in dsid.get_chunk_info(i).chunk_offset)
+        for i in range(int(dsid.get_num_chunks()))
+    }
+    _check(stored == expected, f"{GRID_PATH} stores chunks {sorted(stored)}")
+    for ci, cj in GRID_WRITTEN:
+        chunk = dsid.get_chunk_info_by_coord((ci * GRID_CHUNKS[0], cj * GRID_CHUNKS[1]))
+        _check(
+            chunk.byte_offset is not None and int(chunk.size) > 0 and int(chunk.filter_mask) == 0,
+            f"{GRID_PATH} chunk {(ci, cj)} is not stored as written: {chunk}",
+        )
+    # Values of the corners and the middle (each read decodes a whole 8 MiB chunk, about 10 ms;
+    # tests/fixturegen/test_huge.py reads every written chunk): their first and last row.
+    for ci, cj in GRID_WRITTEN[:5]:
+        r0, r1, c0, c1 = grid_chunk_bounds(ci, cj)
+        step = max(1, r1 - r0 - 1)
+        window = np.asarray(dset[r0:r1:step, c0:c1])
+        want = grid_values(r0, r1, c0, c1)[::step]
+        _check(
+            np.array_equal(window, want),
+            f"{GRID_PATH} values in chunk {(ci, cj)} do not follow {GRID_FORMULA}",
+        )
+    probe = grid_chunk_bounds(*GRID_UNWRITTEN)
+    _check(GRID_UNWRITTEN not in GRID_WRITTEN, f"{GRID_PATH}: {GRID_UNWRITTEN} is written")
+    _check(
+        dsid.get_chunk_info_by_coord((probe[0], probe[2])).byte_offset is None,
+        f"{GRID_PATH} chunk {GRID_UNWRITTEN} should not be allocated",
+    )
+    _check(int(dset[probe[0], probe[2]]) == GRID_FILL, f"{GRID_PATH}: unwritten chunk value")
+
+
 def _verify_bigchunk(f: h5py.File, spec: BigChunkSpec, stream: bytes) -> None:
     dset = f[spec.path]
     dsid = dset.id
@@ -312,8 +435,9 @@ def _verify_bigchunk(f: h5py.File, spec: BigChunkSpec, stream: bytes) -> None:
 
 
 def generate_sparse(ctx: FixtureContext) -> FixtureResult:
-    """huge_sparse.h5: a 1.1 TB chunked dataset with a few written chunks, and two datasets
-    holding one 128 MiB and one 2 GiB chunk."""
+    """huge_sparse.h5: a 1.1 TB chunked dataset with a few written chunks, two datasets
+    holding one 128 MiB and one 2 GiB chunk, and a 10**10 x 10**6 int64 grid with 12 written
+    chunks."""
     written = pick_sparse_chunks(ctx.rng(SPARSE_NAME), ctx.profile.sparse_chunks)
     final = ctx.path(SPARSE_FILE)
     streams: dict[str, bytes] = {}
@@ -324,10 +448,13 @@ def generate_sparse(ctx: FixtureContext) -> FixtureResult:
             for spec in BIG_CHUNKS:
                 ctx.log(f"{spec.path}: streaming a {spec.chunk_bytes // _MIB} MiB chunk")
                 streams[spec.name] = _write_bigchunk(f, spec)
+            ctx.log(f"{GRID_PATH}: writing {len(GRID_WRITTEN)} chunks of {GRID_CHUNKS}")
+            _write_grid(f)
         with h5py.File(partial, "r") as f:
             _verify_sparse(f, written)
             for spec in BIG_CHUNKS:
                 _verify_bigchunk(f, spec, streams[spec.name])
+            _verify_grid(f)
         size = partial.stat().st_size
         _check(size < 64 * _MIB, f"{SPARSE_FILE} is {size} bytes; it should stay small")
 
@@ -363,6 +490,22 @@ def generate_sparse(ctx: FixtureContext) -> FixtureResult:
             "value": spec.value,
             "written_chunks": [[0, 0]],
         }
+    info[GRID_NAME] = {
+        "path": GRID_PATH,
+        "shape": list(GRID_SHAPE),
+        "chunks": list(GRID_CHUNKS),
+        "chunk_grid": list(GRID_CHUNK_GRID),
+        "dtype": "int64",
+        "fillvalue": GRID_FILL,
+        "filters": [2, 1],
+        "gzip_level": GRID_GZIP_LEVEL,
+        "logical_bytes": GRID_SHAPE[0] * GRID_SHAPE[1] * 8,
+        "chunk_bytes": GRID_CHUNKS[0] * GRID_CHUNKS[1] * 8,
+        "written_chunks": [[ci, cj] for ci, cj in GRID_WRITTEN],
+        "unwritten_chunk": list(GRID_UNWRITTEN),
+        "formula": GRID_FORMULA,
+        "chunk_index": "v1 B-tree (default libver)",
+    }
     return FixtureResult(SPARSE_NAME, files=[SPARSE_FILE], info=info)
 
 

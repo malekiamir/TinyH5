@@ -205,8 +205,16 @@ def test_tree_inspector_and_summary_on_the_real_service(
     assert len(value.text) > 100_000
     assert not [r for r in h.worker.requests if r.op == WOp.READ_ATTR]
     assert h.budget.used(DECODED_STRINGS) >= before + 4 * len(value.text)
+    held = value.lease.nbytes
+    assert held >= 4 * len(value.text)
     popup.close()
-    h.qtbot.waitUntil(lambda: h.budget.used(DECODED_STRINGS) <= before, timeout=WAIT_MS)
+    # Closing returns the popup's reservation at once. Other holders of decoded_strings keep
+    # changing meanwhile (the tree's badge LRU grows as badges of painted rows arrive, the
+    # worker's attribute previews replace the attribute list), so the account is compared with
+    # the popup's own share, not with the level before it opened (M3 wave 2-0 gate: alone, this
+    # file failed 6 of 6 runs on `<= before`: 121,275 B before, about 128,000 B after).
+    assert value.lease.released
+    h.qtbot.waitUntil(lambda: h.budget.used(DECODED_STRINGS) < before + held // 2, timeout=WAIT_MS)
 
     # Closing every file empties the tree and releases what the tree held.
     for file_id in (zoo, wide, bad):

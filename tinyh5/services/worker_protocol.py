@@ -14,8 +14,17 @@ SET_BUDGET, CLOSE_FILE and SHUTDOWN get none). Reply values by operation:
   object at ``group`` whose type holds variable-length data, with ``preview`` formatted in the
   child by ``describe.format_value(max_chars=PREVIEW_CHARS)`` (the I/O thread's listing does
   not read such values, contract 3.3);
+* ``CONVENTIONS`` (M3 contract 3.5): a tuple of ``(path, name, text, error)`` for each attribute
+  ``names`` asks for on each of ``paths`` (``"/"`` for the root); ``text`` decoded UTF-8 with
+  escapes, ``None`` when the attribute is absent or longer than 4,096 characters;
+* ``LOCATE_ADDRS``: a tuple of ``(address, path)`` for each of ``addrs`` (at most 4,096 per
+  request) that one walk of the file's links found; addresses not found are absent;
+* ``READ_CELL``: ``(text, clipped)``, the value at ``index`` of the dataset at ``group``
+  (``fields``: its top-level member, ``name``: the dotted leaf, both empty for a plain
+  dataset), formatted with ``describe.format_value`` like ``READ_ATTR``;
 * ``PING``: the real worker answers a ``dict`` (``pid``, ``pyside6``, ``qt_modules``,
-  ``budget_total``, ``files``, ``threads``; ``WorkerClient.worker_info``), ``FakeWorker`` ``None``.
+  ``budget_total``, ``files``, ``threads``, ``env_malloc``: the child's ``MallocLargeCache``
+  or ``None``; ``WorkerClient.worker_info``), ``FakeWorker`` ``None``.
 
 The real worker also sends ``WReply(rid=0, ok=True)`` usage updates after closing files without
 a job (idle close, ``CLOSE_FILE``); no job has rid 0 and ``WorkerClient`` consumes them. It
@@ -42,6 +51,9 @@ class WOp(StrEnum):
     STORAGE_SIZE = "storage_size"
     READ_ATTR = "read_attr"
     ATTR_PREVIEWS = "attr_previews"
+    CONVENTIONS = "conventions"
+    LOCATE_ADDRS = "locate_addrs"
+    READ_CELL = "read_cell"
     CLOSE_FILE = "close_file"
     SET_BUDGET = "set_budget"
     CANCEL = "cancel"
@@ -59,6 +71,9 @@ JOB_OPS: Final = frozenset(
         WOp.STORAGE_SIZE,
         WOp.READ_ATTR,
         WOp.ATTR_PREVIEWS,
+        WOp.CONVENTIONS,
+        WOp.LOCATE_ADDRS,
+        WOp.READ_CELL,
         WOp.PING,
     }
 )
@@ -77,10 +92,22 @@ class WRequest:
     group: str = ""  #: group path (COUNT, PAGE, LOCATE, BADGES) or object path (others)
     start: int = 0
     count: int = 0
-    name: str = ""  #: LOCATE: child name; READ_ATTR: attribute name
+    #: LOCATE: child name; READ_ATTR: attribute name; READ_CELL: the dotted leaf (or empty)
+    name: str = ""
     rows: tuple[tuple[int, str, int], ...] = ()  #: BADGES: ``(row, name, Kind)``
-    value: int = 0  #: SET_BUDGET: total; READ_ATTR: allow_temporary_budget
+    #: SET_BUDGET: total; READ_ATTR and READ_CELL: allow_temporary_budget
+    value: int = 0
     priority: int = 0  #: a Priority value; the child runs the lowest ``(priority, rid)``
+    #: CONVENTIONS: dataset and scale paths (``"/"`` for the root)
+    paths: tuple[str, ...] = ()
+    #: CONVENTIONS: the attribute names wanted on each of ``paths``
+    names: tuple[str, ...] = ()
+    #: LOCATE_ADDRS: object addresses (at most 4,096 per request)
+    addrs: tuple[int, ...] = ()
+    #: READ_CELL: the cell's index, one int per dimension of the dataset
+    index: tuple[int, ...] = ()
+    #: READ_CELL: the top-level member holding the cell's leaf (empty for a plain dataset)
+    fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, eq=False)

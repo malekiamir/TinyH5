@@ -1,4 +1,5 @@
-"""Responsiveness scenarios R1-R11 (contract 8.3) on the real application.
+"""Responsiveness scenarios R1-R13 (M2 contract 8.3) and G1-G7 (M3 contract 8.4) on the real
+application.
 
 Every scenario runs the real window (``MainWindow`` on ``app.build_services``: the thread-mode
 I/O service with payload checks, the real worker process, the stat probe) on the offscreen
@@ -18,9 +19,39 @@ otherwise. The relaxed limits stay until per-OS noise floors from CI exist (fact
 to the JUnit XML (``record_property``) and, with ``TINYH5_SCENARIO_REPORT=FILE``, appended to
 FILE as one JSON line.
 
+Each measuring window also records the swap in use and the 1-minute load average before and
+after it, and stalls list the data grid's ``PaintTrace`` entries that overlap them as well as
+the I/O jobs (M3 8.4 [TS5]).
+
+The data grid scenarios (M3 8.4) drive the window's Data tab (``Rig.grid()``, a
+:class:`GridDriver`) at the rig's 512 MiB budget. "Filled" is measured by :class:`FillClock`:
+from the action (the last wheel event, the last thumb move, a jump) to the end of the first grid
+paint after every tile the viewport needs is stored (or the designed state is shown).
+
+* **G1 wheel storm**: one wheel event per millisecond for 2 s on ``/grid_1e10x1e6`` near its
+  end, ``/sparse`` and ``/bigchunk_128m`` (heavy: its 128 MiB chunk bypasses the chunk cache at
+  512 MiB); filled within ``ui_limit(150)`` ms of the last event.
+* **G2 thumb storm**: the vertical thumb dragged to random positions for 2 s on big_table
+  ``/table`` and ``/bigchunk_128m``; after the second-to-last move ``clear_caches`` and
+  ``drop_tiles``, so the last move's read is uncached (asserted: ``cache_hits == 0`` and
+  ``fill_blocks == 0``); filled within ``ui_limit(150)`` ms.
+* **G3**: 500 seeded jumps to random rows and columns over the six G3 datasets, then
+  Ctrl/⌘+End on each; each filled within ``ui_limit(300)`` ms.
+* **G4 N-D play**: every slider of ``/shapes/six_d`` and ``/netcdf/temperature`` played to its
+  end; no slice read is wasted (every read slice shown, none read twice, every request run once
+  and delivered: the I/O trace and the requests).
+* **G5 wide compound**: ``compound_wide``'s 2,340 fields crossed a page at a time; every read
+  names at most 64 top-level fields.
+* **G6 copy**: 100,000 cells of ``/sparse`` copied off the UI thread within ``ui_limit(2000)``
+  ms; 100,001 cells give the late banner and no read.
+* **G7 frame pacing**: a 60 Hz timer scrolls 3 rows per frame for 5 s on ``/table``,
+  ``/grid_1e10x1e6`` and ``compound_wide`` in a 1200 × 800 window; event to painted p95 ≤
+  ``ui_limit(16.7)`` ms, max ≤ ``ui_limit(33)`` ms, at DPR 1 here and at DPR 2 in a fresh
+  child (``QT_SCALE_FACTOR=2``, rule 0.18).
+
 This module also holds the harness the other system tests use (``Rig``, ``make_rig``,
-``CI_FILES``, ``core_opens``): ``tests/ui/test_scenarios.py`` (8.4 targets, L1) and
-``tests/ui/test_robustness_gui.py`` (8.5).
+``CI_FILES``, ``core_opens``, ``GridDriver``, ``FillClock``): ``tests/ui/test_scenarios.py``
+(8.4 targets, L1, M3's cold jumps) and ``tests/ui/test_robustness_gui.py`` (8.5, M3 8.7).
 """
 
 from __future__ import annotations
@@ -31,6 +62,7 @@ import gc
 import json
 import math
 import os
+import random
 import subprocess
 import sys
 import threading
@@ -44,7 +76,7 @@ import psutil
 import pytest
 import shiboken6
 from PySide6.QtCore import QObject, QPoint, QPointF, Qt, QTimer
-from PySide6.QtGui import QWheelEvent
+from PySide6.QtGui import QCursor, QGuiApplication, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 from pytestqt.qtbot import QtBot
@@ -66,9 +98,11 @@ from tinyh5.core.budget import DECODED_STRINGS, HDF5_CACHES, MemoryBudget
 from tinyh5.core.errors import TinyH5Error
 from tinyh5.core.filehandle import LocalH5File
 from tinyh5.core.nodeinfo import child_entries, inspect_node
+from tinyh5.core.scrollmap import thumb_travel
 from tinyh5.core.util import KiB, MiB
 from tinyh5.services import io_service as io_service_module
 from tinyh5.services.errorinfo import ErrorInfo
+from tinyh5.services.goto import GotoTarget
 from tinyh5.services.io_context import ATTR_TEXT_MAX, IoContext, job_inspect
 from tinyh5.services.page_cost import PAGE_SIZE
 from tinyh5.services.paths import AppPaths
@@ -177,6 +211,14 @@ def swap_used_mb() -> float:
         return float("nan")
 
 
+def load_average() -> float:
+    """The 1-minute load average (NaN where the platform has none)."""
+    try:
+        return float(os.getloadavg()[0])
+    except (AttributeError, OSError):  # Windows
+        return float("nan")
+
+
 # ---------------------------------------------------------------------------------------------
 # measurement
 # ---------------------------------------------------------------------------------------------
@@ -189,6 +231,10 @@ class Measurement:
     duration_s: float = 0.0
     report: WatchdogReport | None = None
     swap_mb: float = float("nan")
+    #: Swap in use and the 1-minute load average when the window opened (8.4: before and after).
+    swap_before_mb: float = float("nan")
+    load_before: float = float("nan")
+    load_after: float = float("nan")
     notes: dict[str, object] = field(default_factory=dict)
 
     @property
@@ -205,7 +251,8 @@ def describe(m: Measurement, gap_limit: float, p99_limit: float) -> str:
         f"p50 {r.p50_ms:.2f} ms, p99 {r.p99_ms:.2f} ms, p99* {r.p99_corrected_ms:.2f} ms, "
         f"max {r.max_ms:.1f} ms; max gap {r.max_gap_ms:.1f} ms; {len(r.stalls)} stalls >= "
         f"{STALL_MS:.0f} ms; limits gap {gap_limit:.0f} ms / p99* {p99_limit:.0f} ms ({mode}); "
-        f"swap used {m.swap_mb:,.0f} MB"
+        f"swap used {m.swap_before_mb:,.0f} -> {m.swap_mb:,.0f} MB; load {m.load_before:.2f} -> "
+        f"{m.load_after:.2f}"
     )
     lines = [head]
     lines += [f"  {key}: {value}" for key, value in m.notes.items()]
@@ -233,8 +280,18 @@ class Watch:
 
     @contextlib.contextmanager
     def measure(self, name: str, *, min_s: float = MIN_SCENARIO_S) -> Iterator[Measurement]:
-        """Measure the ``with`` block, padded to ``min_s`` seconds and ``MIN_TICKS`` ticks."""
+        """Measure the ``with`` block, padded to ``min_s`` seconds and ``MIN_TICKS`` ticks.
+
+        Before the window the garbage of earlier tests is collected here (the UI thread) and
+        what remains is frozen, as ``app.main`` freezes its start-up objects (``freeze_gc``): a
+        full collection inside the window then walks what the scenario allocates, not the heap
+        of the thousands of tests before it in this pytest process (an idle G2 window of the
+        wave-4 full suite stalled 172 ms with no I/O job and no paint overlapping)."""
         m = Measurement(name)
+        m.swap_before_mb = swap_used_mb()
+        m.load_before = load_average()
+        gc.collect()
+        gc.freeze()
         dog = self.dog
         dog.start()
         m.t0_ns = time.perf_counter_ns()
@@ -246,9 +303,11 @@ class Watch:
             self.qtbot.waitUntil(lambda: dog.report().ticks >= MIN_TICKS, timeout=WAIT_MS)
         finally:
             dog.stop()
+            gc.unfreeze()
         m.duration_s = (time.perf_counter_ns() - m.t0_ns) / 1e9
         m.report = dog.report()
         m.swap_mb = swap_used_mb()
+        m.load_after = load_average()
 
     def check(
         self, m: Measurement, *, max_gap_ms: float | None = None, p99_ms: float | None = None
@@ -267,13 +326,21 @@ class Watch:
             ("max_gap_ms", round(r.max_gap_ms, 3)),
             ("stalls", len(r.stalls)),
             ("duration_s", round(m.duration_s, 2)),
-            ("swap_used_mb", round(m.swap_mb)),
+            ("swap_used_mb", _rounded(m.swap_mb)),
+            ("swap_before_mb", _rounded(m.swap_before_mb)),
+            ("load_before", _rounded(m.load_before, 2)),
+            ("load_after", _rounded(m.load_after, 2)),
         ):
             self.record(f"{key}_{prop}", value)
         _append_report(m)
         assert r.ticks >= MIN_TICKS, text
         assert r.max_gap_ms <= gap_limit, text
         assert r.p99_corrected_ms <= p99_limit, text
+
+
+def _rounded(value: float, digits: int = 0) -> float | None:
+    """``round(value, digits)``, or None for NaN (JSON and JUnit properties)."""
+    return None if math.isnan(value) else round(value, digits)
 
 
 def _append_report(m: Measurement) -> None:
@@ -293,7 +360,10 @@ def _append_report(m: Measurement) -> None:
         "max_ms": round(r.max_ms, 3),
         "max_gap_ms": round(r.max_gap_ms, 3),
         "stalls": [[round(s.duration_ms, 1), list(s.tasks)] for s in r.stalls[:40]],
-        "swap_used_mb": round(m.swap_mb),
+        "swap_used_mb": _rounded(m.swap_mb),
+        "swap_before_mb": _rounded(m.swap_before_mb),
+        "load_before": _rounded(m.load_before, 2),
+        "load_after": _rounded(m.load_after, 2),
         "notes": {k: str(v) for k, v in m.notes.items()},
     }
     with Path(target).open("a", encoding="utf-8") as fh:
@@ -357,6 +427,13 @@ class Rig:
     def check(self, m: Measurement, **limits: float) -> None:
         self.watch.check(m, **limits)
 
+    def wait(self, pred: Callable[[], bool], timeout: int = WAIT_MS) -> None:
+        self.qtbot.waitUntil(pred, timeout=timeout)
+
+    def grid(self) -> GridDriver:
+        """The Data tab's driver (M3 scenarios)."""
+        return GridDriver(self.window, self.services, self.wait)
+
     # -- errors the window was sent ----------------------------------------------------------
     def collect_errors(self) -> None:
         browse = self.browse
@@ -369,10 +446,16 @@ class Rig:
         def from_badges(batch: BadgeBatch) -> None:
             self.errors.extend(batch.errors.values())
 
+        def from_tiles(delivery: Any) -> None:  # GridTiles: the grid's tile failures
+            self.errors.extend(failure.error for failure in delivery.failed)
+
         for signal in (browse.requestFailed, browse.pageFailed, browse.fileOpenFailed):
             signal.connect(from_event)
         browse.fileStateChanged.connect(from_event)
         browse.badgesReady.connect(from_badges)
+        grid = self.services.grid  # GridFailed (open, tiles, cell, copy) and tile failures
+        grid.failed.connect(from_event)
+        grid.tilesReady.connect(from_tiles)
 
     def internal_errors(self) -> list[ErrorInfo]:
         return [e for e in self.errors if e.internal]
@@ -612,6 +695,8 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
             services, icons_theme.theme, icons_theme.icons, settings, fallback_data_font()
         )
         rig = Rig(qtbot, window, services, settings, Watch(qtbot, services.io, record_property))
+        # stalls list the grid's paints too (M3 8.4 [TS5]); the window's own watchdog has them
+        rig.watch.dog.add_ui_trace(window.grid_panel().controller.paint_trace.entries)
         made.append(rig)
         rig.collect_errors()
         window.restore_layout()
@@ -1368,7 +1453,12 @@ def test_r9_type_ahead(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> 
 def test_r10_many_chunks(make_rig: Callable[..., Rig], many_chunks_file: ChunksFile) -> None:
     """A 400,000-chunk dataset beside 50 small ones: expand, paint every row, select the big
     dataset (inspector and summary). Its size comes from the worker (``WOp.STORAGE_SIZE``),
-    and the I/O thread's badge and inspect jobs of that group each stay under 15 ms."""
+    and the I/O thread's badge and inspect jobs of that group each stay under 15 ms. Since M3
+    the selection also opens the dataset's grid on the Data tab (M3 8.2): its 1-element chunks
+    give tiles of 256 rows (3.4), so the open job and a later tile job (a jump to row 200,000)
+    stay under 15 ms too. The first tile job also lists the written chunks once, one
+    ``chunk_iter`` walk stopped after ``MAX_INDEXED_CHUNKS`` (M3 4.1.3 #3: its Python callback
+    yields the GIL [RD9]); it is recorded, not limited, and the watchdog covers it."""
     rig = make_rig()
     ops = rig.spy_worker()
     sizes: list[StorageSize] = []
@@ -1395,17 +1485,47 @@ def test_r10_many_chunks(make_rig: Callable[..., Rig], many_chunks_file: ChunksF
             lambda: any(s.path == big and s.view == ("inspector", 0) for s in sizes),
             timeout=WAIT_MS,
         )
+        panel = rig.window.grid_panel()
+        grid = panel.controller
+        rig.qtbot.waitUntil(
+            lambda: (
+                panel.current() == (fid, big)
+                and grid.phase == "ready"
+                and viewport_filled(grid, panel.grid)
+                and not grid.in_flight
+            ),
+            timeout=WAIT_MS,
+        )
+        geometry = grid.geometry
+        assert geometry is not None
+        assert geometry.tile_rows == 256  # TILE_MAX_CHUNKS of 1-element chunks
+        grid.goto(GotoTarget(200_000, None))
+        rig.qtbot.waitUntil(
+            lambda: viewport_filled(grid, panel.grid) and not grid.in_flight, timeout=WAIT_MS
+        )
     rig.check(m)
     assert any(op == WOp.STORAGE_SIZE for op, _g, _n in ops)
     assert {s.nbytes for s in sizes if s.path == big} == {many_chunks_file.big_storage}
     jobs = [
         t
         for t in rig.io.trace()
-        if t.label.startswith("badges /grp") or t.label in (f"inspect {big}", f"attrs {big}")
+        if t.label.startswith("badges /grp")
+        or t.label in (f"inspect {big}", f"attrs {big}", f"grid open {big}", f"grid tiles {big}")
     ]
     assert any(t.label.startswith("badges /grp") for t in jobs)
     assert any(t.label == f"inspect {big}" for t in jobs)
-    slow = {t.label: (t.t_end_ns - t.t_start_ns) / 1e6 for t in jobs}
+    tile_jobs = sorted(
+        (t for t in jobs if t.label == f"grid tiles {big}"), key=lambda t: t.t_start_ns
+    )
+    assert len(tile_jobs) >= 2  # the first viewport, then the jump
+    first = (tile_jobs[0].t_end_ns - tile_jobs[0].t_start_ns) / 1e6
+    rig.watch.record("r10_first_tiles_ms", round(first, 2))  # with the written-chunk listing
+    slow: dict[str, float] = {}  # the longest job of each label (a label can repeat)
+    for t in jobs:
+        if t is not tile_jobs[0]:
+            slow[t.label] = max(slow.get(t.label, 0.0), (t.t_end_ns - t.t_start_ns) / 1e6)
+    for label in (f"grid open {big}", f"grid tiles {big}"):
+        rig.watch.record(f"r10_{label.split()[1]}_max_ms", round(slow[label], 2))
     over = {label: ms for label, ms in slow.items() if ms >= ui_limit(15)}
     assert not over, over
     assert rig.internal_errors() == []
@@ -1573,3 +1693,1062 @@ def test_r13_huge_link_name(make_rig: Callable[..., Rig], long_name_file: Path) 
     rig.check(m, max_gap_ms=limit(100, 250))
     assert len(rig.window.windowTitle()) < 1_000
     assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# the data grid (M3 8.4): helpers of G1-G7, test_scenarios.py and the robustness walk
+# =============================================================================================
+#: PaintTrace parts that are paints (the controller also records "open" and "tiles").
+GRID_PAINT_PARTS: Final = frozenset({"cells", "index", "labels", "header", "corner"})
+#: 8.4/8.5 targets: strict local values, ``ui_limit`` gives 5x outside strict mode.
+FILLED_AFTER_STOP_MS: Final = 150.0
+JUMP_FILLED_MS: Final = 300.0
+FRAME_P95_MS: Final = 16.7
+FRAME_MAX_MS: Final = 33.0
+COPY_SET_MS: Final = 2_000.0
+#: Wheel and thumb storms: one event per millisecond (as fast as the loop takes them) for 2 s.
+G_STORM_MS: Final = 2_000
+
+type Pred = Callable[[], bool]
+type WaitFn = Callable[[Callable[[], bool], int], None]
+
+
+def viewport_filled(controller: Any, grid: Any) -> bool:
+    """``GridController.filled`` for a viewport that has its size: ``filled`` is also true
+    while the cells have no size yet (nothing is needed then), until the layout gives them one
+    and the first viewport is asked for."""
+    c = controller
+    if not c.filled:
+        return False
+    if c.phase != "ready" or grid.isHidden() or c.rows.count == 0 or c.layout.visual_count == 0:
+        return True  # a designed state, a value card, no rows or no columns: nothing to read
+    return c.rows.view_px > 0 and c.cols.view_px > 0 and bool(c.needed)
+
+
+#: Paint entries this close together belong to one backing-store flush (the parts paint one
+#: after the other in the same event-loop pass: cells, header, index, labels, corner).
+FLUSH_GAP_NS: Final = 1_000_000
+
+
+def painted_after(controller: Any, since_ns: int) -> int | None:
+    """End (``perf_counter_ns``) of the first grid paint flush that started at or after
+    ``since_ns``: its first part's paint and the parts painted right after it."""
+    end: int | None = None
+    for part, start, ms in controller.paint_trace.entries():
+        if part not in GRID_PAINT_PARTS or start < since_ns:
+            continue
+        if end is not None and start > end + FLUSH_GAP_NS:
+            break
+        end = max(end or 0, start + round(ms * 1e6))
+    return end
+
+
+class FillClock(QObject):
+    """From an action (a jump, the last scroll event, a move of the thumb) to the end of the
+    first grid paint after the viewport is filled, or to the designed state (``"empty"`` or
+    ``"error"``): "cells filled" of 8.4/8.5. ``filled`` is checked when tiles arrive (this slot
+    runs after the controller's own, which stores them), when the phase changes, and every
+    millisecond while the clock runs. Start it right after the action, with the time taken
+    just before it."""
+
+    def __init__(self, controller: Any, grid: Any, grid_service: Any, parent: QObject) -> None:
+        super().__init__(parent)
+        self._c = controller
+        self._grid = grid
+        self._signals = (grid_service.tilesReady, controller.phaseChanged)
+        self.t0_ns = 0
+        self.filled_ns: int | None = None
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(1)
+        self._timer.timeout.connect(self._check)
+        for signal in self._signals:
+            signal.connect(self._check)
+
+    def start(self, t0_ns: int | None = None) -> None:
+        self.t0_ns = time.perf_counter_ns() if t0_ns is None else t0_ns
+        self.filled_ns = None
+        self._timer.start()
+        self._check()
+
+    def _check(self, *_args: object) -> None:
+        if self.t0_ns and self.filled_ns is None and viewport_filled(self._c, self._grid):
+            self.filled_ns = time.perf_counter_ns()
+            self._timer.stop()
+
+    def painted_ns(self) -> int | None:
+        if self.filled_ns is None:
+            return None
+        if self._c.phase in ("empty", "error"):  # a designed state: the grid paints nothing
+            return self.filled_ns
+        return painted_after(self._c, self.filled_ns)
+
+    def ready(self) -> bool:
+        return self.painted_ns() is not None
+
+    @property
+    def ms(self) -> float:
+        end = self.painted_ns()
+        assert end is not None, "the viewport was not filled and painted"
+        return (end - self.t0_ns) / 1e6
+
+    def close(self) -> None:
+        self._timer.stop()
+        for signal in self._signals:
+            with contextlib.suppress(RuntimeError, TypeError):
+                signal.disconnect(self._check)
+
+
+class Script(QObject):
+    """Runs a generator of wait predicates from a 1 ms ``PreciseTimer``: each tick moves the
+    script on once the predicate it waits for is true (no ``processEvents``, and no 10 ms poll
+    between a step and the next, as ``qtbot.waitUntil`` has)."""
+
+    def __init__(
+        self, steps: Iterator[Pred], parent: QObject, *, step_timeout_s: float = WAIT_MS / 1000
+    ) -> None:
+        super().__init__(parent)
+        self._steps = steps
+        self._waiting: Pred = lambda: True
+        self._timeout_s = step_timeout_s
+        self._deadline = math.inf
+        self.done = False
+        self.failure: BaseException | None = None
+        self.timer = QTimer(self)
+        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self.timer.setInterval(1)
+        self.timer.timeout.connect(self._tick)
+
+    def run(self, wait: WaitFn, timeout_ms: int) -> None:
+        self._deadline = time.perf_counter() + self._timeout_s
+        self.timer.start()
+        try:
+            wait(lambda: self.done or self.failure is not None, timeout_ms)
+        finally:
+            self.timer.stop()
+        if self.failure is not None:
+            raise self.failure
+
+    def _tick(self) -> None:
+        if self.done or self.failure is not None:
+            self.timer.stop()
+            return
+        try:
+            if self._waiting():
+                self._waiting = next(self._steps)
+                self._deadline = time.perf_counter() + self._timeout_s
+            elif time.perf_counter() > self._deadline:
+                raise TimeoutError(f"a step waited more than {self._timeout_s:.0f} s")
+        except StopIteration:
+            self.done = True
+            self.timer.stop()
+        except BaseException as exc:  # reported by the test, never into Qt
+            self.failure = exc
+            self.timer.stop()
+
+
+@dataclass(frozen=True)
+class TileStat:
+    """What a test needs of one delivered tile (no array is kept)."""
+
+    at_ns: int
+    gen: int
+    final: bool
+    key: Any  #: TileKey
+    cache_hits: int
+    fill_blocks: int
+    plan_blocks: int
+
+
+class TileLog(QObject):
+    """Every tile and tile failure ``GridService`` delivers, as plain statistics."""
+
+    def __init__(self, grid_service: Any, parent: QObject) -> None:
+        super().__init__(parent)
+        self.tiles: list[TileStat] = []
+        self.failures: list[tuple[str, str]] = []  #: (dataset path, ErrorInfo kind)
+        self._signal = grid_service.tilesReady
+        self._signal.connect(self._on_tiles)
+
+    def _on_tiles(self, delivery: Any) -> None:
+        now = time.perf_counter_ns()
+        for tile in delivery.tiles:
+            self.tiles.append(
+                TileStat(
+                    now,
+                    delivery.gen,
+                    delivery.final,
+                    tile.key,
+                    tile.cache_hits,
+                    tile.fill_blocks,
+                    tile.plan_blocks,
+                )
+            )
+        self.failures.extend((delivery.path, f.error.kind) for f in delivery.failed)
+
+    def close(self) -> None:
+        with contextlib.suppress(RuntimeError, TypeError):
+            self._signal.disconnect(self._on_tiles)
+
+
+@dataclass
+class GridDriver:
+    """The main window's Data tab, driven from a test (``Rig.grid()``) or from G7's DPR-2
+    child; ``wait(pred, timeout_ms)`` waits on the event loop."""
+
+    window: MainWindow
+    services: AppServices
+    wait: WaitFn
+
+    @property
+    def panel(self) -> Any:
+        return self.window.grid_panel()
+
+    @property
+    def controller(self) -> Any:
+        return self.panel.controller
+
+    @property
+    def grid(self) -> Any:
+        return self.panel.grid
+
+    def shown(self, fid: int, path: str) -> Pred:
+        """The Data tab shows ``path``'s grid opened (``"ready"``, ``"empty"`` or ``"error"``)."""
+        window, panel = self.window, self.panel
+        c = panel.controller
+        return lambda: (
+            window.center().page() == "data"
+            and panel.current() == (fid, path)
+            and c.phase not in ("idle", "opening")
+        )
+
+    def show(self, fid: int, path: str, *, settle: bool = True) -> None:
+        """Select dataset ``path`` (Data tab) and wait until it is shown and, with ``settle``,
+        filled with no read in flight."""
+        self.window.navigation().go(fid, path)
+        self.wait(self.shown(fid, path), WAIT_MS)
+        if settle:
+            self.settle()
+
+    def filled(self) -> bool:
+        """The viewport is filled (or the designed state shown): :func:`viewport_filled`."""
+        return viewport_filled(self.controller, self.grid)
+
+    def settle(self) -> None:
+        """Wait until the viewport is filled and no read is in flight."""
+        c = self.controller
+        self.wait(lambda: self.filled() and not c.in_flight, WAIT_MS)
+
+    def wheel(
+        self,
+        *,
+        angle: tuple[int, int] = (0, 0),
+        pixel: tuple[int, int] = (0, 0),
+        mods: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier,
+    ) -> None:
+        """One wheel event on the cells (angle: 120 per notch; positive scrolls up/left)."""
+        vp = self.grid.cells.viewport()
+        at = QPointF(vp.width() / 2, vp.height() / 2)
+        event = QWheelEvent(
+            at,
+            QPointF(vp.mapToGlobal(at.toPoint())),
+            QPoint(*pixel),
+            QPoint(*angle),
+            Qt.MouseButton.NoButton,
+            mods,
+            Qt.ScrollPhase.ScrollUpdate if pixel != (0, 0) else Qt.ScrollPhase.NoScrollPhase,
+            False,
+        )
+        QApplication.sendEvent(vp, event)
+
+    def key(self, key: Qt.Key, mods: Qt.KeyboardModifier = Qt.KeyboardModifier.NoModifier) -> None:
+        """A key on the cells (the grid's key map, 6.2)."""
+        QTest.keyClick(self.grid.cells, key, mods)
+
+    def clock(self) -> FillClock:
+        return FillClock(self.controller, self.grid, self.services.grid, self.window)
+
+    def tile_log(self) -> TileLog:
+        return TileLog(self.services.grid, self.window)
+
+    def clear_caches(self, fid: int) -> None:
+        """``GridService.clear_caches``: the file's BlockCache entries and pooled chunk caches
+        are dropped; returns when the I/O thread has run it."""
+        label = f"grid clear caches of file {fid}"
+        io = self.services.io
+        since = time.perf_counter_ns()
+        self.services.grid.clear_caches(fid)
+        self.wait(
+            lambda: any(t.label == label and t.t_start_ns >= since for t in io.trace()), WAIT_MS
+        )
+
+    def cold(self, fid: int) -> None:
+        """Make the next read of the viewport uncached: wait for the reads in flight, then drop
+        the file's caches and the view's tiles and texts (G2, 8.4 cold jumps)."""
+        self.settle()
+        self.clear_caches(fid)
+        self.controller.drop_tiles()
+
+    def script(self, steps: Iterator[Pred], timeout_ms: int = WAIT_MS * 4) -> None:
+        """Run ``steps`` (see :class:`Script`) to the end."""
+        runner = Script(steps, self.window)
+        try:
+            runner.run(self.wait, timeout_ms)
+        finally:
+            runner.deleteLater()
+
+
+def dispose(obj: QObject) -> None:
+    """Delete a parentless helper ``QObject`` now, on the UI thread. Left to the cyclic GC (its
+    timer's connection keeps it in a cycle) it could be destroyed on the I/O thread, against
+    rule [C3] (the wave-3b deadlock)."""
+    if shiboken6.isValid(obj):
+        shiboken6.delete(obj)
+
+
+def _note_ms(values: Sequence[float]) -> str:
+    if not values:
+        return "none"
+    ordered = sorted(values)
+    p95 = ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
+    return (
+        f"n {len(values)}, median {ordered[len(ordered) // 2]:.1f} ms, p95 {p95:.1f} ms, max "
+        f"{ordered[-1]:.1f} ms"
+    )
+
+
+# =============================================================================================
+# G1 wheel storm (M3 8.4)
+# =============================================================================================
+#: (dataset, first row of the storm): near the end of /grid_1e10x1e6; /sparse from the top;
+#: /bigchunk_128m (heavy at 512 MiB: its 128 MiB chunk bypasses the chunk cache) from the end of
+#: the first 4,096-row read box, so the storm crosses into a box that was never read.
+G1_CASES: Final = (
+    ("/grid_1e10x1e6", -5_000),
+    ("/sparse", 0),
+    ("/bigchunk_128m", 4_096 - 300),
+)
+
+
+@pytest.mark.parametrize(("path", "first_row"), G1_CASES, ids=[p for p, _r in G1_CASES])
+def test_g1_wheel_storm(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, path: str, first_row: int
+) -> None:
+    """A wheel event every millisecond for 2 s on the grid (three notches down for every one
+    up); the viewport is filled and painted within 150 ms of the last event (``/bigchunk_128m``:
+    the 40 ms quiet wait plus one box decode, 93.4-93.8 ms in the probe [RD14])."""
+    rig = make_rig()
+    fid = rig.open(ci_file(fixtures, "huge_sparse.h5"))
+    g = rig.grid()
+    g.show(fid, path)
+    c = g.controller
+    start = first_row if first_row >= 0 else c.rows.count + first_row
+    g.grid.scroll_to_row(start, where="top", select=False)
+    g.settle()
+    clock = g.clock()
+    deadline = [math.inf]
+
+    def storm(i: int) -> None:
+        t = time.perf_counter_ns()
+        g.wheel(angle=(0, 120 if i % 4 == 3 else -120))
+        if time.perf_counter() >= deadline[0]:
+            ticker.count = i + 1  # the storm ends with this event
+            clock.start(t)
+
+    ticker = Ticker(1, 10 * G_STORM_MS, storm)
+    try:
+        with rig.measure(f"G1 wheel storm {path}") as m:
+            top_before = c.rows.first_item
+            deadline[0] = time.perf_counter() + G_STORM_MS / 1000
+            ticker.start()
+            ticker.wait(rig.qtbot)
+            rig.wait(clock.ready)
+            fill_ms = clock.ms
+            events = ticker.i
+            m.notes["wheel events"] = events
+            m.notes["rows moved"] = f"{c.rows.first_item - top_before:,} (from row {top_before:,})"
+            m.notes["filled after the last event"] = f"{fill_ms:.1f} ms"
+            m.notes["heavy"] = c.geometry.heavy
+    finally:
+        clock.close()
+        dispose(ticker)
+    rig.check(m)
+    rig.watch.record(f"g1_{path.strip('/')}_filled_ms", round(fill_ms, 2))
+    assert events >= 500, "the storm sent too few events to mean anything"
+    assert c.rows.first_item != top_before, "the storm did not move the viewport"
+    # 8.4: /bigchunk_128m is the heavy case at 512 MiB (its chunk bypasses the chunk cache)
+    assert c.geometry.heavy == (path == "/bigchunk_128m"), m.notes
+    assert fill_ms <= ui_limit(FILLED_AFTER_STOP_MS), m.notes
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# G2 thumb storm (M3 8.4)
+# =============================================================================================
+#: (file, dataset, part of the thumb's travel whose rows are stored data): ``/bigchunk_128m``
+#: (8,192 x 8,192 in 4,096 x 4,096 chunks) has one written chunk, (0, 0); the last move lands
+#: in the first 40 % of the travel (rows below 3,277), so its read decodes data, not fill.
+G2_CASES: Final = (
+    ("big_table.h5", "/table", 1.0),
+    ("huge_sparse.h5", "/bigchunk_128m", 0.4),
+)
+
+
+@pytest.mark.parametrize(
+    ("file_name", "path", "written"), G2_CASES, ids=[p for _f, p, _w in G2_CASES]
+)
+def test_g2_thumb_storm(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, file_name: str, path: str, written: float
+) -> None:
+    """The vertical thumb dragged to random positions for 2 s (one move per millisecond); after
+    the second-to-last move the reads in flight finish, then ``GridService.clear_caches`` (the
+    BlockCache entries and the chunk caches of the file) and ``GridController.drop_tiles`` (the
+    view's tiles and texts) make the last move's read uncached [TS7]: the viewport is filled
+    and painted within 150 ms of the last move, and the first tile it read had
+    ``cache_hits == 0`` and ``fill_blocks == 0``."""
+    rig = make_rig()
+    fid = rig.open(ci_file(fixtures, file_name))
+    g = rig.grid()
+    g.show(fid, path)
+    c, bar = g.controller, g.grid.vbar
+    rng = random.Random(2)
+    x = bar.width() // 2
+    thumb = bar.thumb_rect()
+    grab = thumb.height() / 2  # the press below grabs the thumb in its middle
+    travel = thumb_travel(bar.groove_px(), c.rows)
+    assert travel > 100, travel
+
+    def at(pos: int) -> QPoint:
+        return QPoint(x, round(pos + grab))
+
+    clock = g.clock()
+    log = g.tile_log()
+    deadline = [math.inf]
+    last_pos = [0]
+
+    def storm(i: int) -> None:
+        last_pos[0] = rng.randint(0, travel)
+        QTest.mouseMove(bar, at(last_pos[0]))
+        if time.perf_counter() >= deadline[0]:
+            ticker.count = i + 1
+
+    ticker = Ticker(1, 10 * G_STORM_MS, storm)
+    saved = QCursor.pos()
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at(0))
+    try:
+        assert bar.pressed
+        with rig.measure(f"G2 thumb storm {path}") as m:
+            deadline[0] = time.perf_counter() + G_STORM_MS / 1000
+            ticker.start()
+            ticker.wait(rig.qtbot)
+            g.cold(fid)  # after the second-to-last move
+            final_pos = last_pos[0]
+            while final_pos == last_pos[0]:  # the last move must move the thumb
+                final_pos = rng.randint(0, int(travel * written))
+            since = len(log.tiles)
+            t0 = time.perf_counter_ns()
+            QTest.mouseMove(bar, at(final_pos))
+            clock.start(t0)
+            rig.wait(clock.ready)
+            fill_ms = clock.ms
+            final = [t for t in log.tiles[since:] if t.key.source == 0]
+            moves = ticker.i + 1
+            m.notes["thumb moves"] = moves
+            m.notes["filled after the last move"] = f"{fill_ms:.1f} ms"
+            m.notes["last read"] = ", ".join(
+                f"tile {t.key.tr},{t.key.tc}: hits {t.cache_hits}, fill {t.fill_blocks}/"
+                f"{t.plan_blocks}"
+                for t in final
+            )
+            m.notes["heavy"] = c.geometry.heavy
+    finally:
+        QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QCursor.setPos(saved)
+        clock.close()
+        log.close()
+        dispose(ticker)
+    rig.check(m)
+    rig.watch.record(f"g2_{path.strip('/')}_filled_ms", round(fill_ms, 2))
+    assert moves >= 500, "the storm moved the thumb too few times to mean anything"
+    assert c.geometry.heavy == (path == "/bigchunk_128m"), m.notes  # 8.4's heavy case
+    assert final, "the last move read nothing"
+    assert (final[0].cache_hits, final[0].fill_blocks) == (0, 0), m.notes
+    assert final[0].plan_blocks >= 1, m.notes
+    assert fill_ms <= ui_limit(FILLED_AFTER_STOP_MS), m.notes
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# G3 500 jumps and the ends (M3 8.4)
+# =============================================================================================
+G3_DATASETS: Final = (
+    ("huge_sparse.h5", "/sparse"),
+    ("huge_contig.h5", "/contig_2d_400g"),
+    ("huge_contig.h5", "/contig_200g"),
+    ("big_table.h5", "/table"),
+    ("huge_sparse.h5", "/grid_1e10x1e6"),
+    ("huge_sparse.h5", "/bigchunk_128m"),
+)
+G3_JUMPS: Final = 500
+
+
+def test_g3_jumps_and_ends(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
+    """500 seeded jumps to a random row **and** column (Go to Row's ``GridController.goto``),
+    shared out over G3's six datasets, then Ctrl/⌘+End (the last row and the last column) on
+    each: every jump is filled and painted (or shows the designed state) within 300 ms."""
+    rig = make_rig()
+    names = sorted({f for f, _p in G3_DATASETS})
+    files = {name: ci_file(fixtures, name) for name in names}
+    fids = rig.open_paths(list(files.values()))
+    g = rig.grid()
+    c = g.controller
+    clock = g.clock()
+    rng = random.Random(3)
+    jumps: dict[str, list[float]] = {}
+    ends: dict[str, float] = {}
+    states: dict[str, str] = {}
+
+    def script() -> Iterator[Pred]:
+        per, extra = divmod(G3_JUMPS, len(G3_DATASETS))
+        for k, (name, path) in enumerate(G3_DATASETS):
+            fid = fids[files[name]]
+            g.window.navigation().go(fid, path)
+            yield g.shown(fid, path)
+            yield g.filled
+            states[path] = c.phase
+            mine = jumps.setdefault(path, [])
+            for _ in range(per + (1 if k < extra else 0)):
+                if c.phase != "ready":  # the designed state is the jump's outcome
+                    mine.append(0.0)
+                    continue
+                row, col = rng.randrange(c.rows.count), rng.randrange(c.layout.count)
+                t0 = time.perf_counter_ns()
+                c.goto(GotoTarget(row, col))
+                clock.start(t0)
+                yield clock.ready
+                mine.append(clock.ms)
+            if c.phase == "ready":
+                t0 = time.perf_counter_ns()
+                g.key(Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+                clock.start(t0)
+                yield clock.ready
+                ends[path] = clock.ms
+                last = (c.rows.count - 1, c.layout.visual_count - 1)
+                assert c.selection.current == last, (path, c.selection.current, last)
+
+    with rig.measure("G3 500 jumps + ends") as m:
+        g.script(script(), timeout_ms=600_000)
+        for path, values in jumps.items():
+            m.notes[f"jumps {path}"] = _note_ms(values)
+        m.notes["ends"] = ", ".join(f"{p} {ms:.1f} ms" for p, ms in ends.items())
+        m.notes["states"] = states
+    clock.close()
+    rig.check(m)
+    assert sum(len(v) for v in jumps.values()) == G3_JUMPS
+    worst = max(max(v) for v in jumps.values())
+    rig.watch.record("g3_worst_jump_ms", round(worst, 2))
+    assert worst <= ui_limit(JUMP_FILLED_MS), m.notes
+    assert set(ends) == {p for _f, p in G3_DATASETS if states[p] == "ready"}, m.notes
+    assert max(ends.values()) <= ui_limit(JUMP_FILLED_MS), m.notes
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# G4 N-D play (M3 8.4)
+# =============================================================================================
+@pytest.mark.parametrize("path", ["/shapes/six_d", "/netcdf/temperature"])
+def test_g4_nd_play(make_rig: Callable[..., Rig], fixtures: FixtureStore, path: str) -> None:
+    """Play through every slider of the dataset, one after the other (the slice bar's single
+    flight: a step once the previous slice was shown and 100 ms passed). No slice read is
+    wasted: every data request was for a slice the grid then showed, no slice was read twice,
+    every request ran once on the I/O thread and was delivered."""
+    rig = make_rig()
+    fid = rig.open(ci_file(fixtures, "zoo.h5"))
+    g = rig.grid()
+    g.show(fid, path)
+    panel, c = g.panel, g.controller
+    bar = panel.slicebar
+    assert bar is not None, "an N-D dataset shows a slice bar"
+    assert bar.rows, "the slice bar has sliders"
+    service = rig.services.grid
+    #: (gen, slice index, data tiles) of every tile request of the dataset
+    requests: list[tuple[int, tuple[int, ...], frozenset[Any]]] = []
+    real_request = service.request_tiles
+
+    def spy(request: Any, **kwargs: Any) -> None:
+        if request.path == path:
+            data = frozenset(k for k in request.keys if k.source == 0)
+            requests.append((request.gen, tuple(request.spec.index), data))
+        real_request(request, **kwargs)
+
+    service.request_tiles = spy  # type: ignore[method-assign]
+    finals: set[int] = set()
+    deliveries: list[tuple[int, bool, int, int]] = []
+
+    def on_tiles(d: Any) -> None:
+        if d.path == path:
+            deliveries.append((d.gen, d.final, len(d.tiles), len(d.failed)))
+            if d.final:
+                finals.add(d.gen)
+
+    service.tilesReady.connect(on_tiles)
+    shown: list[tuple[int, ...]] = [tuple(c.spec.index)]  # the first slice, shown already
+    c.sliceShown.connect(lambda: shown.append(tuple(c.spec.index)))
+    label = f"grid tiles {path}"
+    played: dict[int, int] = {}
+
+    def played_to_the_end(dim: int, last: int) -> Pred:
+        def done() -> bool:
+            return (
+                not bar.playing
+                and not bar.throttle.busy()
+                and c.spec.index[dim] == last
+                and g.filled()
+                and not c.in_flight
+            )
+
+        return done
+
+    def script() -> Iterator[Pred]:
+        for dim, row in list(bar.rows.items()):
+            row.play.setChecked(True)
+            yield played_to_the_end(dim, row.extent - 1)
+            played[dim] = row.extent - 1
+
+    since = time.perf_counter_ns()
+    with rig.measure(f"G4 N-D play {path}") as m:
+        g.script(script(), timeout_ms=120_000)
+        jobs = [t for t in rig.io.trace() if t.label == label and t.t_start_ns >= since]
+        m.notes["played"] = {f"dim {d}": f"0-{last}" for d, last in played.items()}
+        m.notes["slices shown"] = len(set(shown))
+        m.notes["tile requests"] = len(requests)
+        m.notes["tile jobs"] = len(jobs)
+    rig.check(m)
+    indices = {index for _gen, index, data in requests if data}
+    tiles = [(index, key) for _gen, index, data in requests for key in data]
+    assert len(set(shown)) >= 1 + sum(played.values()), m.notes  # every step was shown
+    assert indices <= set(shown), "a slice was read and never shown"
+    assert len(indices) >= sum(played.values()), m.notes  # each step read its slice
+    assert len(tiles) == len(set(tiles)), "a tile of a slice was read twice"
+    assert len(jobs) == len(requests), m.notes  # each request ran once
+    assert {gen for gen, _i, _d in requests} <= finals, (requests, deliveries)
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# G5 wide compound (M3 8.4)
+# =============================================================================================
+WIDE_COMPOUND: Final = "/dtypes/compound_wide"
+
+
+def test_g5_wide_compound(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Scroll horizontally across all 2,340 fields of ``compound_wide`` a page at a time,
+    each page filled before the next: every read of the dataset names at most 64 top-level
+    fields (aligned groups of ``FIELD_GROUP``, 3.4) and the last field is reached."""
+    from tinyh5.core import slicer as slicer_module
+
+    reads: list[int | None] = []
+    real_read = slicer_module.Slicer.read
+
+    def spy(self: Any, handle: Any, request: Any) -> Any:
+        if request.path == WIDE_COMPOUND:
+            reads.append(None if request.fields is None else len(request.fields))
+        return real_read(self, handle, request)
+
+    monkeypatch.setattr(slicer_module.Slicer, "read", spy)
+    rig = make_rig()
+    fid = rig.open(ci_file(fixtures, "zoo.h5"))
+    g = rig.grid()
+    g.show(fid, WIDE_COMPOUND)
+    c = g.controller
+    geometry = c.geometry
+    assert geometry.kind == "record"
+    assert geometry.group_fields is not None
+    assert c.layout.count == 2_340
+    page = g.grid.cells.viewport().width()
+    pages: list[float] = []
+
+    def script() -> Iterator[Pred]:
+        clock = g.clock()
+        try:
+            while c.cols.offset < c.cols.max_offset:
+                t0 = time.perf_counter_ns()
+                g.wheel(pixel=(-page, 0))
+                clock.start(t0)
+                yield clock.ready
+                pages.append(clock.ms)
+        finally:
+            clock.close()
+
+    with rig.measure("G5 wide compound") as m:
+        g.script(script(), timeout_ms=300_000)
+        g.settle()
+        m.notes["pages"] = _note_ms(pages)
+        m.notes["reads"] = f"{len(reads)} reads, fields per read {sorted(set(reads), key=str)}"
+    rig.check(m)
+    visible = {logical for _v, logical, _x, _w in c.layout.visible(c.cols.offset, c.cols.view_px)}
+    assert c.layout.logical(c.layout.visual_count - 1) in visible
+    assert len(pages) > 10, "the scroll took too few pages to cross 2,340 fields"
+    assert reads, "no read of the dataset"
+    assert all(n is not None and n <= 64 for n in reads), sorted(set(reads), key=str)
+    assert max(len(fields) for fields in geometry.group_fields) <= 64
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# G6 copy (M3 8.4)
+# =============================================================================================
+def test_g6_copy(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
+    """Copy 10,000 rows × 10 columns of ``/sparse`` (100,000 cells): the TSV is built on the
+    I/O thread (a "grid copy" job) and is on the clipboard within 2 s; then a selection of
+    100,001 cells shows the late banner and reads nothing."""
+    from tinyh5.ui.grid.panel import COPY_LIMIT_TEXT
+
+    rig = make_rig()
+    fid = rig.open(ci_file(fixtures, "huge_sparse.h5"))
+    g = rig.grid()
+    g.show(fid, "/sparse")
+    c, panel = g.controller, g.panel
+    clipboard = QGuiApplication.clipboard()
+    clipboard.clear()
+    finished: list[object] = []
+    c.copyFinished.connect(finished.append)
+    copy_jobs = "grid copy 100,000 cells of /sparse"
+    with rig.measure("G6 copy 100,000 cells") as m:
+        c.selection.click(0, 0)
+        c.selection.shift_click(9_999, 9)
+        assert c.selection.copy_cells() == 100_000
+        t0 = time.perf_counter()
+        panel.copy(headers=False)
+        rig.wait(lambda: bool(finished))
+        copy_ms = (time.perf_counter() - t0) * 1000
+        text = clipboard.text()
+        m.notes["copied"] = f"{copy_ms:.0f} ms to the clipboard, {len(text):,} characters"
+        jobs_before = sum(1 for label in rig.io_labels() if label.startswith("grid copy"))
+        c.selection.click(0, 0)
+        c.selection.shift_click(100_000, 0)
+        assert c.selection.copy_cells() == 100_001
+        panel.copy(headers=False)
+        banner = panel.late_banner("copy")
+        m.notes["100,001 cells"] = banner.message() if banner is not None else "no banner"
+    rig.check(m)
+    rig.watch.record("g6_copy_ms", round(copy_ms, 1))
+    assert copy_jobs in rig.io_labels()  # built off the UI thread
+    lines = text.split("\n")
+    assert len(lines) == 10_000, lines[:3]
+    assert all(line.count("\t") == 9 for line in lines), lines[:3]
+    assert copy_ms <= ui_limit(COPY_SET_MS), m.notes
+    assert banner is not None
+    assert banner.isVisible()
+    assert banner.message() == COPY_LIMIT_TEXT.format(n=100_001)
+    jobs_after = sum(1 for label in rig.io_labels() if label.startswith("grid copy"))
+    assert jobs_after == jobs_before, "the refused copy read something"
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# G7 frame pacing (M3 8.4, 8.5): DPR 1 here, DPR 2 in a fresh child (QT_SCALE_FACTOR=2)
+# =============================================================================================
+G7_DATASETS: Final = (
+    ("big_table.h5", "/table"),
+    ("huge_sparse.h5", "/grid_1e10x1e6"),
+    ("zoo.h5", "/dtypes/compound_wide"),
+)
+#: The product's default window size (the grid is its centre).
+G7_WINDOW: Final = (1200, 800)
+#: A 60 Hz timer scrolls this many rows per frame for this long, per dataset.
+G7_FRAME_MS: Final = 16
+G7_ROWS_PER_FRAME: Final = 3
+G7_SECONDS: Final = 5.0
+#: The child's driver: ``python -c`` keeps multiprocessing's spawn from re-importing a main
+#: module in the worker (this test module imports Qt, the worker must not).
+G7_DRIVER: Final = (
+    "import sys\n"
+    "from tests.ui.test_responsiveness import g7_child_main\n"
+    "raise SystemExit(g7_child_main(sys.argv[1:]))\n"
+)
+
+
+class FramePacer(QObject):
+    """A 60 Hz ``PreciseTimer`` that scrolls the grid ``G7_ROWS_PER_FRAME`` rows per frame
+    (pixel deltas: exactly 3 rows, through the wheel path and its blit), turning at either end,
+    for ``seconds``; it keeps every paint entry of the grid's ``PaintTrace`` (a 512-entry ring)
+    and the time of every frame. Frame k's latency is from its scroll event to the end of the
+    last grid paint that started before frame k + 1; a frame with no paint, or one slower than
+    16.7 ms, is a dropped frame."""
+
+    def __init__(self, driver: GridDriver, seconds: float = G7_SECONDS) -> None:
+        super().__init__(driver.window)
+        self._g = driver
+        self._seconds = seconds
+        self.frames: list[int] = []
+        self.paints: dict[tuple[str, int], float] = {}
+        self._direction = -1  # down first
+        self._end = 0.0
+        self.done = False
+        self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._timer.setInterval(G7_FRAME_MS)
+        self._timer.timeout.connect(self._frame)
+
+    def start(self) -> None:
+        self._end = time.perf_counter() + self._seconds
+        self._timer.start()
+
+    def finished(self) -> bool:
+        return self.done
+
+    def _collect(self) -> None:
+        for part, start, ms in self._g.controller.paint_trace.entries():
+            if part in GRID_PAINT_PARTS:
+                self.paints[(part, start)] = ms
+
+    def _frame(self) -> None:
+        self._collect()
+        if time.perf_counter() >= self._end:
+            self._timer.stop()
+            self.done = True
+            return
+        rows = self._g.controller.rows
+        if self._direction < 0 and rows.offset >= rows.max_offset:
+            self._direction = 1
+        elif self._direction > 0 and rows.offset == 0:
+            self._direction = -1
+        self.frames.append(time.perf_counter_ns())
+        step = G7_ROWS_PER_FRAME * rows.item_px
+        self._g.wheel(pixel=(0, self._direction * step))
+
+    def latencies(self) -> list[float | None]:
+        """Per frame: ms to the end of its last paint, or None when it painted nothing."""
+        self._collect()
+        paints = sorted((start, start + round(ms * 1e6)) for (_p, start), ms in self.paints.items())
+        out: list[float | None] = []
+        for k, t in enumerate(self.frames):
+            nxt = self.frames[k + 1] if k + 1 < len(self.frames) else math.inf
+            ends = [end for start, end in paints if t <= start < nxt]
+            out.append((max(ends) - t) / 1e6 if ends else None)
+        return out
+
+
+def frame_stats(latencies: Sequence[float | None]) -> dict[str, float]:
+    painted = sorted(v for v in latencies if v is not None)
+    if not painted:
+        return {"frames": float(len(latencies)), "painted": 0.0}
+    return {
+        "frames": float(len(latencies)),
+        "painted": float(len(painted)),
+        "dropped": float(sum(1 for v in latencies if v is None or v > FRAME_P95_MS)),
+        "p50": round(painted[len(painted) // 2], 2),
+        "p95": round(painted[max(0, math.ceil(0.95 * len(painted)) - 1)], 2),
+        "max": round(painted[-1], 2),
+    }
+
+
+def frame_pacing(driver: GridDriver) -> dict[str, float]:
+    """G7 on the dataset the grid shows: clear its text cache (so first-paint formatting is
+    included), run the 60 Hz scroll for 5 s; returns the frame statistics."""
+    c = driver.controller
+    c.text_cache.clear()
+    pacer = FramePacer(driver)
+    pacer.start()
+    try:
+        driver.wait(pacer.finished, WAIT_MS)
+    finally:
+        pacer.deleteLater()
+    stats = frame_stats(pacer.latencies())
+    stats["rows_px"] = float(c.rows.view_px)
+    stats["cols_px"] = float(c.cols.view_px)
+    return stats
+
+
+def _check_frames(where: str, frames: dict[str, dict[str, float]]) -> None:
+    for path, stats in frames.items():
+        assert stats.get("painted", 0) >= stats["frames"] * 0.5, (where, path, stats)
+        assert stats["p95"] <= ui_limit(FRAME_P95_MS), (where, path, stats)
+        assert stats["max"] <= ui_limit(FRAME_MAX_MS), (where, path, stats)
+
+
+def test_g7_frame_pacing(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, tmp_path: Path
+) -> None:
+    """The real pipeline (tile arrivals, ``update(rect)``, first-paint formatting, the a11y
+    settle) at 60 frames per second, 3 rows per frame for 5 s on ``/table``,
+    ``/grid_1e10x1e6`` and ``compound_wide`` in a 1200 × 800 window: event to painted p95
+    ≤ 16.7 ms and max ≤ 33 ms, at DPR 1 in this process and at DPR 2 in a fresh child
+    (``QT_SCALE_FACTOR=2``, rule 0.18); both under the 5 ms watchdog."""
+    rig = make_rig()
+    window = rig.window
+    window.resize(*G7_WINDOW)
+    rig.wait(lambda: window.splitter().width() == G7_WINDOW[0])
+    names = sorted({f for f, _p in G7_DATASETS})
+    files = {name: ci_file(fixtures, name) for name in names}
+    opened = rig.open_paths(list(files.values()))
+    fids = {name: opened[files[name]] for name in names}
+    g = rig.grid()
+    frames: dict[str, dict[str, float]] = {}
+    for name, path in G7_DATASETS:
+        g.show(fids[name], path)  # each dataset's own measuring window: pacing only
+        with rig.measure(f"G7 frame pacing {path}, DPR 1") as m:
+            frames[path] = stats = frame_pacing(g)
+            m.notes.update(stats)
+        rig.check(m)
+        rig.watch.record(f"g7_dpr1_{path.strip('/').replace('/', '_')}", json.dumps(stats))
+    _check_frames("DPR 1", frames)
+    assert rig.internal_errors() == []
+
+    child = run_g7_child(tmp_path, [str(files[name]) for name in names])
+    sys.stdout.write(f"G7 DPR 2 child: {json.dumps(child)}\n")
+    for path, stats in child["frames"].items():
+        rig.watch.record(f"g7_dpr2_{path.strip('/').replace('/', '_')}", json.dumps(stats))
+    assert child["dpr"] == 2.0, child
+    assert child["errors"] == [], child["errors"]
+    assert child["clean_shutdown"] is True
+    _check_frames("DPR 2", child["frames"])
+    for path, watchdog in child["watchdog"].items():
+        assert watchdog["ticks"] >= MIN_TICKS, (path, watchdog)
+        assert watchdog["max_gap_ms"] <= scenario_max_gap_ms(), (path, watchdog)
+        assert watchdog["p99_corrected_ms"] <= scenario_p99_ms(), (path, watchdog)
+
+
+def run_g7_child(tmp_path: Path, files: Sequence[str]) -> dict[str, Any]:
+    """G7 at DPR 2 in a fresh interpreter (``QT_SCALE_FACTOR=2`` and an offscreen screen twice
+    as large, rule 0.18) on the real window and services; returns its JSON."""
+    from tests.ui.test_grid_paint import offscreen_dpr2_env
+
+    out = tmp_path / "g7_dpr2.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            G7_DRIVER,
+            "--out",
+            str(out),
+            "--work",
+            str(tmp_path / "g7"),
+            *files,
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        env=offscreen_dpr2_env(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    output = f"exit {proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
+    assert proc.returncode == 0, output
+    assert out.exists(), output
+    result: dict[str, Any] = json.loads(out.read_text(encoding="utf-8"))
+    return result
+
+
+def _loop_wait(pred: Callable[[], bool], timeout_ms: int) -> None:
+    """The child's wait: an event loop (no ``processEvents``) until ``pred()``."""
+    if pred():
+        return
+    from PySide6.QtCore import QEventLoop
+
+    loop = QEventLoop()
+    deadline = time.perf_counter() + timeout_ms / 1000
+    timer = QTimer()
+    timer.setTimerType(Qt.TimerType.PreciseTimer)
+    timer.setInterval(1)
+
+    def check() -> None:
+        if pred() or time.perf_counter() > deadline:
+            loop.quit()
+
+    timer.timeout.connect(check)
+    timer.start()
+    loop.exec()
+    timer.stop()
+    if not pred():
+        raise TimeoutError(f"waited more than {timeout_ms} ms")
+
+
+def g7_child_main(argv: Sequence[str]) -> int:
+    """G7's DPR-2 child (``G7_DRIVER``): the window on the real services (512 MiB, as the
+    rig), 1200 × 800, warmed up; the files of ``G7_DATASETS`` opened; each dataset shown, then
+    :func:`frame_pacing` under a 5 ms watchdog; the JSON written to ``--out``."""
+    import argparse
+
+    from tinyh5.app import build_services
+    from tinyh5.ui.theme.icons import IconSet
+    from tinyh5.ui.theme.manager import ThemeManager
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--work", required=True)
+    parser.add_argument("files", nargs="+")
+    args = parser.parse_args(list(argv))
+    work = Path(args.work)
+    app = QApplication(sys.argv[:1])
+    from tinyh5.services.runtime import configure_runtime
+
+    configure_runtime()
+    budget = MemoryBudget(BUDGET_MIB * MiB)
+    services = build_services(
+        budget, AppPaths(work / "config", work / "log", work / "cache"), check_payloads=True
+    )
+    icons = IconSet()
+    theme = ThemeManager(app, icons, preference="light")
+    window = MainWindow(
+        services, theme, icons, Settings(work / "settings.ini"), fallback_data_font()
+    )
+    result: dict[str, Any] = {"errors": []}
+    try:
+        window.restore_layout()
+        window.resize(*G7_WINDOW)
+        window.show()
+        _loop_wait(lambda: window.splitter().width() == G7_WINDOW[0], WAIT_MS)
+        _loop_wait(lambda: services.worker.state == "ready", WAIT_MS)
+        labels = []
+        for font in (ui_font(), fallback_data_font()):
+            label = QLabel("TinyH5 warm-up 0123456789 · × →", window)
+            label.setFont(font)
+            label.show()
+            labels.append(label)
+        t0 = time.perf_counter()
+        _loop_wait(lambda: time.perf_counter() - t0 >= WARMUP_MS / 1000, WAIT_MS)
+        for label in labels:
+            label.hide()
+            label.deleteLater()
+        model = window.model()
+        window.opener().open_paths(args.files)
+        _loop_wait(
+            lambda: (
+                len(model.files()) == len(args.files)
+                and all(model.file_kind(f) == Kind.FILE for f, _n in model.files())
+            ),
+            WAIT_MS,
+        )
+        fids = {os.path.basename(services.browse.file_path(f) or ""): f for f, _n in model.files()}
+        driver = GridDriver(window, services, _loop_wait)
+        result["dpr"] = window.devicePixelRatioF()
+        dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, io=services.io)
+        dog.add_ui_trace(window.grid_panel().controller.paint_trace.entries)
+        result["frames"], result["watchdog"] = {}, {}
+        for name, path in G7_DATASETS:
+            driver.show(fids[name], path)
+            dog.start()  # the pacing only, padded to MIN_TICKS as each in-process window
+            result["frames"][path] = frame_pacing(driver)
+            _loop_wait(lambda: dog.report().ticks >= MIN_TICKS, WAIT_MS)
+            dog.stop()
+            rep = dog.report()
+            result["watchdog"][path] = {
+                "ticks": rep.ticks,
+                "p99_corrected_ms": round(rep.p99_corrected_ms, 2),
+                "max_gap_ms": round(rep.max_gap_ms, 2),
+                "stalls": [[round(s.duration_ms, 1), list(s.tasks)[:6]] for s in rep.stalls[:20]],
+            }
+        result["swap_used_mb"] = round(swap_used_mb())
+        result["load"] = round(load_average(), 2)
+    except Exception as exc:
+        result["errors"].append(f"{type(exc).__name__}: {exc}")
+    finally:
+        window.release()
+        window.close()
+        result["clean_shutdown"] = bool(services.shutdown(2.0))
+        Path(args.out).write_text(json.dumps(result, default=str), encoding="utf-8")
+    return 0

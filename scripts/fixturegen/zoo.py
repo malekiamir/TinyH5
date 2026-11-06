@@ -23,8 +23,14 @@ storage:
               fixed and vlen strings (ASCII, UTF-8, invalid UTF-8), ragged vlen, opaque (plain,
               tagged, numpy datetime64 / timedelta64), bitfields, an enum holding an unlabelled
               value, compounds (simple, nested, 2340 fields), an array type, object and region
-              references, CF time axes, an HDF5 TIME and an HDF5 2.0 native complex.
-``/shapes``   scalars, a null dataspace, zero-size 1-D and 2-D, 5-D and chunked 6-D.
+              references, CF time axes, an HDF5 TIME and an HDF5 2.0 native complex; and the
+              data grid's renderer cases (Milestone 3): big-endian float16, complex128,
+              bitfield16 and vlen int32, uint16 and int64 enums, a 1 MiB string, 4096-byte
+              strings, 1024-byte opaque values, a 2**17-element vlen row, a compound of
+              references, an enum and a vlen string, a CF axis in the noleap calendar and one
+              with unparsable units.
+``/shapes``   scalars, a null dataspace, zero-size 1-D, 2-D (no rows; no columns), 3-D and
+              compound, 5-D, chunked 6-D and a 2-D compound.
 ``/layouts``  compact, contiguous, scale-offset + shuffle + gzip + fletcher32 in one pipeline,
               nbit, resized, external raw.
 ``/filters``  one 250×400 dataset per hdf5plugin filter, LZF, and a stacked pipeline.
@@ -72,6 +78,10 @@ Facts measured with h5py 3.16 / HDF5 2.0 (macOS arm64) that shaped the file:
   read with ``H5T_NATIVE_DOUBLE``. A tagged opaque type only reads with itself as the memory type
   (``dset[()]`` fails: "no appropriate function for conversion path") and the HDF5 TIME class has
   no numpy equivalent at all (``TypeError``); bitfields read either way.
+* h5py 3.16 writes a vlen sequence of big-endian numbers correctly but reads its elements back
+  in file byte order labelled native (``/dtypes/be_vlen_i4``: 1 reads as 16777216, whatever
+  the memory type); core's Slicer repairs them (``core.dtypes.repair_vlen``) and the
+  verification here compares the stored bytes.
 
 Run stand-alone with ``PYTHONPATH=scripts python -m fixturegen.zoo --out DIR``.
 """
@@ -79,6 +89,7 @@ Run stand-alone with ``PYTHONPATH=scripts python -m fixturegen.zoo --out DIR``.
 from __future__ import annotations
 
 import contextlib
+import functools
 import math
 import os
 import tempfile
@@ -199,6 +210,44 @@ ARRAY_ROWS: Final = 5
 #: Region references of /dtypes/region_refs; the last element is a null reference.
 POINTS: Final = ((1, 0), (4, 0), (7, 0))
 
+# --- /dtypes: the data grid's renderer cases (Milestone 3) -------------------------------------
+
+BE_BITFIELD16_VALUES: Final = (0x0001, 0x8000, 0xFFFF, 0x1234, 0xBB78, 0)
+BE_COMPLEX_VALUES: Final = (*COMPLEX_VALUES, complex(math.nan, 1.0), complex(math.inf, -math.inf))
+BE_VLEN_I4_VALUES: Final = ((1, 2, 3), (), (258,), (-(2**31), 2**31 - 1, 0))
+ENUM_U16_LABELS: Final = {"IDLE": 0, "RUNNING_AT_FULL_SPEED": 1000, "MAX": 65535}
+#: 12345 has no label.
+ENUM_U16_VALUES: Final = (0, 1000, 65535, 12345, 1000)
+ENUM_I64_LABELS: Final = {"MIN": -(2**63), "ZERO": 0, "MAX": 2**63 - 1}
+#: 42 has no label.
+ENUM_I64_VALUES: Final = (-(2**63), 0, 2**63 - 1, 42)
+#: /dtypes/long_text row 0 holds exactly this many UTF-8 bytes (and more than a million
+#: characters: the popover clips at 1,000,000).
+LONG_TEXT_BYTES: Final = 1 << 20
+LONG_TEXT_HEAD: Final = "long text ✓ 日本語 · "
+LONG_TEXT_FILL: Final = "The quick brown fox jumps over the lazy dog. 0123456789 "
+#: /dtypes/long_text row 1: exactly this many characters, with tabs and newlines.
+LONG_TEXT_LINE_CHARS: Final = 300
+LONG_TEXT_LINE_PIECE: Final = "cell\tnext cell\tlast cell\nline "
+FIXED_S4096_SIZE: Final = 4096
+FIXED_S4096_FILL: Final = "0123456789abcdef"
+FIXED_S4096_VALUES: Final = (
+    (FIXED_S4096_FILL * (FIXED_S4096_SIZE // len(FIXED_S4096_FILL))).encode("ascii"),
+    b"short value",
+    b"",
+)
+OPAQUE_1K_SIZE: Final = 1024
+OPAQUE_1K_ROWS: Final = 3
+#: /dtypes/vlen_f8_big: one long row (row 1) of this many float64 values, the rest short.
+VLEN_BIG_ELEMENTS: Final = 2**17
+VLEN_BIG_SHORT: Final = ((0.5,), (), (1.5, -2.25, math.nan))
+COMPOUND_REFS_KINDS: Final = ("RED", "BLUE", "GREEN", "RED")
+COMPOUND_REFS_NOTES: Final = ("first", "ünïcödé", "emoji 🚀", "")
+TIME_NOLEAP_VALUES: Final = (0, 31, 59, 365, 3650)
+TIME_NOLEAP_UNITS: Final = "days since 2000-01-01"
+TIME_BAD_VALUES: Final = (0.0, 1.5, 24.0)
+TIME_BAD_UNITS: Final = "hours since 2000-13-45 00:00:00"
+
 # --- /shapes, /layouts, /filters ---------------------------------------------------------------
 
 SCALAR_STR: Final = "scalar string ✓"
@@ -207,6 +256,9 @@ SCALAR_COMPOUND_VALUE: Final = (7, 2.5, b"label")
 FIVE_D_SHAPE: Final = (3, 4, 5, 6, 7)
 SIX_D_SHAPE: Final = (2, 3, 4, 2, 3, 4)
 SIX_D_CHUNKS: Final = (1, 2, 3, 2, 2, 3)
+#: The 3-field compound of /shapes/zero_compound and /shapes/compound_2d.
+SHAPE_COMPOUND: Final = np.dtype([("a", "<i4"), ("b", "<f8"), ("c", "S8")])
+COMPOUND_2D_SHAPE: Final = (1000, 4)
 CONTIGUOUS_SHAPE: Final = (100, 100)
 ALL_BUILTIN_SHAPE: Final = (200, 300)
 ALL_BUILTIN_CHUNKS: Final = (64, 128)
@@ -528,6 +580,37 @@ def array_values() -> np.ndarray[Any, Any]:
     """/dtypes/array_3x4: element ``i`` holds ``i * 100 + r * 10 + c`` at ``[r, c]``."""
     i = np.arange(ARRAY_ROWS)[:, None, None] * 100
     return (i + np.arange(3)[None, :, None] * 10 + np.arange(4)[None, None, :]).astype("<f4")
+
+
+def long_text_values() -> tuple[str, str]:
+    """/dtypes/long_text: a value of exactly :data:`LONG_TEXT_BYTES` UTF-8 bytes (a few
+    multibyte characters, then ASCII text) and a line of :data:`LONG_TEXT_LINE_CHARS`
+    characters holding tabs and newlines."""
+    head = LONG_TEXT_HEAD.encode("utf-8")
+    fill = LONG_TEXT_FILL * (LONG_TEXT_BYTES // len(LONG_TEXT_FILL) + 1)
+    big = LONG_TEXT_HEAD + fill[: LONG_TEXT_BYTES - len(head)]
+    pieces = LONG_TEXT_LINE_PIECE * (LONG_TEXT_LINE_CHARS // len(LONG_TEXT_LINE_PIECE) + 1)
+    return big, pieces[:LONG_TEXT_LINE_CHARS]
+
+
+def vlen_big_rows() -> list[np.ndarray[Any, Any]]:
+    """/dtypes/vlen_f8_big: row 1 holds ``arange(2**17) * 0.25``, the other rows are short."""
+    big = np.arange(VLEN_BIG_ELEMENTS, dtype="<f8") * 0.25
+    short = [np.array(row, dtype="<f8") for row in VLEN_BIG_SHORT]
+    return [short[0], big, *short[1:]]
+
+
+def compound_2d_values() -> np.ndarray[Any, Any]:
+    """/shapes/compound_2d: ``a = row * 10 + col``, ``b = row + col * 0.25``,
+    ``c = f"r{row}c{col}"``."""
+    rows, cols = COMPOUND_2D_SHAPE
+    r = np.arange(rows, dtype=np.int64)[:, None]
+    c = np.arange(cols, dtype=np.int64)[None, :]
+    values = np.zeros(COMPOUND_2D_SHAPE, SHAPE_COMPOUND)
+    values["a"] = r * 10 + c
+    values["b"] = r + c * 0.25
+    values["c"] = [[f"r{i}c{j}".encode("ascii") for j in range(cols)] for i in range(rows)]
+    return values
 
 
 def image_values(name: str, side: int = 0) -> np.ndarray[Any, Any]:
@@ -1031,6 +1114,158 @@ def _build_dtypes(f: h5py.File, zoo: _Zoo, ctx: FixtureContext) -> None:
         mtype=h5t.NATIVE_FLOAT_COMPLEX,
     )
     zoo.values["/dtypes/complex64_native"] = to_json(native)
+    _build_renderer_cases(g, zoo, ctx)
+
+
+def _build_renderer_cases(g: h5py.Group, zoo: _Zoo, ctx: FixtureContext) -> None:
+    """/dtypes datasets the data grid's renderers need beyond Milestone 2's (contract 8.1.4);
+    /dtypes/compound_refs follows in :func:`_build_references` (its targets come later)."""
+    zoo.dataset(
+        g,
+        "be_f2",
+        float_values("float16").astype(">f2"),
+        note="big-endian float16: ±0, 1.5, -2.25, 1/3, max, smallest subnormal, ±inf, NaN",
+        value=True,
+    )
+    zoo.dataset(
+        g,
+        "be_c16",
+        np.array(BE_COMPLEX_VALUES, dtype=">c16"),
+        note="big-endian complex128 (compound {r, i} of >f8), incl. nan+1j and inf-infj",
+        value=True,
+    )
+    data = np.array(BE_BITFIELD16_VALUES, dtype=">u2")
+    zoo.low_level(
+        g,
+        "be_bitfield16",
+        bitfield_type(2, big_endian=True),
+        data,
+        note="H5T_STD_B16BE, written and read with the file type as memory type",
+        label="bitfield16 BE",
+    )
+    zoo.values["/dtypes/be_bitfield16"] = list(BE_BITFIELD16_VALUES)
+    be_vlen = g.create_dataset(
+        "be_vlen_i4",
+        shape=(len(BE_VLEN_I4_VALUES),),
+        dtype=h5py.vlen_dtype(np.dtype(">i4")),
+        track_times=False,
+    )
+    for i, row in enumerate(BE_VLEN_I4_VALUES):
+        be_vlen[i] = np.array(row, dtype=">i4")
+    zoo.record(
+        "/dtypes/be_vlen_i4",
+        "dataset",
+        note="ragged vlen of big-endian int32, one row empty (h5py 3.16 reads its elements "
+        "unswapped; see the module notes)",
+        dtype="vlen >i4",
+        shape=(len(BE_VLEN_I4_VALUES),),
+        layout="contiguous",
+    )
+    zoo.values["/dtypes/be_vlen_i4"] = [list(row) for row in BE_VLEN_I4_VALUES]
+    for name, labels, values, base in (
+        ("enum_u16", ENUM_U16_LABELS, ENUM_U16_VALUES, "<u2"),
+        ("enum_i64", ENUM_I64_LABELS, ENUM_I64_VALUES, "<i8"),
+    ):
+        enum = h5py.enum_dtype(labels, basetype=base)
+        unlabelled = [v for v in values if v not in labels.values()]
+        zoo.low_level(
+            g,
+            name,
+            h5t.py_create(enum, logical=True),
+            np.array(values, dtype=enum),
+            note=f"enum {np.dtype(base)} {'/'.join(labels)}; {unlabelled[0]} has no label",
+            label=numpy_label(enum),
+        )
+        zoo.values[f"/dtypes/{name}"] = list(values)
+        zoo.sections[name] = dict(labels)
+    big, line = long_text_values()
+    zoo.dataset(
+        g,
+        "long_text",
+        np.array([big, line], dtype=h5py.string_dtype("utf-8")),
+        note=f"vlen UTF-8: one value of {LONG_TEXT_BYTES:,} bytes and one "
+        f"{LONG_TEXT_LINE_CHARS}-character line with tabs and newlines",
+    )
+    zoo.sections["long_text"] = {
+        "chars": [len(big), len(line)],
+        "bytes": [len(big.encode("utf-8")), len(line.encode("utf-8"))],
+        "head": LONG_TEXT_HEAD,
+        "fill": LONG_TEXT_FILL,
+        "line_piece": LONG_TEXT_LINE_PIECE,
+    }
+    zoo.dataset(
+        g,
+        "fixed_s4096",
+        np.array(FIXED_S4096_VALUES, dtype=f"S{FIXED_S4096_SIZE}"),
+        note="fixed-length 4096-byte ASCII strings: one fills every byte, one is short, one empty",
+    )
+    zoo.formulas["/dtypes/fixed_s4096"] = (
+        f"[{FIXED_S4096_FILL!r} * 256, b'short value', b''] as S{FIXED_S4096_SIZE}"
+    )
+    raw = ctx.rng(f"{NAME}.opaque_1k").integers(
+        0, 256, size=(OPAQUE_1K_ROWS, OPAQUE_1K_SIZE), dtype=np.uint8
+    )
+    zoo.dataset(
+        g,
+        "opaque_1k",
+        raw.view(f"V{OPAQUE_1K_SIZE}").reshape(OPAQUE_1K_ROWS),
+        note=f"numpy V{OPAQUE_1K_SIZE}: an untagged {OPAQUE_1K_SIZE}-byte opaque type, seeded "
+        "random bytes",
+    )
+    zoo.formulas["/dtypes/opaque_1k"] = (
+        f"FixtureContext.rng('{NAME}.opaque_1k').integers(0, 256, size=({OPAQUE_1K_ROWS}, "
+        f"{OPAQUE_1K_SIZE}), dtype=uint8), one row per element"
+    )
+    rows = vlen_big_rows()
+    vlen_big = g.create_dataset(
+        "vlen_f8_big",
+        shape=(len(rows),),
+        dtype=h5py.vlen_dtype(np.dtype("<f8")),
+        track_times=False,
+    )
+    ragged = np.empty(len(rows), dtype=object)
+    for i, element in enumerate(rows):
+        ragged[i] = element
+        vlen_big[i] = element
+    zoo.record(
+        "/dtypes/vlen_f8_big",
+        "dataset",
+        note=f"vlen float64: row 1 holds {VLEN_BIG_ELEMENTS:,} values, the others 0-3",
+        dtype="vlen <f8",
+        shape=ragged.shape,
+        layout="contiguous",
+    )
+    zoo.expected["/dtypes/vlen_f8_big"] = ragged
+    zoo.formulas["/dtypes/vlen_f8_big"] = (
+        f"[[0.5], arange({VLEN_BIG_ELEMENTS}) * 0.25, [], [1.5, -2.25, nan]] as vlen float64"
+    )
+    for name, axis, dt, units, calendar, note in (
+        (
+            "time_cf_days_noleap",
+            TIME_NOLEAP_VALUES,
+            "<i4",
+            TIME_NOLEAP_UNITS,
+            "noleap",
+            "CF time axis in the noleap calendar (not converted: stays numeric)",
+        ),
+        (
+            "time_cf_bad_units",
+            TIME_BAD_VALUES,
+            "<f8",
+            TIME_BAD_UNITS,
+            "standard",
+            "CF-style units whose reference date does not exist (month 13, day 45)",
+        ),
+    ):
+        dset = zoo.dataset(g, name, np.array(axis, dtype=dt), note=note, value=True)
+        zoo.set_attrs(
+            dset,
+            f"/dtypes/{name}",
+            [
+                ("units", units, h5py.string_dtype("utf-8")),
+                ("calendar", calendar, h5py.string_dtype("utf-8")),
+            ],
+        )
 
 
 def _build_references(f: h5py.File, zoo: _Zoo) -> None:
@@ -1090,6 +1325,77 @@ def _build_references(f: h5py.File, zoo: _Zoo) -> None:
         {"target": target, "selection": kind, "index": index, "values": to_json(values.ravel())}
         for (_, target, kind, index), values in zip(regions, selections, strict=True)
     ] + [None]
+    _build_compound_refs(f, zoo)
+
+
+def _build_compound_refs(f: h5py.File, zoo: _Zoo) -> None:
+    """/dtypes/compound_refs: object reference, region reference, enum and vlen string
+    members; every reference field is set (null ones explicitly: ``np.zeros`` would leave the
+    integer 0 there, which h5py cannot write)."""
+    contiguous = f["layouts/contiguous"]
+    five = f["shapes/five_d"]
+    points = contiguous.id.get_space()
+    points.select_elements(np.array(POINTS, dtype=np.uint64))
+    objects = ("/dtypes/int32", "/groups/empty", "/types/compound_t", None)
+    regions: list[tuple[Any, str, str, str] | None] = [
+        (contiguous.regionref[2:5, 3:4], "/layouts/contiguous", "hyperslab", "[2:5, 3:4]"),
+        (
+            h5r.create(f.id, b"/layouts/contiguous", h5r.DATASET_REGION, points),
+            "/layouts/contiguous",
+            "points",
+            str([list(p) for p in POINTS]),
+        ),
+        (five.regionref[1, 2:4, 0, 1:3, 5], "/shapes/five_d", "hyperslab", "[1, 2:4, 0, 1:3, 5]"),
+        None,
+    ]
+    kind = h5py.enum_dtype(ENUM_LABELS, basetype="i1")
+    dt = np.dtype(
+        [
+            ("obj", h5py.ref_dtype),
+            ("reg", h5py.regionref_dtype),
+            ("kind", kind),
+            ("note", h5py.string_dtype("utf-8")),
+        ]
+    )
+    rows = np.empty(len(objects), dt)
+    for i, (target, region, label, note) in enumerate(
+        zip(objects, regions, COMPOUND_REFS_KINDS, COMPOUND_REFS_NOTES, strict=True)
+    ):
+        rows[i] = (
+            h5py.Reference() if target is None else f[target].ref,
+            h5py.RegionReference() if region is None else region[0],
+            ENUM_LABELS[label],
+            note,
+        )
+    f["dtypes"].create_dataset("compound_refs", data=rows, track_times=False)
+    zoo.record(
+        "/dtypes/compound_refs",
+        "dataset",
+        note="compound of an object reference, a region reference, an enum and a vlen UTF-8 "
+        "string; the last row holds null references",
+        dtype=numpy_label(dt),
+        shape=rows.shape,
+        layout="contiguous",
+    )
+    full = {"/layouts/contiguous": contiguous_values(), "/shapes/five_d": _five_d()}
+    zoo.sections["compound_refs"] = [
+        {
+            "obj": target,
+            "reg": None
+            if region is None
+            else {
+                "target": region[1],
+                "selection": region[2],
+                "index": region[3],
+                "values": to_json(_region_values(full[region[1]], region[3])),
+            },
+            "kind": label,
+            "note": note,
+        }
+        for target, region, label, note in zip(
+            objects, regions, COMPOUND_REFS_KINDS, COMPOUND_REFS_NOTES, strict=True
+        )
+    ]
 
 
 def _five_d() -> np.ndarray[Any, Any]:
@@ -1137,6 +1443,23 @@ def _build_shapes(f: h5py.File, zoo: _Zoo) -> None:
     )
     zoo.formulas["/shapes/six_d"] = (
         f"np.arange({math.prod(SIX_D_SHAPE)}, dtype='<f4') * 0.5, reshaped to {SIX_D_SHAPE}"
+    )
+    zoo.dataset(g, "zero_cols", np.zeros((5, 0), "<i4"), note="shape (5, 0): rows, no columns")
+    zoo.dataset(g, "zero_3d", np.zeros((2, 0, 3), "<f4"), note="shape (2, 0, 3)")
+    zoo.dataset(
+        g,
+        "zero_compound",
+        np.zeros(0, SHAPE_COMPOUND),
+        note="shape (0,) of a 3-field compound (a int32, b float64, c S8)",
+    )
+    zoo.dataset(
+        g,
+        "compound_2d",
+        compound_2d_values(),
+        note=f"2-D compound {COMPOUND_2D_SHAPE} of a int32, b float64, c S8",
+    )
+    zoo.formulas["/shapes/compound_2d"] = (
+        "a = int32(row * 10 + col), b = float64(row + col * 0.25), c = f'r{row}c{col}' (S8)"
     )
 
 
@@ -2015,6 +2338,76 @@ def _check_references(f: h5py.File, zoo: _Zoo) -> None:
         want = full[spec["target"]]
         expected = _region_values(want, spec["index"])
         _check(same_values(got, expected), f"region {spec['index']} selects {got}")
+    _check_compound_refs(f, zoo)
+
+
+def _check_compound_refs(f: h5py.File, zoo: _Zoo) -> None:
+    dset = f["/dtypes/compound_refs"]
+    _check(
+        h5py.check_enum_dtype(dset.dtype["kind"]) == ENUM_LABELS,
+        "/dtypes/compound_refs kind is not the RED/GREEN/BLUE enum",
+    )
+    rows = dset[()]
+    full = {"/layouts/contiguous": contiguous_values(), "/shapes/five_d": _five_d()}
+    for i, (row, spec) in enumerate(zip(rows, zoo.sections["compound_refs"], strict=True)):
+        where = f"/dtypes/compound_refs[{i}]"
+        obj, reg = row["obj"], row["reg"]
+        if spec["obj"] is None:
+            _check(not obj, f"{where}: the object reference is not null")
+        else:
+            _check(
+                _addr(f[obj]) == _addr(f[spec["obj"]]), f"{where}: no reference to {spec['obj']}"
+            )
+        region = spec["reg"]
+        if region is None:
+            _check(not reg, f"{where}: the region reference is not null")
+        else:
+            target = f[reg]
+            _check(_addr(target) == _addr(f[region["target"]]), f"{where}: region target")
+            points = int(h5r.get_region(reg, f.id).get_select_type()) == h5s.SEL_POINTS
+            _check(points == (region["selection"] == "points"), f"{where}: region selection")
+            expected = _region_values(full[region["target"]], region["index"])
+            _check(same_values(np.ravel(target[reg]), expected), f"{where}: region values")
+        _check(int(row["kind"]) == ENUM_LABELS[spec["kind"]], f"{where}: kind {row['kind']}")
+        _check(_as_bytes(row["note"]) == spec["note"].encode("utf-8"), f"{where}: note")
+
+
+@functools.cache
+def _h5py_reads_vlen_unswapped() -> bool:
+    """Whether this h5py hands back the elements of a big-endian vlen sequence in file byte
+    order labelled native (h5py 3.16 does; core's Slicer checks the same way)."""
+    with h5py.File(f"zoo-vlen-check-{id(object())}", "w", driver="core", backing_store=False) as f:
+        dset = f.create_dataset("v", shape=(1,), dtype=h5py.vlen_dtype(np.dtype(">i4")))
+        dset[0] = np.array([1, 2], dtype=">i4")
+        return [int(v) for v in dset[0]] != [1, 2]
+
+
+def _check_renderer_cases(f: h5py.File) -> None:
+    """What :func:`_check_values` cannot compare: the big-endian vlen elements (by their
+    stored bytes where h5py hands them back unswapped) and the enum labels."""
+    dset = f["/dtypes/be_vlen_i4"]
+    _check(
+        int(dset.id.get_type().get_super().get_order()) == h5t.ORDER_BE,
+        "/dtypes/be_vlen_i4 elements are not big-endian",
+    )
+    unswapped = _h5py_reads_vlen_unswapped()
+    for i, (element, row) in enumerate(zip(dset[()], BE_VLEN_I4_VALUES, strict=True)):
+        want = np.array(row, dtype=">i4")
+        if unswapped:
+            ok = element.dtype.itemsize == 4 and element.tobytes() == want.tobytes()
+        else:
+            ok = [int(v) for v in element] == list(row)
+        _check(ok, f"/dtypes/be_vlen_i4[{i}] holds {element!r}, not {list(row)}")
+    for name, labels in (("enum_u16", ENUM_U16_LABELS), ("enum_i64", ENUM_I64_LABELS)):
+        got = h5py.check_enum_dtype(f[f"/dtypes/{name}"].dtype)
+        _check(got == labels, f"/dtypes/{name} labels {got}")
+    big, line = long_text_values()
+    text = f["/dtypes/long_text"][()]
+    _check(
+        [len(bytes(v)) for v in text] == [LONG_TEXT_BYTES, len(line.encode("utf-8"))],
+        "/dtypes/long_text value sizes",
+    )
+    _check(len(big) > 1_000_000 and "\t" in line and "\n" in line, "/dtypes/long_text content")
 
 
 def _region_values(full: np.ndarray[Any, Any], index: str) -> np.ndarray[Any, Any]:
@@ -2283,6 +2676,7 @@ def _verify_zoo(path: Path, out: Path, zoo: _Zoo) -> dict[str, dict[str, Any]]:
             _check_vds(f)
             _check_netcdf(f, zoo)
             _check_wide(f)
+            _check_renderer_cases(f)
             _check_no_timestamps(f, zoo)
             storage = {p: int(f[p].id.get_storage_size()) for p in zoo.sections["filters"]}
     return {

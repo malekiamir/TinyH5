@@ -31,7 +31,7 @@ from pytestqt.qtbot import QtBot
 from tests.fakes.browse import FakeBrowse, SAttr, SDataset, SGroup, SWide
 from tinyh5.core.budget import MIN_TOTAL, MemoryBudget
 from tinyh5.core.util import MiB
-from tinyh5.services.describe import CARD_GROUP
+from tinyh5.services.describe import CARD_GROUP, CARD_STORAGE
 from tinyh5.services.recent import RecentEntry
 from tinyh5.services.types import Kind
 from tinyh5.ui.center.stack import EMPTY_SELECTION_TITLE, CenterStack, empty_selection_state
@@ -532,13 +532,21 @@ def _shown_texts(root: QWidget) -> list[str]:
 
 
 def test_failed_opens_fit_the_default_window_layout(
-    qtbot: QtBot, main_window: Any, ci_fixture_path: Callable[[str], Path], tmp_path: Path
+    qtbot: QtBot,
+    make_main_window: Callable[..., Any],
+    settings: Any,
+    ci_fixture_path: Callable[[str], Path],
+    tmp_path: Path,
 ) -> None:
     """At the default layout the Inspector (320 px) showed a failed open's Close, Try Again and
     Details with Copy off-screen, a 40-character name pushed every value out of view, and a
     file that cannot be opened at all was told "Other objects in the file may still be
-    readable." (review)."""
-    from tests.ui.test_main_window import go, open_file
+    readable." (review). The dataset is shown on its Summary tab, chosen before the window is
+    built (M3 7 #1: M2 tests that expect a dataset's summary)."""
+    from tests.ui.test_main_window import go, open_file, roomy
+
+    settings.set_dataset_tab("summary")
+    main_window = make_main_window()
 
     w = main_window
     inspector, summary = w.inspector(), w.summary()
@@ -576,4 +584,17 @@ def test_failed_opens_fit_the_default_window_layout(
     go(qtbot, w, fid, "/" + name)
     qtbot.waitUntil(lambda: inspector.overview.value_text("Path") == "/" + name, timeout=WAIT_MS)
     assert not settled(lambda: _sideways(area))
+    # The summary: at the product's default 1200 x 800 window. On the 800 px offscreen screen
+    # the center keeps 194 px, below the 240 px the window guarantees it (_CENTER_MIN_WIDTH),
+    # and a dataset's Storage card needs 230. The summary is filled by its own inspect job,
+    # which can land before or after the Inspector's, so wait for this dataset's Storage card:
+    # a check made earlier sees the previous object (M3 wave-1 gate: it passed only then).
+    roomy(qtbot, w)
+    assert inspector.width() == 320
+
+    def storage_card_shown() -> bool:
+        card = summary.scroll_area.widget().findChild(QWidget, f"card:{CARD_STORAGE}")
+        return summary.current() == (fid, "/" + name) and card is not None and card.isVisible()
+
+    qtbot.waitUntil(storage_card_shown, timeout=WAIT_MS)
     assert not settled(lambda: _sideways(summary.scroll_area))

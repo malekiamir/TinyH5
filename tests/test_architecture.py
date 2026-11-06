@@ -600,6 +600,14 @@ UI_TO_HDF5 = [
     "import importlib\nimportlib.import_module('tinyh5.core.filehandle')",
     "if TYPE_CHECKING:\n    from tinyh5.core.filehandle import FileHandle",
     "def lazy():\n    from tinyh5.core.nodeinfo import inspect_node\n    return inspect_node",
+    "from tinyh5.core.refs import resolve_refs",
+    "from tinyh5.core.refs import RefCell, locate_addresses",
+    "from tinyh5.core.refs import locate_addresses as find",
+    "from ..core.refs import resolve_refs",
+    "from tinyh5.core import refs\ncells = refs.resolve_refs(h, values)",
+    "import tinyh5.core.refs\nfound = tinyh5.core.refs.locate_addresses(h, addrs)",
+    "from tinyh5.core import refs as r\ncall = r.locate_addresses",
+    "if TYPE_CHECKING:\n    from tinyh5.core.refs import resolve_refs",
 ]
 
 
@@ -645,10 +653,29 @@ def test_r5_nested_ui_modules_are_checked(source: str) -> None:
         "browse.list_attrs(view, fid, path)",
         "def inspect_node(x):\n    return x",  # a UI function of that name is not core's
         "from tinyh5.services.page_cost import PAGE_SIZE",
+        "from tinyh5.core.refs import RefCell",
+        "from ..core.refs import RefCell",
+        "if TYPE_CHECKING:\n    from tinyh5.core.refs import RefCell",
+        "from tinyh5.core import refs\nnull = refs.RefCell('null')",
+        "from tinyh5.core.scrollmap import Axis, Wheel, drag_to, key_step",
+        "from tinyh5.services.gridgeom import ColumnLayout, Selection64, TileGeometry",
+        "from tinyh5.services.goto import parse_goto",
     ],
 )
 def test_r5_allowed_ui_imports(source: str) -> None:
     assert rules(UI, source) == []
+
+
+def test_r5_the_grid_controller_may_import_the_reference_record_only() -> None:
+    """``ui/grid/controller.py`` needs ``RefCell`` (a record); the functions that touch HDF5
+    stay out of the UI even under ``TYPE_CHECKING`` (contract 8.1.3)."""
+    controller = "tinyh5/ui/grid/controller.py"
+    assert rules(controller, "from tinyh5.core.refs import RefCell\n") == []
+    source = "if TYPE_CHECKING:\n    from ...core.refs import RefCell, resolve_refs\n"
+    (violation,) = found(controller, source)
+    assert violation.rule == "R5"
+    assert "resolve_refs" in violation.message
+    assert "R5" in rules(controller, "from tinyh5.core.refs import locate_addresses\n")
 
 
 @pytest.mark.parametrize("relpath", [SERVICES, TOP, "tinyh5/app.py", CORE])
@@ -692,7 +719,29 @@ def test_r6_lists_the_documented_modules() -> None:
         "types", "requests", "errorinfo", "ports", "io_context", "badges", "runtime",
         "page_cost", "worker_protocol", "worker_main", "recent", "statprobe", "cli", "paths",
         "sample", "codegen", "describe", "navigation", "latency",
+        # Milestone 3 (contract 8.1.3): the grid's Qt-free services
+        "gridgeom", "goto", "timefmt", "colspec", "cells", "grid_types", "grid_jobs",
     }  # fmt: skip
+    # tasks.py imports PySide6 (TaskRegistry is a QObject), so it is not Qt-free.
+    assert "tinyh5/services/tasks.py" not in QT_FREE_SERVICES
+    assert "tinyh5/services/grid_service.py" not in QT_FREE_SERVICES
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        "tinyh5/services/gridgeom.py",
+        "tinyh5/services/goto.py",
+        "tinyh5/services/timefmt.py",
+        "tinyh5/services/colspec.py",
+        "tinyh5/services/cells.py",
+        "tinyh5/services/grid_types.py",
+        "tinyh5/services/grid_jobs.py",
+    ],
+)
+def test_r6_the_grid_services_stay_qt_free(relpath: str) -> None:
+    assert rules(relpath, "from PySide6.QtCore import QObject\n") == ["R6"]
+    assert rules(relpath, "from tinyh5.services.gridgeom import TileKey\n") == []
 
 
 @pytest.mark.parametrize(
@@ -854,6 +903,152 @@ def test_new_rules_report_lines_and_snippets() -> None:
     violations = found("tinyh5/ui/tree/model.py", source)
     assert [(v.line, v.rule) for v in violations] == [(4, "R10"), (7, "R7"), (8, "R9"), (9, "R8")]
     assert violations[0].message.endswith("`Signal(int)`")
+
+
+# -- R11: no H5Iget_name / H5Rget_name -------------------------------------------------------
+
+NAME_LOOKUPS = [
+    "from h5py import h5i\nname = h5i.get_name(oid)",
+    "from h5py import h5r\nname = h5r.get_name(ref, oid)",
+    "import h5py\nname = h5py.h5i.get_name(oid)",
+    "import h5py.h5r\nname = h5py.h5r.get_name(ref, oid)",
+    "import h5py.h5i as hi\nname = hi.get_name(oid)",
+    "from h5py import h5i as I\nlookup = I.get_name",
+    "from h5py.h5i import get_name",
+    "from h5py.h5r import get_name as path_of",
+    "from h5py import h5i\nname = getattr(h5i, 'get_name')(oid)",
+    "import importlib\nname = importlib.import_module('h5py.h5i').get_name(oid)",
+    "def f(h5i, oid):\n    return h5i.get_name(oid)",
+    "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from h5py.h5i import get_name",
+]
+
+
+@pytest.mark.parametrize(
+    "relpath", [CORE, CORE_NESTED, SLICER, "tinyh5/core/refs.py", SERVICES, UI, TOP]
+)
+@pytest.mark.parametrize("source", NAME_LOOKUPS)
+def test_r11_name_lookups_are_refused_everywhere(relpath: str, source: str) -> None:
+    """No allowlist: the Slicer and nodeinfo are covered like every other module (contract
+    8.1.3); outside core the h5py import is also an R1 violation."""
+    violations = [v for v in found(relpath, source) if v.rule == "R11"]
+    assert len(violations) == 1, found(relpath, source)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from h5py import h5f\nname = h5f.get_name(fid)",
+        "import h5py\nname = h5py.h5f.get_name(fid)",
+        "from h5py import h5i\nkind = h5i.get_type(oid)",
+        "from h5py import h5r\nobj = h5r.dereference(ref, fid)",
+        "name = scale.get_name()",
+        "def get_name(oid):\n    return str(oid)",
+        "name = 'get_name'",
+        "from h5py import h5ds\nname = h5ds.get_scale_name(sid)",
+        "h5i_name = h5f.get_name(fid)",
+    ],
+)
+def test_r11_other_name_calls_are_allowed(source: str) -> None:
+    assert "R11" not in rules(CORE, source)
+    assert "R11" not in rules(SLICER, source)
+
+
+def test_r11_messages_name_the_hdf5_call() -> None:
+    (core,) = found(CORE, "from h5py import h5i\n\nraw = h5i.get_name(sid)\n")
+    assert (core.line, core.rule) == (3, "R11")
+    assert "H5Iget_name" in core.message
+    assert core.message.endswith("`h5i.get_name`")
+    services = found(SERVICES, "from h5py import h5r\nh5r.get_name(r, o)\n")
+    assert {v.rule for v in services} == {"R1", "R11"}
+    (r11,) = [v for v in services if v.rule == "R11"]
+    assert "H5Rget_name" in r11.message
+
+
+def test_r11_the_m2_scale_lookup_is_what_the_rule_refuses() -> None:
+    """M2's ``nodeinfo._scales_of`` looked scale paths up with ``h5i.get_name``; W1-A replaces it
+    with a bounded link lookup (contract 4.1.4), and R11 keeps it out."""
+    source = """\
+        from h5py import h5ds, h5i, h5o
+
+        def _scales_of(dsid, dim):
+            for sid in h5ds.iterate(dsid, dim):
+                raw_path = h5i.get_name(sid)
+                addr = h5o.get_info(sid).addr
+    """
+    assert [(v.line, v.rule) for v in found(CORE, source)] == [(5, "R11")]
+
+
+# -- R12: no QStaticText in the UI, no item delegate painting the grid ------------------------
+
+GRID = "tinyh5/ui/grid/painter.py"
+
+
+@pytest.mark.parametrize("relpath", [UI, GRID, "tinyh5/ui/tree/delegate.py"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from PySide6.QtGui import QStaticText",
+        "from PySide6.QtGui import QPainter, QStaticText as ST",
+        "from PySide6 import QtGui\ntext = QtGui.QStaticText('1,234')",
+        "import PySide6.QtGui as G\ncache = {0: G.QStaticText()}",
+        "from PySide6 import QtGui\nmake = getattr(QtGui, 'QStaticText')",
+    ],
+)
+def test_r12_static_text_in_the_ui_is_refused(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == ["R12"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from PySide6.QtWidgets import QStyledItemDelegate\nclass D(QStyledItemDelegate): ...",
+        "from PySide6 import QtWidgets\nclass D(QtWidgets.QStyledItemDelegate):\n    pass",
+        "from PySide6.QtWidgets import QStyledItemDelegate as Base\nclass D(Base):\n    pass",
+        "import PySide6.QtWidgets as W\nclass D(object, W.QStyledItemDelegate):\n    pass",
+    ],
+)
+def test_r12_delegate_subclasses_in_the_grid_are_refused(source: str) -> None:
+    assert rules(GRID, source) == ["R12"]
+    assert rules("tinyh5/ui/grid/sub/cells.py", source) == ["R12"]
+    # M2's tree and attribute views keep their delegates.
+    assert rules("tinyh5/ui/tree/delegate.py", source) == []
+    assert rules("tinyh5/ui/inspector/attributes.py", source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from PySide6.QtGui import QPainter, QStaticText_",
+        "from PySide6.QtCore import QPointF\np.drawText(QPointF(x, y), text)",
+        "from PySide6.QtWidgets import QAbstractItemDelegate\nclass D(QAbstractItemDelegate): ...",
+        "from PySide6.QtWidgets import QTableView\nclass CellView(QTableView):\n    pass",
+        "static_text = 'QStaticText'",
+    ],
+)
+def test_r12_allowed_grid_sources(source: str) -> None:
+    assert rules(GRID, source) == []
+
+
+@pytest.mark.parametrize("relpath", [SERVICES, TOP, "tinyh5/app.py", "tinyh5/services/tasks.py"])
+def test_r12_applies_to_the_ui_only(relpath: str) -> None:
+    source = (
+        "from PySide6.QtGui import QStaticText\n"
+        "from PySide6.QtWidgets import QStyledItemDelegate\n"
+        "class D(QStyledItemDelegate):\n    pass\n"
+    )
+    assert "R12" not in rules(relpath, source)
+
+
+def test_r12_messages_name_the_construct() -> None:
+    (text,) = found(UI, "from PySide6.QtGui import QStaticText\n")
+    assert "drawText(QPointF, str)" in text.message
+    source = (
+        "from PySide6.QtWidgets import QStyledItemDelegate\n\n"
+        "class Cells(QStyledItemDelegate):\n    pass\n"
+    )
+    (delegate,) = found(GRID, source)
+    assert delegate.line == 3
+    assert delegate.message.endswith("`class Cells(QStyledItemDelegate)`")
 
 
 # -- run time: importing the Qt-free services modules loads no Qt -------------------------------

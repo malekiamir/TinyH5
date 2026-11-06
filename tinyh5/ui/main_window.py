@@ -24,10 +24,24 @@ else when one of the file's objects is selected later), not responding (Close Fi
 when the file answers again), and the file's open notice (no locking, SWMR) while one of its
 objects is selected. Banners name files by their disambiguated display name with the full path
 in the tooltip.
+
+The data grid (Milestone 3 contract 4.7): below the banners, ``centerArea`` holds the Data |
+Summary tab bar (``CenterTabs``, shown for dataset rows only) above the ``CenterStack``, whose
+fourth page is the ``GridPanel``. A dataset row opens on the tab last chosen for datasets
+(``center/dataset_tab``, Data by default); every other row keeps Milestone 2's summary. The
+window routes by focus: Copy copies a text selection, else the grid's selection when the grid
+has focus, else the row's path; Select All selects a focused text view's text, else the grid's
+cells when it has focus. Copy as Code on the Data tab copies the grid selection's snippet, and
+the Inspector's code view follows the grid selection while the Data tab shows it. A followed
+reference cell navigates to its target and, once that dataset is shown, selects the region's
+bounding box there (a pending grid target, dropped by any other selection). The Data menu's
+actions act on the shown grid; number formats and the pinned index are written to the
+settings and handed to the grid and the menus together.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import ntpath
 import os
@@ -36,7 +50,7 @@ import sys
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast
 
 import shiboken6
 from PySide6.QtCore import (
@@ -72,6 +86,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPlainTextEdit,
     QScrollArea,
+    QSlider,
     QSplitter,
     QSplitterHandle,
     QTextEdit,
@@ -82,19 +97,21 @@ from PySide6.QtWidgets import (
 )
 
 from tinyh5.core.budget import MemoryBudget
-from tinyh5.core.nodeinfo import NodeInfo
+from tinyh5.core.nodeinfo import NodeInfo, normalize_path
 from tinyh5.core.util import library_versions
 from tinyh5.services.browse import BrowseService
 from tinyh5.services.budget_bridge import BudgetBridge
+from tinyh5.services.cells import NumberFormat
 from tinyh5.services.cli import CliArgs
 from tinyh5.services.describe import display_text
 from tinyh5.services.errorinfo import ErrorInfo
+from tinyh5.services.grid_service import GridService
 from tinyh5.services.io_service import IoService
 from tinyh5.services.paths import AppPaths
 from tinyh5.services.ports import WorkerPort, WorkerState
 from tinyh5.services.recent import RecentEntry, RecentFiles
 from tinyh5.services.sample import SampleFile
-from tinyh5.services.settings import DEFAULT_LAST_WIDTHS, Settings
+from tinyh5.services.settings import DEFAULT_LAST_WIDTHS, DatasetTab, Settings
 from tinyh5.services.statprobe import StatProbe
 from tinyh5.services.tasks import TaskRegistry
 from tinyh5.services.types import (
@@ -107,15 +124,24 @@ from tinyh5.services.types import (
 )
 from tinyh5.services.worker_client import WorkerClient
 from tinyh5.ui.about import AboutDialog
-from tinyh5.ui.actions import ActionContext, ActionRegistry
+from tinyh5.ui.actions import (
+    DATA_FORMAT_IDS,
+    ActionContext,
+    ActionRegistry,
+    GridArea,
+    cycled_number_format,
+    number_format_for,
+)
 from tinyh5.ui.breadcrumb import BreadcrumbBar
 from tinyh5.ui.center.stack import CenterStack, empty_selection_state
 from tinyh5.ui.center.summary import ObjectSummaryPage
+from tinyh5.ui.center.tabs import CenterTabs
 from tinyh5.ui.center.welcome import WelcomePage
 from tinyh5.ui.crash import CrashHandler
 from tinyh5.ui.debug_overlay import DebugOverlay
 from tinyh5.ui.errors import CLOSE, REFRESH, REOPEN, guarded
-from tinyh5.ui.inspector.overview import elide_middle
+from tinyh5.ui.grid.panel import GridPanel
+from tinyh5.ui.inspector.overview import TokenLabel, elide_middle
 from tinyh5.ui.inspector.panel import InspectorPanel
 from tinyh5.ui.navigation import NavigationController
 from tinyh5.ui.open_flows import AppEventFilter, OpenController
@@ -136,6 +162,9 @@ from tinyh5.ui.tree.panel import TreePanel
 from tinyh5.ui.tree.view import FlatTreeView
 from tinyh5.ui.watchdog import APP_INTERVAL_MS, EventLoopWatchdog
 from tinyh5.ui.widgets.banner import Banner
+
+if TYPE_CHECKING:
+    from tinyh5.services.gridgeom import GridSelection
 
 __all__ = [
     "DEFAULT_HEIGHT",
@@ -183,8 +212,29 @@ _FILE_ROWS: Final = frozenset({Kind.FILE, Kind.FILE_OPENING, Kind.FILE_ERROR})
 _MORE: Final = frozenset({Kind.MORE_BEFORE, Kind.MORE_AFTER})
 _LINKS: Final = frozenset({Kind.SOFT, Kind.EXTERNAL, Kind.BROKEN})
 _INSPECTOR_VIEW: Final = ("inspector", 0)
+#: Status notices of Copy as Code (M2's texts, also for the grid selection's snippet).
+_CODE_COPIED: Final = "Copied the h5py code."
+_CODE_NOT_READY: Final = "The code appears once the object's details have loaded."
 
 type FileState = Literal["ok", "changed", "gone", "unreachable"]
+#: A followed reference cell's target: ``(file_id, path, region bounding box | None)``.
+type _GridTarget = tuple[int, str, tuple[tuple[int, int], ...] | None]
+
+
+class _GridFields(TypedDict, total=False):
+    """The Milestone 3 fields of ``ActionContext`` (4.7) the window computes from the grid."""
+
+    dataset_selected: bool
+    grid_shown: bool
+    grid_focus: bool
+    grid_cells: int
+    grid_sliders: bool
+    grid_playing: bool
+    grid_swappable: bool
+    grid_columns_visible: int
+    grid_columns_hidden: int
+    grid_time_column: bool
+    grid_value: bool
 
 
 # ---------------------------------------------------------------------------------------------
@@ -205,17 +255,24 @@ class AppServices:
     stat: StatProbe
     sample: SampleFile
     paths: AppPaths
+    #: The data grid's service (M3 4.3), stopped before the browse service.
+    grid: GridService
     _done: bool = field(default=False, init=False, repr=False)
     _clean: bool = field(default=True, init=False, repr=False)
 
     def shutdown(self, timeout: float = 1.0) -> bool:
-        """Stop the browse service (it cancels the worker's requests, then closes the I/O
-        service, whose thread closes every handle), the worker process, the stat probe and the
-        budget bridge. True when the I/O thread ended within ``timeout``. Idempotent."""
+        """Stop the grid service (it cancels its requests and copies and releases what it
+        holds, M3 3.9), the browse service (it cancels the worker's requests, then closes the
+        I/O service, whose thread closes every handle), the worker process, the stat probe and
+        the budget bridge. True when the I/O thread ended within ``timeout``. Idempotent."""
         if self._done:
             return self._clean
         self._done = True
         clean = False
+        try:
+            self.grid.shutdown()
+        except Exception:
+            log.exception("stopping the grid service failed")
         try:
             clean = bool(self.browse.shutdown(timeout))
         except Exception:
@@ -339,8 +396,22 @@ class _FocusRing(QWidget):
             log.exception("painting the focus ring failed")
 
 
-#: Focusable widgets that show no focus indicator of their own.
-_RINGLESS: Final = (QPlainTextEdit, QTextEdit, QScrollArea)
+#: Focusable widgets that show no focus indicator of their own (the slice bar's sliders drew
+#: no focused pixel either, M3 W3-A2's accessibility check).
+_RINGLESS: Final = (QPlainTextEdit, QTextEdit, QScrollArea, QSlider)
+
+
+def _needs_ring(widget: QWidget | None) -> bool:
+    """Whether the window marks ``widget`` with its focus ring: the ringless kinds above, and
+    a plain label selectable by keyboard (the value card's values showed only a 14 px caret).
+    A ``TokenLabel`` paints its own ring."""
+    if isinstance(widget, _RINGLESS):
+        return True
+    return (
+        isinstance(widget, QLabel)
+        and not isinstance(widget, TokenLabel)
+        and bool(widget.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByKeyboard)
+    )
 
 
 class _Splitter(QSplitter):
@@ -357,14 +428,17 @@ def _open_url(url: QUrl) -> bool:
     return bool(QDesktopServices.openUrl(url))
 
 
-def _has_text_selection(widget: QWidget | None) -> bool:
-    if isinstance(widget, QLineEdit):
-        return widget.hasSelectedText()
-    if isinstance(widget, QPlainTextEdit | QTextEdit):
-        return widget.textCursor().hasSelection()
-    if isinstance(widget, QLabel):
-        return widget.hasSelectedText()
-    return False
+_LABEL_SELECTABLE: Final = (
+    Qt.TextInteractionFlag.TextSelectableByMouse | Qt.TextInteractionFlag.TextSelectableByKeyboard
+)
+
+
+def _is_text_widget(widget: QWidget | None) -> bool:
+    """``ActionContext.text_focus`` (M3 4.7): a ``QLineEdit``, ``QPlainTextEdit``,
+    ``QTextEdit`` or selectable ``QLabel``, whose own Select All the window's Ctrl/Cmd+A does."""
+    if isinstance(widget, QLineEdit | QPlainTextEdit | QTextEdit):
+        return True
+    return isinstance(widget, QLabel) and bool(widget.textInteractionFlags() & _LABEL_SELECTABLE)
 
 
 def _selected_text(widget: QWidget | None) -> str | None:
@@ -456,7 +530,21 @@ class MainWindow(QMainWindow):
         self._summary = ObjectSummaryPage(
             browse, self._model, theme, icons, data_font, budget=budget
         )
-        self._center = CenterStack(self._welcome, self._summary, empty_selection_state(icons))
+        #: The Data tab's page: one dataset's values (M3 4.5.4).
+        self._grid_panel = GridPanel(services.grid, browse, budget, settings, theme, data_font)
+        self._center = CenterStack(
+            self._welcome, self._summary, empty_selection_state(icons), data=self._grid_panel
+        )
+        #: Data | Summary, above the stack for dataset rows only (M3 4.5.5, 7 #1).
+        self._center_tabs = CenterTabs()
+        self._center_tabs.hide()
+        self._center_area = QWidget()
+        self._center_area.setObjectName("centerArea")
+        area_layout = QVBoxLayout(self._center_area)
+        area_layout.setContentsMargins(0, 0, 0, 0)
+        area_layout.setSpacing(0)
+        area_layout.addWidget(self._center_tabs)
+        area_layout.addWidget(self._center, 1)
         self._banner_box = QVBoxLayout()
         self._banner_box.setContentsMargins(0, 0, 0, 0)
         self._banner_box.setSpacing(0)
@@ -466,10 +554,12 @@ class MainWindow(QMainWindow):
         center_layout.setContentsMargins(0, 0, 0, 0)
         center_layout.setSpacing(0)
         center_layout.addLayout(self._banner_box)
-        center_layout.addWidget(self._center, 1)
+        center_layout.addWidget(self._center_area, 1)
 
         # ---- controllers (they wait on the model's own signals) ----
-        self._nav = NavigationController(self._model, self._view, browse)
+        # A Qt child of the window: destroyed with it on the UI thread, never by a cyclic GC
+        # pass on another thread (rule [C3]; its dwell timer's slot forms a reference cycle).
+        self._nav = NavigationController(self._model, self._view, browse, self)
         self._open = OpenController(
             browse,
             services.recent,
@@ -553,6 +643,11 @@ class MainWindow(QMainWindow):
             worker=services.worker,
             budget=budget,
         )
+        #: The grid's paint trace: stalls are attributed to its paints too, and the overlay
+        #: shows its paint times (M3 4.7 [TS5]).
+        self._paint_entries = self._grid_panel.controller.paint_trace.entries
+        self._watchdog.add_ui_trace(self._paint_entries)
+        self._overlay.set_paint_trace(self._paint_entries)
         if watchdog_enabled:
             self._watchdog.start()
 
@@ -574,6 +669,11 @@ class MainWindow(QMainWindow):
         self._shown: tuple[object, ...] | None = None
         self._current: RowRef | None = None
         self._pending_target: tuple[int, str] | None = None
+        #: The dataset row whose Data | Summary tabs are shown (None for every other row).
+        self._dataset: tuple[int, str] | None = None
+        #: A followed reference cell's target, applied when that dataset is shown and dropped
+        #: on any other selection (M3 4.7).
+        self._pending_grid: _GridTarget | None = None
         #: The center shows a navigation failure (navigationFailed) rather than the selection.
         self._nav_error = False
         self._nav_failures = 0
@@ -598,6 +698,9 @@ class MainWindow(QMainWindow):
         self._wire()
         self._events.set_target_window(self)
         self._registry.set_theme_preference(theme.preference())
+        # The grid reads the same two settings when it is built: menus and grid start in step.
+        self._registry.set_number_format(settings.number_format())
+        self._registry.set_index_pinned(settings.pin_index())
         self._registry.action("view.sidebar").setChecked(True)
         self._registry.action("view.inspector").setChecked(True)
         self._welcome.set_shortcut_hint(
@@ -699,6 +802,14 @@ class MainWindow(QMainWindow):
     def summary(self) -> ObjectSummaryPage:
         return self._summary
 
+    def grid_panel(self) -> GridPanel:
+        """The Data tab's page (the center stack's ``"data"`` page)."""
+        return self._grid_panel
+
+    def center_tabs(self) -> CenterTabs:
+        """The Data | Summary tab bar (visible for dataset rows only)."""
+        return self._center_tabs
+
     def welcome(self) -> WelcomePage:
         return self._welcome
 
@@ -764,13 +875,19 @@ class MainWindow(QMainWindow):
         self._released = True
         try:
             self._watchdog.stop()
+            self._watchdog.remove_ui_trace(self._paint_entries)
             self._overlay.set_active(False)
+            self._overlay.set_paint_trace(None)
             self._open.close()
             self._nav.close()
             if self._own_events:
                 self._events.uninstall()
+            self._pending_grid = None
             self._inspector.release_memory()
             self._summary.release_memory()
+            # The grid's stored tiles, text cache, GridOpened reservation, saved view states
+            # and popover value; its requests and a copy in progress are cancelled (3.9).
+            self._grid_panel.release()
             self._actions_timer.stop()
             self._model.close()
         except Exception:
@@ -832,9 +949,11 @@ class MainWindow(QMainWindow):
         self._tree_panel.filter_controller.resultReady.connect(self._update_actions)
         self._splitter.splitterMoved.connect(self._on_splitter_moved)
         self._theme.changed.connect(self._on_theme)
+        self._wire_grid()
         app = QApplication.instance()
         if isinstance(app, QApplication):
             app.focusChanged.connect(self._on_focus_changed)
+        grid = self._grid_panel
         handlers: dict[str, Callable[..., None]] = {
             "file.open": self._open.open_dialog,
             "file.open_sample": self._open.open_sample,
@@ -846,6 +965,7 @@ class MainWindow(QMainWindow):
             "file.reveal": self._reveal_current_file,
             "file.quit": self._quit,
             "edit.copy": self._copy,
+            "data.select_all": self._select_all,
             "edit.copy_name": self._copy_name,
             "edit.copy_path": self._copy_path,
             "edit.copy_code": self._copy_code,
@@ -875,9 +995,65 @@ class MainWindow(QMainWindow):
             "tree.toggle": self._view.toggle_current,
             "tree.activate": self._view.activate_current,
             "help.about": self._show_about,
+            # Milestone 3 (6.1): the Data menu and the grid's Edit and View entries
+            "data.copy_headers": self._copy_with_headers,
+            "data.goto_row": self._goto_row,
+            "view.center_data": lambda: self._choose_tab("data"),
+            "view.center_summary": lambda: self._choose_tab("summary"),
+            "data.show_value": self._show_value,
+            "data.prev_slice": lambda: self._grid_command(lambda: grid.step_slice(-1)),
+            "data.next_slice": lambda: self._grid_command(lambda: grid.step_slice(1)),
+            "data.play": self._toggle_play,
+            "data.swap_dims": lambda: self._grid_command(grid.swap_dims),
+            "data.hide_column": lambda: self._grid_command(grid.grid.hide_current_column),
+            "data.show_columns": lambda: self._grid_command(grid.grid.show_all_columns),
+            "data.move_column_left": lambda: self._grid_command(
+                lambda: grid.grid.move_current_column(-1)
+            ),
+            "data.move_column_right": lambda: self._grid_command(
+                lambda: grid.grid.move_current_column(1)
+            ),
+            "data.widen_column": lambda: self._grid_command(
+                lambda: grid.grid.resize_current_column(1)
+            ),
+            "data.narrow_column": lambda: self._grid_command(
+                lambda: grid.grid.resize_current_column(-1)
+            ),
+            "data.fit_column": self._fit_column,
+            "data.pin_index": self._toggle_pin_index,
+            "data.time_as_number": self._toggle_time_as_number,
+            "data.cycle_float": lambda: self._cycle_number_format("float"),
+            "data.cycle_int": lambda: self._cycle_number_format("int"),
         }
+        for action_id in DATA_FORMAT_IDS:
+            handlers[action_id] = functools.partial(self._set_number_format_radio, action_id)
         for action_id, handler in handlers.items():
             self._registry.action(action_id).triggered.connect(self._guard(action_id, handler))
+
+    def _wire_grid(self) -> None:
+        """The data grid's signals (M3 4.7). The panel connected its own slots first, so the
+        window sees each change after the panel applied it."""
+        panel = self._grid_panel
+        panel.selectionChanged.connect(self._on_grid_selection)
+        panel.noticeRequested.connect(self._on_grid_notice)
+        panel.showSummaryRequested.connect(self._on_show_sources)
+        panel.referenceActivated.connect(self._on_grid_reference)
+        panel.grid.contextMenuRequested.connect(self._on_grid_context_menu)
+        c = panel.controller
+        c.opened.connect(self._on_grid_opened)
+        # What the Data menu's enablement reads (ActionContext's grid fields): coalesced into one
+        # update per event-loop pass (tiles arrive in bursts, keys repeat).
+        for signal in (
+            c.phaseChanged,
+            c.selectionChanged,
+            c.currentChanged,
+            c.rectsDirty,
+            c.headersDirty,
+            c.sliceShown,
+            c.raiseChanged,
+        ):
+            signal.connect(self._update_actions_soon)
+        self._center_tabs.tabChosen.connect(self._on_tab_chosen)
 
     def _guard(self, action_id: str, handler: Callable[..., None]) -> Callable[[bool], None]:
         """A ``triggered`` slot that never lets an exception escape into Qt (3.7)."""
@@ -899,8 +1075,18 @@ class MainWindow(QMainWindow):
         pending = self._pending_target
         if pending is not None and (ref is None or (ref.file_id, ref.path) != pending):
             self._pending_target = None  # the user moved on: the old link's file stays shut
-        self._show_selection(ref)
+        self._show_selection(ref, grid_target=self._take_grid_target(ref))
         self._update_actions()
+
+    def _take_grid_target(self, ref: RowRef | None) -> _GridTarget | None:
+        """The pending grid target when ``ref`` is its dataset; it is dropped either way (a
+        selection of anything else drops it, M3 4.7)."""
+        target, self._pending_grid = self._pending_grid, None
+        if target is None or ref is None or ref.kind != Kind.DATASET:
+            return None
+        if (ref.file_id, normalize_path(ref.path)) != (target[0], normalize_path(target[1])):
+            return None
+        return target
 
     def _row_of(self, ref: RowRef) -> int | None:
         current = self._view.currentIndex()
@@ -924,11 +1110,16 @@ class MainWindow(QMainWindow):
         value = self._model.index(flat, 0).data(ERROR_ROLE)
         return value if isinstance(value, ErrorInfo) else None
 
-    def _show_selection(self, ref: RowRef | None, *, force: bool = False) -> None:
-        """Feed the inspector, the summary, the breadcrumb and the status bar."""
+    def _show_selection(
+        self, ref: RowRef | None, *, force: bool = False, grid_target: _GridTarget | None = None
+    ) -> None:
+        """Feed the inspector, the center (a dataset's Data | Summary tab, else the summary),
+        the breadcrumb and the status bar. ``grid_target``: a followed reference's target, which
+        ``ref`` is (its region's bounding box is selected in the grid)."""
         if ref is None:
             self._shown = None
             self._nav_error = False
+            self._set_dataset(None)
             self._inspector.clear()
             if self._model.files():
                 self._center.show_empty()
@@ -946,16 +1137,24 @@ class MainWindow(QMainWindow):
         path = "/" if kind in _FILE_ROWS else ref.path
         page_error = error if state == RowState.ERROR and kind == Kind.GROUP else None
         key = (ref.file_id, path, kind, page_error is not None, kind == Kind.FILE_ERROR)
-        if force or key != self._shown:
+        changed = force or key != self._shown
+        if changed or (grid_target is not None and kind == Kind.DATASET):
             self._shown = key
             self._nav_error = False
             if kind == Kind.FILE_ERROR and error is not None:
+                self._set_dataset(None)
                 self._inspector.show_file_error(error)
                 self._center.show_error(error, context="file", file_id=ref.file_id)
             elif page_error is not None:
+                self._set_dataset(None)
                 self._inspector.show_page_error(ref.file_id, path, page_error)
                 self._center.show_page_error(ref.file_id, path, page_error)
+            elif kind == Kind.DATASET:
+                if changed:
+                    self._inspector.show_object(ref.file_id, path)
+                self._show_dataset(ref.file_id, path, grid_target)
             else:
+                self._set_dataset(None)
                 self._inspector.show_object(ref.file_id, path)
                 self._center.show_summary(ref.file_id, path)
         name = self._display_name(ref.file_id)
@@ -975,6 +1174,176 @@ class MainWindow(QMainWindow):
             badge = value if isinstance(value, str) else None
         info = self._browse.file_info(ref.file_id)
         self._status.set_selection(badge, info.size_bytes if info is not None else None)
+
+    # ================================================================== data grid
+    def _show_dataset(self, file_id: int, path: str, target: _GridTarget | None) -> None:
+        """A dataset row: the Data | Summary tab bar and the chosen tab (``center/dataset_tab``;
+        a followed reference shows its target's data with the region selected)."""
+        tab = self._settings.dataset_tab()
+        bbox = None
+        if target is not None:
+            bbox = target[2]
+            if tab != "data":  # the reference was followed from the data: show its target's
+                tab = "data"
+                self._settings.set_dataset_tab(tab)
+        self._set_dataset((file_id, path))
+        self._center_tabs.set_tab(tab)
+        self._center.show_dataset(file_id, path, tab, pending_bbox=bbox)
+        self._sync_inspector_grid()
+
+    def _set_dataset(self, dataset: tuple[int, str] | None) -> None:
+        """The dataset row whose tabs are shown; ``None`` hides the tab bar (any other row)."""
+        self._dataset = dataset
+        visible = dataset is not None
+        if self._center_tabs.isHidden() == visible:
+            self._center_tabs.setVisible(visible)
+
+    def _data_shown(self) -> bool:
+        """The Data tab shows the selected dataset."""
+        dataset = self._dataset
+        current = self._grid_panel.current()
+        return (
+            dataset is not None
+            and current is not None
+            and self._center.page() == "data"
+            and (current[0], normalize_path(current[1])) == (dataset[0], normalize_path(dataset[1]))
+        )
+
+    def _grid_focused(self) -> bool:
+        """The keyboard focus is on the shown grid (its parts or the value card)."""
+        return self._data_shown() and self._grid_panel.has_focus_within()
+
+    def _grid_ready(self) -> bool:
+        """The Data tab shows an opened dataset."""
+        return self._data_shown() and self._grid_panel.controller.phase == "ready"
+
+    @guarded
+    def _on_tab_chosen(self, tab: object) -> None:
+        """A tab of the Data | Summary bar was picked (click or arrow keys): show it and
+        remember it for the next dataset (``center/dataset_tab``)."""
+        if tab in ("data", "summary"):
+            self._show_tab(tab)
+
+    def _choose_tab(self, tab: DatasetTab) -> None:
+        """View > Show Data / Show Summary (and the VDS banner's Show Sources)."""
+        if self._dataset is None:
+            return
+        self._center_tabs.set_tab(tab)
+        self._show_tab(tab)
+
+    def _show_tab(self, tab: DatasetTab) -> None:
+        self._settings.set_dataset_tab(tab)
+        dataset = self._dataset
+        if dataset is not None:
+            self._center.show_dataset(dataset[0], dataset[1], tab)
+        self._sync_inspector_grid()
+        self._update_actions()
+
+    @guarded
+    def _on_show_sources(self) -> None:
+        self._choose_tab("summary")
+
+    def _sync_inspector_grid(self) -> None:
+        """The Inspector's code view reads the grid selection while the Data tab shows the
+        dataset, the object's snippet otherwise [UX22]."""
+        dataset = self._dataset
+        if dataset is None:
+            return
+        selection: GridSelection | None = None
+        if self._data_shown():
+            selection = self._grid_panel.controller.grid_selection()
+        self._inspector.set_grid_selection(dataset[0], dataset[1], selection)
+
+    @guarded
+    def _on_grid_selection(self, selection: object) -> None:
+        current = self._grid_panel.current()
+        if current is not None and self._data_shown():
+            self._inspector.set_grid_selection(
+                current[0], current[1], cast("GridSelection | None", selection)
+            )
+        self._update_actions_soon()
+
+    @guarded
+    def _on_grid_opened(self, _opened: object) -> None:
+        self._sync_inspector_grid()
+        self._update_actions_soon()
+
+    @guarded
+    def _on_grid_notice(self, text: str) -> None:
+        self._status.show_notice(text)
+
+    @guarded
+    def _on_grid_reference(self, target: object) -> None:
+        """A reference cell was followed (or the grid's error state asked for the enclosing
+        group): go there; once that dataset is shown its region is selected."""
+        file_id, path, bbox = cast(_GridTarget, target)
+        ref = self._view.current_ref()
+        if (
+            ref is not None
+            and ref.kind == Kind.DATASET
+            and ref.file_id == file_id
+            and normalize_path(ref.path) == normalize_path(path)
+        ):  # the dataset shown (a region of itself): select there, no navigation
+            self._pending_grid = None
+            self._show_selection(ref, grid_target=(file_id, path, bbox))
+            return
+        pending: _GridTarget = (int(file_id), path, bbox)
+        self._pending_grid = pending
+        self._navigate(lambda: self._nav.go(file_id, path))
+        if not self._nav.busy and self._pending_grid is pending:
+            self._pending_grid = None  # the go ended without selecting it (no such row)
+
+    @guarded
+    def _on_grid_context_menu(self, request: object) -> None:
+        """The grid made the clicked cell current; its menu acts on it (M3 4.7, 6.3)."""
+        pos, _row, _logical, area = cast(tuple[QPoint, object, object, GridArea], request)
+        self._update_actions()
+        menu: QMenu = self._registry.grid_context_menu(area, self)
+        menu.popup(pos)
+
+    def _grid_current(self) -> tuple[int, int] | None:
+        """``(row, logical column)`` of the shown grid's current cell, or None."""
+        if not self._grid_ready():
+            return None
+        c = self._grid_panel.controller
+        row, visual = c.selection.current
+        lay = c.layout
+        if not (0 <= row < c.rows.count and 0 <= visual < lay.visual_count):
+            return None
+        return row, lay.logical(visual)
+
+    def _grid_context(self) -> _GridFields:
+        """The ``ActionContext`` grid fields (M3 4.7)."""
+        out: _GridFields = {"dataset_selected": self._dataset is not None}
+        if not self._grid_ready():
+            return out
+        panel = self._grid_panel
+        c = panel.controller
+        geometry = c.geometry
+        if geometry is None:
+            return out
+        out["grid_focus"] = panel.has_focus_within()
+        if geometry.kind == "scalar":  # the value card: Copy and Show Full Value
+            out["grid_cells"] = 1
+            out["grid_value"] = c.scalar_tile() is not None
+            return out
+        lay = c.layout
+        spec = c.spec
+        out["grid_shown"] = True
+        out["grid_cells"] = c.selection.copy_cells()
+        out["grid_sliders"] = panel.slicebar is not None
+        out["grid_playing"] = panel.playing
+        out["grid_swappable"] = (
+            geometry.kind == "matrix" and spec is not None and spec.col_dim is not None
+        )
+        out["grid_columns_visible"] = lay.visual_count
+        out["grid_columns_hidden"] = lay.hidden_count
+        current = self._grid_current()
+        if current is not None:
+            row, logical = current
+            out["grid_time_column"] = c.is_time_column(logical)
+            out["grid_value"] = c.cell_flags(row, logical) is not None
+        return out
 
     @guarded
     def _before_rows_removed(self, *_args: object) -> None:
@@ -1010,10 +1379,12 @@ class MainWindow(QMainWindow):
             if self._center.page() != "welcome":  # back on the welcome page: check again
                 self._recent_exists.clear()
                 self._refresh_recent()
+            self._set_dataset(None)
             self._center.show_welcome()
             self._breadcrumb.clear()
             self._breadcrumb.set_edit_file(None)
         elif self._view.current_ref() is None and self._center.page() == "welcome":
+            self._set_dataset(None)
             self._center.show_empty()
         if self._view.current_ref() is None:
             self._breadcrumb.set_edit_file(self._first_open_file())
@@ -1072,7 +1443,9 @@ class MainWindow(QMainWindow):
     @guarded
     def _on_navigation_failed(self, error: ErrorInfo) -> None:
         self._nav_failures += 1
+        self._pending_grid = None
         file_id = self._current.file_id if self._current is not None else None
+        self._set_dataset(None)
         self._center.show_error(error, context="object", file_id=file_id)
         self._nav_error = True
 
@@ -1417,14 +1790,18 @@ class MainWindow(QMainWindow):
         if self._released:
             return
         self._follow_focus(new)
-        self._update_actions()
+        self._update_actions_soon()  # grid_focus and text_focus (M3 4.7)
 
     def _follow_focus(self, widget: QWidget | None) -> None:
         """Mark a focused text view or scroll area of this window with the focus ring."""
         ring = self._focus_ring
         if ring is not None and not shiboken6.isValid(ring):
             ring = self._focus_ring = None  # deleted with the widget it marked
-        target = widget if isinstance(widget, _RINGLESS) and widget.window() is self else None
+        target = (
+            widget
+            if _needs_ring(widget) and widget is not None and widget.window() is self
+            else None
+        )
         if ring is not None and (target is None or ring.parent() is not target):
             ring.hide()
             ring.deleteLater()
@@ -1444,7 +1821,14 @@ class MainWindow(QMainWindow):
     def _update_actions(self, *_args: object) -> None:
         self._actions_timer.stop()
         try:
-            self._registry.update_state(self._action_context())
+            ctx = self._action_context()
+            self._registry.update_state(ctx)
+            # Show Times as Numbers is checked for the current column when it shows numbers.
+            times = self._registry.action("data.time_as_number")
+            current = self._grid_current() if ctx.grid_time_column else None
+            on = current is not None and current[1] in self._grid_panel.controller.times_as_numbers
+            if times.isChecked() != on:
+                times.setChecked(on)
         except Exception:
             log.exception("updating the actions failed")
 
@@ -1469,9 +1853,10 @@ class MainWindow(QMainWindow):
             can_forward=self._can_forward,
             filtering=self._model.filtering,
             worker_unavailable=not self._browse.worker_available(),
-            text_focus=_has_text_selection(QApplication.focusWidget()),
+            text_focus=_is_text_widget(QApplication.focusWidget()),
             row_state=row_state,
             expanded=row_state in (RowState.EXPANDED, RowState.LOADING),
+            **self._grid_context(),
         )
 
     # ================================================================== recent files
@@ -1520,7 +1905,10 @@ class MainWindow(QMainWindow):
 
     @guarded
     def _on_center_page(self, _index: int) -> None:
-        if self._welcome_stale and self._center.page() == "welcome":
+        page = self._center.page()
+        if page in ("welcome", "empty"):
+            self._set_dataset(None)  # no object: no Data | Summary tabs
+        if self._welcome_stale and page == "welcome":
             self._update_welcome_recent()
 
     @guarded
@@ -1582,11 +1970,37 @@ class MainWindow(QMainWindow):
             clipboard.setText(text)
 
     def _copy(self) -> None:
+        """``edit.copy`` routes by focus (M3 4.7, 7 #27): a focused widget's text selection;
+        else, with the grid (or a scalar's value card) focused, the grid's selection as TSV
+        (built off the UI thread; the value card's text at once); else the row's path."""
         text = _selected_text(QApplication.focusWidget())
         if text is not None:
             self._clipboard(text)
             return
+        if self._grid_focused():
+            self._grid_panel.copy(headers=False)
+            return
         self._copy_path()
+
+    def _copy_with_headers(self) -> None:
+        """``data.copy_headers``: the grid's selection with a line of column names and a column
+        of row numbers, under Copy's focus rule."""
+        if self._grid_focused():
+            self._grid_panel.copy(headers=True)
+
+    def _select_all(self) -> None:
+        """``data.select_all`` (M3 4.7): the window-wide Ctrl/Cmd+A takes the key from text
+        views, so it does their Select All: a focused ``QLineEdit``, ``QPlainTextEdit`` or
+        ``QTextEdit`` selects its text, a selectable ``QLabel`` all of its text; with the grid
+        focused, every cell of the grid (the selection is ranges: 10^16 cells cost nothing)."""
+        focus = QApplication.focusWidget()
+        if isinstance(focus, QLineEdit | QPlainTextEdit | QTextEdit):
+            focus.selectAll()
+        elif isinstance(focus, QLabel) and focus.textInteractionFlags() & _LABEL_SELECTABLE:
+            focus.setSelection(0, len(focus.text()))
+        elif self._grid_focused():
+            self._grid_panel.select_all()
+            self._update_actions_soon()
 
     def _copy_name(self) -> None:
         ref = self._current_ref()
@@ -1609,14 +2023,90 @@ class MainWindow(QMainWindow):
         self._clipboard(display_text(ref.path))
 
     def _copy_code(self) -> None:
+        """``edit.copy_code``: on the Data tab the snippet that reads the grid's selection in
+        grid orientation (M3 4.7); else the Inspector's snippet (M2)."""
+        if self._data_shown():
+            snippet = self._grid_panel.copy_code()
+            if snippet is None:  # the grid has not opened yet
+                self._status.show_notice(_CODE_NOT_READY)
+                return
+            self._clipboard(snippet)
+            self._status.show_notice(_CODE_COPIED)
+            return
         if self._inspector.snippet() is None:
-            self._status.show_notice("The code appears once the object's details have loaded.")
+            self._status.show_notice(_CODE_NOT_READY)
             return
         self._inspector.copy_code()
 
     @guarded
     def _on_code_copied(self, _payload: object) -> None:
-        self._status.show_notice("Copied the h5py code.")
+        self._status.show_notice(_CODE_COPIED)
+
+    # ---- the Data menu (M3 6.1): each acts on the shown grid's current cell or column
+    def _grid_command(self, command: Callable[[], object]) -> None:
+        """Run a grid command when the Data tab shows an opened grid, then refresh the
+        actions (column counts, sliders, Play)."""
+        if self._grid_ready():
+            command()
+        self._update_actions()
+
+    def _goto_row(self) -> None:
+        """``data.goto_row``: the inline Go to Row bar (it takes the focus)."""
+        self._grid_command(self._grid_panel.open_goto)
+
+    def _show_value(self) -> None:
+        """``data.show_value``: the popover of the current cell, as Space does (the value card's
+        Show Full Value for a scalar)."""
+        if not self._grid_ready():
+            return
+        panel = self._grid_panel
+        geometry = panel.controller.geometry
+        if geometry is not None and geometry.kind == "scalar":
+            panel.card.valueRequested.emit()
+            return
+        current = self._grid_current()
+        if current is not None and panel.controller.cell_flags(*current) is not None:
+            panel.grid.valueRequested.emit(current)
+
+    def _fit_column(self) -> None:
+        current = self._grid_current()
+        if current is not None:
+            self._grid_command(lambda: self._grid_panel.grid.fit_column(current[1]))
+
+    def _toggle_play(self) -> None:
+        on = self._registry.action("data.play").isChecked()
+        self._grid_command(lambda: self._grid_panel.set_playing(on))
+
+    def _toggle_pin_index(self) -> None:
+        """``data.pin_index``: the grid, the setting and the menu together."""
+        on = self._registry.action("data.pin_index").isChecked()
+        self._grid_panel.grid.set_index_pinned(on)
+        self._settings.set_pin_index(on)
+        self._registry.set_index_pinned(on)
+        self._update_actions()
+
+    def _toggle_time_as_number(self) -> None:
+        """``data.time_as_number``: the current time column shows its stored numbers (session
+        only, per column)."""
+        current = self._grid_current()
+        if current is not None:
+            on = self._registry.action("data.time_as_number").isChecked()
+            self._grid_panel.controller.set_times_as_numbers(current[1], on)
+        self._update_actions()
+
+    def _apply_number_format(self, fmt: NumberFormat) -> None:
+        """A new global number format: persisted, the grid formats again from what it read (no
+        I/O), the radios follow."""
+        self._settings.set_number_format(fmt)
+        self._grid_panel.set_number_format(fmt)
+        self._registry.set_number_format(fmt)
+        self._update_actions()
+
+    def _cycle_number_format(self, which: Literal["float", "int"]) -> None:
+        self._apply_number_format(cycled_number_format(self._settings.number_format(), which))
+
+    def _set_number_format_radio(self, action_id: str) -> None:
+        self._apply_number_format(number_format_for(action_id, self._settings.number_format()))
 
     def _focus_filter(self) -> None:
         self._set_pane_visible(_SIDEBAR, True)
@@ -1835,6 +2325,10 @@ class MainWindow(QMainWindow):
             return
         root: QWidget | None = self._panes[index]
         if index == _CENTER:
+            grid = self._grid_panel.grid
+            if self._grid_ready() and grid.isVisible():  # the Data tab: the grid's cells (4.7)
+                grid.focus_cells()
+                return
             root = self._center.currentWidget()
         if root is None:
             return

@@ -798,9 +798,13 @@ def test_inspect_attrs_and_attr_values_on_the_io_thread(h: Harness, zoo: Path) -
     (value,) = h.of("attrValueReady")
     assert isinstance(value, AttrValue)
     assert (value.token, value.text) == (t3, "[0, 1, 2, 3, 4]")
-    assert h.budget.used(DECODED_STRINGS) == value.nbytes
+    # The I/O thread's Slicer keeps the inspected dataset's NodeInfo, which it shares with the
+    # grid, charged while the file is open (M3 contract 3.6, 4.2.8).
+    shared = h.ctx.slicer.info_nbytes
+    assert shared > 0
+    assert h.budget.used(DECODED_STRINGS) == value.nbytes + shared
     value.release()
-    assert h.budget.used(DECODED_STRINGS) == 0
+    assert h.budget.used(DECODED_STRINGS) == shared
 
 
 def test_job_labels_keep_long_paths_short(h: Harness, wide: Path) -> None:

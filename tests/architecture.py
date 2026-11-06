@@ -31,9 +31,10 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   (or attribute reference through an imported core module) of the core functions and classes
   that touch HDF5: ``inspect_node``, ``child_names``, ``child_links``, ``child_entries``,
   ``count_children``, ``list_attrs``, ``read_attr``, ``locate_child``,
-  ``count_allocated_chunks``, ``open_file``, ``LocalH5File``, ``FileHandle``. The UI may import
-  core records and formatters (``nodeinfo`` dataclasses and enums, ``errors``, ``util``,
-  ``budget``, ``dtypes``, ``filters``): every HDF5 call runs on the I/O thread or in the worker.
+  ``count_allocated_chunks``, ``open_file``, ``LocalH5File``, ``FileHandle``, ``resolve_refs``,
+  ``locate_addresses``. The UI may import core records and formatters (``nodeinfo`` dataclasses
+  and enums, ``refs.RefCell``, ``errors``, ``util``, ``budget``, ``dtypes``, ``filters``,
+  ``scrollmap``): every HDF5 call runs on the I/O thread or in the worker.
 * **R6** The Qt-free services modules (:data:`QT_FREE_SERVICES`) import no Qt module (R2's
   list): they run on the I/O thread and in the spawned worker, which must not load Qt.
 * **R7** No call to an attribute named ``processEvents`` anywhere under ``tinyh5/``
@@ -44,6 +45,13 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
 * **R10** No ``Signal(int, ...)`` under ``tinyh5/services/`` and ``tinyh5/ui/`` (a first
   argument ``int``, also inside an overload list): PySide6 wraps values of 2**31 and more
   silently; ``Signal(object)`` carries any Python int.
+* **R11** No reference to an attribute named ``get_name`` on ``h5i`` or ``h5r`` (``H5Iget_name``,
+  ``H5Rget_name``) anywhere under ``tinyh5/``, ``tinyh5/core/slicer.py`` included: the lookup
+  walks the file's links with the GIL held (157.8 ms for one name behind 100,000 links). Paths
+  come from link lookups and ``H5Lvisit`` walks instead. ``h5f.get_name`` (file names) is fine.
+* **R12** Under ``tinyh5/ui/`` no ``QStaticText`` (imported or referenced), and under
+  ``tinyh5/ui/grid/`` no subclass of ``QStyledItemDelegate``: the grid paints text with
+  ``QPainter.drawText(QPointF, str)``, which measured faster than either.
 
 Imports are resolved through aliases (``import h5py as h``, ``from h5py import h5d as d``),
 relative imports are resolved against the module's package, ``importlib.import_module`` /
@@ -109,6 +117,8 @@ UI_FORBIDDEN_CORE_NAMES: Final = frozenset(
         "open_file",
         "LocalH5File",
         "FileHandle",
+        "resolve_refs",
+        "locate_addresses",
     }
 )
 #: Services modules that must stay Qt-free (R6): they run on the I/O thread or in the worker.
@@ -134,10 +144,25 @@ QT_FREE_SERVICES: Final = frozenset(
         "describe",
         "navigation",
         "latency",
+        "gridgeom",
+        "goto",
+        "timefmt",
+        "colspec",
+        "cells",
+        "grid_types",
+        "grid_jobs",
     )
 )
 #: Signal factories R10 looks at (the last component of the called name).
 SIGNAL_FACTORIES: Final = frozenset({"Signal", "pyqtSignal"})
+#: h5py modules whose ``get_name`` walks the file's links with the GIL held (R11).
+NAME_LOOKUP_MODULES: Final = frozenset({"h5i", "h5r"})
+NAME_LOOKUP_ATTR: Final = "get_name"
+#: Qt text cache the UI must not use (R12).
+STATIC_TEXT: Final = "QStaticText"
+#: The grid package, where no item delegate subclass may paint cells (R12).
+GRID_PREFIX: Final = "tinyh5/ui/grid/"
+DELEGATE_BASE: Final = "QStyledItemDelegate"
 
 #: Packages each layer must not import (R3).
 FORBIDDEN_LAYERS: Final[dict[str, tuple[str, ...]]] = {
@@ -324,6 +349,7 @@ class _Checker:
         self.qt_free = relpath in QT_FREE_SERVICES
         self.checks_signals = relpath.startswith(SIGNAL_PREFIXES)
         self.is_slicer = relpath == SLICER_RELPATH
+        self.in_grid = relpath.startswith(GRID_PREFIX)
         self.layer: str | None = None
         self.forbidden_layers: tuple[str, ...] = ()
         for layer, forbidden in FORBIDDEN_LAYERS.items():
@@ -516,7 +542,12 @@ class _Checker:
             for forbidden in self.forbidden_layers:
                 if _under(target, forbidden):
                     self._add(node, "R3", f"{self.layer} must not import {forbidden}: `{text}`")
-            fast = [p for p in target.split(".") if p in FAST_PATH_NAMES]
+            parts = target.split(".")
+            if parts[-1] == NAME_LOOKUP_ATTR and len(parts) >= 2:
+                self._check_name_lookup(node, parts[-2], text)
+            if self.in_ui and parts[-1] == STATIC_TEXT:
+                self._add_static_text(node, text)
+            fast = [p for p in parts if p in FAST_PATH_NAMES]
             if fast and not self.is_slicer:
                 message = f"h5py's fast read path ({fast[0]}) outside {SLICER_RELPATH}: `{text}`"
                 self._add(node, "R4", message)
@@ -540,6 +571,55 @@ class _Checker:
                 f"the UI must not call core's {name} (HDF5 access runs off the UI thread): "
                 f"`{text}`",
             )
+
+    # -- name lookups (R11) and grid painting (R12) -----------------------------------------
+
+    def _check_name_lookup(self, node: ast.AST, owner: str | None, text: str) -> None:
+        """R11: ``owner.get_name`` where ``owner`` is ``h5i`` or ``h5r``."""
+        if owner in NAME_LOOKUP_MODULES:
+            api = "H5Iget_name" if owner == "h5i" else "H5Rget_name"
+            self._add(
+                node,
+                "R11",
+                f"{owner}.get_name ({api}) walks the file's links with the GIL held; find "
+                f"paths by link lookups or an H5Lvisit walk: `{text}`",
+            )
+
+    def _owner_module(self, value: ast.expr) -> str | None:
+        """The last component of what ``value`` names: ``h5i`` for ``h5i``, ``h5py.h5i``, an
+        alias of either or ``importlib.import_module("h5py.h5i")``."""
+        if isinstance(value, ast.Call):
+            target = self._dynamic_import_target(value)
+            return target.rpartition(".")[2] if target is not None else None
+        qualified = self._qualified(value)
+        if qualified is not None:
+            return qualified.rpartition(".")[2]
+        return _terminal_name(value)
+
+    def _add_static_text(self, node: ast.AST, text: str) -> None:
+        self._add(
+            node,
+            "R12",
+            f"QStaticText in the UI: paint text with QPainter.drawText(QPointF, str): `{text}`",
+        )
+
+    def _check_grid_class(self, node: ast.ClassDef) -> None:
+        """R12: no ``QStyledItemDelegate`` subclass under ``tinyh5/ui/grid/``."""
+        for base in node.bases:
+            name = self._qualified(base)
+            if name is not None and name.rpartition(".")[2] == DELEGATE_BASE:
+                self._add(
+                    node,
+                    "R12",
+                    f"a QStyledItemDelegate subclass in {GRID_PREFIX}: the grid's painter "
+                    f"draws the cells: `class {node.name}({_snippet(base)})`",
+                )
+
+    def _check_r11_r12_attribute(self, node: ast.AST, value: ast.expr, attr: str) -> None:
+        if attr == NAME_LOOKUP_ATTR:
+            self._check_name_lookup(node, self._owner_module(value), _snippet(node))
+        elif attr == STATIC_TEXT and self.in_ui:
+            self._add_static_text(node, _snippet(node))
 
     # -- Qt calls (R7-R10) ----------------------------------------------------------------
 
@@ -642,6 +722,16 @@ class _Checker:
                 call, call.args[0], name, called=called, text=_snippet(call), load=True
             )
 
+    def _check_r11_r12_getattr(self, call: ast.Call) -> None:
+        """``getattr(h5i, "get_name")`` and ``getattr(QtGui, "QStaticText")`` (R11, R12)."""
+        if not (isinstance(call.func, ast.Name) and call.func.id == "getattr"):
+            return
+        if len(call.args) < 2 or any(isinstance(a, ast.Starred) for a in call.args):
+            return
+        name = _const_str(call.args[1])
+        if name is not None:
+            self._check_r11_r12_attribute(call, call.args[0], name)
+
     # -- driver ----------------------------------------------------------------------------
 
     def run(self) -> list[Violation]:
@@ -655,10 +745,15 @@ class _Checker:
                     self._check_import(node, [target])
                 if not self.is_slicer:
                     self._check_getattr(node)
+                self._check_r11_r12_getattr(node)
                 self._check_qt_call(node)
-            elif self.is_slicer:
+            elif isinstance(node, ast.ClassDef) and self.in_grid:
+                self._check_grid_class(node)
+            if isinstance(node, ast.Attribute):
+                self._check_r11_r12_attribute(node, node.value, node.attr)
+            if self.is_slicer:
                 continue
-            elif isinstance(node, ast.Attribute):
+            if isinstance(node, ast.Attribute):
                 if self.in_ui:
                     qualified = self._qualified(node)
                     if qualified is not None:

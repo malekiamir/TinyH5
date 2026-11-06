@@ -76,8 +76,9 @@ def estimate_bytes(name: str, profile: Profile) -> int:
     """
     match name:
         case "huge_sparse":
-            # ci (12 chunks): 12,825,545 B, of which the two constant big chunks are 715,760 B
-            # and 11,451,817 B; a written 1024 x 1024 chunk compresses to about 50 KB.
+            # ci (12 chunks): 13,539,579 B, of which the two constant big chunks are 715,760 B
+            # and 11,451,817 B and /grid_1e10x1e6 (12 int64 chunks at every profile) 714,034 B;
+            # a written 1024 x 1024 chunk compresses to about 50-60 KB.
             return 16 * _MIB + profile.sparse_chunks * 128 * _KIB
         case "huge_contig":
             # 1,944 B: nothing is ever allocated.
@@ -92,9 +93,11 @@ def estimate_bytes(name: str, profile: Profile) -> int:
             # copying, so bytes per child creep up with the count (105 -> 116 B).
             return 2 * _MIB + profile.children * 150 + profile.depth * 1536
         case "zoo":
-            # ci 7,776,860 B, medium 7,922,945 B, full 8,480,370 B (all 9 files): 7.35 MiB of
-            # fixed objects plus /images/large, a gzip-1 gradient of 0.011-0.016 B/pixel
-            # (65,597 B at 2048**2, 756,027 B at 8192**2). Roughly double both parts.
+            # ci 9,981,342 B (all 9 files): 9.46 MiB of fixed objects plus /images/large, a
+            # gzip-1 gradient of 0.011-0.016 B/pixel (65,597 B at 2048**2, 756,027 B at
+            # 8192**2). Milestone 3's /dtypes and /shapes cases added 2,204,482 B at ci (two
+            # 1 MiB variable-length values, unfiltered in the global heap); medium and full
+            # were 7,922,945 B and 8,480,370 B before them. 16 MiB covers the fixed part 1.7x.
             return 16 * _MIB + profile.image_side**2 // 32
         case "pandas_store":
             # ci (10,000 rows): 4,968,118 B; medium (100,000): 24,315,440 B; full (10**6):

@@ -87,8 +87,10 @@ def _leaf_equal(got: Any, want: Any, dt: np.dtype[Any]) -> bool:
         if math.isnan(expected):
             return math.isnan(value)
         return value == expected and math.copysign(1, value) == math.copysign(1, expected)
-    if kind == "c":
-        return complex(got) == complex(_float(want[0]), _float(want[1]))
+    if kind == "c":  # each part as a float: NaN equals NaN (zoo /dtypes/be_c16 holds nan+1j)
+        number = complex(got)
+        part = np.dtype("f8")
+        return _leaf_equal(number.real, want[0], part) and _leaf_equal(number.imag, want[1], part)
     plain: Any
     if kind in "iu":
         plain = int(got)

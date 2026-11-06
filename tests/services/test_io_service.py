@@ -22,6 +22,7 @@ from tests.services.plain import assert_plain
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.filehandle import LocalH5File
 from tinyh5.core.nodeinfo import inspect_node
+from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.services import io_service as io_mod
 from tinyh5.services.io_service import IoService, check_plain
 from tinyh5.services.requests import CancelToken, Continue, Outcome, Priority, TaskTrace
@@ -485,6 +486,71 @@ def test_payload_checker_walks_dataclasses_and_object_arrays() -> None:
     for _ in range(7):
         deep = [deep]
     check_plain(deep)
+
+
+def _zoo_references(handle: LocalH5File) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]:
+    """``/dtypes/compound_refs`` (object and region reference fields) and ``/dtypes/obj_refs``
+    as the Slicer reads them: still holding h5py references."""
+    slicer = Slicer(MemoryBudget(64 * MiB))
+    try:
+        with slicer.read(handle, ReadRequest("/dtypes/compound_refs")) as result:
+            compound = result.array.copy()
+        with slicer.read(handle, ReadRequest("/dtypes/obj_refs")) as result:
+            refs = result.array.copy()
+    finally:
+        slicer.close()
+    return compound, refs
+
+
+def test_payload_checker_sees_reference_fields_of_structured_arrays(
+    zoo_handle: LocalH5File,
+) -> None:
+    """M3 contract 4.2.6 [V6]: M2's walk passed a structured array with reference fields."""
+    compound, refs = _zoo_references(zoo_handle)
+    for limit in (io_mod.PAYLOAD_MAX_ITEMS, None):
+        with pytest.raises(
+            TypeError, match=r"h5py object (Region)?Reference at value\['(obj|reg)'\]"
+        ):
+            check_plain(compound, max_items=limit)
+        with pytest.raises(TypeError, match=r"Reference at value\['(obj|reg)'\]"):
+            check_plain(compound[0], max_items=limit)  # one record (np.void)
+        with pytest.raises(AssertionError, match="Reference"):
+            assert_plain({"tile": compound}, max_items=limit)
+    # A reference inside a nested compound, the array itself four containers deep: fields are
+    # views of one array, not levels of nesting, so the depth limit does not hide it.
+    nested = np.zeros(2, dtype=[("n", "<i4"), ("outer", [("inner", [("ref", object)])])])
+    nested["outer"]["inner"]["ref"][1] = refs[0]
+    with pytest.raises(TypeError, match=r"value\[0\]\[0\]\[0\]\[0\]\['outer'\]\['inner'\]"):
+        check_plain([[[[nested]]]])
+    # Resolved and replaced by None, as the I/O thread delivers grid tiles, they are plain.
+    compound["obj"] = None
+    compound["reg"] = None
+    nested["outer"]["inner"]["ref"] = None
+    for value in (compound, compound[0], [[[[nested]]]]):
+        check_plain(value, max_items=None)
+        assert_plain(value, max_items=None)
+
+
+def test_payload_checker_walks_every_object_with_max_items_none(zoo_handle: LocalH5File) -> None:
+    """[V6]: a reference array placed before 12,000 plain objects in a tuple is walked last;
+    the default bound (M2's 10,000 objects, kept for production) stops before it, ``None``
+    walks everything."""
+    _, refs = _zoo_references(zoo_handle)
+    payload = (refs, *range(12_000))
+    check_plain(payload)
+    assert_plain(payload)
+    with pytest.raises(TypeError, match=r"Reference at value\[0\]\.flat\[\d\]"):
+        check_plain(payload, max_items=None)
+    with pytest.raises(AssertionError, match="Reference"):
+        assert_plain(payload, max_items=None)
+    # Plain cells are counted toward the bound without being queued: the last cell of a
+    # 65,536-object array is inspected only without a bound.
+    cells = np.empty(65_536, dtype=object)
+    cells[:] = b"text"
+    cells[-1] = ValueError("in the last cell")
+    check_plain(cells)
+    with pytest.raises(TypeError, match=r"exception ValueError at value\.flat\[65535\]"):
+        check_plain(cells, max_items=None)
 
 
 def test_check_payloads_turns_bad_result_into_internal_error() -> None:

@@ -4,11 +4,12 @@ A cross-platform, **read-only** HDF5 viewer. Open any HDF5 file, from 1 KB to hu
 gigabytes, on a laptop with 4 GB of RAM; browse it, inspect it and plot its columns, and the
 application never freezes, never runs out of memory and never crashes.
 
-**Status: pre-alpha.** Milestone 2 (Browse) is done: the window opens files, browses them in a
-lazy tree, and shows each object's metadata, attributes and an h5py snippet. There is no data
-grid yet (Milestone 3) and no plotting (Milestone 4). The design is in
-[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), measurements in
-[docs/PERFORMANCE.md](docs/PERFORMANCE.md), and progress in [CHANGELOG.md](CHANGELOG.md).
+**Status: pre-alpha.** Milestone 3 (Data grid) is done: the window opens files, browses them
+in a lazy tree, shows each object's metadata, attributes and an h5py snippet, and shows any
+dataset's values in a grid that scrolls through 10^10 rows and 10^6 columns. There is no
+plotting yet (Milestone 4). The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
+measurements in [docs/PERFORMANCE.md](docs/PERFORMANCE.md), and progress in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Running it
 
@@ -26,7 +27,7 @@ uv run python -m tinyh5 data.h5::/group      # the same entry point, FILE::/OBJE
 Files can also be dropped anywhere on the window or picked from recent files. Several files
 can be open at once; files with the same name are told apart by their folder.
 
-What M2 shows:
+What it shows:
 
 - **Tree** (left): every group, dataset, named datatype and link, with a type badge
   (`float32 · 4096×4096×300`) and the size on disk. Groups list their links in pages of 1,000
@@ -34,11 +35,28 @@ What M2 shows:
   100,000 at a time ("Show links N–M" rows move the window), so a group with millions of links
   opens at once. Type to jump to a sibling; the filter field (⌘F / Ctrl+F) searches the names
   already loaded.
+- **Data** (center, for datasets; ⌥⌘1 / Alt+1, and Summary ⌥⌘0 / Alt+0): the values in a grid
+  that reads only what is on screen, so a 10^10 × 10^6 dataset scrolls like a small one. The
+  index column shows 0-based row numbers; headers show each column's name and type, and the
+  values of a dimension scale label rows, columns and sliders. Compound datasets get one column
+  per field; N-D datasets get Rows / Columns pickers and a slider per other dimension (Previous,
+  Next, a value field, Play); scalars a value card. Floats, integers (plain, grouped, hex),
+  enums by label, bitfields, complex numbers, strings, opaque bytes, arrays, timestamps (NumPy,
+  pandas, CF `units`, PyTables) and object or region references (Return or a click follows
+  them) each have their renderer; Data > Number Format sets the float mode, decimals, integer
+  format and thousands separator (remembered). Go to Row (⌘G / Ctrl+G) accepts `1e9`, `50%`,
+  `-1`, `end-5` and an optional column; Home/End (or ⌘↑/⌘↓, Ctrl+Up/Down) go to the first or
+  last row; arrows, Page keys and Shift extend the selection; columns can be moved, resized,
+  hidden and fitted by mouse or keyboard (Data menu). Copy (⌘C / Ctrl+C) puts the selection on
+  the clipboard as tab-separated text with full precision (up to 100,000 cells; Copy with
+  Headers adds names and row numbers), and Copy as Code (⇧⌘P / Ctrl+Shift+P) gives the h5py
+  lines that read exactly that selection. Space, Return or a double-click shows a cell's full
+  value.
 - **Summary** (center) and **Inspector** (right): shape, type with compound fields expanded,
   logical and stored size, layout, chunks, filters (with an install hint when one is missing),
   fill value, dimension scales, virtual sources, attributes with "Show more" (previews of
   variable-length values, such as strings, follow from the background worker), and Copy as
-  Code.
+  Code (on the Data tab, the grid selection's code).
 - **Navigation**: the breadcrumb, Go to Path (⌘L / Ctrl+L), Back and Forward (⌘[ ⌘] on macOS,
   Alt+← Alt+→ elsewhere). Menu entries show their shortcuts; About, the three Theme choices,
   Restart Background Worker and the recent files have none.
@@ -56,8 +74,9 @@ library versions, the log folder and the third-party licences.
 - Every read is a bounded, chunk-aligned hyperslab whose memory cost is estimated before it
   runs. Reads that would not fit are split, downsampled or refused with a clear message.
 - One global memory budget (25 % of RAM by default, clamped to 256 MB-2 GB) covers the block
-  cache, HDF5 caches, the tree's names and badges and decoded strings, and is shown live in the
-  status bar.
+  cache, HDF5 caches, the tree's names and badges, the grid's tiles and formatted cells and
+  decoded strings, and is shown live in the status bar. A chunk too large for the budget gets a
+  clear message and, when this computer can hold it, an offer to read it with a temporary raise.
 - HDF5 is touched only from one I/O thread and from a separate worker process; the UI thread
   never waits on I/O. Calls that would hold Python's GIL long (counting or listing deep into
   huge groups, very large or variable-length attribute values, including the previews of
@@ -67,10 +86,17 @@ library versions, the log folder and the third-party licences.
 
 ```sh
 uv sync --all-groups                          # runtime, dev and fixture dependencies
-uv run python scripts/make_fixtures.py --ci   # about 50 MB of test files in ./fixtures
+uv run python scripts/make_fixtures.py --ci   # about 54 MiB of test files in ./fixtures
 uv run pytest                                 # also regenerates stale ci fixtures
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
+
+**On macOS run the tests as `MallocLargeCache=0 uv run pytest …`** (and every script that reads
+data, such as `measure_m3.py`): without it, every decoded gzip chunk stays in the process's
+memory footprint for good (libmalloc's large-allocation cache), and the tests that decode
+128 MiB chunks grow the pytest process by gigabytes. `tests/conftest.py` stops a macOS session
+without the variable with a usage error that names this command; the CI macOS jobs set it. The
+app itself re-executes once at start to set it (`TINYH5_NO_REEXEC=1` turns that off).
 
 GUI tests run offscreen (`QT_QPA_PLATFORM=offscreen`, set by `tests/conftest.py`). Timing
 assertions use the relaxed CI limits unless `TINYH5_STRICT_TIMING=1` is set; scenario R7b also
@@ -83,9 +109,16 @@ Generate them with `uv run python scripts/make_fixtures.py --profile full` befor
 `TINYH5_FIXTURE_PROFILE=full uv run pytest`: only ci fixtures are generated on demand. CI uses
 `--ci`. The large-fixture scenario test reads the 2,000,000-link file from `TINYH5_WIDE_2M`.
 
-Measurements: `uv run python scripts/measure_m1.py` (core) and
-`uv run python scripts/measure_m2.py [--wide-2m PATH] [--native]` (the application) rewrite
-their sections of `docs/PERFORMANCE.md`.
+The memory session (`pytest -m memory`, about 25 s) runs the window in a fresh process at a
+256 MiB budget and checks that the peak footprint of the app and its worker stays within
+PROMPT 7's formula; it is left out of the main CI matrix and has its own jobs.
+
+Measurements: `uv run python scripts/measure_m1.py` (core),
+`uv run python scripts/measure_m2.py [--wide-2m PATH] [--native]` (browsing) and
+`MallocLargeCache=0 uv run python scripts/measure_m3.py [--wide-2m PATH] [--native] [--cold]`
+(the data grid, about 30 minutes; `--only jump,copy` runs some parts) rewrite their sections of
+`docs/PERFORMANCE.md`. Run them on a quiet machine: each part reports the swap and load around
+it and is flagged noisy when they moved.
 
 ## License
 

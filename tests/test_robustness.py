@@ -575,6 +575,21 @@ def test_huge_reads_hit_exact_offsets(fixtures: FixtureStore, walker: Walker) ->
         values = walk.values[(sparse["path"], op)]
         # Both corner chunks are written: value = row + col * 2**-20 (exact in float64).
         np.testing.assert_array_equal(values, r[:, None] + c[None, :] * 2.0**-20)
+    grid = fixtures.info("huge_sparse")["grid_1e10x1e6"]
+    rows, cols = grid["shape"]
+    assert rows * cols * 8 == grid["logical_bytes"] == 8 * 10**16
+    reads = edge_selections((rows, cols))
+    assert [op for op, _ in reads] == ["read-start", "read-end"]
+    for op, selection in reads:
+        assert isinstance(selection, tuple)
+        grid_rows, grid_cols = (
+            np.arange(s.start, s.stop, dtype=np.int64) for s in selection if isinstance(s, slice)
+        )
+        values = walk.values[(grid["path"], op)]
+        assert values.dtype == np.dtype("<i8")
+        # The first and the last chunk are written: value = row * 10**6 + col (exact in int64).
+        np.testing.assert_array_equal(values, grid_rows[:, None] * 10**6 + grid_cols[None, :])
+    assert int(walk.values[(grid["path"], "read-end")][-1, -1]) == 10**16 - 1
 
 
 # ------------------------------------------------------------------------------ files that change

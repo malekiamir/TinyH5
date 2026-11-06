@@ -1,6 +1,8 @@
 """InspectorPanel with FakeBrowse (contract 4.7, 8.2): Overview per kind on zoo.h5, stale
 results, the NodeInfo LRU and its budget, page/inspect/file errors, links reachable by Tab,
-storage size computed by the worker, Fields of compound types, Copy as code."""
+storage size computed by the worker, Fields of compound types, Copy as code; and (M3 8.2) the
+code view following the grid selection while visible (coalesced, caught up when shown, the
+newer of an attribute and a grid selection winning)."""
 
 from __future__ import annotations
 
@@ -9,8 +11,10 @@ import dataclasses
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 import pytest
+import shiboken6
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
@@ -18,12 +22,19 @@ from pytestqt.exceptions import TimeoutError as QtTimeoutError
 from pytestqt.qtbot import QtBot
 
 from tests.fakes.browse import FakeBrowse, SDataset, SGroup, SLink
+from tests.fakes.grid import FakeGrid
 from tinyh5.core.budget import DECODED_STRINGS, MemoryBudget
 from tinyh5.core.util import MiB, fmt_bytes
+from tinyh5.services.codegen import snippet_for
 from tinyh5.services.describe import FIELDS_MAX_LINES, display_text, overview_rows
 from tinyh5.services.errorinfo import plain_error
+from tinyh5.services.gridgeom import GridSelection, SliceSpec
+from tinyh5.services.ports import GridPort
+from tinyh5.services.settings import Settings
 from tinyh5.services.types import AttrList, FileOpenFailed, Inspected
 from tinyh5.ui.errors import ErrorPresenter
+from tinyh5.ui.grid.panel import GridPanel
+from tinyh5.ui.inspector import panel as panel_module
 from tinyh5.ui.inspector.overview import (
     DISPLAY_TEXT_MAX,
     ELLIPSIS,
@@ -904,3 +915,177 @@ def test_file_error_releases_the_hidden_attribute_list(env: Env, zoo: Path) -> N
     env.panel.show_file_error(plain_error("FileOpenError", "Cannot open it."))
     assert lease.released
     assert env.panel.attributes_model.rowCount() == 0
+
+
+# ------------------------------------------------------------------ the grid selection (M3)
+def _matrix_selection(
+    shape: tuple[int, ...], rows: tuple[int, int], cols: tuple[int, int]
+) -> GridSelection:
+    spec = SliceSpec.default(shape, compound=False)
+    return GridSelection(spec, rows, cols, None, (), False)
+
+
+def test_code_view_follows_the_grid_selection_while_visible(
+    env: Env, zoo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3 4.5.5 [UX22]: while the Data tab shows the dataset the code view reads the grid's
+    selection (``snippet_for(..., selection=...)``), coalesced on a 0 ms timer: 40 changes in
+    one event-loop pass build one snippet; ``None`` gives the object's snippet back."""
+    file_id = env.open(zoo)
+    path = "/layouts/contiguous"
+    env.show(file_id, path)
+    panel = env.panel
+    info = panel.info()
+    assert info is not None
+    assert info.shape == (100, 100)
+    object_snippet = panel.snippet()
+    file_path = env.fake.file_path(file_id)
+    assert file_path is not None
+    calls: list[object] = []
+
+    def spy(*args: object, **kwargs: object) -> str:
+        calls.append(kwargs.get("selection"))
+        return snippet_for(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(panel_module, "snippet_for", spy)
+    selections = [_matrix_selection((100, 100), (i, i + 3), (2, 5)) for i in range(40)]
+    for selection in selections:
+        panel.set_grid_selection(file_id, path, selection)
+    assert calls == []  # nothing yet: the timer coalesces
+    last = selections[-1]
+    want = snippet_for(file_path, info, selection=last)
+    assert "dset[39:42, 2:5]" in want
+    env.qtbot.waitUntil(lambda: panel.snippet() == want, timeout=WAIT_MS)
+    assert calls == [last]  # one snippet for 40 changes
+    assert panel.code_view.toPlainText() == want
+    copied: list[object] = []
+    panel.copyCodeRequested.connect(copied.append)
+    panel.copy_code_button.click()
+    assert QGuiApplication.clipboard().text() == want
+    assert copied == [(file_id, path, None)]
+    panel.set_grid_selection(file_id, path, last)  # unchanged: nothing to do
+    assert not panel._code_timer.isActive()
+    panel.set_grid_selection(file_id, path, None)  # the Data tab is gone
+    env.qtbot.waitUntil(lambda: panel.snippet() == object_snippet, timeout=WAIT_MS)
+
+
+def test_a_hidden_inspector_catches_up_when_shown(env: Env, zoo: Path) -> None:
+    file_id = env.open(zoo)
+    path = "/layouts/contiguous"
+    env.show(file_id, path)
+    panel = env.panel
+    info = panel.info()
+    file_path = env.fake.file_path(file_id)
+    assert info is not None
+    assert file_path is not None
+    object_snippet = panel.snippet()
+    panel.hide()
+    selection = _matrix_selection((100, 100), (10, 20), (0, 100))
+    panel.set_grid_selection(file_id, path, selection)
+    assert not panel._code_timer.isActive()  # no work while hidden
+    assert panel.snippet() == object_snippet
+    panel.show()
+    want = snippet_for(file_path, info, selection=selection)
+    env.qtbot.waitUntil(lambda: panel.snippet() == want, timeout=WAIT_MS)
+
+
+def test_attribute_and_grid_selection_the_newer_choice_wins(env: Env, zoo: Path) -> None:
+    """Picking an attribute shows its snippet over the grid selection; a new grid selection
+    takes the code view back; a selection of another dataset or of another shape is ignored."""
+    file_id = env.open(zoo)
+    path = "/attrs/on_dataset"
+    env.show(file_id, path)
+    panel = env.panel
+    info = panel.info()
+    assert info is not None
+    shape = info.shape
+    assert shape is not None
+    assert len(shape) == 1
+    n = shape[0]
+
+    def rows(r0: int, r1: int) -> GridSelection:
+        return GridSelection(
+            SliceSpec.default(shape, compound=False), (r0, r1), None, None, (), False
+        )
+
+    panel.set_grid_selection(file_id, path, rows(0, 1))
+    env.qtbot.waitUntil(lambda: "dset[0:1]" in (panel.snippet() or ""), timeout=WAIT_MS)
+    model = panel.attributes_model
+    row = model.find("int32")
+    assert row is not None
+    panel.attributes_view.setCurrentIndex(model.index(row, 0))
+    assert '.attrs["int32"]' in (panel.snippet() or "")
+    copied: list[object] = []
+    panel.copyCodeRequested.connect(copied.append)
+    panel.copy_code()
+    assert copied == [(file_id, path, "int32")]
+    panel.set_grid_selection(file_id, path, rows(0, n))
+    env.qtbot.waitUntil(lambda: f"dset[0:{n}]" in (panel.snippet() or ""), timeout=WAIT_MS)
+    panel.copy_code()
+    assert copied[-1] == (file_id, path, None)
+    # the grid moved to another dataset (one grid): this object's own snippet again, and a
+    # selection whose shape is not this dataset's (a refreshed file) is not read either
+    panel.set_grid_selection(file_id, "/dtypes/int32", rows(1, 2))
+    env.qtbot.waitUntil(lambda: f"dset[0:{n}]" not in (panel.snippet() or ""), timeout=WAIT_MS)
+    assert '.attrs["int32"]' in (panel.snippet() or "")  # the attribute still selected
+    panel.set_grid_selection(file_id + 1, path, rows(1, 2))
+    env.qtbot.waitUntil(lambda: not panel._code_timer.isActive(), timeout=WAIT_MS)
+    assert "dset[1:2]" not in (panel.snippet() or "")
+    stale = GridSelection(
+        SliceSpec.default((n + 7,), compound=False), (2, 3), None, None, (), False
+    )
+    panel.set_grid_selection(file_id, path, stale)
+    env.qtbot.waitUntil(lambda: not panel._code_timer.isActive(), timeout=WAIT_MS)
+    assert "dset[2:3]" not in (panel.snippet() or "")
+    assert '.attrs["int32"]' in (panel.snippet() or "")
+    # a new object forgets the old dataset's selection; clear() forgets everything
+    env.show(file_id, "/dtypes/int32")
+    assert panel._grid is None
+    panel.set_grid_selection(file_id, "/dtypes/int32", rows(1, 2))
+    panel.clear()
+    assert panel._grid is None
+
+
+def test_the_real_grid_panels_selection_drives_the_code_view(
+    env: Env, zoo: Path, settings: Settings, icons_theme
+) -> None:
+    """Wave-3a integration of W3-A1's ``set_grid_selection`` with W3-B's real ``GridPanel`` (on
+    FakeGrid): the selections the panel emits (``GridSelection`` of the controller) give the
+    Inspector exactly the snippet of the panel's own Copy as Code; leaving the dataset (None)
+    gives the object's snippet back."""
+    file_id = env.open(zoo)
+    path = "/layouts/contiguous"
+    env.show(file_id, path)
+    inspector = env.panel
+    object_snippet = inspector.snippet()
+    grid = FakeGrid(env.budget, delay_ms=0)
+    grid.add_file(file_id, zoo)
+    data = GridPanel(
+        cast(GridPort, grid),
+        env.fake,
+        env.budget,
+        settings,
+        icons_theme.theme,
+        fallback_data_font(),
+    )
+    data.selectionChanged.connect(lambda sel: inspector.set_grid_selection(file_id, path, sel))
+    data.resize(700, 500)
+    data.show()
+    try:
+        data.show_dataset(file_id, path)
+        env.qtbot.waitUntil(lambda: data.controller.filled, timeout=WAIT_MS)
+        c = data.controller
+        c.selection.click(10, 3)
+        c.selection.shift_click(19, 7)
+        want = data.copy_code()
+        assert want is not None
+        assert "dset[10:20, 3:8]" in want
+        env.qtbot.waitUntil(lambda: inspector.snippet() == want, timeout=WAIT_MS)
+        assert inspector.code_view.toPlainText() == want
+        data.clear()  # the controller closes: its selection is gone
+        inspector.set_grid_selection(file_id, path, None)
+        env.qtbot.waitUntil(lambda: inspector.snippet() == object_snippet, timeout=WAIT_MS)
+    finally:
+        data.release()
+        grid.close()
+        shiboken6.delete(data)

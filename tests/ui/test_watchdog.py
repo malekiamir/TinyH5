@@ -1,4 +1,6 @@
-"""Event-loop watchdog self-test and the debug overlay (contract 4.20, 8.2).
+"""Event-loop watchdog self-test and the debug overlay (contract 4.20, 8.2); Milestone 3 (4.7,
+8.4 [TS5]): stalls attributed to the data grid's ``PaintTrace`` entries as well as I/O traces
+(``add_ui_trace``), and the overlay's grid paint line (last and p95 paint times).
 
 The self-test busy-waits 120 ms inside a slot (the stall it must see); ``qtbot.wait`` is used
 only as the watchdog's measuring window (8 General). Limits come from ``tests/timing.py``:
@@ -8,6 +10,7 @@ only as the watchdog's measuring window (8 General). Limits come from ``tests/ti
 from __future__ import annotations
 
 import itertools
+import logging
 import re
 import time
 from collections.abc import Iterator
@@ -27,10 +30,12 @@ from tinyh5.core.util import MiB
 from tinyh5.services.io_service import IoService
 from tinyh5.services.requests import CancelToken, Priority, TaskTrace
 from tinyh5.ui import watchdog as watchdog_module
-from tinyh5.ui.debug_overlay import REFRESH_MS, DebugOverlay
+from tinyh5.ui.debug_overlay import REFRESH_MS, DebugOverlay, paint_summary
+from tinyh5.ui.grid.controller import PaintTrace
 from tinyh5.ui.theme.tokens import Space
 from tinyh5.ui.watchdog import (
     APP_INTERVAL_MS,
+    MAX_STALL_TASKS,
     TEST_INTERVAL_MS,
     EventLoopWatchdog,
     Stall,
@@ -199,6 +204,70 @@ def test_stall_without_io_has_no_tasks_and_short_gaps_are_not_stalls(qtbot: QtBo
     assert report.max_gap_ms >= 20.0
 
 
+def test_stalls_are_attributed_to_overlapping_paint_traces(qtbot: QtBot) -> None:
+    """M3 4.7 [TS5]: the grid's PaintTrace entries that overlap a stall join its tasks after
+    the I/O labels, one label per part with the summed duration and the count; entries that
+    ended before the stall are not attributed."""
+    source = FakeTraceSource()
+    trace = PaintTrace()
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS, stall_ms=50.0, io=source)
+    wd.add_ui_trace(trace.entries)
+    wd.add_ui_trace(trace.entries)  # once is enough
+
+    def slot() -> None:
+        t0 = time.perf_counter_ns()
+        trace.record("index", t0 - 10**10, 1.0)  # long before the stall
+        trace.record("cells", t0, 60.0)
+        trace.record("header", t0 + 30_000_000, 2.0)
+        trace.record("cells", t0 + 61_000_000, 55.0)
+        source.traces.append(
+            TaskTrace("injected page", ("tree", 1), Priority.PREFETCH, t0, t0 + 1_000_000)
+        )
+        _busy(BUSY_MS)
+
+    report = _measure_busy_slot(qtbot, wd, slot)
+    assert len(report.stalls) == 1, _describe(report)
+    assert report.stalls[0].tasks == (
+        "injected page",
+        "UI cells 2× 115.0 ms",
+        "UI header 2.0 ms",
+    )
+    wd.remove_ui_trace(trace.entries)
+    wd.remove_ui_trace(trace.entries)  # unknown now: ignored
+    report = _measure_busy_slot(qtbot, wd, lambda: _busy(BUSY_MS))
+    assert all(not t.startswith("UI ") for s in report.stalls for t in s.tasks), _describe(report)
+
+
+def test_ui_trace_labels_are_capped_and_a_failing_source_is_dropped(
+    qtbot: QtBot, caplog: pytest.LogCaptureFixture
+) -> None:
+    trace = PaintTrace()
+    calls: list[int] = []
+
+    def broken() -> list[tuple[str, int, float]]:
+        calls.append(1)
+        raise RuntimeError("the grid is gone")
+
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS, stall_ms=50.0)
+    wd.add_ui_trace(broken)
+    wd.add_ui_trace(trace.entries)
+
+    def slot() -> None:
+        t0 = time.perf_counter_ns()
+        for i in range(MAX_STALL_TASKS + 4):
+            trace.record(f"part{i}", t0, 1.0)
+        _busy(BUSY_MS)
+
+    with caplog.at_level(logging.WARNING, logger="tinyh5.ui.watchdog"):
+        report = _measure_busy_slot(qtbot, wd, slot)
+    assert len(report.stalls) == 1, _describe(report)
+    tasks = report.stalls[0].tasks
+    assert tasks == tuple(f"UI part{i} 1.0 ms" for i in range(MAX_STALL_TASKS))
+    assert [r.getMessage() for r in caplog.records] == ["a UI trace failed; it is no longer read"]
+    _measure_busy_slot(qtbot, wd, lambda: _busy(BUSY_MS))
+    assert calls == [1]  # dropped after its failure
+
+
 def test_reset_clears_everything(qtbot: QtBot) -> None:
     wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS, stall_ms=50.0)
     _measure_busy_slot(qtbot, wd, lambda: _busy(80.0))
@@ -332,4 +401,45 @@ def test_overlay_paints_tooltip_colours(qtbot: QtBot, icons_theme: IconsTheme) -
         image.pixelColor(x, y).name() for x in range(image.width()) for y in range(image.height())
     }
     assert tokens.tooltip_text in colors
+    overlay.set_active(False)
+
+
+def test_paint_summary_text() -> None:
+    assert paint_summary([]) == "no paints yet"
+    assert paint_summary([("tiles", 1, 3.0), ("open", 2, 40.0)]) == "no paints yet"
+    assert paint_summary([("cells", 1, 2.25)]) == "last 2.2 ms (cells) · p95 2.2 ms · 1 paint"
+    entries = [("cells", i, float(i)) for i in range(1, 101)]
+    entries += [("tiles", 200, 500.0), ("header", 201, 0.5)]
+    # nearest rank: the 96th smallest of 101 paints is 95.0 ms; tile applications are left out
+    assert paint_summary(entries) == "last 0.5 ms (header) · p95 95.0 ms · 101 paints"
+
+
+def test_overlay_shows_the_grids_paint_times(
+    qtbot: QtBot, icons_theme: IconsTheme, caplog: pytest.LogCaptureFixture
+) -> None:
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    parent.resize(700, 400)
+    parent.show()
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS)
+    overlay = DebugOverlay(parent, wd, theme=icons_theme.theme)
+    overlay.set_active(True)
+    assert overlay.text().splitlines()[-1] == "Grid paint not connected"
+    trace = PaintTrace()
+    overlay.set_paint_trace(trace.entries)  # an active overlay shows it at once
+    assert overlay.text().splitlines()[-1] == "Grid paint no paints yet"
+    trace.record("cells", time.perf_counter_ns(), 3.5)
+    trace.record("tiles", time.perf_counter_ns(), 9.0)
+    qtbot.waitUntil(lambda: "last 3.5 ms (cells)" in overlay.text(), timeout=5 * REFRESH_MS)
+    line = overlay.text().splitlines()[-1]
+    assert line == "Grid paint last 3.5 ms (cells) · p95 3.5 ms · 1 paint"
+    assert overlay.accessibleDescription() == overlay.text()
+
+    def broken() -> list[tuple[str, int, float]]:
+        raise RuntimeError("the grid is gone")
+
+    with caplog.at_level(logging.WARNING, logger="tinyh5.ui.debug_overlay"):
+        overlay.set_paint_trace(broken)
+    assert overlay.text().splitlines()[-1] == "Grid paint not connected"
+    assert [r.getMessage() for r in caplog.records] == ["reading the grid's paint trace failed"]
     overlay.set_active(False)

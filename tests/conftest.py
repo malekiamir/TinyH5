@@ -1,7 +1,18 @@
 """Session-wide test setup.
 
+* On macOS every run needs ``MallocLargeCache=0`` (``MallocLargeCache=0 uv run pytest …``):
+  ``pytest_configure`` stops a session without it with a usage error. Each decode of a big gzip
+  chunk otherwise leaves about the chunk's decoded size in the process footprint for good
+  (libmalloc's large-allocation cache: +1,611.8 MB after twelve 128 MiB decodes), and the
+  variable is read only when a process starts (M3 contract 3.7, rule 0.24).
+* ``TINYH5_NO_REEXEC=1`` is set for the whole session (``pytest_configure``; restored by
+  ``pytest_unconfigure``), so an in-process ``tinyh5.app.main`` never re-executes the pytest
+  runner to set the macOS allocator policy; subprocess tests of the re-exec remove it from their
+  environment (``tests/ui/test_app_main.py``'s ``app_env`` drops it unless a test passes it).
 * The runtime read-path guard (``tests/guard.py``) is active for the whole suite; set
-  ``TINYH5_READ_GUARD=0`` to disable it while debugging.
+  ``TINYH5_READ_GUARD=0`` to disable it while debugging. While it is installed,
+  ``TINYH5_CHILD_HOOK=tests.guard:install`` is set, so the background worker installs it too
+  (the previous value is restored afterwards).
 * The ``fixtures`` fixture gives access to the generated fixture files. ``TINYH5_FIXTURES``
   selects the directory (default ``fixtures/``) and ``TINYH5_FIXTURE_PROFILE`` the profile
   (default ``ci``). At the ci profile each fixture is generated on first use with
@@ -45,6 +56,41 @@ PROFILE_ORDER = ("ci", "medium", "full")
 #: pytest-timeout's 300 s (pyproject.toml), so a slow generation fails as itself; on Windows the
 #: timeout's thread method would end the whole session.
 GENERATE_TIMEOUT_S = 240
+#: macOS allocator policy every test process needs (M3 contract 3.7, rule 0.24).
+MALLOC_ENV = "MallocLargeCache"
+MALLOC_USAGE = "On macOS run the tests as: MallocLargeCache=0 uv run pytest …"
+#: Stops ``tinyh5.app.main`` re-executing itself (``services.runtime.REEXEC_GUARD_ENV``).
+REEXEC_GUARD_ENV = "TINYH5_NO_REEXEC"
+#: ``"module:function"`` the background worker imports and calls when it starts.
+CHILD_HOOK_ENV = "TINYH5_CHILD_HOOK"
+CHILD_HOOK = "tests.guard:install"
+
+#: Values the session replaced in ``os.environ`` (``None``: unset), restored at its end.
+_saved_environ: dict[str, str | None] = {}
+
+
+def _set_environ(name: str, value: str, saved: dict[str, str | None]) -> None:
+    saved.setdefault(name, os.environ.get(name))
+    os.environ[name] = value
+
+
+def _restore_environ(saved: dict[str, str | None]) -> None:
+    for name, value in saved.items():
+        if value is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = value
+    saved.clear()
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if sys.platform == "darwin" and os.environ.get(MALLOC_ENV) != "0":
+        raise pytest.UsageError(MALLOC_USAGE)
+    _set_environ(REEXEC_GUARD_ENV, "1", _saved_environ)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    _restore_environ(_saved_environ)
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -53,10 +99,46 @@ def _read_path_guard() -> Iterator[None]:
         yield
         return
     guard.install()
+    saved: dict[str, str | None] = {}
+    _set_environ(CHILD_HOOK_ENV, CHILD_HOOK, saved)
     try:
         yield
     finally:
+        _restore_environ(saved)
         guard.uninstall()
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _collect_before_io_threads() -> Iterator[None]:
+    """Rule [C3] in the test process: no QObject may be destroyed on a foreign thread.
+
+    Tests build and drop services (``BrowseService``, ``GridService``, ``TaskRegistry``,
+    ``WorkerClient``, ``BudgetBridge``) and settings whose wrappers sit in reference cycles
+    after teardown; the app never drops them. The cyclic GC then destroys them on whichever
+    thread collects next, often a later test's I/O thread (allocation-heavy grid jobs; M2's
+    idle ``gc.collect()`` there [G4]). A destructor that needs the GIL while it holds a Qt
+    signal-slot mutex deadlocked there with a UI thread that held the GIL and waited for that
+    mutex (wave-3b gate: ``test_r10_many_chunks`` hung in a strict run). So before a
+    thread-mode ``IoService`` starts its thread on the main thread, the garbage of earlier tests
+    is collected here, on the UI thread (about 18 ms per such test)."""
+    import gc
+    import threading
+
+    from tinyh5.services import io_service
+
+    real_init = io_service.IoService.__init__
+
+    def init(self: io_service.IoService, *args: Any, **kwargs: Any) -> None:
+        if (
+            kwargs.get("mode", "thread") == "thread"
+            and threading.current_thread() is threading.main_thread()
+        ):
+            gc.collect()
+        real_init(self, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(io_service.IoService, "__init__", init)
+        yield
 
 
 class _ErrorRecords(logging.Handler):

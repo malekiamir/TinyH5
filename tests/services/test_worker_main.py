@@ -3,12 +3,20 @@
 The loop talks to an in-memory connection that pickles every message both ways, as the pipe
 does, so every request and reply here also proves it crosses the process boundary. The real
 child process is exercised by ``test_worker_client.py``.
+
+The grid's jobs (M3 contract 3.5, 8.1.2): CONVENTIONS on zoo's CF time datasets and big_table's
+``ts_units`` (equal to ``FakeWorker``'s values, edge values, budget refusals, a changed file),
+LOCATE_ADDRS equal to ``core.refs.locate_addresses`` and cancelled within one 10,000-link check
+on the ci ``/wide`` file, READ_CELL of ``long_text``'s 1 MiB value clipped at 1,000,000
+characters, cells equal to ``FakeWorker``'s, errors, a raised chunk cache released after the
+read, the child Slicer's lifetime; PING's ``env_malloc`` and ``child_hook``, and the start hook.
 """
 
 from __future__ import annotations
 
 import collections
 import logging
+import os
 import pickle
 import shutil
 import sys
@@ -21,24 +29,40 @@ import numpy as np
 import pytest
 
 from tests.conftest import FixtureStore
+from tests.fakes import worker as fake_worker
 from tests.services.plain import assert_plain
-from tinyh5.core.budget import MIN_TOTAL, MemoryBudget
+from tinyh5.core.budget import (
+    DECODED_STRINGS,
+    HDF5_CACHES,
+    MIN_TOTAL,
+    READ_SCRATCH,
+    MemoryBudget,
+)
 from tinyh5.core.filehandle import FileKey, LocalH5File
-from tinyh5.core.nodeinfo import inspect_node, storage_size
+from tinyh5.core.nodeinfo import child_entries, inspect_node, storage_size
+from tinyh5.core.refs import locate_addresses
+from tinyh5.core.slicer import Slicer
 from tinyh5.core.util import MiB
 from tinyh5.services.badges import BadgeRows, compute_badges
 from tinyh5.services.describe import PREVIEW_CHARS
 from tinyh5.services.io_context import ATTR_TEXT_MAX
 from tinyh5.services.page_cost import WORKER_PAGE_SIZE
 from tinyh5.services.requests import Priority
+from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV
 from tinyh5.services.types import Kind
 from tinyh5.services.worker_main import (
     CANCELLED,
+    CHILD_HOOK_ENV,
+    CONVENTION_TEXT_MAX,
+    CONVENTION_TOO_LONG,
+    LOCATE_ADDRS_MAX,
     MAX_PAGE_COUNT,
     NO_KEY,
     WORKER_IDLE_CLOSE_S,
     WorkerLoop,
+    convention_text,
     keys_match,
+    run_child_hook,
 )
 from tinyh5.services.worker_protocol import WOp, WReply, WRequest
 
@@ -689,3 +713,436 @@ def test_unknown_message_is_ignored(harness: Harness, caplog: pytest.LogCaptureF
     assert not harness.loop.stopped
     harness.request(WOp.PING)
     assert _value(harness.run_all()[0])["pid"] > 0
+
+
+# ------------------------------------------------------------------ M3 jobs (contract 3.5)
+def _addresses(handle: LocalH5File, group: str) -> dict[str, int]:
+    """``{path: object address}`` of the hard links in ``group`` (the tree's addresses)."""
+    entries = child_entries(handle, group, 0, 10_000)
+    return {
+        f"{group.rstrip('/')}/{name}": int(addr)
+        for name, addr in zip(entries.names, entries.addrs, strict=True)
+        if addr > 0
+    }
+
+
+def test_conventions_match_the_fake_worker_and_the_files(
+    harness: Harness, zoo: Path, fixtures: FixtureStore
+) -> None:
+    """CONVENTIONS: ``(path, name, text, error)`` for every name on every path, in order;
+    absent attributes and the root give ``None`` with no error, a missing object its message;
+    the values equal ``FakeWorker``'s (W2-0) and the files' variable-length strings."""
+    table = fixtures.path("big_table", "big_table.h5")
+    paths = ("/dtypes/time_cf", "/netcdf/time", "/", "/no/such", "/dtypes/time_cf_days_noleap")
+    names = ("units", "calendar", "absent")
+    harness.request(WOp.CONVENTIONS, zoo, file_key=_key(zoo), paths=paths, names=names)
+    harness.request(
+        WOp.CONVENTIONS, table, file_key=_key(table), paths=("/table",), names=("ts_units",)
+    )
+    zoo_reply, table_reply = harness.run_all()
+    values = _value(zoo_reply)
+    assert [(p, n) for p, n, _, _ in values] == [(p, n) for p in paths for n in names]
+    by_key = {(p, n): (text, error) for p, n, text, error in values}
+    assert by_key["/dtypes/time_cf", "units"] == ("seconds since 1970-01-01 00:00:00", None)
+    assert by_key["/dtypes/time_cf", "calendar"] == ("standard", None)
+    assert by_key["/netcdf/time", "units"] == ("hours since 2000-01-01 00:00:00", None)
+    assert by_key["/dtypes/time_cf_days_noleap", "calendar"] == ("noleap", None)
+    assert by_key["/dtypes/time_cf", "absent"] == (None, None)
+    assert by_key["/", "units"] == (None, None)
+    assert by_key["/no/such", "units"] == (None, "Nothing exists at '/no/such' in this file.")
+    assert _value(table_reply) == (
+        ("/table", "ts_units", "nanoseconds since 1970-01-01T00:00:00Z", None),
+    )
+    budget = MemoryBudget(256 * MiB)
+    with LocalH5File(zoo, budget) as handle:
+        wanted = [(p, n) for p in paths for n in names]
+        assert values == fake_worker.read_conventions(handle, budget, wanted)
+    assert harness.budget.used(DECODED_STRINGS) == 0  # every value's lease released
+
+
+def _convention_file(path: Path) -> Path:
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset("d", data=np.arange(3))
+        d.attrs["units"] = "x" * (CONVENTION_TEXT_MAX + 1)  # variable-length, too long
+        d.attrs["calendar"] = "c" * CONVENTION_TEXT_MAX  # exactly at the limit
+        d.attrs["kind"] = np.bytes_(b"datetime\x00\x00\x00")  # fixed-size, NUL-padded
+        d.attrs["tz"] = h5py.Empty("S1")
+        raw = b"tab\there \xff"  # not UTF-8
+        d.attrs.create("value_type", raw, dtype=h5py.string_dtype("ascii"))
+        d.attrs["missing_value"] = np.array([7.5])
+        d.attrs["TITLE"] = np.array([b"one", b"two"])
+        f["broken"] = h5py.SoftLink("/nowhere")
+    return path
+
+
+def test_conventions_edge_values(harness: Harness, tmp_path: Path) -> None:
+    path = _convention_file(tmp_path / "conventions.h5")
+    names = ("units", "calendar", "kind", "tz", "value_type", "missing_value", "TITLE")
+    harness.request(WOp.CONVENTIONS, path, paths=("/d", "/broken"), names=names)
+    (reply,) = harness.run_all()
+    rows = {(p, n): (text, error) for p, n, text, error in _value(reply)}
+    assert rows["/d", "units"] == (None, CONVENTION_TOO_LONG)
+    assert rows["/d", "calendar"] == ("c" * CONVENTION_TEXT_MAX, None)
+    assert rows["/d", "kind"] == ("datetime", None)  # trailing NULs dropped
+    assert rows["/d", "tz"] == (None, None)  # empty: no value to interpret
+    assert rows["/d", "value_type"] == ("tab\\there \\xff", None)  # escaped, one line
+    assert rows["/d", "missing_value"] == ("7.5", None)  # a one-element array: its element
+    assert rows["/d", "TITLE"][1] is None
+    assert "one" in str(rows["/d", "TITLE"][0])
+    for name in names:
+        text, error = rows["/broken", name]
+        assert text is None
+        assert error is not None
+        assert "/nowhere" in error or "broken" in error.lower()
+    assert CONVENTION_TOO_LONG == "Attribute is longer than 4,096 characters"
+    assert harness.budget.used(DECODED_STRINGS) == 0
+    # FakeWorker gives the same values on the readable object, the empty attribute included.
+    budget = MemoryBudget(256 * MiB)
+    with LocalH5File(path, budget) as handle:
+        fake = fake_worker.read_conventions(handle, budget, [("/d", n) for n in names])
+    assert fake == tuple(("/d", n, *rows["/d", n]) for n in names)
+
+
+def test_convention_text_reads_only_a_prefix() -> None:
+    huge = b"y" * (64 * MiB)
+    assert convention_text(huge) is None  # decided by the byte count alone
+    assert convention_text("z" * (CONVENTION_TEXT_MAX + 1)) is None
+    assert convention_text(np.array([b"days since 2000-01-01"])) == "days since 2000-01-01"
+    assert convention_text(["standard"]) == "standard"
+    assert convention_text(b"\xff\xfe") == "\\xff\\xfe"
+    escapes = b"\x01" * (CONVENTION_TEXT_MAX // 4 + 1)  # each control byte becomes \x01
+    assert convention_text(escapes) is None
+    assert convention_text(np.arange(3)) == "[0, 1, 2]"
+
+
+def test_conventions_budget_refusal_is_the_attributes_error(tmp_path: Path) -> None:
+    """A value the child's budget cannot hold is that attribute's error, not the request's."""
+    path = tmp_path / "big_attr.h5"
+    with h5py.File(path, "w", libver="latest") as f:
+        d = f.create_dataset("d", data=np.arange(3))
+        d.attrs["units"] = np.array([f"s{i}" for i in range(200_000)], dtype=object)
+        d.attrs["calendar"] = "standard"
+    h = Harness(budget_total=MIN_TOTAL * 16)  # far less than 200,000 Python strings take
+    try:
+        h.request(WOp.CONVENTIONS, path, paths=("/d",), names=("units", "calendar"))
+        (reply,) = h.run_all()
+        (units, calendar) = _value(reply)
+        assert units[2] is None
+        assert units[3] is not None
+        assert "memory" in units[3]
+        assert calendar == ("/d", "calendar", "standard", None)
+        assert h.budget.used(DECODED_STRINGS) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_conventions_fail_whole_on_a_changed_file(harness: Harness, zoo: Path) -> None:
+    size, mtime_ns, inode, dev = _key(zoo)
+    harness.request(
+        WOp.CONVENTIONS,
+        zoo,
+        file_key=(size + 1, mtime_ns, inode, dev),
+        paths=("/netcdf/time",),
+        names=("units",),
+    )
+    (reply,) = harness.run_all()
+    assert reply.error is not None
+    assert reply.error.kind == "FileChangedError"
+
+
+def test_locate_addrs_equals_locate_addresses(harness: Harness, zoo: Path) -> None:
+    """LOCATE_ADDRS: ``(address, path)`` of each address a hard link leads to, in request
+    order and once each, as ``core.refs.locate_addresses`` finds them; unknown and negative
+    addresses are absent; more than 4,096 addresses are refused."""
+    budget = MemoryBudget(256 * MiB)
+    with LocalH5File(zoo, budget) as handle:
+        dtypes = _addresses(handle, "/dtypes")
+        types = _addresses(handle, "/types")
+        address = inspect_node(handle, "/").address
+        assert address is not None
+        root = address.addr
+        wanted = [dtypes["/dtypes/int32"], types["/types/compound_t"], root, 1 << 40, -5]
+        wanted += [dtypes["/dtypes/int32"], dtypes["/dtypes/obj_refs"]]
+        direct = locate_addresses(handle, wanted)
+    harness.request(WOp.LOCATE_ADDRS, zoo, file_key=_key(zoo), addrs=tuple(wanted))
+    harness.request(WOp.LOCATE_ADDRS, zoo, addrs=tuple(range(1, LOCATE_ADDRS_MAX + 2)))
+    harness.request(WOp.LOCATE_ADDRS, zoo, addrs=())
+    found, refused, nothing = harness.run_all()
+    pairs = _value(found)
+    assert pairs == (
+        (dtypes["/dtypes/int32"], "/dtypes/int32"),
+        (types["/types/compound_t"], "/types/compound_t"),
+        (root, "/"),
+        (dtypes["/dtypes/obj_refs"], "/dtypes/obj_refs"),
+    )
+    assert dict(pairs) == direct
+    assert refused.error is not None
+    assert refused.error.internal  # the client never sends more
+    assert _value(nothing) == ()
+
+
+def test_cancel_slot_stops_locate_addrs_within_one_check(harness: Harness, wide: Path) -> None:
+    """A walk for an address nothing leads to asks before it starts (slot empty) and at link
+    10,000 (slot names the job): it stops there."""
+    req = harness.request(WOp.LOCATE_ADDRS, wide, addrs=(1 << 40,))
+    harness.loop.drain(0.0)
+    harness.slot.values = [0, req.rid]
+    reads_before = harness.slot.reads
+    assert harness.loop.run_next()
+    (reply,) = harness.conn.take()
+    assert reply.rid == req.rid
+    assert reply.error == CANCELLED
+    assert harness.slot.reads - reads_before == 2
+    harness.request(WOp.LOCATE_ADDRS, wide, addrs=(1 << 40,))
+    (whole,) = harness.run_all()
+    assert _value(whole) == ()  # uncancelled, the same walk finds nothing
+
+
+def test_read_cell_of_a_one_mebibyte_value_is_clipped(harness: Harness, zoo: Path) -> None:
+    """READ_CELL: ``long_text`` row 0 (1,048,567 characters) clipped at 1,000,000 characters
+    plus "…"; row 1 whole, with its tabs and line breaks (the popover's long form)."""
+    harness.request(WOp.READ_CELL, zoo, file_key=_key(zoo), group="/dtypes/long_text", index=(0,))
+    harness.request(WOp.READ_CELL, zoo, file_key=_key(zoo), group="/dtypes/long_text", index=(1,))
+    first, second = harness.run_all()
+    text, clipped = _value(first)
+    assert clipped
+    assert len(text) == ATTR_TEXT_MAX + 1
+    assert text.startswith("long text ✓ 日本語 · The quick brown fox")
+    assert text.endswith("…")
+    line, line_clipped = _value(second)
+    assert not line_clipped
+    assert len(line) == 300
+    assert "\t" in line
+    assert "\n" in line
+    assert harness.budget.used(READ_SCRATCH) == 0  # the read's lease went with the reply
+
+
+#: (path, index, top-level member or "", dotted leaf or "") of READ_CELL cases on zoo.h5.
+CELLS: tuple[tuple[str, tuple[int, ...], str, str], ...] = (
+    ("/dtypes/int32", (3,), "", ""),
+    ("/dtypes/float32", (1,), "", ""),
+    ("/dtypes/enum_u16", (3,), "", ""),
+    ("/dtypes/enum_u16", (1,), "", ""),
+    ("/dtypes/be_vlen_i4", (3,), "", ""),
+    ("/dtypes/vlen_f8_big", (3,), "", ""),
+    ("/dtypes/float80_raw", (2,), "", ""),
+    ("/dtypes/opaque_tagged", (0,), "", ""),
+    ("/dtypes/time_unix_d64", (1,), "", ""),
+    ("/dtypes/datetime64_opaque", (0,), "", ""),
+    ("/dtypes/compound_nested", (1,), "pos", "pos.err.sx"),
+    ("/dtypes/compound_nested", (2,), "pos", "pos.x"),
+    ("/dtypes/compound_nested", (0,), "vals", "vals"),
+    ("/dtypes/compound_nested", (1,), "note", "note"),
+    ("/dtypes/compound_nested", (3,), "id", ""),
+    ("/dtypes/compound_refs", (2,), "kind", "kind"),
+    ("/dtypes/compound_refs", (1,), "note", "note"),
+    ("/shapes/scalar_f8", (), "", ""),
+    ("/shapes/scalar_compound", (), "tag", "tag"),
+    ("/shapes/six_d", (1, 2, 3, 1, 2, 3), "", ""),
+    ("/shapes/compound_2d", (999, 3), "c", "c"),
+    ("/netcdf/temperature", (23, 9, 19), "", ""),
+)
+
+
+def test_read_cell_matches_the_fake_worker(harness: Harness, zoo: Path) -> None:
+    """Every case's text equals ``FakeWorker``'s (core Slicer + ``describe.format_value`` of the
+    leaf with its own type), so the popover reads the same through either."""
+    for path, index, member, leaf in CELLS:
+        harness.request(
+            WOp.READ_CELL,
+            zoo,
+            file_key=_key(zoo),
+            group=path,
+            index=index,
+            fields=(member,) if member else (),
+            name=leaf,
+        )
+    replies = harness.run_all()
+    budget = MemoryBudget(256 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(zoo, budget) as handle:
+            for (path, index, member, leaf), reply in zip(CELLS, replies, strict=True):
+                text, clipped = _value(reply)
+                assert not clipped
+                dtype = slicer.info(handle, path).dtype_info
+                assert dtype is not None
+                names = fake_worker.leaf_path(dtype, member or None, leaf)
+                want = fake_worker.cell_text(
+                    slicer, handle, path, index, member=member or None, leaf=names, use_cache=False
+                )
+                assert text == want, (path, index, member, leaf)
+    finally:
+        slicer.close()
+    texts = {(c[0], c[1], c[3]): _value(r)[0] for c, r in zip(CELLS, replies, strict=True)}
+    assert texts["/dtypes/enum_u16", (3,), ""] == "12345"  # no label: the number
+    assert texts["/dtypes/enum_u16", (1,), ""] == "RUNNING_AT_FULL_SPEED"
+    assert texts["/dtypes/be_vlen_i4", (3,), ""] == "[-2147483648, 2147483647, 0]"  # repaired
+    assert texts["/shapes/compound_2d", (999, 3), "c"] == "r999c3"
+    assert texts["/dtypes/compound_refs", (2,), "kind"] == "GREEN"
+
+
+def test_read_cell_errors(harness: Harness, zoo: Path) -> None:
+    for group, index, fields, name in (
+        ("/dtypes/compound_nested", (0,), ("nope",), "nope"),  # no such member
+        ("/dtypes/compound_nested", (0,), ("pos",), "pos.zz"),  # no such leaf
+        ("/dtypes/int32", (0,), ("x",), "x"),  # not a compound
+        ("/groups", (0,), (), ""),  # not a dataset
+        ("/dtypes/int32", (99,), (), ""),  # outside the shape
+        ("/no/such", (0,), (), ""),
+    ):
+        harness.request(WOp.READ_CELL, zoo, group=group, index=index, fields=fields, name=name)
+    replies = harness.run_all()
+    kinds = [r.error.kind if r.error is not None else None for r in replies]
+    assert None not in kinds, kinds
+    assert kinds[0] == kinds[1] == kinds[2] == kinds[3] == kinds[5] == "ObjectNotFoundError"
+    assert all(not r.error.internal for r in replies if r.error is not None)
+    assert harness.budget.used(READ_SCRATCH) == 0
+
+
+def _big_chunk_file(path: Path) -> Path:
+    """One written 8 MiB gzip chunk (1024 × 1024 float64), more than the hdf5_caches share of
+    a 24 MiB worker budget, so its reads bypass the chunk cache."""
+    with h5py.File(path, "w") as f:
+        dset = f.create_dataset(
+            "g", shape=(1024, 2048), chunks=(1024, 1024), dtype="<f8", compression="gzip"
+        )
+        dset[:, :1024] = np.arange(1024 * 1024, dtype="<f8").reshape(1024, 1024)
+    return path
+
+
+def test_read_cell_with_a_raise_releases_the_raised_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refused without an allowance; read with one, which raises the child's one-chunk cache
+    for the read; the reply comes after that cache was dropped (``hdf5_caches`` back to its
+    earlier value). A read with no allowance never releases anything."""
+    path = _big_chunk_file(tmp_path / "big chunk.h5")
+    released: list[tuple[str, bool]] = []
+    real = LocalH5File.release_raised_cache
+
+    def spy(self: LocalH5File, dataset: str) -> bool:
+        dropped = real(self, dataset)
+        released.append((dataset, dropped))
+        return dropped
+
+    monkeypatch.setattr(LocalH5File, "release_raised_cache", spy)
+    h = Harness(budget_total=24 * MiB)
+    try:
+        assert h.budget.limit(HDF5_CACHES) < 8 * MiB
+        h.request(WOp.READ_CELL, path, group="/g", index=(5, 7))
+        (refused,) = h.run_all()
+        assert refused.error is not None
+        assert refused.error.kind == "BudgetExceededError"
+        assert released == []
+        before = h.budget.used(HDF5_CACHES)
+        h.request(WOp.READ_CELL, path, group="/g", index=(5, 7), value=64 * MiB)
+        (granted,) = h.run_all()
+        assert _value(granted) == (f"{5 * 1024 + 7}.0", False)
+        assert released == [("/g", True)]  # the raise was held, then dropped
+        assert h.budget.used(HDF5_CACHES) == before
+        assert granted.worker_used == h.budget.used()
+    finally:
+        h.loop.close_all()
+    assert h.budget.used() == 0
+
+
+def _has_slicer(loop: WorkerLoop) -> bool:
+    return loop.has_slicer  # a call, so the type checker does not narrow the property
+
+
+def test_read_cell_slicer_lives_while_files_are_open(
+    harness: Harness, zoo: Path, wide: Path
+) -> None:
+    """The Slicer is created on the first READ_CELL and closed with the last file; its
+    snapshots of a closed file go with it, and the budget returns to 0."""
+    assert not _has_slicer(harness.loop)
+    harness.request(WOp.COUNT, wide, group="/wide")
+    harness.run_all()
+    assert not _has_slicer(harness.loop)  # other jobs do not need it
+    harness.request(WOp.READ_CELL, zoo, group="/dtypes/int32", index=(0,))
+    assert _value(harness.run_all()[0]) == ("-2147483648", False)
+    assert _has_slicer(harness.loop)
+    harness.conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(zoo)))
+    harness.loop.drain(0.0)
+    assert _has_slicer(harness.loop)  # wide is still open
+    harness.conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(wide)))
+    harness.loop.drain(0.0)
+    assert not _has_slicer(harness.loop)
+    assert harness.budget.used() == 0
+    harness.request(WOp.READ_CELL, zoo, group="/dtypes/int32", index=(4,))
+    assert _value(harness.run_all()[-1])[0] == "2147483647"  # a new one on demand
+
+
+def test_m3_replies_cross_the_pipe(harness: Harness, zoo: Path) -> None:
+    """Every M3 reply pickles both ways and holds plain values only (``FakeConn`` checks
+    ``assert_plain``), including a reference cell's text."""
+    harness.request(WOp.READ_CELL, zoo, group="/dtypes/obj_refs", index=(0,))
+    harness.request(WOp.CONVENTIONS, zoo, paths=("/netcdf/time",), names=("units",))
+    harness.request(WOp.LOCATE_ADDRS, zoo, addrs=(1 << 40,))
+    replies = harness.run_all()
+    assert all(r.ok for r in replies)
+    for reply in replies:
+        assert_plain(reply, max_items=None)
+
+
+# ------------------------------------------------------------------ PING and the start hook
+def test_ping_reports_the_allocator_policy_and_the_hook(harness: Harness) -> None:
+    harness.request(WOp.PING)
+    (reply,) = harness.run_all()
+    info = _value(reply)
+    assert info["env_malloc"] == os.environ.get(MALLOC_LARGE_CACHE_ENV)
+    if sys.platform == "darwin":
+        assert info["env_malloc"] == "0"  # rule 0.24: every test process has it
+    assert info["child_hook"] is None
+    loop = WorkerLoop(harness.conn, harness.slot, harness.budget, child_hook="tests.guard:install")
+    harness.request(WOp.PING)
+    loop.drain(0.0)
+    assert loop.run_next()
+    (hooked,) = harness.conn.take()
+    assert _value(hooked)["child_hook"] == "tests.guard:install"
+
+
+HOOK_CALLS: list[str] = []
+
+
+def hook_target() -> None:
+    """A start hook for the tests below (``tests.services.test_worker_main:hook_target``)."""
+    HOOK_CALLS.append("called")
+
+
+def hook_that_fails() -> None:
+    raise RuntimeError("the hook failed on purpose")
+
+
+def test_child_hook_runs_and_failures_are_one_warning(caplog: pytest.LogCaptureFixture) -> None:
+    HOOK_CALLS.clear()
+    assert CHILD_HOOK_ENV == "TINYH5_CHILD_HOOK"
+    assert not run_child_hook(None)
+    assert not run_child_hook("")
+    assert run_child_hook("tests.services.test_worker_main:hook_target")
+    assert HOOK_CALLS == ["called"]
+    assert run_child_hook("tests.guard:install")  # the session's own hook (idempotent)
+    for spec in (
+        "tinyh5_no_such_module:install",
+        "tests.guard:no_such_function",
+        "no colon",
+        "tests.services.test_worker_main:hook_that_fails",
+        ":install",
+    ):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="tinyh5.services.worker_main"):
+            assert not run_child_hook(spec)
+        records = [r for r in caplog.records if r.name == "tinyh5.services.worker_main"]
+        assert len(records) == 1, spec
+        assert records[0].levelno == logging.WARNING
+        assert spec in records[0].getMessage()
+    assert HOOK_CALLS == ["called"]
+
+
+def test_fake_worker_agrees_with_the_worker() -> None:
+    """``FakeWorker`` (W2-0) answers the M3 jobs with copies of these limits and texts."""
+    assert fake_worker.CONVENTION_TEXT_MAX == CONVENTION_TEXT_MAX
+    assert fake_worker.CONVENTION_TOO_LONG == CONVENTION_TOO_LONG
+    assert fake_worker.LOCATE_ADDRS_MAX == LOCATE_ADDRS_MAX
+    assert fake_worker.ATTR_TEXT_MAX == ATTR_TEXT_MAX

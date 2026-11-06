@@ -114,7 +114,8 @@ disallow_any_generics = false
 module = [
   "tinyh5.services.io_service", "tinyh5.services.budget_bridge", "tinyh5.services.browse",
   "tinyh5.services.worker_client", "tinyh5.services.tasks", "tinyh5.services.settings",
-  "tests.ui.*", "tests.fakes.*",
+  "tinyh5.services.grid_service",
+  "tests.ui.*", "tests.fakes.*", "tests.system.*",
 ]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false

@@ -112,18 +112,19 @@ def _forbidden(value: object) -> str | None:
 
 
 def check_plain(
-    value: object, *, max_depth: int = PAYLOAD_MAX_DEPTH, max_items: int = PAYLOAD_MAX_ITEMS
+    value: object, *, max_depth: int = PAYLOAD_MAX_DEPTH, max_items: int | None = PAYLOAD_MAX_ITEMS
 ) -> None:
     """Raise ``TypeError`` if ``value`` contains an h5py object, a file handle, an exception,
     a QObject, a function or a method (contract 4.2, payload rule).
 
-    Walks tuples, lists, sets, dicts (keys and values), dataclass fields and object-dtype
-    NumPy arrays to ``max_depth`` levels, inspecting at most ``max_items`` objects.
-    Thread: any.
+    Walks tuples, lists, sets, dicts (keys and values), dataclass fields, object-dtype NumPy
+    arrays and the fields of structured arrays and records (``np.void``) whose dtype holds
+    objects, nested compounds included, to ``max_depth`` levels, inspecting at most
+    ``max_items`` objects (``None``: all of them; M3 contract 4.2.6 [V6]). Thread: any.
     """
     stack: list[tuple[object, int, str]] = [(value, 0, "value")]
     seen = 0
-    while stack and seen < max_items:
+    while stack and (max_items is None or seen < max_items):
         obj, depth, where = stack.pop()
         seen += 1
         if type(obj) in _LEAF_TYPES:
@@ -139,13 +140,34 @@ def check_plain(
                 stack.append((v, depth + 1, f"{where}[{k!r}]"))
         elif isinstance(obj, (list, tuple, set, frozenset)):
             stack.extend((item, depth + 1, f"{where}[{i}]") for i, item in enumerate(obj))
-        elif isinstance(obj, np.ndarray):
-            if obj.dtype.hasobject:
-                flat = obj.reshape(-1)
-                limit = min(flat.shape[0], max_items - seen)
+        elif isinstance(obj, (np.ndarray, np.void)):
+            dtype = obj.dtype
+            if not dtype.hasobject:
+                continue
+            if dtype.names is not None:
+                # A structured array (or record): M2's walk saw only np.void records here and
+                # passed reference fields unchecked [V6]. Each field that holds objects is
+                # walked as an array of its own at the same depth (a field is a view of the
+                # same values, not a level of nesting), so nested compounds take this branch
+                # again however deep their members are.
+                fields = dtype.fields or {}
                 stack.extend(
-                    (flat[i], depth + 1, f"{where}.flat[{i}]") for i in range(max(0, limit))
+                    (obj[name], depth, f"{where}[{name!r}]")
+                    for name in dtype.names
+                    if fields[name][0].hasobject
                 )
+            elif isinstance(obj, np.ndarray):
+                count = int(obj.size)
+                limit = count if max_items is None else min(count, max_items - seen)
+                # ``flat`` walks in C order without copying a strided view (a field of a
+                # structured array) the way ``reshape(-1)`` would. Plain elements (None,
+                # bytes, str: most cells) are counted here; only the others are queued with
+                # their location (13 ms per 65,536 objects when every one was queued).
+                for i, item in enumerate(itertools.islice(obj.flat, max(0, limit))):
+                    if type(item) in _LEAF_TYPES:
+                        seen += 1
+                    else:
+                        stack.append((item, depth + 1, f"{where}.flat[{i}]"))
         elif dataclasses.is_dataclass(obj) and not isinstance(obj, type):
             stack.extend(
                 (getattr(obj, f.name, None), depth + 1, f"{where}.{f.name}")

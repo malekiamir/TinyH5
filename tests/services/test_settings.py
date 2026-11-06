@@ -1,5 +1,6 @@
 """Settings over one INI file: typed round trips across processes, validation, corruption
-(contract 4.13, 8.1) [S13][S14][S15]; AppPaths."""
+(contract 4.13, 8.1) [S13][S14][S15]; the six Milestone 3 keys (M3 contract 4.2.12, 8.1.2);
+AppPaths."""
 
 from __future__ import annotations
 
@@ -8,14 +9,27 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import platformdirs
 import pytest
 from PySide6.QtCore import QByteArray, QSettings
 
+from tinyh5.services import cells
+from tinyh5.services import settings as settings_module
 from tinyh5.services.paths import APP_DIR_ENV, AppPaths
-from tinyh5.services.settings import DEFAULT_LAST_WIDTHS, SETTINGS_VERSION, Settings
+from tinyh5.services.settings import (
+    DEFAULT_DATASET_TAB,
+    DEFAULT_FLOAT_DECIMALS,
+    DEFAULT_FLOAT_FORMAT,
+    DEFAULT_INT_FORMAT,
+    DEFAULT_LAST_WIDTHS,
+    DEFAULT_PIN_INDEX,
+    DEFAULT_THOUSANDS_SEPARATOR,
+    FLOAT_DECIMALS_MAX,
+    SETTINGS_VERSION,
+    Settings,
+)
 
 RECENT = [
     "/data/données é 数据/run 1.h5",
@@ -44,6 +58,12 @@ print(json.dumps({
     "recent": s.recent(),
     "theme": s.theme(),
     "columns": s.tree_column_widths(),
+    "float_format": s.float_format(),
+    "float_decimals": s.float_decimals(),
+    "int_format": s.int_format(),
+    "thousands_separator": s.thousands_separator(),
+    "pin_index": s.pin_index(),
+    "dataset_tab": s.dataset_tab(),
 }))
 """
 
@@ -58,6 +78,12 @@ DEFAULTS: dict[str, Any] = {
     "recent": [],
     "theme": "system",
     "columns": [],
+    "float_format": "auto",
+    "float_decimals": 6,
+    "int_format": "plain",
+    "thousands_separator": "comma",
+    "pin_index": True,
+    "dataset_tab": "data",
 }
 
 
@@ -97,6 +123,12 @@ def test_round_trip_through_a_subprocess(tmp_path: Path) -> None:
     s.set_recent(RECENT)
     s.set_theme("dark")
     s.set_tree_column_widths([240, 160, 90])
+    s.set_float_format("scientific")
+    s.set_float_decimals(17)
+    s.set_int_format("hex")
+    s.set_thousands_separator("thin_space")
+    s.set_pin_index(False)
+    s.set_dataset_tab("summary")
     s.sync()
 
     got = read_in_subprocess(ini)
@@ -111,6 +143,12 @@ def test_round_trip_through_a_subprocess(tmp_path: Path) -> None:
         "recent": RECENT,
         "theme": "dark",
         "columns": [240, 160, 90],
+        "float_format": "scientific",
+        "float_decimals": 17,
+        "int_format": "hex",
+        "thousands_separator": "thin_space",
+        "pin_index": False,
+        "dataset_tab": "summary",
     }
 
 
@@ -158,7 +196,15 @@ def test_bad_values_read_as_defaults(tmp_path: Path) -> None:
         "[ui]\n"
         "theme=purple\n"
         "[tree]\n"
-        "column_widths=200, -5, 90\n",
+        "column_widths=200, -5, 90\n"
+        "[grid]\n"
+        "float_format=engineering\n"
+        "float_decimals=18\n"
+        "int_format=octal\n"
+        "thousands_separator=,\n"
+        "pin_index=perhaps\n"
+        "[center]\n"
+        "dataset_tab=plot\n",
     )
     got = read_in_subprocess(ini)
     assert got == DEFAULTS
@@ -300,6 +346,148 @@ def test_invalid_names_and_values_raise(settings: Settings) -> None:
         settings.set_theme("blue")  # type: ignore[arg-type]
 
 
+# -- Milestone 3 keys (contract 4.2.12) -------------------------------------------------------
+
+#: Every value each new key accepts, as its setter takes it and as a fresh process reads it.
+M3_VALUES: dict[str, list[Any]] = {
+    "float_format": ["auto", "fixed", "scientific"],
+    "float_decimals": [0, 1, 6, 16, 17],
+    "int_format": ["plain", "grouped", "hex"],
+    "thousands_separator": ["comma", "underscore", "space", "apostrophe", "thin_space"],
+    "pin_index": [True, False],
+    "dataset_tab": ["data", "summary"],
+}
+
+
+def test_m3_defaults(settings: Settings) -> None:
+    assert settings.float_format() == DEFAULT_FLOAT_FORMAT == "auto"
+    assert settings.float_decimals() == DEFAULT_FLOAT_DECIMALS == 6
+    assert settings.int_format() == DEFAULT_INT_FORMAT == "plain"
+    assert settings.thousands_separator() == DEFAULT_THOUSANDS_SEPARATOR == "comma"
+    assert settings.pin_index() is DEFAULT_PIN_INDEX is True
+    assert settings.dataset_tab() == DEFAULT_DATASET_TAB == "data"
+    assert FLOAT_DECIMALS_MAX == 17
+
+
+@pytest.mark.parametrize("index", range(5))
+def test_m3_keys_round_trip_through_a_subprocess(tmp_path: Path, index: int) -> None:
+    """Each accepted value of each key survives a restart (INI loses types [S14])."""
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    chosen = {key: values[index % len(values)] for key, values in M3_VALUES.items()}
+    for key, value in chosen.items():
+        getattr(s, f"set_{key}")(value)
+        assert getattr(s, key)() == value  # read back in this process too
+    s.sync()
+    got = read_in_subprocess(ini)
+    assert {key: got[key] for key in M3_VALUES} == chosen
+    assert type(got["float_decimals"]) is int
+    assert type(got["pin_index"]) is bool
+
+
+def test_m3_keys_are_stored_as_plain_values(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    s.set_float_format("fixed")
+    s.set_float_decimals(3)
+    s.set_int_format("grouped")
+    s.set_thousands_separator("apostrophe")
+    s.set_pin_index(False)
+    s.set_dataset_tab("summary")
+    s.sync()
+    text = ini.read_text("utf-8")
+    for line in (
+        "[grid]",
+        "float_format=fixed",
+        "float_decimals=3",
+        "int_format=grouped",
+        "thousands_separator=apostrophe",
+        "pin_index=false",
+        "[center]",
+        "dataset_tab=summary",
+    ):
+        assert line in text.splitlines(), line
+
+
+@pytest.mark.parametrize(
+    ("section", "line", "key"),
+    [
+        ("grid", "float_format=Fixed", "float_format"),  # names are case-sensitive
+        ("grid", "float_format=", "float_format"),
+        ("grid", "float_format=fixed, scientific", "float_format"),  # a list
+        ("grid", "float_decimals=-1", "float_decimals"),
+        ("grid", "float_decimals=18", "float_decimals"),
+        ("grid", "float_decimals=6.5", "float_decimals"),
+        ("grid", "float_decimals=six", "float_decimals"),
+        ("grid", "float_decimals=true", "float_decimals"),
+        ("grid", "float_decimals=99999999999999999999999", "float_decimals"),
+        ("grid", "int_format=HEX", "int_format"),
+        ("grid", "int_format=0", "int_format"),
+        ("grid", "thousands_separator=thin space", "thousands_separator"),
+        ("grid", "thousands_separator=_", "thousands_separator"),
+        ("grid", "pin_index=maybe", "pin_index"),
+        ("grid", "pin_index=2", "pin_index"),
+        ("center", "dataset_tab=Data", "dataset_tab"),
+        ("center", "dataset_tab=1", "dataset_tab"),
+        ("grid", "dataset_tab=summary", "dataset_tab"),  # the wrong section
+    ],
+)
+def test_m3_bad_values_read_as_defaults(tmp_path: Path, section: str, line: str, key: str) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(ini, f"[{section}]\n{line}\n")
+    s = Settings(ini)
+    assert getattr(s, key)() == DEFAULTS[key]
+    assert s.status_ok()
+
+
+@pytest.mark.parametrize(
+    ("line", "key", "expected"),
+    [
+        ("float_decimals= 12 ", "float_decimals", 12),  # whitespace is fine
+        ("float_decimals=0", "float_decimals", 0),
+        ("float_decimals=17", "float_decimals", 17),
+        ("pin_index=FALSE", "pin_index", False),
+        ("pin_index=0", "pin_index", False),
+        ("pin_index=1", "pin_index", True),
+    ],
+)
+def test_m3_values_written_by_hand(tmp_path: Path, line: str, key: str, expected: object) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(ini, f"[grid]\n{line}\n")
+    assert getattr(Settings(ini), key)() == expected
+
+
+@pytest.mark.parametrize(
+    ("setter", "value"),
+    [
+        ("set_float_format", "engineering"),
+        ("set_float_format", None),
+        ("set_float_decimals", -1),
+        ("set_float_decimals", 18),
+        ("set_float_decimals", 6.0),
+        ("set_float_decimals", "6"),
+        ("set_float_decimals", True),
+        ("set_int_format", "octal"),
+        ("set_thousands_separator", ","),
+        ("set_dataset_tab", "plot"),
+    ],
+)
+def test_m3_setters_refuse_unknown_values(settings: Settings, setter: str, value: object) -> None:
+    with pytest.raises(ValueError, match=r"unknown|invalid|outside"):
+        getattr(settings, setter)(value)
+    settings.sync()
+    assert read_in_subprocess(settings.path) == DEFAULTS  # nothing was written
+
+
+def test_m3_decimals_accept_numpy_integers(settings: Settings) -> None:
+    import numpy as np
+
+    settings.set_float_decimals(np.int64(9))  # type: ignore[arg-type]
+    assert settings.float_decimals() == 9
+    settings.sync()
+    assert read_in_subprocess(settings.path)["float_decimals"] == 9
+
+
 def test_splitters_are_independent(settings: Settings) -> None:
     settings.set_splitter("main", QByteArray(b"main"))
     settings.set_splitter("inner_2", QByteArray(b"inner"))
@@ -367,3 +555,123 @@ def test_app_paths_is_frozen() -> None:
     paths = AppPaths(Path("c"), Path("l"), Path("k"))
     with pytest.raises(AttributeError):
         paths.config_dir = Path("x")  # type: ignore[misc]
+
+
+def test_grid_number_keys_match_the_renderers() -> None:
+    """Wave-1 integration: the stored values of the four number keys (W1-E) are exactly the
+    modes, separators and defaults of ``cells.NumberFormat`` (W1-C), so W2-0's
+    ``number_format()`` can build one from them without a translation table."""
+    settings = settings_module
+    assert get_args(settings.FloatFormat) == get_args(cells.FloatMode.__value__)
+    assert get_args(settings.IntFormat) == get_args(cells.IntMode.__value__)
+    assert set(get_args(settings.ThousandsSeparator)) == set(cells.SEPARATORS)
+    default = cells.NumberFormat()
+    assert default.float_mode == settings.DEFAULT_FLOAT_FORMAT
+    assert default.float_decimals == settings.DEFAULT_FLOAT_DECIMALS
+    assert default.int_mode == settings.DEFAULT_INT_FORMAT
+    assert default.separator == cells.SEPARATORS[settings.DEFAULT_THOUSANDS_SEPARATOR]
+    assert settings.FLOAT_DECIMALS_MAX == 17  # NumberFormat.float_decimals: 0..17 (4.2.5)
+
+
+# ---------------------------------------------------------------------------------- number format
+#: Prints ``Settings.number_format()`` of the file in a fresh interpreter, as JSON.
+_NUMBER_READER = """
+import dataclasses, json, sys
+from pathlib import Path
+from tinyh5.services.settings import Settings
+
+print(json.dumps(dataclasses.asdict(Settings(Path(sys.argv[1])).number_format())))
+"""
+
+NUMBER_FORMATS = [
+    cells.NumberFormat(),
+    cells.NumberFormat("fixed", 0, "grouped", "_"),
+    cells.NumberFormat("scientific", 17, "hex", " "),
+    cells.NumberFormat("auto", 3, "grouped", "'"),
+    cells.NumberFormat("fixed", 12, "plain", " "),
+]
+
+
+def test_number_format_defaults(settings: Settings) -> None:
+    assert settings.number_format() == cells.NumberFormat()
+
+
+@pytest.mark.parametrize("fmt", NUMBER_FORMATS)
+def test_number_format_round_trips_through_a_subprocess(
+    tmp_path: Path, fmt: cells.NumberFormat
+) -> None:
+    """``set_number_format`` writes the four grid keys; a restarted app reads the same
+    ``NumberFormat`` back (M3 contract 4.2.12)."""
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    s.set_number_format(fmt)
+    assert s.number_format() == fmt
+    s.sync()
+    proc = subprocess.run(
+        [sys.executable, "-c", _NUMBER_READER, str(ini)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+        env={**os.environ, "PYTHONUTF8": "1"},
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert cells.NumberFormat(**json.loads(proc.stdout)) == fmt
+    # The separator is stored by its name, never as the character.
+    name = {char: key for key, char in cells.SEPARATORS.items()}[fmt.separator]
+    assert f"thousands_separator={name}" in ini.read_text("utf-8").splitlines()
+    assert read_in_subprocess(ini)["thousands_separator"] == name
+
+
+def test_number_format_is_the_four_grid_keys(settings: Settings) -> None:
+    settings.set_number_format(cells.NumberFormat("scientific", 2, "hex", " "))
+    assert settings.float_format() == "scientific"
+    assert settings.float_decimals() == 2
+    assert settings.int_format() == "hex"
+    assert settings.thousands_separator() == "thin_space"
+    settings.set_int_format("grouped")  # the single-key setters change the same keys
+    settings.set_thousands_separator("apostrophe")
+    assert settings.number_format() == cells.NumberFormat("scientific", 2, "grouped", "'")
+
+
+def test_number_format_reads_each_key_on_its_own(tmp_path: Path) -> None:
+    """A damaged key reads as its default; the other three keep their values."""
+    ini = tmp_path / "settings.ini"
+    write_ini(
+        ini,
+        "[grid]\nfloat_format=fixed\nfloat_decimals=99\nint_format=hex\n"
+        "thousands_separator=nonsense\n",
+    )
+    assert Settings(ini).number_format() == cells.NumberFormat("fixed", 6, "hex", ",")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        cells.NumberFormat(float_mode="engineering"),  # type: ignore[arg-type]
+        cells.NumberFormat(float_decimals=18),
+        cells.NumberFormat(float_decimals=-1),
+        cells.NumberFormat(float_decimals=True),
+        cells.NumberFormat(int_mode="octal"),  # type: ignore[arg-type]
+        cells.NumberFormat(separator="x"),
+        cells.NumberFormat(separator="comma"),  # the name, not the character
+    ],
+)
+def test_set_number_format_refuses_bad_values_and_writes_nothing(
+    settings: Settings, bad: cells.NumberFormat
+) -> None:
+    kept = cells.NumberFormat("fixed", 3, "grouped", "_")
+    settings.set_number_format(kept)
+    settings.sync()
+    with pytest.raises(ValueError, match=r"unknown|invalid|outside"):
+        settings.set_number_format(bad)
+    assert settings.number_format() == kept  # all or nothing: no key was written
+    settings.sync()
+    assert read_in_subprocess(settings.path)["float_decimals"] == 3
+
+
+def test_set_number_format_needs_a_number_format(settings: Settings) -> None:
+    with pytest.raises(TypeError, match="NumberFormat"):
+        settings.set_number_format({"float_mode": "auto"})  # type: ignore[arg-type]
+    assert settings.number_format() == cells.NumberFormat()

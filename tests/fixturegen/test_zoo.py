@@ -27,7 +27,11 @@ from fixturegen.common import PROFILES, FixtureContext, Profile, read_manifest
 from h5py import h5a, h5d, h5o, h5p, h5r, h5s, h5t
 
 from tests.guard import allow_direct_reads
+from tinyh5.core.budget import MemoryBudget
+from tinyh5.core.filehandle import LocalH5File
+from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.core.sniff import sniff_format
+from tinyh5.core.util import MiB
 
 # Every platform TinyH5 targets is little-endian; the expected type labels rely on it.
 pytestmark = pytest.mark.skipif(sys.byteorder != "little", reason="needs a little-endian host")
@@ -84,9 +88,26 @@ DTYPE_NAMES = [
     "time_cf",
     "time_cf_ms",
 ]
+#: The data grid's renderer cases (Milestone 3 contract 8.1.4).
+RENDERER_NAMES = [
+    "be_f2",
+    "be_c16",
+    "be_bitfield16",
+    "be_vlen_i4",
+    "enum_u16",
+    "enum_i64",
+    "long_text",
+    "fixed_s4096",
+    "opaque_1k",
+    "vlen_f8_big",
+    "compound_refs",
+    "time_cf_days_noleap",
+    "time_cf_bad_units",
+]
 #: Every object the contract lists that is not optional.
 REQUIRED = [
     *(f"/dtypes/{n}" for n in DTYPE_NAMES),
+    *(f"/dtypes/{n}" for n in RENDERER_NAMES),
     *(
         f"/shapes/{n}"
         for n in [
@@ -96,8 +117,12 @@ REQUIRED = [
             "null_f4",
             "zero_1d",
             "zero_2d",
+            "zero_cols",
+            "zero_3d",
+            "zero_compound",
             "five_d",
             "six_d",
+            "compound_2d",
         ]
     ),
     *(
@@ -200,7 +225,24 @@ LABELS = {
     "/dtypes/time_cf_ms": "<f8",
     "/dtypes/time_unix_d64": "time64",
     "/dtypes/complex64_native": "<c8 (H5T_COMPLEX)",
+    "/dtypes/be_f2": ">f2",
+    "/dtypes/be_c16": ">c16",
+    "/dtypes/be_bitfield16": "bitfield16 BE",
+    "/dtypes/be_vlen_i4": "vlen >i4",
+    "/dtypes/enum_u16": "enum <u2",
+    "/dtypes/enum_i64": "enum <i8",
+    "/dtypes/long_text": "vlen str utf-8",
+    "/dtypes/fixed_s4096": "|S4096",
+    "/dtypes/opaque_1k": "opaque1024",
+    "/dtypes/vlen_f8_big": "vlen <f8",
+    "/dtypes/compound_refs": "compound(4)",
+    "/dtypes/time_cf_days_noleap": "<i4",
+    "/dtypes/time_cf_bad_units": "<f8",
     "/shapes/null_f4": "<f4",
+    "/shapes/zero_cols": "<i4",
+    "/shapes/zero_3d": "<f4",
+    "/shapes/zero_compound": "compound(3)",
+    "/shapes/compound_2d": "compound(3)",
     "/shapes/five_d": "<i2",
     "/layouts/chunked_nbit": "<u2",
     "/types/compound_t": "compound(4)",
@@ -226,6 +268,15 @@ TYPE_CLASSES = {
     "/dtypes/array_3x4": (h5t.ARRAY, 48),
     "/dtypes/time_unix_d64": (h5t.TIME, 8),
     "/dtypes/compound_wide": (h5t.COMPOUND, 2340 * 4),
+    "/dtypes/be_f2": (h5t.FLOAT, 2),
+    "/dtypes/be_c16": (h5t.COMPOUND, 16),
+    "/dtypes/be_bitfield16": (h5t.BITFIELD, 2),
+    "/dtypes/be_vlen_i4": (h5t.VLEN, 16),
+    "/dtypes/enum_u16": (h5t.ENUM, 2),
+    "/dtypes/enum_i64": (h5t.ENUM, 8),
+    "/dtypes/fixed_s4096": (h5t.STRING, 4096),
+    "/dtypes/opaque_1k": (h5t.OPAQUE, 1024),
+    "/shapes/compound_2d": (h5t.COMPOUND, 20),
 }
 CHUNK_LAYOUTS = {h5d.COMPACT: "compact", h5d.CONTIGUOUS: "contiguous", h5d.CHUNKED: "chunked"}
 
@@ -644,6 +695,199 @@ def test_region_references(gen: Generated) -> None:
     assert specs[3]["values"] == want[3].ravel().tolist()
 
 
+# --- the data grid's renderer cases (Milestone 3) ----------------------------------------------
+
+
+def _slicer_read(path: Path, dataset: str) -> np.ndarray[Any, Any]:
+    """``dataset`` of ``path`` read whole through core's Slicer (as the grid reads it)."""
+    budget = MemoryBudget(64 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(path, budget) as handle, slicer.read(handle, ReadRequest(dataset)) as r:
+            return np.array(r.array, copy=True)
+    finally:
+        slicer.close()
+
+
+def test_renderer_cases_big_endian(gen: Generated) -> None:
+    with h5py.File(gen.zoo, "r") as f:
+        f2 = f["/dtypes/be_f2"]
+        c16 = f["/dtypes/be_c16"]
+        bits = f["/dtypes/be_bitfield16"]
+        vlen = f["/dtypes/be_vlen_i4"]
+        assert int(f2.id.get_type().get_order()) == h5t.ORDER_BE
+        c16_type = c16.id.get_type()
+        assert [c16_type.get_member_name(i) for i in range(2)] == [b"r", b"i"]
+        for i in range(2):
+            member = c16_type.get_member_type(i)
+            assert int(member.get_order()) == h5t.ORDER_BE
+            assert int(member.get_size()) == 8
+        assert bits.id.get_type().equal(h5t.STD_B16BE)
+        assert int(vlen.id.get_type().get_super().get_order()) == h5t.ORDER_BE
+        half = _read(f2)
+        complex_values = _read(c16)
+        raw_bits = _read_with(bits, bits.id.get_type(), ">u2")
+        native_bits = _read_with(bits, h5t.STD_B16LE, "<u2")
+        h5py_vlen = _read(vlen)
+    values = gen.info["values"]
+    assert half.dtype == np.dtype(">f2")
+    assert _bits(half) == _bits(zoo.float_values("float16").astype(">f2"))
+    assert float(half[5]) == 65504.0
+    assert [float.fromhex(v) for v in values["/dtypes/be_f2"]][:7] == half[:7].tolist()
+    assert complex_values.dtype == np.dtype(">c16")
+    assert complex_values[:4].tolist() == [1 + 2j, -3.5 + 0.25j, 0j, 1e30 - 1e-30j]
+    assert math.isnan(complex_values[4].real)
+    assert complex_values[4].imag == 1.0
+    assert complex_values[5] == complex(math.inf, -math.inf)
+    assert values["/dtypes/be_c16"][4] == ["nan", (1.0).hex()]
+    expected_bits = [0x0001, 0x8000, 0xFFFF, 0x1234, 0xBB78, 0]
+    assert raw_bits.tolist() == native_bits.tolist() == expected_bits
+    assert raw_bits.tobytes()[:4] == b"\x00\x01\x80\x00"  # big-endian in memory too
+    assert values["/dtypes/be_bitfield16"] == expected_bits
+    rows = [[1, 2, 3], [], [258], [-(2**31), 2**31 - 1, 0]]
+    assert values["/dtypes/be_vlen_i4"] == rows
+    unswapped = zoo._h5py_reads_vlen_unswapped()
+    for element, row in zip(h5py_vlen, rows, strict=True):
+        if unswapped:  # h5py 3.16: the stored big-endian bytes, labelled native
+            assert np.frombuffer(element.tobytes(), dtype=">i4").tolist() == row
+        else:
+            assert [int(v) for v in element] == row
+    # core's Slicer repairs h5py's mistake: the grid sees the real numbers.
+    read = _slicer_read(gen.zoo, "/dtypes/be_vlen_i4")
+    assert [[int(v) for v in element] for element in read] == rows
+
+
+def test_renderer_cases_enums(gen: Generated) -> None:
+    with h5py.File(gen.zoo, "r") as f:
+        u16 = f["/dtypes/enum_u16"]
+        i64 = f["/dtypes/enum_i64"]
+        u16_labels = h5py.check_enum_dtype(u16.dtype)
+        i64_labels = h5py.check_enum_dtype(i64.dtype)
+        u16_raw = _read_with(u16, u16.id.get_type(), "<u2")
+        i64_raw = _read_with(i64, i64.id.get_type(), "<i8")
+        assert u16.id.get_type().get_super().equal(h5t.STD_U16LE)
+        assert i64.id.get_type().get_super().equal(h5t.STD_I64LE)
+    assert u16_labels == {"IDLE": 0, "RUNNING_AT_FULL_SPEED": 1000, "MAX": 65535}
+    assert i64_labels == {"MIN": -(2**63), "ZERO": 0, "MAX": 2**63 - 1}
+    assert (
+        u16_raw.tolist() == [0, 1000, 65535, 12345, 1000] == gen.info["values"]["/dtypes/enum_u16"]
+    )
+    assert 12345 not in u16_labels.values()
+    assert (
+        i64_raw.tolist() == [-(2**63), 0, 2**63 - 1, 42] == gen.info["values"]["/dtypes/enum_i64"]
+    )
+    assert 42 not in i64_labels.values()
+    assert gen.info["enum_u16"] == u16_labels
+    assert gen.info["enum_i64"] == i64_labels
+
+
+def test_renderer_cases_long_values(gen: Generated) -> None:
+    with h5py.File(gen.zoo, "r") as f:
+        text = _read(f["/dtypes/long_text"])
+        fixed = f["/dtypes/fixed_s4096"]
+        fixed_values = _read(fixed)
+        opaque = f["/dtypes/opaque_1k"]
+        opaque_tag = bytes(opaque.id.get_type().get_tag())
+        opaque_values = _read(opaque)
+        rows = _read(f["/dtypes/vlen_f8_big"])
+        vlen_type = f["/dtypes/vlen_f8_big"].id.get_type()
+        assert vlen_type.get_super().equal(h5t.IEEE_F64LE)
+    big, line = (v.decode("utf-8") for v in text)
+    assert len(big.encode("utf-8")) == 1 << 20
+    assert len(big) > 1_000_000  # the popover clips it at 1,000,000 characters
+    assert big.startswith("long text ✓ 日本語 · The quick brown fox")
+    assert len(line) == 300
+    assert "\t" in line
+    assert "\n" in line
+    assert gen.info["long_text"]["bytes"] == [1 << 20, 300]
+    assert gen.info["long_text"]["chars"] == [len(big), 300]
+    assert fixed.dtype == np.dtype("S4096")
+    assert len(fixed_values[0]) == 4096  # fills every byte: no NUL padding at all
+    assert fixed_values[0] == b"0123456789abcdef" * 256
+    assert fixed_values[1:].tolist() == [b"short value", b""]
+    assert opaque.dtype == np.dtype("V1024")
+    assert opaque_tag == b""
+    seeded = FixtureContext(gen.out, PROFILES["ci"]).rng("zoo.opaque_1k")
+    expected = seeded.integers(0, 256, size=(3, 1024), dtype=np.uint8)
+    assert [bytes(v) for v in opaque_values] == [row.tobytes() for row in expected]
+    assert [len(r) for r in rows] == [1, 2**17, 0, 3]
+    assert rows[0].tolist() == [0.5]
+    np.testing.assert_array_equal(rows[1], np.arange(2**17, dtype="<f8") * 0.25)
+    assert rows[3][:2].tolist() == [1.5, -2.25]
+    assert math.isnan(rows[3][2])
+
+
+def test_renderer_cases_compound_refs(gen: Generated) -> None:
+    with h5py.File(gen.zoo, "r") as f:
+        dset = f["/dtypes/compound_refs"]
+        dtype = dset.dtype
+        rows = _read(dset)
+        assert dtype.names == ("obj", "reg", "kind", "note")
+        assert h5py.check_ref_dtype(dtype["obj"]) is h5py.Reference
+        assert h5py.check_ref_dtype(dtype["reg"]) is h5py.RegionReference
+        assert h5py.check_enum_dtype(dtype["kind"]) == {"RED": 0, "GREEN": 1, "BLUE": 2}
+        note = h5py.check_string_dtype(dtype["note"])
+        assert note is not None
+        assert (note.encoding, note.length) == ("utf-8", None)
+        targets = [f[row["obj"]] if row["obj"] else None for row in rows]
+        assert isinstance(targets[0], h5py.Dataset)
+        assert isinstance(targets[1], h5py.Group)
+        assert isinstance(targets[2], h5py.Datatype)
+        assert targets[3] is None
+        wanted = ["/dtypes/int32", "/groups/empty", "/types/compound_t"]
+        assert [_addr(t) for t in targets[:3]] == [_addr(f[p]) for p in wanted]
+        selections = []
+        for row in rows[:3]:
+            region = row["reg"]
+            with allow_direct_reads():
+                values = np.ravel(f[region][region])
+            kind = int(h5r.get_region(region, f.id).get_select_type())
+            selections.append((_addr(f[region]), kind, values.tolist()))
+        assert not rows[3]["reg"]
+    contiguous = np.arange(100)[:, None] * 1000.0 + np.arange(100)[None, :]
+    five_d = np.arange(2520, dtype="<i2").reshape(3, 4, 5, 6, 7)
+    with h5py.File(gen.zoo, "r") as f:
+        layouts, shapes = _addr(f["/layouts/contiguous"]), _addr(f["/shapes/five_d"])
+    assert selections == [
+        (layouts, h5s.SEL_HYPERSLABS, contiguous[2:5, 3:4].ravel().tolist()),
+        (layouts, h5s.SEL_POINTS, contiguous[[1, 4, 7], [0, 0, 0]].tolist()),
+        (shapes, h5s.SEL_HYPERSLABS, five_d[1, 2:4, 0, 1:3, 5].ravel().tolist()),
+    ]
+    assert rows["kind"].tolist() == [0, 2, 1, 0]
+    assert [bytes(n).decode("utf-8") for n in rows["note"]] == ["first", "ünïcödé", "emoji 🚀", ""]
+    specs = gen.info["compound_refs"]
+    assert [s["obj"] for s in specs] == [*wanted, None]
+    assert [s["reg"]["index"] if s["reg"] else None for s in specs] == [
+        "[2:5, 3:4]",
+        "[[1, 0], [4, 0], [7, 0]]",
+        "[1, 2:4, 0, 1:3, 5]",
+        None,
+    ]
+    assert [s["kind"] for s in specs] == ["RED", "BLUE", "GREEN", "RED"]
+
+
+def test_renderer_cases_cf_time_axes(gen: Generated) -> None:
+    with h5py.File(gen.zoo, "r") as f:
+        noleap = f["/dtypes/time_cf_days_noleap"]
+        bad = f["/dtypes/time_cf_bad_units"]
+        attrs = {
+            name: (dset.attrs["units"], dset.attrs["calendar"])
+            for name, dset in (("noleap", noleap), ("bad", bad))
+        }
+        units_type = h5a.open(noleap.id, b"units").get_type()
+        assert units_type.is_variable_str()  # read by the worker, as zoo's other units
+        noleap_values = _read(noleap)
+        bad_values = _read(bad)
+    assert attrs == {
+        "noleap": ("days since 2000-01-01", "noleap"),
+        "bad": ("hours since 2000-13-45 00:00:00", "standard"),
+    }
+    assert noleap_values.dtype == np.dtype("<i4")
+    assert noleap_values.tolist() == [0, 31, 59, 365, 3650]
+    assert bad_values.tolist() == [0.0, 1.5, 24.0]
+    assert gen.info["attrs"]["/dtypes/time_cf_days_noleap"]["calendar"]["value"] == "noleap"
+
+
 # --- shapes, layouts, filters ------------------------------------------------------------------
 
 
@@ -674,6 +918,28 @@ def test_shapes(gen: Generated) -> None:
     assert np.array_equal(five_d, np.arange(2520, dtype="<i2").reshape(3, 4, 5, 6, 7))
     assert six_d.shape == (2, 3, 4, 2, 3, 4)
     assert np.array_equal(six_d.ravel(), np.arange(576, dtype="<f4") * 0.5)
+
+
+def test_zero_size_and_2d_compound_shapes(gen: Generated) -> None:
+    fields = np.dtype([("a", "<i4"), ("b", "<f8"), ("c", "S8")])
+    with h5py.File(gen.zoo, "r") as f:
+        zero_cols = _read(f["/shapes/zero_cols"])
+        zero_3d = _read(f["/shapes/zero_3d"])
+        zero_compound = _read(f["/shapes/zero_compound"])
+        compound_2d = _read(f["/shapes/compound_2d"])
+        for path in ("/shapes/zero_cols", "/shapes/zero_3d", "/shapes/zero_compound"):
+            assert int(f[path].id.get_storage_size()) == 0, path
+    assert (zero_cols.shape, zero_cols.dtype) == ((5, 0), np.dtype("<i4"))
+    assert (zero_3d.shape, zero_3d.dtype) == ((2, 0, 3), np.dtype("<f4"))
+    assert (zero_compound.shape, zero_compound.dtype) == ((0,), fields)
+    assert (compound_2d.shape, compound_2d.dtype) == ((1000, 4), fields)
+    rows = np.arange(1000)[:, None]
+    cols = np.arange(4)[None, :]
+    assert np.array_equal(compound_2d["a"], rows * 10 + cols)
+    assert np.array_equal(compound_2d["b"], rows + cols * 0.25)
+    assert compound_2d["c"][999, 3] == b"r999c3"
+    assert compound_2d["c"][0, 0] == b"r0c0"
+    assert "/shapes/compound_2d" in gen.info["formulas"]
 
 
 def test_layouts(gen: Generated) -> None:

@@ -198,7 +198,12 @@ def measure_graph_bytes(root: object, *, skip: Iterable[object] = ()) -> int:
     and 17 ms).
     """
     seen = {id(obj) for obj in skip}
-    keep: list[object] = []  # temporaries stay alive, so their ids are not reused meanwhile
+    # Every visited object stays alive until the walk ends, so no id in ``seen`` is reused:
+    # attribute reads can return a new object each time (NumPy's ``dtype.metadata`` and
+    # ``dtype.fields`` give a new mappingproxy per access), and a freed one's address taken by
+    # a later object (another proxy, a ``__dict__`` that ``vars()`` creates) made the walk skip
+    # that object and everything only it reaches.
+    keep: list[object] = []
     stack: list[object] = [root]
     total = 0
     while stack:
@@ -206,6 +211,7 @@ def measure_graph_bytes(root: object, *, skip: Iterable[object] = ()) -> int:
         if obj is None or id(obj) in seen or isinstance(obj, (type, enum.Enum)):
             continue
         seen.add(id(obj))
+        keep.append(obj)
         if isinstance(obj, np.dtype):
             if obj.isbuiltin == 1:
                 continue
@@ -218,9 +224,9 @@ def measure_graph_bytes(root: object, *, skip: Iterable[object] = ()) -> int:
                 stack.extend(fields.values())
             if obj.subdtype is not None:
                 stack.append(obj.subdtype[0])
-            if obj.metadata is not None:
-                keep.append(obj.metadata)
-                stack.append(obj.metadata)
+            metadata = obj.metadata
+            if metadata is not None:
+                stack.append(metadata)
             continue
         if isinstance(obj, np.ndarray):
             total += measure_object_bytes(obj) + NDARRAY_OVERHEAD

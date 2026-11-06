@@ -1,18 +1,31 @@
 """Application entry point and composition root (contract 4.18).
 
 ``main()`` parses the command line before Qt is imported (``--version`` and ``--help`` return in
-about 28 ms [S16b]), sets up logging and the fault log, then starts Qt, the crash hooks, the
-theme, the services and the main window, runs the event loop and shuts down in order.
+about 28 ms [S16b]), sets up logging, applies the allocator policy, sets up the fault log, then
+starts Qt, the crash hooks, the theme, the services and the main window, runs the event loop and
+shuts down in order.
+
+Allocator policy (Milestone 3 contract 3.7, :func:`apply_allocator_policy`). On macOS every
+decode of a gzip chunk otherwise leaves about its decoded size in the process footprint, and
+libmalloc reads ``MallocLargeCache`` only when a process starts [RD8]: so the UI process, when
+the variable is not ``"0"`` (and not frozen, not under ``TINYH5_NO_REEXEC``, with a known
+command line: ``runtime.needs_reexec``), logs it, sets the variable and re-executes itself with
+``os.execv(sys.executable, runtime.reexec_argv())`` before Qt, NumPy or h5py is imported (launch
+to ``main`` 39.6 ms instead of 20.0 ms [L1]); every plain argument stays on the new command line,
+so ``qt_argv`` still lets Qt drop Cocoa's launch echoes. A failing ``execv`` is logged once and
+the app runs without the policy. On Linux ``runtime.apply_malloc_policy()`` sets the glibc
+equivalent in this process (no re-exec).
 
 Nothing here imports Qt at module level: the background worker is started with ``spawn``, and
 the child re-imports the main module (``__mp_main__``). The ``tinyh5`` console script imports
 this module at its top, so a module-level Qt import would load PySide6 into every worker child.
 
 Shutdown (``aboutToQuit``): the window saves its layout and releases what it holds, then
-:meth:`~tinyh5.ui.main_window.AppServices.shutdown` stops the browse service (its I/O thread
-closes every HDF5 handle), the worker process and the stat probe. If the I/O thread does not end
-within 1 s (a long HDF5 call holds h5py's lock), interpreter finalization would hang on that lock
-[Q10b], so the settings are written, logging is flushed and the process ends with ``os._exit``.
+:meth:`~tinyh5.ui.main_window.AppServices.shutdown` stops the grid service, the browse service
+(its I/O thread closes every HDF5 handle), the worker process and the stat probe. If the I/O
+thread does not end within 1 s (a long HDF5 call holds h5py's lock), interpreter finalization
+would hang on that lock [Q10b], so the settings are written, logging is flushed and the process
+ends with ``os._exit``.
 
 ``TINYH5_TEST_QUIT_AFTER_MS`` (tests only): quit that many milliseconds after the first file
 opened or failed to open (after start-up when the command line names no file).
@@ -31,6 +44,7 @@ from types import FrameType
 from typing import IO, TYPE_CHECKING, Any, Final
 
 import tinyh5
+from tinyh5.services import runtime
 from tinyh5.services.cli import CliArgs, parse_cli
 from tinyh5.services.paths import AppPaths
 from tinyh5.services.runtime import enable_fault_log, rotate_fault_log
@@ -47,7 +61,9 @@ __all__ = [
     "LOG_BACKUPS",
     "LOG_MAX_BYTES",
     "QUIT_AFTER_ENV",
+    "apply_allocator_policy",
     "build_services",
+    "hand_grid_settings",
     "main",
     "qt_argv",
     "setup_logging",
@@ -139,6 +155,66 @@ class _ThreadLogger:
 
 
 # ---------------------------------------------------------------------------------------------
+# allocator policy (no Qt; M3 contract 3.7)
+# ---------------------------------------------------------------------------------------------
+def _flush_output() -> None:
+    """Flush the log handlers and the standard streams (``execv`` keeps no Python buffer)."""
+    for handler in logging.getLogger("tinyh5").handlers:
+        try:
+            handler.flush()
+        except (OSError, ValueError):  # a closed stream: nothing left to keep
+            continue
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                continue
+
+
+def apply_allocator_policy(platform: str = sys.platform) -> bool:
+    """Give this process the allocator policy of contract 3.7 before Qt, NumPy or h5py is
+    imported; True when it holds afterwards.
+
+    macOS: when ``runtime.needs_reexec()`` the process logs it, sets ``MallocLargeCache=0`` and
+    re-executes itself (``os.execv`` does not return); an ``OSError`` from ``execv`` restores the
+    environment, is logged once and the app continues without the policy (False). Otherwise True
+    when the variable is ``"0"``. Linux: ``runtime.apply_malloc_policy()`` (glibc ``mallopt``,
+    in-process). Elsewhere False, doing nothing. Main thread, once, after logging is set up."""
+    if platform.startswith("linux"):
+        applied = runtime.apply_malloc_policy(platform)
+        log.info("allocator policy: glibc mallopt %s", "applied" if applied else "not applied")
+        return applied
+    if platform != "darwin":
+        return False
+    name = runtime.MALLOC_LARGE_CACHE_ENV
+    if not runtime.needs_reexec(platform=platform):
+        value = os.environ.get(name)
+        log.info("allocator policy: %s=%s", name, "unset" if value is None else value)
+        return value == "0"
+    env = runtime.malloc_env(platform)
+    saved = {key: os.environ.get(key) for key in env}
+    argv = runtime.reexec_argv()
+    log.info("re-executing the app with %s=0 for the macOS allocator policy", name)
+    _flush_output()
+    os.environ.update(env)
+    try:
+        os.execv(sys.executable, argv)  # noqa: S606  (this interpreter, its own command line)
+    except OSError:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        log.warning(
+            "could not re-execute the app with %s=0; running without the allocator policy",
+            name,
+            exc_info=True,
+        )
+        return False
+
+
+# ---------------------------------------------------------------------------------------------
 # services (Qt)
 # ---------------------------------------------------------------------------------------------
 def build_services(
@@ -153,7 +229,8 @@ def build_services(
 ) -> AppServices:
     """Every service of the window, built on the UI thread: the stat probe, the I/O service
     (thread mode; its ``IoContext`` is created on the I/O thread), the worker client, the
-    task registry, the browse service, the budget bridge, the recent list and the sample file.
+    task registry, the browse service, the data grid's service (M3 4.3), the budget bridge, the
+    recent list and the sample file.
 
     ``start_worker``: start the worker process on the next event-loop pass
     (``QTimer.singleShot(0, ...)``), i.e. once the window is shown; the spawn itself runs on the
@@ -167,6 +244,7 @@ def build_services(
 
     from tinyh5.services.browse import BrowseService  # noqa: PLC0415
     from tinyh5.services.budget_bridge import BudgetBridge  # noqa: PLC0415
+    from tinyh5.services.grid_service import GridService  # noqa: PLC0415
     from tinyh5.services.io_context import IoContext  # noqa: PLC0415
     from tinyh5.services.io_service import IoService  # noqa: PLC0415
     from tinyh5.services.recent import RecentFiles  # noqa: PLC0415
@@ -182,6 +260,7 @@ def build_services(
     worker = WorkerClient(budget)
     tasks = TaskRegistry()
     browse = BrowseService(io, worker, tasks, budget, stat, router)
+    grid = GridService(io, worker, browse, tasks, budget)
     bridge = BudgetBridge(budget)
     sample = SampleFile()
     services = AppServices(
@@ -195,6 +274,7 @@ def build_services(
         stat=stat,
         sample=sample,
         paths=paths,
+        grid=grid,
     )
     if start_worker:
         QTimer.singleShot(0, worker.start)
@@ -212,6 +292,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return args.exit_code
     paths = AppPaths.default()
     setup_logging(paths)
+    apply_allocator_policy()  # on macOS this may re-execute the process (it then never returns)
     rotated = rotate_fault_log(paths)
     fault_file = enable_fault_log(paths)
     threads = _ThreadLogger()
@@ -306,6 +387,7 @@ def _run(args: CliArgs, paths: AppPaths) -> int:
         crash=crash,
         event_filter=events,
     )
+    hand_grid_settings(window, settings)
     worker_state = getattr(services.worker, "stateChanged", None)
     if worker_state is not None:
         worker_state.connect(lambda state: _log_worker_state(services, state))
@@ -321,6 +403,15 @@ def _run(args: CliArgs, paths: AppPaths) -> int:
     settings.sync()
     log.info("TinyH5 exited with code %d", code)
     return code
+
+
+def hand_grid_settings(window: MainWindow, settings: Settings) -> None:
+    """Read the persisted number format and pinned-index setting once at start and hand them
+    to the window (M3 4.7): the Data menu's Number Format radios and Pin Index Column show
+    them. The grid itself reads them from ``settings`` when it is built."""
+    registry = window.registry
+    registry.set_number_format(settings.number_format())
+    registry.set_index_pinned(settings.pin_index())
 
 
 def shutdown_app(

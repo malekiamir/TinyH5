@@ -12,8 +12,12 @@ raw gap since the previous tick; its *lateness* is ``gap - interval``.
   pass/fail check uses ``max_gap_ms``.
 * A **stall** is a tick-to-tick gap of at least ``stall_ms``. Its ``duration_ms`` is that raw
   gap, and its ``tasks`` are the labels of the I/O jobs whose ``TaskTrace`` overlaps
-  ``[previous tick, this tick]`` (``io.trace()`` plus the running ``io.busy()``). GIL-held stalls
-  cannot be attributed by stack sampling [S5][G1]; the I/O trace can.
+  ``[previous tick, this tick]`` (``io.trace()`` plus the running ``io.busy()``), followed by
+  the UI work that overlaps it: each source given to :meth:`EventLoopWatchdog.add_ui_trace`
+  (the data grid's ``PaintTrace``: paints and tile applications, M3 4.7 [TS5]) contributes one
+  label per part, ``"UI cells 31.2 ms"`` or ``"UI cells 3× 31.2 ms"`` (the summed durations of
+  that part's overlapping entries). GIL-held stalls cannot be attributed by stack sampling
+  [S5][G1]; the I/O and paint traces can (the grid probe's stalls had UI-side causes only).
 
 App: 10 ms interval, started only while the debug overlay is shown or ``TINYH5_WATCHDOG=1``
 (0.11-0.14 % CPU but 100 wakeups per second [S1]). Tests: 5 ms (error at most 5 ms [S2]).
@@ -25,6 +29,7 @@ import logging
 import os
 import time
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, Protocol
 
@@ -43,6 +48,7 @@ __all__ = [
     "EventLoopWatchdog",
     "Stall",
     "TraceSource",
+    "UiTraceSource",
     "WatchdogReport",
     "env_enabled",
 ]
@@ -61,6 +67,11 @@ MAX_STALLS: Final = 1_000
 MAX_STALL_TASKS: Final = 8
 #: At most one log line per this many seconds (a stall storm must not flood the log).
 _LOG_INTERVAL_S: Final = 1.0
+
+
+#: A UI trace: ``(part, started_ns, duration_ms)`` entries on the ``time.perf_counter_ns()``
+#: clock, oldest first (``GridController.paint_trace.entries``).
+type UiTraceSource = Callable[[], Sequence[tuple[str, int, float]]]
 
 
 def env_enabled() -> bool:
@@ -122,6 +133,24 @@ def _overlapping_labels(source: TraceSource, start_ns: int, end_ns: int) -> tupl
     return tuple(labels)
 
 
+def _overlapping_ui(
+    entries: Sequence[tuple[str, int, float]], start_ns: int, end_ns: int
+) -> list[str]:
+    """One label per part of the UI trace entries overlapping ``[start_ns, end_ns]``, in the
+    order of each part's first overlapping entry: ``"UI {part} {ms} ms"``, with ``"{n}× "``
+    before the summed duration when the part has several."""
+    parts: dict[str, list[float]] = {}
+    for part, started_ns, duration_ms in entries:
+        ended_ns = started_ns + int(duration_ms * 1_000_000)
+        if started_ns <= end_ns and ended_ns >= start_ns:
+            parts.setdefault(part, []).append(duration_ms)
+    labels: list[str] = []
+    for part, durations in parts.items():
+        count = f"{len(durations)}× " if len(durations) > 1 else ""
+        labels.append(f"UI {part} {count}{sum(durations):.1f} ms")
+    return labels
+
+
 class EventLoopWatchdog(QObject):
     """Heartbeat on the UI thread. ``updated`` is emitted at most every ``publish_ms``.
 
@@ -145,6 +174,7 @@ class EventLoopWatchdog(QObject):
         self._stall_ms = float(stall_ms)
         self._publish_ns = max(0, int(publish_ms)) * 1_000_000
         self._io = io
+        self._ui_traces: list[UiTraceSource] = []
         self._raw = LatencyStats()
         self._corrected = LatencyStats()
         self._stalls: deque[Stall] = deque(maxlen=MAX_STALLS)
@@ -179,6 +209,19 @@ class EventLoopWatchdog(QObject):
         self._max_gap_ms = 0.0
         self._last_ns = time.perf_counter_ns()
         self._last_publish_ns = self._last_ns
+
+    def add_ui_trace(self, source: UiTraceSource) -> None:
+        """Attribute stalls to the UI work ``source()`` lists as well (M3 4.7 [TS5]): the
+        entries of a ``PaintTrace`` overlapping a stall join its ``tasks`` after the I/O
+        labels. Read on the UI thread only when a stall is recorded. Adding a source twice
+        keeps one; a source that raises is dropped (logged once as a warning)."""
+        if source not in self._ui_traces:
+            self._ui_traces.append(source)
+
+    def remove_ui_trace(self, source: UiTraceSource) -> None:
+        """Stop reading ``source`` (a released grid); unknown sources are ignored."""
+        if source in self._ui_traces:
+            self._ui_traces.remove(source)
 
     @property
     def running(self) -> bool:
@@ -239,6 +282,8 @@ class EventLoopWatchdog(QObject):
                 tasks = _overlapping_labels(self._io, start_ns, end_ns)
             except Exception:
                 log_override_error(self, "_record_stall")
+        if self._ui_traces:
+            tasks = self._with_ui_labels(tasks, start_ns, end_ns)
         stall = Stall(at_ns=end_ns, duration_ms=gap_ms, tasks=tasks)
         self._stalls.append(stall)
         self._stall_count += 1
@@ -250,3 +295,22 @@ class EventLoopWatchdog(QObject):
                 gap_ms,
                 f" during: {', '.join(tasks)}" if tasks else "",
             )
+
+    def _with_ui_labels(
+        self, tasks: tuple[str, ...], start_ns: int, end_ns: int
+    ) -> tuple[str, ...]:
+        """``tasks`` followed by the labels of the UI traces overlapping the stall."""
+        labels = list(tasks)
+        for source in list(self._ui_traces):
+            try:
+                entries = source()
+            except Exception:
+                log.warning("a UI trace failed; it is no longer read", exc_info=True)
+                self.remove_ui_trace(source)
+                continue
+            for label in _overlapping_ui(entries, start_ns, end_ns):
+                if len(labels) >= MAX_STALL_TASKS:
+                    return tuple(labels)
+                if label not in labels:
+                    labels.append(label)
+        return tuple(labels)

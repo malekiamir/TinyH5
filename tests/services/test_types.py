@@ -176,6 +176,7 @@ def _samples(root: NodeInfo) -> list[object]:
         Located(8, 1, "/wide", "missing", None),
         RequestFailed(9, ("inspector", 0), "inspect", 1, "/x", err),
         TaskInfo(1, "Counting links in /wide", 123, True),
+        TaskInfo(2, "Copying 100,000 cells", 456, True, progress=0.37),
         GroupStats(10, 0, None, False, 3, 5, 1, 1),
     ]
 
@@ -207,6 +208,23 @@ def test_records_crossing_the_process_boundary_pickle(root_info: NodeInfo) -> No
                 assert type(a) is type(b)
             else:
                 assert a == b, f.name
+
+
+def test_task_info_progress() -> None:
+    """M3 contract 4.2.12 [UX24]: ``progress`` is optional (M2 constructions stay valid), a
+    fraction 0..1 when the task reports one."""
+    m2 = TaskInfo(1, "Counting links in /wide", 123, False)
+    assert m2.progress is None
+    copying = TaskInfo(2, "Copying 100,000 cells", 456, True, 0.37)
+    assert copying.progress == 0.37
+    assert copying == TaskInfo(2, "Copying 100,000 cells", 456, True, progress=0.37)
+    assert copying != TaskInfo(2, "Copying 100,000 cells", 456, True, progress=0.38)
+    assert [f.name for f in dataclasses.fields(TaskInfo)][-1] == "progress"
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        copying.progress = 0.5  # type: ignore[misc]
+    clone = pickle.loads(pickle.dumps(copying))  # noqa: S301  (our own bytes)
+    assert clone == copying
+    assert_plain(copying)
 
 
 def test_attr_value_release_is_idempotent() -> None:

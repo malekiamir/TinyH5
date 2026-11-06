@@ -16,6 +16,7 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import (
     QColor,
     QContextMenuEvent,
+    QCursor,
     QFontMetrics,
     QGuiApplication,
     QImage,
@@ -648,6 +649,9 @@ def test_type_ahead_on_wide(
 
         monkeypatch.setattr(type(m), "data", counting_data)
         view.select_flat(r.flat(fid, "/wide/c0000005"))
+        # The pointer stays off the rows: where an earlier test's QTest mouse moves left it, a
+        # scroll makes Qt ask data() for the status tip of the row under it (wave-2 gate).
+        QCursor.setPos(view.viewport().mapToGlobal(QPoint(-40, -40)))
         r.qtbot.wait(50)
         before = len(r.fake.requests)
         data_calls.clear()

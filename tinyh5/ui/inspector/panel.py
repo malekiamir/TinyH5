@@ -32,6 +32,14 @@ the allowance plus that gap (:func:`with_allowance`). Offering the gap alone rep
 allowance, and the offers alternated 4 MB <-> 7 MB with every read refused (review). Copy as
 code shows ``snippet_for`` for the object, or for the attribute selected in the table.
 
+While the Data tab shows a dataset, the window passes the grid's selection to
+:meth:`InspectorPanel.set_grid_selection` and the code view shows ``snippet_for(...,
+selection=...)``: the selection read in the grid's orientation (M3 4.5.5 [UX22]). The newest of
+the two choices wins: a grid selection that changes replaces an attribute's snippet, and picking
+an attribute replaces the selection's. The update runs on a 0 ms coalescing timer (a drag of the
+selection builds one snippet per event-loop pass, not one per mouse move) and only while the
+panel is visible; a hidden Inspector catches up when it is shown again.
+
 The panel connects itself to the browse object's result signals (``BrowseService`` and
 ``FakeBrowse`` have them); construct it after ``connect_browse(model, browse)``. UI thread only.
 """
@@ -44,8 +52,8 @@ import posixpath
 from collections import OrderedDict
 from typing import Final, Literal
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QFont, QGuiApplication
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QFont, QGuiApplication, QShowEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -63,6 +71,7 @@ from tinyh5.core.util import fmt_bytes
 from tinyh5.services.codegen import snippet_for
 from tinyh5.services.describe import OverviewRow, display_text, overview_rows
 from tinyh5.services.errorinfo import ErrorInfo, plain_error
+from tinyh5.services.gridgeom import GridSelection
 from tinyh5.services.ports import BrowsePort, WorkerState
 from tinyh5.services.requests import ViewKey
 from tinyh5.services.types import (
@@ -91,6 +100,7 @@ from tinyh5.ui.errors import (
 )
 from tinyh5.ui.inspector.attributes import AttributesModel, AttributesView, AttrValuePopup
 from tinyh5.ui.inspector.overview import OverviewSection, TokenLabel, fit_to_current
+from tinyh5.ui.theme import log_override_error
 from tinyh5.ui.theme.manager import ThemeManager
 from tinyh5.ui.theme.tokens import Space, Type
 from tinyh5.ui.widgets.banner import Banner
@@ -232,6 +242,18 @@ class InspectorPanel(QWidget):
         self._storage_failure: str | None = None
         self._selected_attr: str | None = None
         self._snippet: str | None = None
+        #: the attribute the shown snippet reads (None: the object or a grid selection)
+        self._code_attr: str | None = None
+        #: (file id, normalised path, selection) the Data tab shows (set_grid_selection)
+        self._grid: tuple[int, str, GridSelection] | None = None
+        #: the grid selection wins over a selected attribute (the newer choice wins)
+        self._grid_first = True
+        #: a grid selection change waits for the panel to be shown
+        self._code_dirty = False
+        self._code_timer = QTimer(self)
+        self._code_timer.setSingleShot(True)
+        self._code_timer.setInterval(0)
+        self._code_timer.timeout.connect(self._on_code_timer)
         self._attr_lease: BudgetLease | None = None
         #: (file id, path, name, vlen, storage bytes, allowance) of the "Show more" read
         self._value_request: tuple[int, str, str, bool, int, int] | None = None
@@ -404,6 +426,7 @@ class InspectorPanel(QWidget):
         """Nothing selected."""
         self._browse.bump(VIEW)
         self._reset()
+        self._grid = None
         self._mode = "empty"
         self._current = None
         self._set_attr_list(None, None)
@@ -422,14 +445,37 @@ class InspectorPanel(QWidget):
         return self._snippet
 
     def copy_code(self) -> None:
-        """Copy the snippet to the clipboard and emit ``copyCodeRequested``."""
+        """Copy the snippet to the clipboard and emit ``copyCodeRequested`` (its attribute is
+        ``None`` while the snippet reads a grid selection)."""
         if self._snippet is None or self._current is None:
             return
         clipboard = QGuiApplication.clipboard()
         if clipboard is not None:
             clipboard.setText(self._snippet)
         file_id, path = self._current
-        self.copyCodeRequested.emit((file_id, path, self._selected_attr))
+        self.copyCodeRequested.emit((file_id, path, self._code_attr))
+
+    def set_grid_selection(self, file_id: int, path: str, selection: GridSelection | None) -> None:
+        """The Data tab's grid selection of dataset ``path`` in ``file_id`` (M3 4.5.5 [UX22]):
+        while it is the object shown here, the code view reads exactly that selection
+        (``snippet_for(..., selection=...)``); ``None`` (the Data tab hidden or closed) gives
+        back the object's snippet. Updated on a 0 ms coalescing timer, only while the panel is
+        visible (a hidden panel updates when it is shown). A selection whose shape is not the
+        shown dataset's (a refreshed file whose dataset changed) is ignored."""
+        if selection is None:
+            changed = self._grid is not None and self._grid[:2] == (file_id, normalize_path(path))
+            if changed:
+                self._grid = None
+        else:
+            entry = (file_id, normalize_path(path), selection)
+            changed = entry != self._grid
+            if changed:
+                self._grid = entry
+                self._grid_first = True
+        if changed:
+            self._code_dirty = True
+            if self.isVisible():
+                self._code_timer.start()
 
     def cached_entries(self) -> int:
         """NodeInfos in the LRU (tests)."""
@@ -439,6 +485,8 @@ class InspectorPanel(QWidget):
     def _select(self, file_id: int, path: str, mode: _Mode, page_error: ErrorInfo | None) -> None:
         self._browse.bump(VIEW)
         self._reset()
+        if self._grid is not None and self._grid[:2] != (file_id, path):
+            self._grid = None  # another object: that dataset's grid selection no longer applies
         self._current = (file_id, path)
         self._mode = mode
         self._page_error = page_error
@@ -489,6 +537,7 @@ class InspectorPanel(QWidget):
         self._storage_failure = None
         self._selected_attr = None
         self._snippet = None
+        self._code_attr = None
         self.copy_code_button.setEnabled(False)
         self.note_banner.hide()
         if self.popup.isVisible():
@@ -795,13 +844,41 @@ class InspectorPanel(QWidget):
             name = self.attributes_model.row(current.row()).name
         if name != self._selected_attr:
             self._selected_attr = name
+            self._grid_first = name is None  # the newer choice wins
             self._update_code()
 
     # ------------------------------------------------------------------ copy as code
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        try:
+            super().showEvent(event)
+            if self._code_dirty:
+                self._code_timer.start()
+        except Exception:
+            log_override_error(self, "showEvent")
+
+    @guarded
+    def _on_code_timer(self) -> None:
+        if not self.isVisible():
+            return  # hidden since: showEvent restarts the timer
+        self._code_dirty = False
+        self._update_code()
+
+    def _grid_selection_for(self, info: NodeInfo) -> GridSelection | None:
+        """The grid selection the snippet reads: the Data tab's, when it is for the object
+        shown, matches its shape and no newer attribute choice replaced it."""
+        grid = self._grid
+        if grid is None or not self._grid_first or self._current is None:
+            return None
+        file_id, path, selection = grid
+        if (file_id, path) != self._current or info.shape != selection.spec.shape:
+            return None
+        return selection
+
     def _update_code(self) -> None:
         info = self._info
         if info is None or self._current is None:
             self._snippet = None
+            self._code_attr = None
             self.copy_code_button.setEnabled(False)
             return
         file_id, _path = self._current
@@ -814,15 +891,22 @@ class InspectorPanel(QWidget):
             kwargs["locking"] = False
         if opened is not None and opened.is_swmr:
             kwargs["swmr"] = True
-        attr = self._selected_attr
+        selection = self._grid_selection_for(info)
+        attr = self._selected_attr if selection is None else None
         unreadable: str | None = None
         if attr is not None:
             i = self.attributes_model.find(attr)
             unreadable = self.attributes_model.row(i).error if i is not None else None
         text = snippet_for(
-            file_path, info, attr=attr, open_kwargs=kwargs or None, attr_unreadable=unreadable
+            file_path,
+            info,
+            attr=attr,
+            open_kwargs=kwargs or None,
+            attr_unreadable=unreadable,
+            selection=selection,
         )
         self._snippet = text
+        self._code_attr = attr
         self.code_view.setPlainText(text)
         self.copy_code_button.setEnabled(True)
         self.code_page.show_content()
@@ -1060,7 +1144,11 @@ class InspectorPanel(QWidget):
             lease.release()
 
     def release_memory(self) -> None:
-        """Release every lease this panel holds (cache, shown list, popup value)."""
+        """Release every lease this panel holds (cache, shown list, popup value) and forget the
+        grid selection."""
+        self._code_timer.stop()
+        self._code_dirty = False
+        self._grid = None
         for _info, lease in self._lru.values():
             lease.release()
         self._lru.clear()

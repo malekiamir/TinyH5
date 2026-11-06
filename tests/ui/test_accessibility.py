@@ -3,7 +3,13 @@ focusable widget has an accessible name (or a button / action text) [H14], every
 widget shows a visible focus indicator (the grabs with and without focus differ in at least 20
 pixels that reach 3:1 against what was there before [H5]), and tree rows expose accessible text
 and description roles. Checked in several window states: the welcome page, a dataset with
-attributes, a group, a soft link, a failed open, and a file banner."""
+attributes, a group, a soft link, a failed open, and a file banner.
+
+Milestone 3 (8.2): the data grid's parts, slice bar, go bar and value card are named (4.4.6,
+4.5.1, 4.5.3) and pass the same checks on the Data tab; Tab follows 6.2's focus order (tree →
+tab bar → dimension pickers → each slider's controls → grid → go bar → Inspector) both ways
+with no trap; every column command works from the keyboard alone; Space on an enum cell opens
+its popover with the raw value."""
 
 from __future__ import annotations
 
@@ -13,10 +19,14 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractButton, QApplication, QToolButton, QWidget
 from pytestqt.qtbot import QtBot
 
+from tests.ui.conftest import GridWindow
 from tests.ui.test_main_window import WAIT_MS, activate, go, open_file
+from tinyh5.services.gridgeom import MIN_COLUMN_PX
+from tinyh5.services.settings import Settings
 from tinyh5.services.types import FileStateEvent
 from tinyh5.ui.main_window import MainWindow
 
@@ -55,13 +65,16 @@ def ring_pixels(without: QImage, with_focus: QImage) -> int:
 
 
 def focusable(window: QWidget) -> list[QWidget]:
-    """Widgets of ``window`` that Tab can reach now."""
+    """Widgets of ``window`` that Tab can reach now. A widget with a focus proxy is never the
+    focus widget (Qt's Tab chain skips it and focusing it focuses the proxy, which is checked
+    on its own): the ``DataGrid`` frame and its cells."""
     return [
         w
         for w in window.findChildren(QWidget)
         if w.isVisible()
         and w.isEnabled()
         and w.focusPolicy() & Qt.FocusPolicy.TabFocus
+        and w.focusProxy() is None
         and w.width() > 0
         and w.height() > 0
         and w.window() is window
@@ -121,11 +134,22 @@ def window(qtbot: QtBot, main_window: MainWindow) -> MainWindow:
 
 
 def settle(qtbot: QtBot, window: MainWindow) -> None:
+    """The inspector and the center have loaded the selection: the summary, or on a dataset's
+    Data tab the grid (opened, its viewport filled)."""
     qtbot.waitUntil(lambda: window.inspector().info() is not None, timeout=WAIT_MS)
-    qtbot.waitUntil(
-        lambda: window.summary().info() is not None or window.summary().state.state() == "error",
-        timeout=WAIT_MS,
-    )
+    qtbot.waitUntil(lambda: window.center().page() != "welcome", timeout=WAIT_MS)
+    if window.center().page() == "data":
+        c = window.grid_panel().controller
+        qtbot.waitUntil(lambda: c.phase not in ("idle", "opening"), timeout=WAIT_MS)
+        if c.phase == "ready":
+            qtbot.waitUntil(lambda: c.filled and not c.in_flight, timeout=WAIT_MS)
+    else:
+        qtbot.waitUntil(
+            lambda: (
+                window.summary().info() is not None or window.summary().state.state() == "error"
+            ),
+            timeout=WAIT_MS,
+        )
     qtbot.waitUntil(
         lambda: window.inspector().attributes_page.state() != "loading", timeout=WAIT_MS
     )
@@ -247,12 +271,15 @@ def test_focus_ring_follows_text_views(
 
 
 def test_tab_cycle_follows_the_panes(
-    qtbot: QtBot, window: MainWindow, ci_fixture_path: Callable[[str], Path]
+    qtbot: QtBot, window: MainWindow, settings: Settings, ci_fixture_path: Callable[[str], Path]
 ) -> None:
     """One Tab cycle of the window (review ui-4): the breadcrumb, then the tree filter right
     before the tree, the summary, the inspector and the status bar. Summary cards and
     Inspector overview rows are rebuilt per selection, and Qt puts new widgets at the end of
-    the window's focus chain (after the status bar), so the panes chain them in place."""
+    the window's focus chain (after the status bar), so the panes chain them in place. The
+    dataset is shown on its Summary tab (M3 8.2; the Data tab's order is
+    ``test_grid_focus_order``)."""
+    settings.set_dataset_tab("summary")
     zoo = open_file(qtbot, window, ci_fixture_path("zoo.h5"))
     go(qtbot, window, zoo, "/netcdf/temperature")
     settle(qtbot, window)
@@ -292,3 +319,191 @@ def test_tab_cycle_follows_the_panes(
     links = inspector.overview.links()
     assert links  # the Dimension N scale links
     assert [describe(link) for link in links if link not in cycle] == []
+
+
+# ---------------------------------------------------------------------------------------------
+# the data grid (M3 8.2)
+# ---------------------------------------------------------------------------------------------
+def spoken(widget: QWidget | None) -> str:
+    assert widget is not None
+    return spoken_name(widget) or widget.objectName()
+
+
+def tab_walk(qtbot: QtBot, start: QWidget, stop: QWidget, *, back: bool = False) -> list[str]:
+    """Press Tab (Shift+Tab with ``back``) from ``start`` until the focus enters ``stop``;
+    the spoken names of the widgets reached, ``stop``'s first one last."""
+    start.setFocus(Qt.FocusReason.TabFocusReason)
+    qtbot.waitUntil(start.hasFocus, timeout=10_000)
+    reached: list[str] = []
+    for _ in range(80):
+        current = QApplication.focusWidget()
+        assert current is not None
+        if back:
+            qtbot.keyClick(current, Qt.Key.Key_Backtab, Qt.KeyboardModifier.ShiftModifier)
+        else:
+            qtbot.keyClick(current, Qt.Key.Key_Tab)
+        widget = QApplication.focusWidget()
+        assert widget is not None
+        reached.append(spoken(widget))
+        if widget is stop or stop.isAncestorOf(widget):
+            return reached
+    pytest.fail(f"Tab never reached {stop.objectName()}: {reached}")
+
+
+def test_grid_parts_are_named_and_show_focus(grid_window: GridWindow) -> None:
+    """4.4.6, 4.5.1, 4.5.3: every part of the Data tab has its accessible name, and every
+    focusable widget of the window is named and shows its focus, for an N-D dataset (slice bar,
+    row labels from a dimension scale), a compound and a compound scalar's value card."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/netcdf/temperature")
+    grid = panel.grid
+    assert grid.cells.accessibleName() == "Data: /netcdf/temperature"
+    assert grid.header.accessibleName() == "Column headers"
+    assert grid.index.accessibleName() == "Row numbers"
+    assert grid.labels.isVisible()
+    assert grid.labels.accessibleName() == "Row labels: lat"
+    assert grid.corner.accessibleName() == "Select all cells"
+    assert (grid.vbar.accessibleName(), grid.hbar.accessibleName()) == ("Rows", "Columns")
+    assert w.center_tabs().accessibleName() == "Dataset views"
+    bar = panel.slicebar
+    assert bar is not None
+    assert bar.accessibleName() == "Slice controls"
+    assert [spoken(x) for x in bar.tab_order()] == [
+        "Rows",
+        "Columns",
+        "Previous time",
+        "time",
+        "Next time",
+        "time index",
+        "Play time",
+    ]
+    assert panel.position.accessibleName() == "Position"
+    assert panel.gobar.field.accessibleName() == "Go to row"
+    settle(qtbot, w)
+    assert check_window(qtbot, w) == []
+    gw.show(zoo, "/dtypes/compound_simple")
+    settle(qtbot, w)
+    assert check_window(qtbot, w) == []
+    card = gw.show(zoo, "/shapes/scalar_compound").card
+    assert card.accessibleName() == "Value of scalar_compound"
+    settle(qtbot, w)
+    assert check_window(qtbot, w) == []
+
+
+def test_grid_focus_order(grid_window: GridWindow) -> None:
+    """6.2: tree → center tab bar → Rows/Columns pickers → per slider [Previous, slider, Next,
+    field, Play] → grid → go bar (when open) → Inspector, and Shift+Tab back the same way: no
+    stop is skipped and Tab never stays inside the grid (WCAG 2.1.2), also after the slice bar
+    was rebuilt for another dataset and for new dimensions."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    gw.show(zoo, "/netcdf/temperature")
+    tree, inspector = w.tree_view(), w.inspector()
+    expected = [
+        "Dataset views",
+        "Rows",
+        "Columns",
+        "Previous time",
+        "time",
+        "Next time",
+        "time index",
+        "Play time",
+        "Data: /netcdf/temperature",
+    ]
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[:-1] == expected
+    backward = tab_walk(qtbot, inspector.attributes_view, tree, back=True)
+    assert [n for n in backward if n in expected] == expected[::-1]
+    assert backward[-1] == "Object tree"
+    panel = gw.show(zoo, "/shapes/six_d")  # another bar, four sliders
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[:3] == ["Dataset views", "Rows", "Columns"]
+    assert forward[-2] == "Data: /shapes/six_d"
+    assert len(forward) == 3 + 4 * 5 + 2
+    assert panel.slicebar is not None
+    panel.slicebar.picker.rows.setCurrentIndex(0)  # new dimensions: the rows are rebuilt
+    qtbot.waitUntil(lambda: panel.controller.spec.row_dim == 0, timeout=WAIT_MS)
+    bar = panel.slicebar
+    # widgets added to a shown layout are shown on the next event-loop pass
+    qtbot.waitUntil(lambda: all(x.isVisible() for x in bar.tab_order()), timeout=WAIT_MS)
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[-2] == "Data: /shapes/six_d"
+    assert len(forward) == 3 + 4 * 5 + 2
+    panel = gw.show(zoo, "/layouts/contiguous")  # 2-D: no slice bar; the go bar when open
+    w.registry.action("data.goto_row").trigger()
+    qtbot.waitUntil(panel.gobar.field.hasFocus, timeout=10_000)
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[:4] == [
+        "Dataset views",
+        "Data: /layouts/contiguous",
+        "Go to row",
+        "Close go to row",
+    ]
+
+
+def test_column_commands_from_the_keyboard_alone(grid_window: GridWindow) -> None:
+    """PROMPT 4.4 / WCAG 2.1.1 (7 #28): hide, show all, move, widen, narrow and fit columns
+    with the Data menu's shortcuts while the grid's cells have focus, no mouse."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/layouts/contiguous")
+    c, cells = panel.controller, panel.grid.cells
+    lay = c.layout
+    cells.setFocus(Qt.FocusReason.TabFocusReason)
+    qtbot.waitUntil(cells.hasFocus, timeout=10_000)
+    registry = w.registry
+
+    def press(action_id: str) -> None:
+        action = registry.action(action_id)
+        qtbot.waitUntil(action.isEnabled, timeout=WAIT_MS)
+        sequence = action.shortcut()
+        assert not sequence.isEmpty(), action_id
+        QTest.keySequence(cells, sequence)
+        assert cells.hasFocus(), action_id
+
+    qtbot.keyClick(cells, Qt.Key.Key_Right)
+    assert c.selection.current == (0, 1)
+    width = lay.width(1)
+    press("data.widen_column")
+    assert lay.width(1) > width
+    press("data.narrow_column")
+    assert lay.width(1) == width
+    for _ in range(40):
+        press("data.narrow_column")
+    assert lay.width(1) == MIN_COLUMN_PX
+    press("data.fit_column")
+    assert lay.width(1) > MIN_COLUMN_PX
+    press("data.move_column_right")
+    assert (lay.logical(1), lay.logical(2)) == (2, 1)
+    assert c.selection.current == (0, 2)  # the current cell moved with its column
+    press("data.move_column_left")
+    assert (lay.logical(1), lay.logical(2)) == (1, 2)
+    press("data.hide_column")
+    assert lay.visual(1) is None
+    assert lay.hidden_count == 1
+    press("data.show_columns")
+    assert lay.hidden_count == 0
+
+
+def test_space_on_an_enum_cell_opens_its_value(grid_window: GridWindow) -> None:
+    """Space on a loaded cell opens the popover (5.1): for an enum cell its tooltip text,
+    which carries the raw value (``RED = 0``) a keyboard user cannot hover for."""
+    gw = grid_window
+    qtbot = gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/dtypes/enum_i1")
+    cells = panel.grid.cells
+    cells.setFocus(Qt.FocusReason.TabFocusReason)
+    qtbot.waitUntil(cells.hasFocus, timeout=10_000)
+    assert panel.controller.selection.current == (0, 0)
+    qtbot.keyClick(cells, Qt.Key.Key_Space)
+    popup = panel.popup
+    qtbot.waitUntil(lambda: popup.isVisible() and "RED = 0" in popup.text(), timeout=WAIT_MS)
+    assert popup.objectName() == "cellValuePopup"
+    assert popup.accessibleName() == "Cell value"
+    qtbot.keyClick(popup, Qt.Key.Key_Escape)
+    qtbot.waitUntil(lambda: not popup.isVisible(), timeout=WAIT_MS)

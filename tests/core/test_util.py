@@ -580,6 +580,48 @@ def test_measure_graph_follows_dtypes_arrays_and_scalars() -> None:
     assert measure_graph_bytes([arr]) >= arr.nbytes + NDARRAY_OVERHEAD
 
 
+class _Base:
+    __slots__ = ("box", "n")
+
+
+class _Fresh(_Base):
+    """``box`` reads as a new list each time, as NumPy's ``dtype.metadata`` and
+    ``dtype.fields`` give a new mappingproxy per access."""
+
+    __slots__ = ()
+
+    def __init__(self, n: int) -> None:
+        self.n = n
+
+    @property  # shadows the base's slot on purpose
+    def box(self) -> list[str]:
+        return [str(self.n) * 50]
+
+
+def test_measure_graph_counts_objects_that_attribute_reads_create() -> None:
+    """Wave-3a gate: the walk keeps every visited object alive. It used to drop each temporary
+    once visited, so the next object CPython placed at its address (here: the second fresh
+    list, from the list free list) counted as seen and was skipped with all it reaches; the
+    grid's ``GridOpened.nbytes`` (dtype metadata proxies, ``__dict__``\\ s made by ``vars()``)
+    then came out short in some test orders."""
+    a, b = _Fresh(1), _Fresh(2)
+    root = (a, b)
+    per_object = sys.getsizeof([""]) + sys.getsizeof("1" * 50)
+    want = (
+        sys.getsizeof(root)
+        + sys.getsizeof(a)
+        + sys.getsizeof(b)
+        + sys.getsizeof(1)
+        + sys.getsizeof(2)
+        + 2 * per_object
+    )
+    for _ in range(20):
+        assert measure_graph_bytes(root) == want
+    refs = np.dtype("O", metadata={"ref": "x" * 300})
+    other = np.dtype("O", metadata={"ref": "y" * 300})
+    assert measure_graph_bytes((refs, other)) > 2 * sys.getsizeof("x" * 300)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX descriptors")
 def test_open_file_count_follows_opened_files(tmp_path: Path) -> None:
     before = open_file_count()

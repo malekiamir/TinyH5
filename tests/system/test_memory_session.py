@@ -1,0 +1,255 @@
+"""The scripted memory session (contract 8.6; PROMPT 7) in a fresh interpreter.
+
+The test runs :mod:`tests.system.session_main` (the real ``MainWindow`` and services offscreen,
+``MemoryBudget(256 MiB)``, 500 seeded jumps round-robin over G3's six datasets, then the end of
+each) with the command and environment of :func:`~tests.system.session_main.session_argv` and
+:func:`~tests.system.session_main.session_env`, and asserts on the JSON the child writes:
+
+* Σ peaks ≤ Σ baselines + 1.15 × budget over the UI process and the worker (the tighter
+  reading of PROMPT 7, D-16). Peaks are the OS's own per-process peak counters read at the end
+  while both processes live: macOS ``ri_lifetime_max_phys_footprint``, Linux ``VmHWM`` (reset at
+  the baseline), Windows ``peak_wset`` (:mod:`tests.system.peakmem`) [TS3]. The wave-3b gate
+  measured Σ peaks − Σ baselines = 0.276-0.283 × budget in 5 sessions here (74.2-75.9 MB).
+* The event loop during the steps: max gap ≤ ``scenario_max_gap_ms()`` and p99* ≤
+  ``scenario_p99_ms()`` (8.4's scenario limits; ``TINYH5_STRICT_TIMING=1`` for the strict ones),
+  for a window of at least 1,000 ticks as every scenario's [S4].
+* The worker's pid unchanged, no ``WorkerCrashed`` (no state after the first ``ready``), a clean
+  shutdown, the budget never ``over_limit``, no ``ERROR`` from a ``tinyh5`` logger in the child,
+  every dataset shown and every jump ended in "filled" or the designed error state.
+* With ``TINYH5_EXPECT_MEMORY_CAP`` set (the CI ``memory-cap`` job runs pytest inside a
+  ``systemd-run --scope -p MemoryMax=768M -p MemorySwapMax=0`` scope), the cgroup's
+  ``memory.max`` equals it and ``memory.events`` reports no OOM kill.
+
+``TINYH5_SESSION_MALLOC=0`` runs the child without ``runtime.malloc_env()`` (the ``memory-cap``
+job runs the session both ways to record Linux ``VmHWM`` and ``memory.peak`` with and without
+the glibc variables, 11.3 #2); ``TINYH5_SESSION_SEED`` changes the seed. The JSON is copied to
+``memory-session-{platform}-{malloc|nomalloc}.json`` in ``TINYH5_SESSION_JSON_DIR`` (CI uploads
+it; default: the test's temp folder) with the parent's swap and load before and after.
+Wall time about 25 s per session [TS4].
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Final
+
+import pytest
+
+from tests.conftest import FixtureStore
+from tests.system.session_main import (
+    BUDGET_MIB,
+    DATASETS,
+    JUMPS,
+    LIMIT_FACTOR,
+    SEED,
+    session_argv,
+    session_env,
+)
+from tests.timing import scenario_max_gap_ms, scenario_p99_ms, strict
+
+pytestmark = [pytest.mark.memory, pytest.mark.gui, pytest.mark.slow]
+
+REPO: Final = Path(__file__).resolve().parents[2]
+#: Longest run of one session (about 25 s here; CI runners are 2-3x slower).
+SESSION_TIMEOUT_S: Final = 600
+EXPECT_CAP_ENV: Final = "TINYH5_EXPECT_MEMORY_CAP"
+MALLOC_SWITCH_ENV: Final = "TINYH5_SESSION_MALLOC"
+SEED_ENV: Final = "TINYH5_SESSION_SEED"
+JSON_DIR_ENV: Final = "TINYH5_SESSION_JSON_DIR"
+#: The fixture of each file the session opens.
+FIXTURE_OF: Final = {
+    "huge_sparse.h5": "huge_sparse",
+    "huge_contig.h5": "huge_contig",
+    "big_table.h5": "big_table",
+}
+#: A measuring window's minimum tick count for the scenario limits (M2 8.3 [S4]).
+MIN_TICKS: Final = 1_000
+#: Worker states that mean it died or could not start (8.6: no ``WorkerCrashed``).
+BAD_WORKER_STATES: Final = frozenset({"restarting", "unavailable", "stopped"})
+
+
+def fixtures_root(fixtures: FixtureStore) -> Path:
+    """The folder holding the session's three fixture files (generated on first use)."""
+    roots = {fixtures.path(FIXTURE_OF[name], name).parent for name, _p in DATASETS}
+    assert len(roots) == 1, roots
+    return roots.pop()
+
+
+def machine() -> dict[str, Any]:
+    """Swap in use and the load average (8.4: reported with every timed run)."""
+    out: dict[str, Any] = {"time": time.strftime("%H:%M:%S")}
+    try:
+        import psutil
+
+        out["swap_used_mb"] = round(psutil.swap_memory().used / 1e6, 1)
+    except Exception:
+        out["swap_used_mb"] = None
+    try:
+        out["load"] = [round(x, 2) for x in os.getloadavg()]
+    except (AttributeError, OSError):  # Windows
+        out["load"] = None
+    return out
+
+
+def run_session(
+    fixtures: FixtureStore, tmp_path: Path, *, jumps: int, malloc: bool, seed: int = SEED
+) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:
+    """Run the child with the CI command and environment; returns its JSON and the process."""
+    out = tmp_path / "session.json"
+    argv = session_argv(out, fixtures_root(fixtures), tmp_path / "work", jumps=jumps, seed=seed)
+    before = machine()
+    t0 = time.perf_counter()
+    proc = subprocess.run(
+        argv,
+        cwd=REPO,
+        env=session_env(malloc=malloc),
+        capture_output=True,
+        text=True,
+        timeout=SESSION_TIMEOUT_S,
+        check=False,
+    )
+    wall = time.perf_counter() - t0
+    output = (
+        f"exit {proc.returncode} after {wall:.1f} s\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
+    )
+    assert out.exists(), output
+    result: dict[str, Any] = json.loads(out.read_text(encoding="utf-8"))
+    result["runner"] = {
+        "argv": argv,
+        "rc": proc.returncode,
+        "wall_s": round(wall, 2),
+        "before": before,
+        "after": machine(),
+        "malloc_env": malloc,
+        "strict": strict(),
+        "parent_cgroup": _parent_cgroup(),
+    }
+    out.write_text(json.dumps(result, indent=1, default=str), encoding="utf-8")
+    return result, proc
+
+
+def _parent_cgroup() -> dict[str, Any] | None:
+    from tests.system.peakmem import cgroup_memory
+
+    return cgroup_memory()
+
+
+def sums(result: dict[str, Any]) -> tuple[int, int, int]:
+    """(Σ baselines, Σ peaks, limit) in bytes over the UI process and the worker."""
+    base, end = result["baseline"], result["end"]
+    baselines = base["ui"]["current"] + base["worker"]["current"]
+    peaks = end["ui"]["peak"] + end["worker"]["peak"]
+    limit = baselines + int(LIMIT_FACTOR * result["budget_bytes"])
+    return baselines, peaks, limit
+
+
+def summary(result: dict[str, Any]) -> str:
+    """One paragraph for the report (and for a failure message)."""
+    if "end" not in result or "baseline" not in result:
+        return f"incomplete session: errors {result.get('errors')}"
+    baselines, peaks, limit = sums(result)
+    budget = result["budget_bytes"]
+    base, end = result["baseline"], result["end"]
+    w = result.get("watchdog", {})
+    run = result.get("runner", {})
+    return (
+        f"session (seed {result['seed']}, {result['jumps']} jumps, malloc env "
+        f"{run.get('malloc_env')}): baselines UI {base['ui']['current'] / 1e6:.1f} + worker "
+        f"{base['worker']['current'] / 1e6:.1f} = {baselines / 1e6:.1f} MB; peaks UI "
+        f"{end['ui']['peak'] / 1e6:.1f} + worker {end['worker']['peak'] / 1e6:.1f} = "
+        f"{peaks / 1e6:.1f} MB; limit {limit / 1e6:.1f} MB; peaks - baselines "
+        f"{(peaks - baselines) / 1e6:.1f} MB = {(peaks - baselines) / budget:.3f} x budget; "
+        f"budget max used {result['budget']['max_used'] / 1e6:.1f} MB; watchdog max gap "
+        f"{w.get('max_gap_ms')} ms, p99* {w.get('p99_corrected_ms')} ms, {w.get('stall_count')} "
+        f"stalls; steps {result.get('steps_wall_s')} s, child {result.get('wall_s')} s; swap "
+        f"{run.get('before', {}).get('swap_used_mb')} -> {run.get('after', {}).get('swap_used_mb')}"
+        f" MB, load {run.get('before', {}).get('load')} -> {run.get('after', {}).get('load')}; "
+        f"cgroup {result.get('cgroup')}"
+    )
+
+
+def check_session(result: dict[str, Any], *, jumps: int) -> None:
+    """The pass rule of 8.6 on one session's JSON."""
+    text = summary(result)
+    assert result["errors"] == [], f"{text}\n{result['errors']}"
+    assert result.get("logged_error_count") == 0, result.get("logged_errors")
+    assert result["clean_shutdown"] is True, text
+    # every dataset shown, every jump "filled" or the designed error state
+    outcomes: dict[str, dict[str, int]] = result["outcomes"]
+    assert set(outcomes) == {f"{f}:{p}" for f, p in DATASETS}, outcomes
+    done = sum(n for o in outcomes.values() for k, n in o.items() if k.startswith("jump:"))
+    ends = sum(n for o in outcomes.values() for k, n in o.items() if k.startswith("end:"))
+    assert (done, ends) == (jumps, len(DATASETS)), outcomes
+    for name, kinds in outcomes.items():
+        phases = {k.split(":", 1)[1] for k in kinds}
+        assert phases <= {"ready", "error"}, (name, kinds)
+    for key in result.get("fatal", {}):  # the designed error states only
+        assert key.startswith("ChunkTooLargeError"), result["fatal"]
+    # the worker lived through the session
+    assert result["worker_pid_start"] == result["worker_pid_end"], text
+    states = result["worker_states"]
+    assert not BAD_WORKER_STATES & set(states), states
+    # the budget held
+    assert result["budget"]["over_limit_seen"] == [], result["budget"]
+    # memory: PROMPT 7's formula
+    _baselines, peaks, limit = sums(result)
+    assert peaks <= limit, text
+    # responsiveness during the session: the scenario limits need a window of at least
+    # MIN_TICKS ticks [S4] (the 500 jumps give about 4,800; a 3-jump run about 230)
+    w = result["watchdog"]
+    assert w["ticks"] > 0, text
+    if w["ticks"] >= MIN_TICKS:
+        assert w["max_gap_ms"] <= scenario_max_gap_ms(), text
+        assert w["p99_corrected_ms"] <= scenario_p99_ms(), text
+    # a hard cap (CI memory-cap): the scope is capped as expected and nothing was OOM-killed
+    cap = os.environ.get(EXPECT_CAP_ENV, "").strip()
+    if cap:
+        cgroup = result.get("cgroup") or {}
+        assert cgroup.get("max") == int(cap), cgroup
+        assert cgroup.get("events", {}).get("oom_kill", 0) == 0, cgroup
+        parent = result["runner"].get("parent_cgroup") or {}
+        assert parent.get("events", {}).get("oom_kill", 0) == 0, parent
+
+
+def save_artifact(result_path: Path, *, malloc: bool) -> Path | None:
+    """Copy the session JSON to ``TINYH5_SESSION_JSON_DIR`` (CI uploads ``memory-session-*``)."""
+    target = os.environ.get(JSON_DIR_ENV, "").strip()
+    if not target:
+        return None
+    folder = Path(target)
+    folder.mkdir(parents=True, exist_ok=True)
+    name = f"memory-session-{sys.platform}-{'malloc' if malloc else 'nomalloc'}.json"
+    shutil.copyfile(result_path, folder / name)
+    return folder / name
+
+
+def test_memory_session(fixtures: FixtureStore, tmp_path: Path, record_property: Any) -> None:
+    """500 jumps and the ends of G3's datasets at 256 MiB stay within PROMPT 7's memory
+    formula, responsive, with one worker and a clean shutdown."""
+    malloc = os.environ.get(MALLOC_SWITCH_ENV, "1").strip() != "0"
+    seed = int(os.environ.get(SEED_ENV, str(SEED)))
+    result, proc = run_session(fixtures, tmp_path, jumps=JUMPS, malloc=malloc, seed=seed)
+    save_artifact(tmp_path / "session.json", malloc=malloc)
+    text = summary(result)
+    sys.stdout.write(text + "\n")
+    if "end" in result:
+        baselines, peaks, limit = sums(result)
+        for key, value in (
+            ("sum_baselines_mb", round(baselines / 1e6, 1)),
+            ("sum_peaks_mb", round(peaks / 1e6, 1)),
+            ("limit_mb", round(limit / 1e6, 1)),
+            ("margin_x_budget", round((peaks - baselines) / result["budget_bytes"], 3)),
+            ("max_gap_ms", result["watchdog"]["max_gap_ms"]),
+            ("p99_corrected_ms", result["watchdog"]["p99_corrected_ms"]),
+        ):
+            record_property(f"memory_session_{key}", value)
+    assert proc.returncode == 0, f"{text}\n{proc.stderr[-4000:]}"
+    assert "Traceback" not in proc.stderr, proc.stderr[-4000:]
+    assert result["budget_mib"] == BUDGET_MIB
+    check_session(result, jumps=JUMPS)

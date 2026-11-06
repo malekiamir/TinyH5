@@ -36,6 +36,13 @@ new process. A cancelled request that only waits behind another job is never a r
 the child answers its CANCEL when it next reads the pipe. Such client-initiated terminations
 never count as crashes. A reply the process sent before the client ended it is still
 delivered (it was taken out of the requests to re-send when it arrived).
+
+Allocator policy (M3 contract 3.7): a spawned child inherits the environment when it starts,
+and libmalloc reads ``MallocLargeCache`` only then, so the writer thread sets
+``runtime.malloc_env()`` in ``os.environ`` right before each ``Process.start()`` and restores the
+previous values right after (one lock for every client); only values that differ are written,
+so a process that already has the policy (the re-executed app, a test session) never changes
+its environment.
 """
 
 from __future__ import annotations
@@ -46,11 +53,12 @@ import functools
 import itertools
 import logging
 import multiprocessing
+import os
 import queue
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
@@ -60,6 +68,7 @@ from tinyh5.core.budget import MIN_TOTAL, WORKER, BudgetSnapshot, MemoryBudget
 from tinyh5.services.errorinfo import ErrorInfo, plain_error
 from tinyh5.services.ports import WorkerState
 from tinyh5.services.requests import Priority
+from tinyh5.services.runtime import malloc_env
 from tinyh5.services.worker_main import worker_main
 from tinyh5.services.worker_protocol import JOB_OPS, WLog, WOp, WReply, WRequest
 
@@ -112,6 +121,33 @@ WORKER_UNAVAILABLE: Final = plain_error(
 _ORPHANED_BRIDGES: list[QObject] = []
 
 _STOP: Final = ("stop",)
+
+#: Serialises the environment change around ``Process.start()``: each client's writer thread
+#: spawns its own processes, and one thread's restore must not undo another's start.
+_SPAWN_ENV_LOCK: Final = threading.Lock()
+
+
+@contextlib.contextmanager
+def _malloc_policy_environ() -> Iterator[None]:
+    """Writer thread: ``os.environ`` holds ``runtime.malloc_env()`` while the body runs (the
+    ``Process.start()`` of a spawned child, which inherits the environment then), and every
+    variable it changed gets its previous value back (or is removed) right after, also when the
+    start fails. Variables that already hold the policy's value are not written at all."""
+    with _SPAWN_ENV_LOCK:
+        saved: dict[str, str | None] = {}
+        try:
+            for name, value in malloc_env().items():
+                previous = os.environ.get(name)
+                if previous != value:
+                    saved[name] = previous
+                    os.environ[name] = value
+            yield
+        finally:
+            for name, previous in saved.items():
+                if previous is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = previous
 
 
 # ---------------------------------------------------------------------------------- messages
@@ -310,7 +346,8 @@ def _respawn(shared: _Shared, bridge_ref: weakref.ref[_Bridge], epoch: int) -> N
             daemon=True,
         )
         try:
-            process.start()
+            with _malloc_policy_environ():
+                process.start()
         finally:
             child_conn.close()  # the child's copy only: EOF reaches the reader when it dies
     except Exception as exc:
@@ -499,12 +536,18 @@ class WorkerClient(QObject):
         name: str = "",
         rows: tuple[tuple[int, str, int], ...] = (),
         value: int = 0,
+        paths: tuple[str, ...] = (),
+        names: tuple[str, ...] = (),
+        addrs: tuple[int, ...] = (),
+        index: tuple[int, ...] = (),
+        fields: tuple[str, ...] = (),
         priority: Priority = Priority.VISIBLE,
         on_reply: Callable[[WReply], None],
     ) -> int:
         """Queue a job; ``on_reply`` gets its one reply on the UI thread. While the worker is
         unavailable the reply (``WorkerUnavailable``) comes on the next event-loop pass.
-        Returns the request id. Thread: UI."""
+        The keywords become the ``WRequest`` fields of the same names, as plain ``str`` and
+        ``int`` values (NumPy integers included). Returns the request id. Thread: UI."""
         op = WOp(op)
         if op not in JOB_OPS:
             raise ValueError(f"{op} is not a job operation (use cancel/close_file)")
@@ -525,6 +568,11 @@ class WorkerClient(QObject):
             rows=tuple((int(r), str(n), int(k)) for r, n, k in rows),
             value=int(value),
             priority=int(priority),
+            paths=tuple(str(p) for p in paths),
+            names=tuple(str(n) for n in names),
+            addrs=tuple(int(a) for a in addrs),
+            index=tuple(int(i) for i in index),
+            fields=tuple(str(f) for f in fields),
         )
         self._callbacks[rid] = on_reply
         if self._state == "unavailable":

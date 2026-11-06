@@ -21,7 +21,8 @@ import numpy as np
 import pytest
 import shiboken6
 from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
-from PySide6.QtGui import QContextMenuEvent, QGuiApplication, QPalette
+from PySide6.QtGui import QContextMenuEvent, QGuiApplication, QPalette, QTextCursor
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QDockWidget,
@@ -32,11 +33,16 @@ from PySide6.QtWidgets import (
 )
 from pytestqt.qtbot import QtBot
 
+from tests.guard import allow_direct_reads
 from tests.timing import ui_limit
-from tinyh5.core.budget import DECODED_STRINGS
+from tests.ui.conftest import GridWindow
+from tinyh5.core.budget import DECODED_STRINGS, READ_SCRATCH
 from tinyh5.core.filehandle import NOTICE_SWMR
 from tinyh5.core.util import library_versions
+from tinyh5.services.cells import NumberFormat
 from tinyh5.services.cli import CliArgs, OpenRequest
+from tinyh5.services.goto import GotoTarget
+from tinyh5.services.gridgeom import CellRange
 from tinyh5.services.types import FileStateEvent, Kind
 from tinyh5.services.worker_client import WorkerClient
 from tinyh5.ui import main_window as main_window_module
@@ -361,9 +367,15 @@ def test_welcome_summary_and_empty_pages(
 
 
 def test_selection_feeds_every_panel(
-    qtbot: QtBot, main_window: MainWindow, ci_fixture_path: Callable[[str], Path]
+    qtbot: QtBot,
+    make_main_window: Callable[..., MainWindow],
+    settings: Any,
+    ci_fixture_path: Callable[[str], Path],
 ) -> None:
-    w = main_window
+    """A dataset row feeds the inspector, the summary (its tab chosen before the window was
+    built, M3 7 #1), the breadcrumb, the status bar and the actions."""
+    settings.set_dataset_tab("summary")
+    w = make_main_window()
     zoo = open_file(qtbot, w, ci_fixture_path("zoo.h5"))
     go(qtbot, w, zoo, "/dtypes/int32")
     qtbot.waitUntil(lambda: w.inspector().current() == (zoo, "/dtypes/int32"), timeout=WAIT_MS)
@@ -784,6 +796,43 @@ def test_copy_actions(
     trigger(w, "edit.copy_code")
     assert clipboard_text() == w.inspector().snippet()
     assert "h5py.File" in clipboard_text()
+
+
+def test_select_all_selects_the_whole_text_of_a_focused_text_view(
+    qtbot: QtBot, main_window: MainWindow, ci_fixture_path: Callable[[str], Path]
+) -> None:
+    """``data.select_all`` (Ctrl/Cmd+A, a window shortcut since M3) takes the key from text
+    views while it is enabled, so its handler selects their text (4.7): the read-only Inspector
+    code view and the editable filter field (wave-3a gate; the grid branch comes with the
+    window's grid, W3-A2)."""
+    w = main_window
+    zoo = open_file(qtbot, w, ci_fixture_path("zoo.h5"))
+    go(qtbot, w, zoo, "/dtypes/int32")
+    qtbot.waitUntil(lambda: w.inspector().snippet() is not None, timeout=WAIT_MS)
+    activate(qtbot, w)
+    view = w.inspector().code_view
+    text = view.toPlainText()
+    assert len(text) > 20
+    cursor = view.textCursor()
+    cursor.setPosition(0)
+    cursor.setPosition(5, QTextCursor.MoveMode.KeepAnchor)
+    view.setTextCursor(cursor)
+    view.setFocus(Qt.FocusReason.OtherFocusReason)
+    qtbot.waitUntil(view.hasFocus, timeout=10_000)
+    action = w.registry.action("data.select_all")
+    qtbot.waitUntil(action.isEnabled, timeout=WAIT_MS)
+    QTest.keyClick(view, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    selected = view.textCursor().selectedText().replace(" ", "\n")
+    assert selected == text
+    field = w.tree_panel().filter_edit
+    field.setText("some words")
+    field.setSelection(0, 4)
+    field.setFocus(Qt.FocusReason.OtherFocusReason)
+    qtbot.waitUntil(field.hasFocus, timeout=10_000)
+    qtbot.waitUntil(action.isEnabled, timeout=WAIT_MS)
+    trigger(w, "data.select_all")
+    assert field.selectedText() == "some words"
+    field.clear()
 
 
 def test_go_target_up_back_and_forward(
@@ -1280,19 +1329,27 @@ def test_release_returns_the_windows_memory(
 
 
 def test_release_returns_the_summarys_reservation_too(
-    qtbot: QtBot, main_window: MainWindow, ci_fixture_path: Callable[[str], Path]
+    qtbot: QtBot,
+    make_main_window: Callable[..., MainWindow],
+    settings: Any,
+    ci_fixture_path: Callable[[str], Path],
 ) -> None:
     """The summary reserves its shown NodeInfo in decoded_strings: release() gives it back
-    before the services shut down, with the file still open (review mem-6)."""
-    w = main_window
+    before the services shut down, with the file still open (review mem-6). The I/O thread's
+    Slicer keeps the dataset's NodeInfo it shares with the grid charged while the file is open
+    (M3 contract 3.6, 4.2.8), so the account is empty once the file is closed too. The dataset
+    is shown on its Summary tab, chosen before the window was built (M3 8.2)."""
+    settings.set_dataset_tab("summary")
+    w = make_main_window()
     zoo = open_file(qtbot, w, ci_fixture_path("zoo.h5"))
     go(qtbot, w, zoo, "/dtypes/int32")
     qtbot.waitUntil(lambda: w.summary().info() is not None, timeout=WAIT_MS)
     qtbot.waitUntil(lambda: w.inspector().info() is not None, timeout=WAIT_MS)
     budget = w.services.budget
     w.release()
-    qtbot.waitUntil(lambda: budget.used(DECODED_STRINGS) == 0, timeout=WAIT_MS)
     assert w.summary().info() is None
+    w.services.browse.close_file(zoo)
+    qtbot.waitUntil(lambda: budget.used(DECODED_STRINGS) == 0, timeout=WAIT_MS)
 
 
 def test_memory_gauge_shows_the_budget_in_use(
@@ -1344,3 +1401,660 @@ def test_notice_banners_name_files_by_display_name(
     (banner,) = w.banners()
     assert banner.message() == "'data.h5 — run1' changed on disk."
     assert isinstance(banner, Banner)
+
+
+# ---------------------------------------------------------------------------------------------
+# the data grid (M3 contract 4.7, 7 #1, 7 #27, 8.2)
+# ---------------------------------------------------------------------------------------------
+SUMMARY_VIEW = ("summary", 0)
+
+_READ_SETTINGS_CHILD = """
+import json, sys
+from pathlib import Path
+from tinyh5.services.settings import Settings
+s = Settings(Path(sys.argv[1]))
+f = s.number_format()
+print(json.dumps({"float": f.float_mode, "decimals": f.float_decimals, "int": f.int_mode,
+                  "separator": f.separator, "tab": s.dataset_tab(), "pin": s.pin_index()}))
+"""
+
+
+def read_settings_in_subprocess(path: Path) -> dict[str, Any]:
+    """What a fresh ``Settings`` on ``path`` reads in another process."""
+    done = subprocess.run(
+        [sys.executable, "-c", _READ_SETTINGS_CHILD, str(path)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr
+    result: dict[str, Any] = json.loads(done.stdout.strip().splitlines()[-1])
+    return result
+
+
+def wait_written(qtbot: QtBot, ini: Path, *lines: str) -> None:
+    """Wait until Qt has written ``lines`` to the INI file (QSettings syncs on its own)."""
+    qtbot.waitUntil(
+        lambda: ini.is_file() and all(line in ini.read_text("utf-8") for line in lines),
+        timeout=WAIT_MS,
+    )
+
+
+def focus_on(qtbot: QtBot, widget: QWidget) -> None:
+    widget.setFocus(Qt.FocusReason.OtherFocusReason)
+    qtbot.waitUntil(widget.hasFocus, timeout=10_000)
+
+
+def wait_enabled(qtbot: QtBot, w: MainWindow, action_id: str, enabled: bool = True) -> None:
+    action = w.registry.action(action_id)
+    qtbot.waitUntil(lambda: action.isEnabled() == enabled, timeout=WAIT_MS)
+
+
+def header_point(grid: Any, visual: int) -> QPoint:
+    """A point on the header of the visible column ``visual`` (header coordinates)."""
+    c = grid.controller
+    rect = grid.cell_rect(c.rows.first_item, visual)
+    assert rect is not None, f"column {visual} is not visible"
+    viewport = grid.cells.viewport()
+    point = grid.header.mapFromGlobal(viewport.mapToGlobal(QPoint(rect.center().x(), 0)))
+    return QPoint(point.x(), grid.header.height() // 2)
+
+
+def test_dataset_rows_have_data_and_summary_tabs(grid_window: GridWindow) -> None:
+    """M3 7 #1 [UX1]: the Data | Summary bar sits above the stack in ``centerArea`` and is shown
+    for dataset rows only, on the Data tab of a fresh INI; groups, links, named types and files
+    keep M2's summary and close the grid (3.9); Go to Target to a dataset shows its data; a
+    scalar shows its value card."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    tabs = w.center_tabs()
+    area = w.findChild(QWidget, "centerArea")
+    assert isinstance(area, QWidget)
+    assert tabs.parentWidget() is area
+    assert w.center().parentWidget() is area
+    assert tabs.isHidden()
+    zoo = gw.open("zoo.h5")
+    qtbot.waitUntil(lambda: w.summary().current() == (zoo, "/"), timeout=WAIT_MS)
+    assert tabs.isHidden()
+    assert not w.registry.action("view.center_data").isEnabled()
+    panel = gw.show(zoo, "/dtypes/int32")
+    assert tabs.isVisible()
+    assert tabs.tab() == "data"
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Data", "Summary"]
+    assert tabs.geometry().bottom() < w.center().geometry().top()
+    assert panel.grid.isVisible()
+    assert w.inspector().current() == (zoo, "/dtypes/int32")
+    wait_enabled(qtbot, w, "view.center_summary")
+    for path in ("/dtypes", "/links/soft", "/types/compound_t"):
+        gw.go(zoo, path)
+        qtbot.waitUntil(lambda p=path: w.summary().current() == (zoo, p), timeout=WAIT_MS)
+        assert w.center().page() == "summary"
+        assert tabs.isHidden()
+        assert panel.current() is None  # the grid closed with the selection
+        wait_enabled(qtbot, w, "view.center_data", False)
+    gw.go(zoo, "/links/soft")
+    trigger(w, "go.target")
+    gw.wait_shown(zoo, "/dtypes/int32")
+    assert tabs.isVisible()
+    card = gw.show(zoo, "/shapes/scalar_f8").card
+    assert card.isVisible()
+    assert not panel.grid.isVisible()
+    assert card.accessibleName() == "Value of scalar_f8"
+
+
+def test_the_tab_choice_is_persisted_and_the_summary_inspects_only_when_shown(
+    grid_window: GridWindow, settings: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[UX2]: the Data tab does not inspect for the summary; the Summary tab inspects when it
+    is first shown for the dataset; switching tabs neither re-opens the grid nor re-inspects;
+    the last tab chosen (bar, View menu) is what the next dataset opens on, and it is written
+    to the INI file (``center/dataset_tab``)."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    browse, grid_service = w.services.browse, w.services.grid
+    inspects: list[tuple[int, str]] = []
+    opens: list[str] = []
+    real_inspect, real_open = browse.inspect, grid_service.open
+
+    def inspect(view: Any, file_id: int, path: str) -> int:
+        if view == SUMMARY_VIEW:
+            inspects.append((file_id, path))
+        return real_inspect(view, file_id, path)
+
+    def open_grid(view: Any, file_id: int, path: str) -> int:
+        opens.append(path)
+        return real_open(view, file_id, path)
+
+    monkeypatch.setattr(browse, "inspect", inspect)
+    monkeypatch.setattr(grid_service, "open", open_grid)
+    zoo = gw.open("zoo.h5")
+    qtbot.waitUntil(lambda: w.summary().current() == (zoo, "/"), timeout=WAIT_MS)
+    inspects.clear()
+    panel = gw.show(zoo, "/dtypes/int32")
+    assert inspects == []
+    assert opens == ["/dtypes/int32"]
+    tabs = w.center_tabs()
+    tabs.setCurrentIndex(1)  # a click or an arrow key on the bar: tabChosen("summary")
+    qtbot.waitUntil(lambda: w.summary().info() is not None, timeout=WAIT_MS)
+    assert w.center().page() == "summary"
+    assert inspects == [(zoo, "/dtypes/int32")]
+    assert settings.dataset_tab() == "summary"
+    trigger(w, "view.center_data")
+    assert w.center().page() == "data"
+    assert tabs.tab() == "data"
+    assert panel.current() == (zoo, "/dtypes/int32")
+    assert panel.controller.phase == "ready"  # kept while hidden: no new open
+    trigger(w, "view.center_summary")
+    assert w.center().page() == "summary"
+    assert (inspects, opens) == ([(zoo, "/dtypes/int32")], ["/dtypes/int32"])
+    gw.go(zoo, "/dtypes/float64")  # the next dataset opens on the tab chosen last
+    qtbot.waitUntil(lambda: w.summary().current() == (zoo, "/dtypes/float64"), timeout=WAIT_MS)
+    assert w.center().page() == "summary"
+    assert tabs.tab() == "summary"
+    assert panel.current() is None
+    assert opens == ["/dtypes/int32"]
+    ini = tmp_path / "settings.ini"
+    wait_written(qtbot, ini, "dataset_tab=summary")
+    assert read_settings_in_subprocess(ini)["tab"] == "summary"
+    trigger(w, "view.center_data")
+    gw.wait_shown(zoo, "/dtypes/float64")
+    assert opens == ["/dtypes/int32", "/dtypes/float64"]
+    wait_written(qtbot, ini, "dataset_tab=data")
+
+
+def test_copy_routes_by_focus(grid_window: GridWindow) -> None:
+    """``edit.copy`` (M3 4.7, 7 #27): the tree focused on a dataset row copies its path, as in
+    M2; the grid's cells focused copy the selection's canonical TSV once ``copyFinished``
+    arrives; a scalar's value card copies its value at once."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/dtypes/int32")
+    focus_on(qtbot, w.tree_view())
+    trigger(w, "edit.copy")
+    assert clipboard_text() == "/dtypes/int32"
+    with allow_direct_reads(), h5py.File(gw.fixture_path("zoo.h5"), "r") as f:
+        values = f["/dtypes/int32"][2:5]
+    c = panel.controller
+    c.goto(GotoTarget(2, None))
+    c.selection.shift_click(4, 0)
+    focus_on(qtbot, panel.grid.cells)
+    with qtbot.waitSignal(c.copyFinished, timeout=WAIT_MS):
+        trigger(w, "edit.copy")
+    assert clipboard_text() == "\n".join(str(int(v)) for v in values)
+    wait_notice(qtbot, w, "Copied 3 × 1 cells.")
+    wait_enabled(qtbot, w, "data.copy_headers")
+    with qtbot.waitSignal(c.copyFinished, timeout=WAIT_MS):
+        trigger(w, "data.copy_headers")
+    # a first line of column names, a first column of row numbers (7 #4)
+    expected = ["row\tint32", *(f"{r}\t{int(v)}" for r, v in zip(range(2, 5), values, strict=True))]
+    assert clipboard_text().split("\n") == expected
+    card = gw.show(zoo, "/shapes/scalar_f8").card
+    label = card.value_labels()[0]
+    focus_on(qtbot, label)
+    trigger(w, "edit.copy")  # synchronous: no copyFinished for a scalar
+    assert clipboard_text() == card.copy_text()
+    assert clipboard_text()
+
+
+def wait_notice(qtbot: QtBot, w: MainWindow, text: str) -> None:
+    qtbot.waitUntil(lambda: w.status().notice_text() == text, timeout=WAIT_MS)
+
+
+def test_select_all_routes_by_focus(grid_window: GridWindow) -> None:
+    """``data.select_all`` (M3 4.7): ⌘A / Ctrl+A in the Inspector's code view selects the
+    whole snippet and leaves the grid's selection alone; in the tree it does nothing to the
+    grid; in the grid it selects every cell, 10^16 of ``/grid_1e10x1e6``."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    huge = gw.open("huge_sparse.h5")
+    panel = gw.show(huge, "/grid_1e10x1e6")
+    c = panel.controller
+    c.goto(GotoTarget(9_999_999_998, 999_998))
+    c.selection.shift_click(9_999_999_999, 999_999)
+    before = c.selection.count()
+    assert before == 4
+    view = w.inspector().code_view
+    qtbot.waitUntil(lambda: "9_999_999_998" in view.toPlainText(), timeout=WAIT_MS)
+    text = view.toPlainText()
+    focus_on(qtbot, view)
+    wait_enabled(qtbot, w, "data.select_all")
+    QTest.keyClick(view, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    assert view.textCursor().selectedText().replace(" ", "\n") == text
+    assert c.selection.count() == before
+    tree = w.tree_view()
+    focus_on(qtbot, tree)
+    wait_enabled(qtbot, w, "data.select_all", False)
+    QTest.keyClick(tree, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    assert c.selection.count() == before
+    ref = tree.current_ref()
+    assert ref is not None
+    assert ref.path == "/grid_1e10x1e6"
+    cells = panel.grid.cells
+    focus_on(qtbot, cells)
+    wait_enabled(qtbot, w, "data.select_all")
+    QTest.keyClick(cells, Qt.Key.Key_A, Qt.KeyboardModifier.ControlModifier)
+    assert c.selection.count() == 10**16
+    qtbot.waitUntil(lambda: w.registry.context().grid_cells == 10**16, timeout=WAIT_MS)
+
+
+def test_copy_as_code_follows_the_data_tab(
+    grid_window: GridWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``edit.copy_code`` on the Data tab: before the grid has opened, M2's notice and nothing
+    copied; once open, the snippet that reads the grid's selection, with M2's notice."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    grid_service = w.services.grid
+    held: list[str] = []
+
+    def never_opens(view: Any, file_id: int, path: str) -> int:
+        held.append(path)
+        return grid_service.bump(view)  # a generation, and no open job: "opening" for good
+
+    monkeypatch.setattr(grid_service, "open", never_opens)
+    gw.go(zoo, "/layouts/contiguous")
+    panel = w.grid_panel()
+    qtbot.waitUntil(lambda: held == ["/layouts/contiguous"], timeout=WAIT_MS)
+    assert panel.controller.phase == "opening"
+    clipboard = QGuiApplication.clipboard()
+    assert clipboard is not None
+    clipboard.setText("before")
+    trigger(w, "edit.copy_code")
+    assert w.status().notice_text() == "The code appears once the object's details have loaded."
+    assert clipboard_text() == "before"
+    monkeypatch.undo()
+    gw.go(zoo, "/dtypes")
+    panel = gw.show(zoo, "/layouts/contiguous")
+    c = panel.controller
+    c.goto(GotoTarget(10, 3))
+    c.selection.shift_click(19, 7)
+    trigger(w, "edit.copy_code")
+    assert w.status().notice_text() == "Copied the h5py code."
+    code = clipboard_text()
+    assert "dset[10:20, 3:8]" in code
+    assert code == panel.copy_code()
+
+
+def test_right_click_on_a_header_then_hide_column_hides_that_column(
+    grid_window: GridWindow,
+) -> None:
+    """Right-click makes the clicked column current (4.4.7, 7 #29), so the context menu's Hide
+    Column hides column 5, not the column of the cell that was current (0)."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/images/gray")
+    grid, c = panel.grid, panel.controller
+    assert c.selection.current == (0, 0)
+    point = header_point(grid, 5)
+    QTest.mousePress(grid.header, Qt.MouseButton.RightButton, Qt.KeyboardModifier(0), point)
+    QTest.mouseRelease(grid.header, Qt.MouseButton.RightButton, Qt.KeyboardModifier(0), point)
+    qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu), timeout=10_000)
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, QMenu)
+    assert menu.objectName() == "gridContextMenu"
+    entries = {a.objectName(): a for a in menu.actions() if not a.isSeparator()}
+    assert set(entries) >= {"data.hide_column", "data.show_columns", "data.fit_column"}
+    assert c.selection.current[1] == 5
+    hide = entries["data.hide_column"]
+    assert hide.isEnabled()
+    hide.trigger()
+    menu.close()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(menu) or not menu.isVisible(), timeout=10_000)
+    assert c.layout.visual(5) is None
+    assert c.layout.visual(0) == 0
+    assert c.layout.hidden_count == 1
+    wait_enabled(qtbot, w, "data.show_columns")
+    trigger(w, "data.show_columns")
+    assert c.layout.hidden_count == 0
+    # a cell: it becomes current, and the menu's Copy copies it (the focus stays on the grid
+    # while the menu is open)
+    rect = grid.cell_rect(3, 2)
+    assert rect is not None
+    viewport = grid.cells.viewport()
+    QTest.mousePress(viewport, Qt.MouseButton.RightButton, Qt.KeyboardModifier(0), rect.center())
+    QTest.mouseRelease(viewport, Qt.MouseButton.RightButton, Qt.KeyboardModifier(0), rect.center())
+    qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu), timeout=10_000)
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, QMenu)
+    assert c.selection.current == (3, 2)
+    entries = {a.objectName(): a for a in menu.actions() if not a.isSeparator()}
+    with allow_direct_reads(), h5py.File(gw.fixture_path("zoo.h5"), "r") as f:
+        value = int(f["/images/gray"][3, 2])
+    with qtbot.waitSignal(c.copyFinished, timeout=WAIT_MS):
+        entries["edit.copy"].trigger()
+    if shiboken6.isValid(menu):  # it deletes itself once closed
+        menu.close()
+    assert clipboard_text() == str(value)
+
+
+def test_ctrl_down_in_the_grid_goes_to_the_last_row_and_the_tree_keeps_go_target(
+    grid_window: GridWindow,
+) -> None:
+    """⌘↓ / Ctrl+Down and ⌘↑ / Ctrl+Up are the grid's first/last-row keys while it has focus
+    (the cells accept ShortcutOverride, M3 6.2): neither Go to Target nor Enclosing Group runs;
+    from the tree Ctrl+Down still goes to a soft link's target."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/layouts/contiguous")
+    c, cells, tree = panel.controller, panel.grid.cells, w.tree_view()
+    fired: list[str] = []
+    for action_id in ("go.up", "go.target"):
+        w.registry.action(action_id).triggered.connect(lambda *_a, i=action_id: fired.append(i))
+    focus_on(qtbot, cells)
+    assert w.registry.action("go.up").isEnabled()  # bound to Ctrl+Up on macOS: still the grid's
+    QTest.keyClick(cells, Qt.Key.Key_Down, Qt.KeyboardModifier.ControlModifier)
+    assert c.selection.current[0] == 99
+    QTest.keyClick(cells, Qt.Key.Key_Up, Qt.KeyboardModifier.ControlModifier)
+    assert c.selection.current[0] == 0
+    assert fired == []
+    ref = tree.current_ref()
+    assert ref is not None
+    assert ref.path == "/layouts/contiguous"
+    gw.go(zoo, "/links/soft")
+    focus_on(qtbot, tree)
+    wait_enabled(qtbot, w, "go.target")
+    QTest.keyClick(tree, Qt.Key.Key_Down, Qt.KeyboardModifier.ControlModifier)
+    gw.wait_shown(zoo, "/dtypes/int32")
+    assert fired == ["go.target"]
+    # Home and End stay the tree's keys (no plain or navigation key is a menu shortcut, 0.20):
+    # the tree moves along the current row, as in M2
+    focus_on(qtbot, tree)
+    row = tree.currentIndex().row()
+    QTest.keyClick(tree, Qt.Key.Key_End)
+    assert (tree.currentIndex().row(), tree.currentIndex().column()) == (row, 2)
+    QTest.keyClick(tree, Qt.Key.Key_Home)
+    assert (tree.currentIndex().row(), tree.currentIndex().column()) == (row, 0)
+    assert fired == ["go.target"]
+
+
+def test_focus_center_focuses_the_grid_cells(grid_window: GridWindow) -> None:
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/layouts/contiguous")
+    focus_on(qtbot, w.tree_view())
+    trigger(w, "view.focus_center")
+    qtbot.waitUntil(panel.grid.cells.hasFocus, timeout=10_000)
+    wait_enabled(qtbot, w, "data.copy_headers")  # grid_focus with a selected cell
+    trigger(w, "view.focus_tree")
+    qtbot.waitUntil(w.tree_view().hasFocus, timeout=10_000)
+    wait_enabled(qtbot, w, "data.copy_headers", False)
+
+
+def test_the_inspector_code_view_follows_the_grid_selection_while_visible(
+    grid_window: GridWindow,
+) -> None:
+    """[UX22]: while the Data tab shows a dataset the Inspector's code view reads its
+    selection; a hidden Inspector catches up when it is shown; the Summary tab gives back the
+    object's snippet."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/layouts/contiguous")
+    c = panel.controller
+    view = w.inspector().code_view
+    qtbot.waitUntil(lambda: "dset[0:1, 0:1]" in view.toPlainText(), timeout=WAIT_MS)
+    c.goto(GotoTarget(2, 3))
+    c.selection.shift_click(4, 5)
+    qtbot.waitUntil(lambda: "dset[2:5, 3:6]" in view.toPlainText(), timeout=WAIT_MS)
+    trigger(w, "view.inspector")
+    assert not w.pane_visible("inspector")
+    c.goto(GotoTarget(40, 1))
+    shown = view.toPlainText()
+    passes: list[bool] = []
+    QTimer.singleShot(0, lambda: passes.append(True))
+    qtbot.waitUntil(lambda: bool(passes), timeout=WAIT_MS)
+    assert view.toPlainText() == shown  # not updated while hidden
+    trigger(w, "view.inspector")
+    qtbot.waitUntil(lambda: "dset[40:41, 1:2]" in view.toPlainText(), timeout=WAIT_MS)
+    trigger(w, "view.center_summary")
+    qtbot.waitUntil(lambda: "dset[40:41" not in view.toPlainText(), timeout=WAIT_MS)
+    assert "h5py.File" in view.toPlainText()
+    trigger(w, "view.center_data")
+    qtbot.waitUntil(lambda: "dset[40:41, 1:2]" in view.toPlainText(), timeout=WAIT_MS)
+
+
+def test_a_region_reference_click_selects_its_bounding_box_after_navigation(
+    grid_window: GridWindow,
+) -> None:
+    """A link cell of ``/dtypes/region_refs`` followed with a click: the tree goes to
+    ``/layouts/contiguous`` and its grid selects the region's bounding box ``[2:5, 3:4]``
+    (7 #17); a later selection of another row drops nothing it should not."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/dtypes/region_refs")
+    grid, c = panel.grid, panel.controller
+    qtbot.waitUntil(lambda: c.reference(0, 0) is not None, timeout=WAIT_MS)  # located
+    target = c.reference(0, 0)
+    assert target is not None
+    assert target[1:] == ("/layouts/contiguous", ((2, 5), (3, 4)))
+    grid.scroll_to_row(0, where="top", select=False)
+    rect = grid.cell_rect(0, 0)
+    assert rect is not None
+    point = QPoint(rect.left() + 3 * grid.metrics.pad_px + 8, rect.center().y())
+    QTest.mouseClick(
+        grid.cells.viewport(), Qt.MouseButton.LeftButton, Qt.KeyboardModifier(0), point
+    )
+    gw.wait_shown(zoo, "/layouts/contiguous")
+    c = w.grid_panel().controller
+    qtbot.waitUntil(lambda: c.selection.bounding() == CellRange(2, 5, 3, 4), timeout=WAIT_MS)
+    assert c.selection.current == (2, 3)
+    assert w.center_tabs().tab() == "data"
+    trigger(w, "go.back")
+    gw.wait_shown(zoo, "/dtypes/region_refs")
+    trigger(w, "go.forward")
+    gw.wait_shown(zoo, "/layouts/contiguous")
+    assert c.selection.bounding() == CellRange(2, 5, 3, 4)  # restored (GridState), not pending
+
+
+def test_grid_state_restores_after_back(grid_window: GridWindow) -> None:
+    """Back to a dataset restores its view (UX25): offsets, current cell and selection; Go to
+    Row and scrolling never add history entries."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/layouts/contiguous")
+    c = panel.controller
+    nav = w.navigation()
+    entries = len(nav.history)
+    c.goto(GotoTarget(70, 4))
+    c.selection.shift_click(72, 6)
+    offset = c.rows.offset
+    assert offset > 0
+    assert len(nav.history) == entries
+    gw.show(zoo, "/dtypes/int32")
+    wait_enabled(qtbot, w, "go.back")
+    trigger(w, "go.back")
+    gw.wait_shown(zoo, "/layouts/contiguous")
+    assert c.selection.current == (72, 6)  # Shift extended it: the current cell moved
+    assert c.selection.bounding() == CellRange(70, 73, 4, 7)
+    assert c.rows.offset == offset
+
+
+def test_number_formats_and_the_pinned_index_are_persisted(
+    grid_window: GridWindow, settings: Any, tmp_path: Path
+) -> None:
+    """``data.cycle_float`` and ``data.int_grouped`` (a Number Format radio) write the INI keys
+    (a fresh ``Settings`` in another process reads them back), re-format the grid from what it
+    read and check the radios; Pin Index Column does the same for ``grid/pin_index``."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/dtypes/int64")
+    trigger(w, "data.cycle_float")
+    trigger(w, "data.int_grouped")
+    expected = NumberFormat("fixed", 6, "grouped", ",")
+    assert settings.number_format() == expected
+    assert panel.controller.number_format == expected
+    registry = w.registry
+    assert registry.action("data.float_fixed").isChecked()
+    assert registry.action("data.int_grouped").isChecked()
+    assert not registry.action("data.int_plain").isChecked()
+    trigger(w, "data.pin_index")
+    assert not registry.action("data.pin_index").isChecked()
+    assert not panel.grid.index_pinned
+    ini = tmp_path / "settings.ini"
+    wait_written(qtbot, ini, "float_format=fixed", "int_format=grouped", "pin_index=false")
+    got = read_settings_in_subprocess(ini)
+    assert (got["float"], got["decimals"], got["int"], got["separator"]) == (
+        "fixed",
+        6,
+        "grouped",
+        ",",
+    )
+    assert got["pin"] is False
+    trigger(w, "data.cycle_int")
+    assert settings.number_format().int_mode == "hex"
+    assert registry.action("data.int_hex").isChecked()
+    trigger(w, "data.pin_index")
+    assert panel.grid.index_pinned
+    assert settings.pin_index() is True
+
+
+def test_data_menu_actions_act_on_the_shown_grid(grid_window: GridWindow) -> None:
+    """The Data menu (6.1) on ``/netcdf/temperature`` (slider on time, rows lat, columns lon):
+    Next/Previous Slice, Swap, Play, Go to Row (⌘G opens the go bar with the focus in its
+    field), the column commands; Show Full Value of an enum cell; Show Times as Numbers on a
+    time column; the actions are disabled where they cannot act."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    registry = w.registry
+    zoo = gw.open("zoo.h5")
+    for action_id in ("data.next_slice", "data.goto_row", "data.swap_dims", "data.show_value"):
+        assert not registry.action(action_id).isEnabled(), action_id
+    panel = gw.show(zoo, "/netcdf/temperature")
+    c = panel.controller
+    wait_enabled(qtbot, w, "data.next_slice")
+    assert c.spec is not None
+    assert c.spec.sliders == (0,)
+    assert registry.action("data.swap_dims").isEnabled()
+    trigger(w, "data.next_slice")
+    qtbot.waitUntil(lambda: c.spec.index[0] == 1, timeout=WAIT_MS)
+    trigger(w, "data.prev_slice")
+    qtbot.waitUntil(lambda: c.spec.index[0] == 0, timeout=WAIT_MS)
+    trigger(w, "data.play")
+    assert panel.playing
+    assert registry.action("data.play").isChecked()
+    trigger(w, "data.play")
+    assert not panel.playing
+    assert not registry.action("data.play").isChecked()
+    trigger(w, "data.swap_dims")
+    assert (c.spec.row_dim, c.spec.col_dim) == (2, 1)
+    gw.settle()
+    trigger(w, "data.goto_row")
+    gobar = panel.gobar
+    qtbot.waitUntil(gobar.field.hasFocus, timeout=10_000)
+    QTest.keyClicks(gobar.field, "7")
+    QTest.keyClick(gobar.field, Qt.Key.Key_Return)
+    qtbot.waitUntil(panel.grid.cells.hasFocus, timeout=10_000)
+    assert c.selection.current[0] == 7
+    width = c.layout.width(c.layout.logical(c.selection.current[1]))
+    trigger(w, "data.widen_column")
+    assert c.layout.width(c.layout.logical(c.selection.current[1])) > width
+    trigger(w, "data.narrow_column")
+    assert c.layout.width(c.layout.logical(c.selection.current[1])) == width
+    first = c.layout.logical(0)
+    trigger(w, "data.move_column_right")
+    assert c.layout.logical(1) == first
+    trigger(w, "data.move_column_left")
+    assert c.layout.logical(0) == first
+    assert not registry.action("data.time_as_number").isEnabled()
+    panel = gw.show(zoo, "/netcdf/time")  # a CF time axis ("hours since ...")
+    c = panel.controller
+    wait_enabled(qtbot, w, "data.time_as_number")
+    assert not registry.action("data.swap_dims").isEnabled()
+    trigger(w, "data.time_as_number")
+    assert c.times_as_numbers == frozenset({0})
+    assert registry.action("data.time_as_number").isChecked()
+    trigger(w, "data.time_as_number")
+    assert c.times_as_numbers == frozenset()
+    panel = gw.show(zoo, "/dtypes/enum_i1")
+    wait_enabled(qtbot, w, "data.show_value")
+    trigger(w, "data.show_value")
+    popup = panel.popup
+    qtbot.waitUntil(lambda: popup.isVisible() and "RED = 0" in popup.text(), timeout=WAIT_MS)
+    popup.close()
+
+
+def test_release_releases_the_grid_panel(
+    grid_window: GridWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``MainWindow.release()`` calls ``GridPanel.release()`` (3.9, 4.7): the stored tiles'
+    leases and the grid's reservations are back before the services shut down."""
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    panel = gw.show(zoo, "/layouts/contiguous")
+    budget = w.services.budget
+    assert budget.used(READ_SCRATCH) > 0  # the stored tiles' read leases
+    calls: list[bool] = []
+    real = panel.release
+
+    def release() -> None:
+        calls.append(True)
+        real()
+
+    monkeypatch.setattr(panel, "release", release)
+    w.release()
+    assert calls == [True]
+    assert panel.current() is None
+    assert budget.used(READ_SCRATCH) == 0
+    w.services.browse.close_file(zoo)
+    qtbot.waitUntil(lambda: budget.used(DECODED_STRINGS) == 0, timeout=WAIT_MS)
+
+
+def test_a_deleted_window_leaves_no_live_qobject_to_the_cyclic_gc(
+    grid_window: GridWindow,
+) -> None:
+    """Rule [C3]: no QObject may be destroyed on a foreign thread. A window that showed an N-D
+    grid (slice bar), a compound, a scalar's value card, a popover and the go bar is released,
+    closed and deleted on the UI thread: none of its QObjects may be left alive in cyclic
+    garbage, where the next GC pass, on whichever thread allocates (the I/O thread too),
+    would destroy it. The grid's accessible table model and the NavigationController were
+    parentless with a timer's slot in a reference cycle; one destroyed on the I/O thread
+    deadlocked with the UI thread (wave-3b gate)."""
+    import gc
+
+    from PySide6.QtCore import QCoreApplication, QEvent, QObject
+
+    gw = grid_window
+    w, qtbot = gw.window, gw.qtbot
+    zoo = gw.open("zoo.h5")
+    for path in ("/netcdf/temperature", "/dtypes/compound_simple", "/shapes/scalar_compound"):
+        gw.show(zoo, path)
+    panel = gw.show(zoo, "/dtypes/enum_i1")
+    panel.open_goto()
+    qtbot.waitUntil(panel.gobar.field.hasFocus, timeout=10_000)
+    panel.grid.valueRequested.emit((0, 0))
+    qtbot.waitUntil(panel.popup.isVisible, timeout=WAIT_MS)
+    model = panel.grid.cells.model()
+    nav = w.navigation()
+    assert model is not None
+    assert (model.parent(), nav.parent()) == (panel.grid, w)  # Qt children, not Python-owned
+    w.release()
+    w.close()
+    shiboken6.delete(w)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert not shiboken6.isValid(model)  # destroyed with the window, on this thread
+    assert not shiboken6.isValid(nav)
+    # Earlier tests' garbage was collected when this test's I/O thread started
+    # (tests/conftest.py): what is found now is this test's.
+    gc.set_debug(gc.DEBUG_SAVEALL)
+    try:
+        gc.collect()
+        live = sorted(
+            type(o).__qualname__
+            for o in gc.garbage
+            if isinstance(o, QObject) and shiboken6.isValid(o)
+        )
+    finally:
+        gc.set_debug(0)
+        gc.garbage.clear()
+        gc.collect()
+    assert live == []

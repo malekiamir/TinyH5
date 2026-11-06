@@ -1,4 +1,6 @@
-"""``WorkerClient`` with a real spawned worker process (contract 3.5, 8.1).
+"""``WorkerClient`` with a real spawned worker process (contract 3.5, 8.1); the M3 request
+fields and the allocator policy around each spawn (M3 contract 3.7, 4.2.11), which the child
+reports in its PING (``env_malloc``), its start hook, and the grid's jobs in a real child.
 
 A frozen child (``SIGSTOP``) stands for a job stuck in one long HDF5 call: it reads nothing
 and answers nothing until it is killed. To freeze it in the middle of a job, the test waits
@@ -10,14 +12,20 @@ run everywhere.
 from __future__ import annotations
 
 import contextlib
+import errno
 import gc
 import logging
+import multiprocessing
+import multiprocessing.context
 import os
+import queue
 import signal
 import sys
 import threading
 import time
+import types
 from collections.abc import Callable, Iterator
+from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
 
@@ -27,17 +35,21 @@ import psutil
 import pytest
 from pytestqt.qtbot import QtBot
 
+from tests import guard
 from tests.conftest import FixtureStore
 from tests.services.plain import assert_plain
 from tests.timing import ui_limit
 from tinyh5.core.budget import WORKER, MemoryBudget
-from tinyh5.core.filehandle import FileKey
+from tinyh5.core.filehandle import FileKey, LocalH5File
+from tinyh5.core.nodeinfo import child_entries
 from tinyh5.core.util import MiB
 from tinyh5.services import worker_client as wc
 from tinyh5.services.ports import WorkerPort
 from tinyh5.services.requests import Priority
+from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV, malloc_env
 from tinyh5.services.types import Kind
 from tinyh5.services.worker_client import WorkerClient
+from tinyh5.services.worker_main import CHILD_HOOK_ENV
 from tinyh5.services.worker_protocol import WOp, WReply
 
 pytestmark = pytest.mark.gui
@@ -670,3 +682,320 @@ def test_orphaned_bridge_20_times(
     assert parked == 20
     assert len(wc._ORPHANED_BRIDGES) == parked_before + parked
     assert any(isinstance(item, wc._Eof) for item in late)  # readers ended after close
+
+
+# ------------------------------------------------------------------ M3 request fields (4.2.11)
+def test_submit_passes_the_m3_fields_through_as_plain_values(
+    make_client: Callable[..., WorkerClient],
+) -> None:
+    """The five M3 keywords become the WRequest fields of the same names; NumPy integers and
+    strings arrive as Python ``int`` and ``str`` (rule 0.12, the payload rule)."""
+    client = make_client()  # not started: the requests wait in the writer's queue
+    got = Replies()
+    key = (1, 2, 3, 4)
+    client.submit(
+        WOp.CONVENTIONS,
+        file_path="/data/données.h5",
+        file_key=key,
+        paths=("/netcdf/time", "/"),
+        names=(np.str_("units"), "calendar"),
+        on_reply=got,
+    )
+    client.submit(
+        WOp.LOCATE_ADDRS,
+        file_path="/data/données.h5",
+        file_key=key,
+        addrs=(np.uint64(2**64 - 1), 800, np.int64(2**40)),  # type: ignore[arg-type]
+        priority=Priority.PREFETCH,
+        on_reply=got,
+    )
+    client.submit(
+        WOp.READ_CELL,
+        file_path="/data/données.h5",
+        file_key=key,
+        group="/grid_1e10x1e6",
+        index=(np.int64(9_999_999_999), np.intp(999_999)),  # type: ignore[arg-type]
+        fields=(np.str_("note"),),
+        name="note",
+        value=np.int64(3 * 2**30),  # type: ignore[arg-type]
+        on_reply=got,
+    )
+    sent = []
+    while True:
+        try:
+            item = client._shared.queue.get_nowait()
+        except queue.Empty:
+            break
+        assert item[0] == "send"
+        sent.append(item[1])
+    conventions, locate, cell = sent
+    assert (conventions.op, conventions.paths, conventions.names) == (
+        WOp.CONVENTIONS, ("/netcdf/time", "/"), ("units", "calendar"),
+    )  # fmt: skip
+    assert locate.addrs == (2**64 - 1, 800, 2**40)
+    assert locate.priority == int(Priority.PREFETCH)
+    assert (cell.group, cell.index, cell.fields, cell.name, cell.value) == (
+        "/grid_1e10x1e6", (9_999_999_999, 999_999), ("note",), "note", 3 * 2**30,
+    )  # fmt: skip
+    for request in sent:
+        assert all(type(v) is int for v in (*request.addrs, *request.index, request.value))
+        assert all(type(v) is str for v in (*request.paths, *request.names, *request.fields))
+        assert_plain(request)
+    assert got.items == []
+
+
+# ------------------------------------------------------------------ allocator policy (M3 3.7)
+#: The variables a spawned worker must start with on this platform.
+POLICY = malloc_env()
+
+
+class StartSpy:
+    """Records the policy variables of ``os.environ`` at each spawned ``Process.start()``."""
+
+    def __init__(self, fail: bool = False) -> None:
+        self.seen: list[dict[str, str | None]] = []
+        self.fail = fail
+
+    def __call__(self, process: BaseProcess) -> None:
+        self.seen.append({name: os.environ.get(name) for name in POLICY})
+        if self.fail:
+            raise OSError(errno.EAGAIN, "Resource temporarily unavailable")
+        BaseProcess.start(process)
+
+
+def _spy_on_spawn(monkeypatch: pytest.MonkeyPatch, *, fail: bool = False) -> StartSpy:
+    spy = StartSpy(fail)
+
+    def start(process: BaseProcess) -> None:  # a function, so it binds like the real method
+        spy(process)
+
+    monkeypatch.setattr(multiprocessing.context.SpawnProcess, "start", start)
+    return spy
+
+
+def _without_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """This process's environment without the policy: the first variable holds another value
+    (it must come back), the others are unset (they must be removed again)."""
+    for i, name in enumerate(POLICY):
+        if i == 0:
+            monkeypatch.setenv(name, "7")
+        else:
+            monkeypatch.delenv(name, raising=False)
+
+
+def _child_environ(pid: int) -> dict[str, str] | None:
+    """The environment a child started with, where the OS lets this process read it."""
+    try:
+        environ: dict[str, str] = psutil.Process(pid).environ()
+    except (psutil.AccessDenied, psutil.ZombieProcess, psutil.NoSuchProcess):
+        return None
+    return environ
+
+
+def test_each_spawn_gets_the_policy_and_the_environment_is_restored(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``malloc_env()`` is in ``os.environ`` exactly during each ``Process.start()``: the child
+    starts with it, this process's environment is the same before and after (contract 3.7)."""
+    _without_policy(monkeypatch)
+    spy = _spy_on_spawn(monkeypatch)
+    before = dict(os.environ)
+    client = make_client()
+    client.start()
+    pid = _ready(qtbot, client)
+    assert spy.seen == [POLICY]
+    assert dict(os.environ) == before
+    child = _child_environ(pid)
+    if sys.platform == "darwin":
+        assert child is not None  # psutil reads a same-user child's environment on macOS
+    if child is not None:
+        assert {name: child.get(name) for name in POLICY} == POLICY
+    client.restart()  # a new process: the policy again, around its start only
+    new_pid = _respawned(qtbot, client, pid)
+    assert spy.seen == [POLICY, POLICY]
+    assert dict(os.environ) == before
+    child = _child_environ(new_pid)
+    if child is not None:
+        assert {name: child.get(name) for name in POLICY} == POLICY
+    got = Replies()
+    client.submit(WOp.PING, file_path="", file_key=(0, 0, 0, 0), on_reply=got)
+    qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    assert got.last.ok
+    assert dict(os.environ) == before
+
+
+def test_spawn_keeps_an_environment_that_has_the_policy(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The re-executed app and every test session already hold the policy: nothing changes."""
+    for name, value in POLICY.items():
+        monkeypatch.setenv(name, value)
+    spy = _spy_on_spawn(monkeypatch)
+    before = dict(os.environ)
+    client = make_client()
+    client.start()
+    _ready(qtbot, client)
+    assert spy.seen == [POLICY]
+    assert dict(os.environ) == before
+
+
+def test_failed_spawns_restore_the_environment(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A ``Process.start()`` that raises still gets the environment back; four failures in a
+    row make the worker unavailable as before (each counts as a crash)."""
+    _without_policy(monkeypatch)
+    spy = _spy_on_spawn(monkeypatch, fail=True)
+    before = dict(os.environ)
+    client = make_client()
+    client.start()
+    qtbot.waitUntil(lambda: _state(client) == "unavailable", timeout=SPAWN_MS)
+    assert spy.seen == [POLICY] * (wc.MAX_CRASH_RESTARTS + 1)
+    assert dict(os.environ) == before
+    assert client.pid is None
+
+
+def test_policy_environ_writes_only_what_differs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The context around ``Process.start()``: a missing variable is set and removed again, a
+    different value is replaced and restored, an equal value is never written; the lock is
+    held throughout; an exception inside still restores."""
+
+    class RecordingEnviron(dict[str, str]):
+        def __init__(self, values: dict[str, str]) -> None:
+            super().__init__(values)
+            self.writes: list[tuple[str, str | None]] = []
+
+        def __setitem__(self, key: str, value: str) -> None:
+            self.writes.append((key, value))
+            super().__setitem__(key, value)
+
+        def pop(self, key: str, *default: Any) -> Any:
+            self.writes.append((key, None))
+            return super().pop(key, *default)
+
+    policy = {"POLICY_A": "0", "POLICY_B": "1", "POLICY_C": "2"}
+    environ = RecordingEnviron({"POLICY_B": "1", "POLICY_C": "5", "HOME": "/Users/é"})
+    monkeypatch.setattr(wc, "malloc_env", lambda: dict(policy))
+    monkeypatch.setattr(wc, "os", types.SimpleNamespace(environ=environ))
+    original = dict(environ)
+    with wc._malloc_policy_environ():
+        assert wc._SPAWN_ENV_LOCK.locked()
+        assert {k: environ.get(k) for k in policy} == policy
+    assert not wc._SPAWN_ENV_LOCK.locked()
+    assert dict(environ) == original
+    assert environ.writes == [
+        ("POLICY_A", "0"), ("POLICY_C", "2"), ("POLICY_A", None), ("POLICY_C", "5"),
+    ]  # fmt: skip
+    environ.writes.clear()
+    with pytest.raises(RuntimeError, match="spawn failed"), wc._malloc_policy_environ():
+        raise RuntimeError("spawn failed")
+    assert dict(environ) == original
+    assert not wc._SPAWN_ENV_LOCK.locked()
+    environ.update(policy)
+    environ.writes.clear()
+    with wc._malloc_policy_environ():
+        pass
+    assert environ.writes == []  # a process that has the policy is never written to
+
+
+# ------------------------------------------------------------------ M3 child additions (W2-B)
+def test_child_reports_the_allocator_policy_and_its_start_hook(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The PING reply's ``env_malloc`` is the child's own ``MallocLargeCache``: ``"0"`` on
+    macOS even when this process holds another value (the spawn applied the policy, 3.7);
+    ``child_hook`` names the start hook that ran (the session's read-path guard), and the child
+    still imports no Qt."""
+    _without_policy(monkeypatch)
+    expected = POLICY.get(MALLOC_LARGE_CACHE_ENV, os.environ.get(MALLOC_LARGE_CACHE_ENV))
+    client = make_client()
+    client.start()
+    _ready(qtbot, client)
+    info = client.worker_info
+    assert info is not None
+    assert info["env_malloc"] == expected
+    if sys.platform == "darwin":
+        assert info["env_malloc"] == "0"
+        assert os.environ.get(MALLOC_LARGE_CACHE_ENV) == "7"  # this process was left alone
+    assert info["child_hook"] == (os.environ.get(CHILD_HOOK_ENV) or None)
+    if guard.is_installed():
+        assert info["child_hook"] == "tests.guard:install"
+    assert info["pyside6"] is False
+    assert info["qt_modules"] == []
+
+
+def test_a_start_hook_that_fails_is_one_warning(
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A hook the child cannot import is logged once, as a WARNING in this process's log
+    (``tinyh5.worker``), and the worker serves requests without it."""
+    monkeypatch.setenv(CHILD_HOOK_ENV, "tinyh5_no_such_hook_module:install")
+    client = make_client()
+    with caplog.at_level(logging.INFO, logger="tinyh5.worker"):
+        client.start()
+        _ready(qtbot, client)
+        got = Replies()
+        client.submit(WOp.PING, file_path="", file_key=(0, 0, 0, 0), on_reply=got)
+        qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    assert got.last.ok
+    assert _v(got.last)["child_hook"] is None
+    records = [r for r in caplog.records if r.name == "tinyh5.worker"]
+    assert [r.levelno for r in records] == [logging.WARNING]
+    assert "tinyh5_no_such_hook_module:install" in records[0].getMessage()
+
+
+def test_grid_jobs_in_the_worker_process(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], budget: MemoryBudget, zoo: Path
+) -> None:
+    """CONVENTIONS, LOCATE_ADDRS and READ_CELL through a real child: the values arrive as plain
+    data (a 1,000,001-character popover text crosses the pipe), the worker account mirrors the
+    child's usage."""
+    client = make_client()
+    client.start()
+    key = _key(zoo)
+    with LocalH5File(zoo, MemoryBudget(64 * MiB)) as handle:
+        entries = child_entries(handle, "/dtypes", 0, 1_000)
+    int32 = int(entries.addrs[list(entries.names).index("int32")])
+    got = Replies()
+    client.submit(
+        WOp.CONVENTIONS,
+        file_path=str(zoo),
+        file_key=key,
+        paths=("/dtypes/time_cf",),
+        names=("units", "calendar"),
+        on_reply=got,
+    )
+    client.submit(
+        WOp.LOCATE_ADDRS,
+        file_path=str(zoo),
+        file_key=key,
+        addrs=(int32, 1 << 40),
+        priority=Priority.PREFETCH,
+        on_reply=got,
+    )
+    client.submit(
+        WOp.READ_CELL,
+        file_path=str(zoo),
+        file_key=key,
+        group="/dtypes/long_text",
+        index=(0,),
+        on_reply=got,
+    )
+    qtbot.waitUntil(lambda: len(got.items) == 3, timeout=REPLY_MS)
+    assert all(r.ok for r in got.items), [r.error for r in got.items]
+    conventions, located, cell = sorted(got.items, key=lambda r: r.rid)
+    assert conventions.value == (
+        ("/dtypes/time_cf", "units", "seconds since 1970-01-01 00:00:00", None),
+        ("/dtypes/time_cf", "calendar", "standard", None),
+    )
+    assert located.value == ((int32, "/dtypes/int32"),)
+    text, clipped = _v(cell)
+    assert clipped
+    assert len(text) == 1_000_001
+    assert text.startswith("long text ✓ 日本語")
+    for reply in got.items:
+        assert_plain(reply, max_items=None)
+    assert budget.used(WORKER) == got.items[-1].worker_used > 0

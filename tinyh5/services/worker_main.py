@@ -36,7 +36,25 @@ slot, and runs it until ``SHUTDOWN`` or until the parent goes away. The loop:
 :func:`worker_main` forwards the child's ``tinyh5`` log records at INFO and above to the parent
 as :class:`WLog` messages; the parent logs them under ``tinyh5.worker``, so they reach
 ``tinyh5.log`` (the child has no log file of its own: rotating one file from two processes is
-unsafe, and a second file would be one more place to look).
+unsafe, and a second file would be one more place to look). It then runs the start hook named
+by ``TINYH5_CHILD_HOOK`` (``"module:function"``; tests set ``tests.guard:install`` so the
+runtime read-path guard covers the child too); a hook that cannot be imported or fails is
+logged as one WARNING and the worker goes on (a console-script or session child may not have
+``tests`` on its path).
+
+The data grid's jobs (M3 contract 3.5):
+
+* ``CONVENTIONS``: the convention attributes (``units``, ``calendar``, ...) whose type holds
+  variable-length data, which the I/O thread must not read (``H5Aread`` of such data holds the
+  GIL for the whole read and cannot be sized first): :func:`read_conventions`;
+* ``LOCATE_ADDRS``: the paths of reference targets, one ``H5Lvisit`` walk that stops when every
+  address is found (1.18 µs per link; 2.36-2.79 s for 2,000,004 links), cancelled at its
+  10,000-link checks;
+* ``READ_CELL``: the full text of one cell whose value holds more than 64 KiB, read by a child
+  :class:`~tinyh5.core.slicer.Slicer` created on first use (``use_cache=False``: nothing is kept
+  between requests; closed when the last file closes) and formatted with
+  ``describe.format_value`` (:func:`cell_text`). A raised chunk cache the read needed is
+  released right after it: the raise was approved for this one read.
 
 Every exception is converted to an :class:`ErrorInfo` here, where it was raised; the reply
 holds only plain values.
@@ -47,6 +65,7 @@ from __future__ import annotations
 import contextlib
 import faulthandler
 import heapq
+import importlib
 import itertools
 import logging
 import os
@@ -56,12 +75,19 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
+import numpy as np
+
 from tinyh5.core.budget import MIN_TOTAL, MemoryBudget
-from tinyh5.core.errors import FileChangedError, FileGoneError
+from tinyh5.core.errors import (
+    FileChangedError,
+    FileGoneError,
+    ObjectNotFoundError,
+    TinyH5Error,
+)
 from tinyh5.core.filehandle import WORKER_MDC_MAX, WORKER_MDC_SLACK, FileKey, LocalH5File
 from tinyh5.core.nodeinfo import (
     child_entries,
@@ -71,12 +97,15 @@ from tinyh5.core.nodeinfo import (
     read_attr,
     storage_size,
 )
+from tinyh5.core.refs import locate_addresses
+from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.services.badges import BadgeRows, compute_badges
-from tinyh5.services.describe import PREVIEW_CHARS, format_value
+from tinyh5.services.describe import PREVIEW_CHARS, decode_bytes, display_text, format_value
 from tinyh5.services.errorinfo import ErrorInfo, error_info, plain_error, strip_exception
 from tinyh5.services.io_context import ATTR_TEXT_MAX, page_nbytes
 from tinyh5.services.page_cost import WORKER_PAGE_SIZE
 from tinyh5.services.requests import Cancelled
+from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV
 from tinyh5.services.worker_protocol import JOB_OPS, WLog, WOp, WReply, WRequest
 
 if TYPE_CHECKING:
@@ -84,15 +113,25 @@ if TYPE_CHECKING:
     from multiprocessing.sharedctypes import Synchronized
 
     from tinyh5.core.dtypes import DtypeInfo
+    from tinyh5.core.filehandle import FileHandle
 
 __all__ = [
     "CANCELLED",
+    "CHILD_HOOK_ENV",
+    "CONVENTION_TEXT_MAX",
+    "CONVENTION_TOO_LONG",
+    "LOCATE_ADDRS_MAX",
     "MAX_PAGE_COUNT",
     "NO_KEY",
     "QT_MODULES",
     "WORKER_IDLE_CLOSE_S",
     "WorkerLoop",
+    "cell_text",
+    "convention_text",
     "keys_match",
+    "leaf_path",
+    "read_conventions",
+    "run_child_hook",
     "vlen_attr_previews",
     "worker_main",
 ]
@@ -115,6 +154,223 @@ CANCELLED: Final = plain_error("Cancelled", "The background request was cancelle
 #: CANCELs for requests not seen yet that are remembered (requests arrive before their
 #: cancel, so this only guards against a reordering that should not happen).
 _EARLY_CANCELS_KEPT: Final = 1024
+#: ``"module:function"`` the child imports and calls when it starts (M3 contract 4.2.11).
+CHILD_HOOK_ENV: Final = "TINYH5_CHILD_HOOK"
+#: Longest convention text a CONVENTIONS reply carries; a longer one is reported as too long
+#: (``grid_jobs.CONVENTION_VALUE_LIMIT``, M3 contract 3.5).
+CONVENTION_TEXT_MAX: Final = 4_096
+#: The ``error`` of a CONVENTIONS value longer than :data:`CONVENTION_TEXT_MAX`.
+CONVENTION_TOO_LONG: Final = f"Attribute is longer than {CONVENTION_TEXT_MAX:,} characters"
+#: Most addresses one LOCATE_ADDRS request may carry (M3 contract 3.5): bounds its reply.
+LOCATE_ADDRS_MAX: Final = 4_096
+#: A UTF-8 character takes at most this many bytes, so a string of more bytes than this many
+#: times the limit is too long whatever it holds (escapes only lengthen text).
+_UTF8_MAX_BYTES: Final = 4
+
+
+def run_child_hook(spec: str | None) -> bool:
+    """Import and call the ``"module:function"`` named by ``spec`` (the child's
+    :data:`CHILD_HOOK_ENV`); True if it ran. A missing or malformed name, an import that fails
+    and a hook that raises are logged as one WARNING and the worker goes on: the hook only adds
+    a check (the tests' read-path guard), and a console-script or session child may not have
+    ``tests`` on its path."""
+    if not spec:
+        return False
+    module_name, sep, function_name = spec.strip().partition(":")
+    try:
+        if not sep or not module_name or not function_name:
+            raise ValueError("expected 'module:function'")
+        hook = getattr(importlib.import_module(module_name), function_name)
+        hook()
+    except (Exception, SystemExit) as exc:  # a module that exits on import: the worker stays
+        log.warning(
+            "the background worker goes on without its start hook %r (%s: %s)",
+            spec,
+            type(exc).__name__,
+            exc,
+        )
+        strip_exception(exc)
+        return False
+    return True
+
+
+# ------------------------------------------------------------------------------ M3 jobs
+def convention_text(value: object, *, max_chars: int = CONVENTION_TEXT_MAX) -> str | None:
+    """A convention attribute's value as a CONVENTIONS reply's text, or ``None`` when that text
+    is longer than ``max_chars`` characters: strings decoded as UTF-8 with escapes for
+    undecodable bytes and control characters (trailing NULs dropped), a one-element array or
+    sequence as its element, anything else as ``describe.format_value`` writes it. Only about
+    ``max_chars`` characters are ever decoded or formatted, so a 60 MiB string costs a prefix."""
+    if isinstance(value, np.ndarray) and value.size == 1:
+        return convention_text(value.reshape(-1)[0], max_chars=max_chars)
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        return convention_text(value[0], max_chars=max_chars)
+    if isinstance(value, (bytes, np.bytes_)):
+        raw = bytes(value).rstrip(b"\x00")
+        if len(raw) > _UTF8_MAX_BYTES * max_chars:
+            return None
+        text = decode_bytes(raw)
+    elif isinstance(value, (str, np.str_)):
+        stripped = str(value).rstrip("\x00")
+        if len(stripped) > max_chars:
+            return None
+        text = display_text(stripped)
+    else:
+        text = format_value(value, None, max_chars=max_chars + 1)
+    return text if len(text) <= max_chars else None
+
+
+def read_conventions(
+    handle: FileHandle,
+    budget: MemoryBudget,
+    paths: Iterable[str],
+    names: Iterable[str],
+    *,
+    check: Callable[[], None] | None = None,
+) -> tuple[tuple[str, str, str | None, str | None], ...]:
+    """The CONVENTIONS reply: ``(path, name, text, error)`` for each of ``names`` on each of
+    ``paths`` (``"/"`` for the root), in that order, each read with core ``read_attr`` under
+    ``budget``. ``text`` is :func:`convention_text`; it is ``None`` with ``error`` ``None`` when
+    the attribute is absent or empty, with :data:`CONVENTION_TOO_LONG` when its text is longer
+    than :data:`CONVENTION_TEXT_MAX` characters, and with the error's message when it (or its
+    object) cannot be read. A file that is gone or changed raises: the whole request fails.
+    ``check`` runs before each attribute (it raises to stop the job)."""
+    wanted = tuple(names)
+    out: list[tuple[str, str, str | None, str | None]] = []
+    reachable: dict[str, str | None] = {}  # path -> None, or why its object cannot be read
+    for path in paths:
+        if path not in reachable:
+            if check is not None:
+                check()
+            try:
+                list_attrs(handle, path, max_attrs=0, value_limit=0, total_limit=0)
+            except (FileChangedError, FileGoneError):
+                raise
+            except TinyH5Error as exc:
+                reachable[path] = error_info(exc).user_message
+            else:
+                reachable[path] = None
+        problem = reachable[path]
+        for name in wanted:
+            if problem is not None:
+                out.append((path, name, None, problem))
+                continue
+            if check is not None:
+                check()
+            out.append(_convention(handle, budget, path, name))
+    return tuple(out)
+
+
+def _convention(
+    handle: FileHandle, budget: MemoryBudget, path: str, name: str
+) -> tuple[str, str, str | None, str | None]:
+    """One value of :func:`read_conventions` (the object at ``path`` is known to exist)."""
+    try:
+        with read_attr(handle, path, name, budget) as attr:
+            value = attr.value
+            text = None if value is None else convention_text(value)
+            too_long = value is not None and text is None
+            del value
+    except (FileChangedError, FileGoneError):
+        raise
+    except ObjectNotFoundError as exc:  # the object exists: the attribute is absent
+        strip_exception(exc)
+        return (path, name, None, None)
+    except TinyH5Error as exc:
+        return (path, name, None, error_info(exc).user_message)
+    if too_long:
+        return (path, name, None, CONVENTION_TOO_LONG)
+    return (path, name, text, None)
+
+
+def _is_record(dtype: DtypeInfo) -> bool:
+    """A compound shown as columns (a complex number stored as a compound is one value)."""
+    return dtype.hdf5_class == "compound" and not dtype.is_complex
+
+
+def _leaves(dtype: DtypeInfo, prefix: tuple[str, ...] = ()) -> Iterator[tuple[str, ...]]:
+    """The member path of every leaf of a compound, in ``flat_fields`` order."""
+    for member in dtype.fields:
+        here = (*prefix, member.name)
+        if _is_record(member.type) and member.type.fields:
+            yield from _leaves(member.type, here)
+        else:
+            yield here
+
+
+def _member_type(dtype: DtypeInfo, names: tuple[str, ...]) -> DtypeInfo:
+    """The type of the member ``names`` reaches (``dtype`` itself for ``()``)."""
+    out = dtype
+    for name in names:
+        for member in out.fields:
+            if member.name == name:
+                out = member.type
+                break
+        else:
+            raise ObjectNotFoundError(name, detail=f"no compound member {name!r}")
+    return out
+
+
+def leaf_path(dtype: DtypeInfo, member: str | None, dotted: str) -> tuple[str, ...]:
+    """The member path of the grid column ``dotted`` (a ``ColumnSpec.name``, the dotted leaf)
+    under the top-level ``member``: ``()`` for a plain dataset (``member`` empty), ``(member,)``
+    for a top-level leaf, e.g. ``("pos", "err", "sx")`` for ``"pos.err.sx"``. Names holding
+    dots are matched against the type, not split. A ``dotted`` naming the member itself gives
+    the whole member. Raises :class:`ObjectNotFoundError` when the type has no such member."""
+    if not member:
+        return ()
+    if not any(m.name == member for m in dtype.fields):
+        raise ObjectNotFoundError(member, detail=f"no compound member {member!r}")
+    wanted = dotted or member
+    for path in _leaves(dtype):
+        if path[0] == member and ".".join(path) == wanted:
+            return path
+    if wanted == member:
+        return (member,)
+    raise ObjectNotFoundError(wanted, detail=f"no compound member {wanted!r}")
+
+
+def cell_text(
+    slicer: Slicer,
+    handle: FileHandle,
+    path: str,
+    index: tuple[int, ...],
+    *,
+    member: str | None = None,
+    leaf: str = "",
+    use_cache: bool = False,
+    allow_temporary_budget: int = 0,
+    max_chars: int = ATTR_TEXT_MAX,
+) -> str:
+    """The text of one cell's full value (READ_CELL): the element at ``index`` (one int per
+    dimension; ``()`` for a scalar) of the dataset at ``path``, read by ``slicer`` (only the
+    top-level ``member`` of a compound), its leaf ``leaf`` (the dotted ``ColumnSpec.name``)
+    taken out, written by ``describe.format_value`` with the leaf's type: at most
+    ``max_chars`` characters plus "…" when clipped. The read's lease is released before this
+    returns. Raises like ``Slicer.read`` (``ObjectNotFoundError`` for a path that is not a
+    dataset or a member the type does not have)."""
+    info = slicer.info(handle, path)
+    dtype = info.dtype_info
+    if dtype is None or not info.is_dataset:
+        raise ObjectNotFoundError(path, detail="not a dataset")
+    names = leaf_path(dtype, member, leaf)
+    leaf_type = _member_type(dtype, names)
+    request = ReadRequest(
+        path,
+        selection=tuple(int(i) for i in index) if index else None,
+        fields=(member,) if member else None,
+        use_cache=use_cache,
+        allow_temporary_budget=allow_temporary_budget,
+    )
+    with slicer.read(handle, request) as result:
+        value: Any = result.array
+        for name in names:
+            value = value[name]
+        if isinstance(value, np.ndarray) and value.ndim == 0:
+            value = value[()]
+        text = format_value(value, leaf_type, max_chars=max_chars)
+        del value
+    return text
 
 
 class _Conn(Protocol):
@@ -185,8 +441,9 @@ class WorkerLoop:
     ``conn`` is the child's end of the pipe, ``cancel_rid`` the shared slot the client writes
     the rid of a cancelled job into, ``running_rid`` (optional) the shared slot this loop writes
     the rid of the running job into (0 while idle), ``budget`` the child's own budget (handles
-    reserve their metadata caches in it; attribute reads borrow from it). ``clock`` drives the
-    idle close.
+    reserve their metadata caches in it; attribute and cell reads borrow from it). ``clock``
+    drives the idle close. ``child_hook`` is the start hook that ran in this process (PING
+    reports it).
     """
 
     def __init__(
@@ -198,13 +455,17 @@ class WorkerLoop:
         running_rid: _Slot | None = None,
         idle_close_s: float = WORKER_IDLE_CLOSE_S,
         clock: Callable[[], float] = time.monotonic,
+        child_hook: str | None = None,
     ) -> None:
         self.budget = budget
+        self.child_hook = child_hook
         self._conn = conn
         self._cancel_rid = cancel_rid
         self._running_rid = running_rid
         self._idle_close_s = float(idle_close_s)
         self._clock = clock
+        #: READ_CELL's Slicer: created on first use, closed when the last file closes.
+        self._slicer: Slicer | None = None
         #: ``(priority, rid, arrival, request)``: the arrival number keeps entries comparable
         #: even if a rid ever came twice.
         self._heap: list[tuple[int, int, int, WRequest]] = []
@@ -229,6 +490,11 @@ class WorkerLoop:
     def open_files(self) -> list[str]:
         """Normalized paths of the files open now."""
         return list(self._files)
+
+    @property
+    def has_slicer(self) -> bool:
+        """Whether READ_CELL's Slicer exists now (created on first use)."""
+        return self._slicer is not None
 
     # ------------------------------------------------------------------ loop
     def run(self) -> None:
@@ -276,9 +542,10 @@ class WorkerLoop:
         return len(stale)
 
     def close_all(self) -> None:
-        """Close every file (end of the process)."""
+        """Close every file and READ_CELL's Slicer (end of the process)."""
         for path in list(self._files):
             self._close_file(path)
+        self._close_slicer()
 
     def interrupted(self) -> bool:
         """Whether the running job must stop: its rid is in the shared cancel slot, or a
@@ -400,10 +667,18 @@ class WorkerLoop:
             return self._read_attr(handle, req)
         if op is WOp.ATTR_PREVIEWS:
             return self._attr_previews(handle, req)
+        if op is WOp.CONVENTIONS:
+            return read_conventions(handle, self.budget, req.paths, req.names, check=self.check)
+        if op is WOp.LOCATE_ADDRS:
+            return self._locate_addrs(handle, req)
+        if op is WOp.READ_CELL:
+            return self._read_cell(handle, req)
         raise ValueError(f"{op} is not a worker job")
 
     def _ping_info(self) -> dict[str, object]:
-        """What PING reports: the process, whether any Qt module is loaded, the budget."""
+        """What PING reports: the process, whether any Qt module is loaded, the budget, the
+        allocator policy it started with (``env_malloc``: its ``MallocLargeCache``, M3 contract
+        3.7) and the start hook that ran (``child_hook``)."""
         qt = sorted(name for name in sys.modules if name.partition(".")[0] in QT_MODULES)
         return {
             "pid": os.getpid(),
@@ -412,7 +687,44 @@ class WorkerLoop:
             "budget_total": self.budget.total,
             "files": len(self._files),
             "threads": threading.active_count(),
+            "env_malloc": os.environ.get(MALLOC_LARGE_CACHE_ENV),
+            "child_hook": self.child_hook,
         }
+
+    def _locate_addrs(self, handle: LocalH5File, req: WRequest) -> tuple[tuple[int, str], ...]:
+        """``(address, path)`` of each requested address a hard link leads to, in request
+        order (each once); one walk, stopped at its 10,000-link checks when cancelled."""
+        if len(req.addrs) > LOCATE_ADDRS_MAX:
+            raise ValueError(
+                f"LOCATE_ADDRS carries {len(req.addrs):,} addresses; at most "
+                f"{LOCATE_ADDRS_MAX:,} per request"
+            )
+        wanted = tuple(dict.fromkeys(int(a) for a in req.addrs))
+        found = locate_addresses(handle, wanted, cancelled=self.interrupted)
+        return tuple((addr, found[addr]) for addr in wanted if addr in found)
+
+    def _read_cell(self, handle: LocalH5File, req: WRequest) -> tuple[str, bool]:
+        """``(text, clipped)`` of one cell's full value (``group`` the dataset, ``index`` the
+        cell, ``fields`` its top-level member or empty, ``name`` its dotted leaf, ``value`` the
+        approved temporary raise). A raised one-chunk cache is released after the read."""
+        if self._slicer is None:
+            self._slicer = Slicer(self.budget)
+        member = req.fields[0] if req.fields else None
+        try:
+            text = cell_text(
+                self._slicer,
+                handle,
+                req.group,
+                req.index,
+                member=member,
+                leaf=req.name,
+                use_cache=False,
+                allow_temporary_budget=req.value,
+            )
+        finally:
+            if req.value > 0:  # the raise was approved for this read only
+                handle.release_raised_cache(req.group)
+        return text, len(text) > ATTR_TEXT_MAX
 
     def _page(self, handle: LocalH5File, req: WRequest) -> tuple[object, ...]:
         count = req.count if req.count > 0 else WORKER_PAGE_SIZE
@@ -536,11 +848,24 @@ class WorkerLoop:
         entry = self._files.pop(path, None)
         if entry is None:
             return False
+        if self._slicer is not None:
+            self._slicer.invalidate(entry.handle)  # its snapshots of this file go first
         try:
             entry.handle.close()
         except Exception:
             log.warning("closing %r in the background worker failed", path, exc_info=True)
+        if not self._files:
+            self._close_slicer()
         return True
+
+    def _close_slicer(self) -> None:
+        """Close READ_CELL's Slicer (its metadata snapshots go back to the budget)."""
+        slicer, self._slicer = self._slicer, None
+        if slicer is not None:
+            try:
+                slicer.close()
+            except Exception:
+                log.warning("closing the background worker's reader failed", exc_info=True)
 
     def _idle_timeout(self) -> float | None:
         if not self._files:
@@ -637,18 +962,21 @@ def worker_main(
     (``multiprocessing.Value("q", lock=False)``) holding the rid of the job to stop;
     ``budget_total``: the parent's ``worker`` account limit, the total of the child's own
     :class:`MemoryBudget` (at least ``MIN_TOTAL``); ``running_rid``: shared slot of the same
-    kind this process writes the rid of its running job into (0 while idle)."""
+    kind this process writes the rid of its running job into (0 while idle). The start hook of
+    :data:`CHILD_HOOK_ENV` runs once the log records reach the parent."""
     _quiet_signals()
     if sys.stderr is not None:
         with contextlib.suppress(Exception):  # no usable stderr (pythonw): no crash dumps
             faulthandler.enable(file=sys.stderr)
     serial = _SerialConn(conn)
     stop_forwarding = _forward_logs(serial)
+    hook = os.environ.get(CHILD_HOOK_ENV) or None
     loop = WorkerLoop(
         serial,
         cancel_rid,
         MemoryBudget(max(MIN_TOTAL, int(budget_total))),
         running_rid=running_rid,
+        child_hook=hook if run_child_hook(hook) else None,
     )
     try:
         loop.run()

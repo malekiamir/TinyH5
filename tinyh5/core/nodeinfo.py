@@ -76,6 +76,12 @@ Measured on HDF5 2.0.0 / h5py 3.16 (macOS arm64), warm unless noted:
   44-88 ms on a background thread, stalled a 1 ms ticker 41-77 ms and kept 330 MB of RSS
   after the value was dropped. Values whose size is known are never read past the limits;
   see :func:`list_attrs` (``read_vlen``) and :func:`read_attr` for variable-length ones.
+* ``H5Iget_name`` searches the file for a path to the object, holding the GIL: 157.8 ms
+  (max 161.7) for one dimension scale in a file where 100,000 links sort before it. Scale paths
+  are therefore found from the scale's NAME and address instead (see :func:`_scales_of`):
+  0.065 ms when the NAME is the scale's link in the dataset's group or an ancestor, 0.67-3.5 ms
+  when the first :data:`SCALE_SCAN_LINKS` links of those groups are scanned (a Python callback
+  per link, so other threads run), 1.1 ms to give up after 1,002 links.
 * HDF5 2.0's ``H5DSis_scale`` leaves the ``CLASS`` attribute and its datatype open when
   ``CLASS`` is not ``DIMENSION_SCALE`` (one leaked pair per call, the datatype outliving the
   file), so the attribute is checked here instead.
@@ -102,7 +108,7 @@ from typing import Any, Final, Literal
 
 import h5py
 import numpy as np
-from h5py import h5, h5a, h5d, h5ds, h5f, h5g, h5i, h5l, h5o, h5p, h5s, h5t
+from h5py import h5, h5a, h5d, h5ds, h5f, h5g, h5l, h5o, h5p, h5s, h5t
 
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
 from tinyh5.core.dtypes import DtypeInfo, describe_type, repair_vlen, swapped_vlen_paths
@@ -143,6 +149,7 @@ __all__ = [
     "ENTRY_USER",
     "MAX_CHECKED_SOURCE_FILES",
     "MAX_VIRTUAL_SOURCES",
+    "SCALE_SCAN_LINKS",
     "STORAGE_SIZE_IO_MAX_CHUNKS",
     "AttrInfo",
     "AttrRead",
@@ -204,6 +211,11 @@ MAX_CHECKED_SOURCE_FILES: Final = 4096
 #: not hold the GIL for long: ``H5Dget_storage_size`` took 3.8-8.4 ms for a v1 B-tree of 25,000
 #: chunks and 12.1-13.4 ms for 50,000 (an extensible array of 50,000: 14.9-15.4 ms).
 STORAGE_SIZE_IO_MAX_CHUNKS: Final = 25_000
+#: Links of each group (the dataset's own, then every ancestor up to the root) scanned for a
+#: dimension scale whose NAME is not the name of its link: a netCDF dimension without a variable
+#: under a 1,000-link subgroup was found in 3.5 ms (max 4.3), and giving up after 1,002 links
+#: took 1.1 ms (max 3.0). A scale beyond them gets no path.
+SCALE_SCAN_LINKS: Final = 1_000
 
 #: Entry kinds reported by :func:`child_entries`, one byte per link (plain ints: the services
 #: layer maps them onto its own enum, and core cannot import it).
@@ -366,10 +378,14 @@ class FillInfo:
 
 @dataclass(frozen=True, slots=True)
 class ScaleRef:
-    """A dimension scale attached to one dimension."""
+    """A dimension scale attached to one dimension. ``addr`` takes no part in comparisons."""
 
-    name: str  #: the scale's NAME (its last path component when it has none)
-    path: str | None  #: a path to the scale dataset; ``None`` if it has no name in the file
+    name: str  #: the scale's NAME (its link name when it has none and a path was found)
+    #: A path to the scale dataset: a hard link named after its NAME in the dataset's group or
+    #: an ancestor, else the first of the first :data:`SCALE_SCAN_LINKS` links of those groups
+    #: that leads to it; ``None`` when neither does (see :func:`_scales_of`).
+    path: str | None
+    addr: int = field(default=-1, compare=False)  #: object address; -1 if unknown
 
 
 @dataclass(frozen=True, slots=True)
@@ -1020,7 +1036,7 @@ def inspect_node(
     opts = _FieldOptions(count_children, storage_size_max_chunks)
     with _guard(handle, norm):
         if norm == "/":
-            kind, fields = _object_fields(handle, fid, fid, b"/", path="/", opts=opts)
+            kind, fields = _object_fields(handle, fid, fid, b"/", path="/", opts=opts, location="/")
             return NodeInfo(norm, "/", kind, **fields)
         parent_path, name = _split(norm)
         bname = _encode(name, norm)
@@ -1068,7 +1084,9 @@ def _inspect_child(
         raise ObjectNotFoundError(norm)
     ltype = int(parent.links.get_info(bname).type)
     if ltype == h5l.TYPE_HARD:
-        kind, fields = _object_fields(handle, fid, parent, bname, path=norm, opts=opts)
+        kind, fields = _object_fields(
+            handle, fid, parent, bname, path=norm, opts=opts, location=norm
+        )
         return NodeInfo(norm, name, kind, **fields)
     link = _link_target(parent, bname, ltype)
     if link is None:
@@ -1086,7 +1104,9 @@ def _inspect_child(
         if stray is not None:
             return NodeInfo(norm, name, NodeKind.BROKEN_LINK, link=link, broken_reason=stray)
     try:
-        target_kind, fields = _object_fields(handle, fid, parent, bname, path=norm, opts=opts)
+        target_kind, fields = _object_fields(
+            handle, fid, parent, bname, path=norm, opts=opts, location=_link_location(norm, link)
+        )
     except Exception as exc:
         if _fatal(handle, fid, parent):
             raise
@@ -1094,6 +1114,17 @@ def _inspect_child(
             norm, name, NodeKind.BROKEN_LINK, link=link, broken_reason=_broken_reason(exc, link)
         )
     return NodeInfo(norm, name, kind, link=link, target_kind=target_kind, **fields)
+
+
+def _link_location(norm: str, link: LinkTarget) -> str | None:
+    """Where the object a link at ``norm`` reaches lives in this file, for finding its
+    dimension scales: a soft link's target (relative ones resolved against the link's group);
+    ``None`` for an external link, whose target lives in another file."""
+    if link.kind != "soft":
+        return None
+    if link.path.startswith("/"):
+        return normalize_path(link.path)
+    return normalize_path(f"{_split(norm)[0]}/{link.path}")
 
 
 def _link_target(parent: Any, bname: bytes, ltype: int) -> LinkTarget | None:
@@ -1132,9 +1163,18 @@ def _broken_reason(exc: BaseException, link: LinkTarget) -> str:
 
 
 def _object_fields(
-    handle: FileHandle, fid: Any, loc: Any, bname: bytes, *, path: str, opts: _FieldOptions
+    handle: FileHandle,
+    fid: Any,
+    loc: Any,
+    bname: bytes,
+    *,
+    path: str,
+    opts: _FieldOptions,
+    location: str | None,
 ) -> tuple[NodeKind, dict[str, Any]]:
-    """Kind and NodeInfo fields of the object ``loc/bname`` reaches (links followed)."""
+    """Kind and NodeInfo fields of the object ``loc/bname`` reaches (links followed).
+    ``location`` is the object's path in this file, where its dimension scales are looked for
+    (``None``: in another file, so they get no path)."""
     otype, fileno, address = _object_info(loc, bname)
     kind = _kind_of(otype, path)
     obj = _open_typed(loc, bname, kind)
@@ -1146,7 +1186,9 @@ def _object_fields(
         }
         if kind is NodeKind.DATASET:
             fields.update(
-                _dataset_fields(handle, fid, obj, num_attrs, opts.storage_size_max_chunks)
+                _dataset_fields(
+                    handle, fid, obj, num_attrs, opts.storage_size_max_chunks, location=location
+                )
             )
         elif kind is NodeKind.GROUP:
             fields["index_type"] = _index_type(_link_index(obj))
@@ -1181,7 +1223,13 @@ def _chunk_grid(shape: tuple[int, ...] | None, chunks: tuple[int, ...] | None) -
 
 
 def _dataset_fields(
-    handle: FileHandle, fid: Any, dsid: Any, num_attrs: int, max_chunks: int | None
+    handle: FileHandle,
+    fid: Any,
+    dsid: Any,
+    num_attrs: int,
+    max_chunks: int | None,
+    *,
+    location: str | None,
 ) -> dict[str, Any]:
     tid = dsid.get_type()
     try:
@@ -1215,7 +1263,7 @@ def _dataset_fields(
             ndim = len(shape) if shape is not None else 0
             no_dims: _DimInfo = ((), (), False)
             scales, labels, is_scale = _optional(
-                handle, fid, lambda: _dimension_info(dsid, ndim), no_dims
+                handle, fid, lambda: _dimension_info(handle, fid, dsid, ndim, location), no_dims
             )
             fields.update(dim_scales=scales, dim_labels=labels, is_scale=is_scale)
         if layout is Layout.VIRTUAL:
@@ -1294,12 +1342,18 @@ def _plain(value: Any) -> Any:
 type _DimInfo = tuple[tuple[tuple[ScaleRef, ...], ...], tuple[str, ...], bool]
 
 
-def _dimension_info(dsid: Any, ndim: int) -> _DimInfo:
+def _dimension_info(
+    handle: FileHandle, fid: Any, dsid: Any, ndim: int, location: str | None
+) -> _DimInfo:
     is_scale = _is_dimension_scale(dsid)
     scales: tuple[tuple[ScaleRef, ...], ...] = ()
     labels: tuple[str, ...] = ()
     if ndim and h5a.exists(dsid, b"DIMENSION_LIST"):
-        per_dim = tuple(_scales_of(dsid, dim) for dim in range(ndim))
+        finder = _ScaleFinder(handle, fid, location)
+        try:
+            per_dim = tuple(_scales_of(dsid, dim, finder) for dim in range(ndim))
+        finally:
+            finder.close()
         if any(per_dim):
             scales = per_dim
     if ndim and h5a.exists(dsid, b"DIMENSION_LABELS"):
@@ -1341,25 +1395,171 @@ def _is_dimension_scale(dsid: Any) -> bool:
     return bytes(value.reshape(-1)[0]).rstrip(b"\x00") == _SCALE_CLASS
 
 
-def _scales_of(dsid: Any, dim: int) -> tuple[ScaleRef, ...]:
+def _scales_of(dsid: Any, dim: int, finder: _ScaleFinder) -> tuple[ScaleRef, ...]:
+    """The scales attached to dimension ``dim``: each one's NAME, object address and a path
+    found by ``finder`` (never ``H5Iget_name``: see the module docstring). A scale without a
+    NAME is named after the link found, as before; with no NAME and no path its name is
+    empty."""
     if not int(h5ds.get_num_scales(dsid, dim)):
         return ()
-    refs: list[ScaleRef] = []
+    seen: list[tuple[bytes, int]] = []
 
     def visit(sid: Any) -> None:
         try:
             raw_name = h5ds.get_scale_name(sid)
-            raw_path = h5i.get_name(sid)
+            addr = _object_info(sid, b".")[2]
         finally:
             _close(sid)  # h5py incremented its reference; HDF5 closes its own after the visit
-        path = _decode(raw_path) if raw_path else None
+        seen.append((bytes(raw_name) if raw_name else b"", addr))
+
+    h5ds.iterate(dsid, dim, visit, 0)
+    refs: list[ScaleRef] = []
+    for raw_name, addr in seen:
+        path = finder.path(raw_name, addr)
         name = _decode(raw_name) if raw_name else ""
         if not name and path is not None:
             name = path.rsplit("/", 1)[-1]
-        refs.append(ScaleRef(name, path))
-
-    h5ds.iterate(dsid, dim, visit, 0)
+        refs.append(ScaleRef(name, path, addr))
     return tuple(refs)
+
+
+class _ScaleFinder:
+    """Finds a path to a dimension scale of one dataset from the scale's NAME and address:
+
+    1. the hard link named after the NAME (no ``/``, not ``.``) in the dataset's group, then
+       in each ancestor up to ``/``, if its address is the scale's;
+    2. else the first hard link with the scale's address among the first
+       :data:`SCALE_SCAN_LINKS` links (native order) of each of those groups;
+    3. else ``None``.
+
+    ``location`` is the dataset's path in this file (``None``: no path is looked for). Groups
+    are opened once per dataset and closed by :meth:`close`; a group's scan resumes where the
+    previous scale's stopped, so the scales of one dataset never walk a link twice. A group
+    that cannot be opened or walked is skipped, unless the file itself is gone or closed.
+    """
+
+    __slots__ = ("_fid", "_groups", "_handle", "_opened", "_scans")
+
+    def __init__(self, handle: FileHandle, fid: Any, location: str | None) -> None:
+        self._handle = handle
+        self._fid = fid
+        self._groups: tuple[str, ...] = () if location is None else _ancestors(location)
+        self._opened: dict[str, Any] = {}  # group path -> GroupID, or None if not openable
+        self._scans: dict[str, _GroupScan] = {}
+
+    def path(self, raw_name: bytes, addr: int) -> str | None:
+        if addr < 0:
+            return None
+        if raw_name and b"/" not in raw_name and raw_name != b".":
+            for group in self._groups:
+                gid = self._group(group)
+                if gid is not None and self._linked(gid, raw_name) == addr:
+                    return _child_path(group, raw_name)
+        for group in self._groups:
+            gid = self._group(group)
+            hit = None if gid is None else self._scan(group, gid, addr)
+            if hit is not None:
+                return _child_path(group, hit)
+        return None
+
+    def close(self) -> None:
+        opened, self._opened = self._opened, {}
+        for gid in opened.values():
+            _close(gid)
+
+    def _group(self, group: str) -> Any:
+        if group in self._opened:
+            return self._opened[group]
+        gid: Any = None
+        try:
+            gid = h5g.open(self._fid, _encode(group, group))
+        except Exception:
+            if _fatal(self._handle, self._fid):
+                raise
+            log.debug("scale lookup: cannot open %s", group, exc_info=True)
+        self._opened[group] = gid
+        return gid
+
+    def _linked(self, gid: Any, raw_name: bytes) -> int:
+        """Address of the object the hard link ``raw_name`` of ``gid`` leads to; -1 if there
+        is no such hard link."""
+        try:
+            if not gid.links.exists(raw_name):
+                return -1
+            linfo = gid.links.get_info(raw_name)
+        except Exception:
+            if _fatal(self._handle, self._fid, gid):
+                raise
+            return -1
+        return int(linfo.u) if int(linfo.type) == _LINK_HARD else -1
+
+    def _scan(self, group: str, gid: Any, addr: int) -> bytes | None:
+        """The first of the first :data:`SCALE_SCAN_LINKS` links of ``gid`` (native order)
+        that is a hard link to ``addr``."""
+        scan = self._scans.get(group)
+        if scan is None:
+            scan = self._scans[group] = _GroupScan()
+        if addr in scan.first:
+            return scan.first[addr]
+        if scan.done:
+            return None
+        failure: list[BaseException] = []
+
+        def visit(raw: bytes, linfo: Any) -> bool | None:
+            # Nothing may escape into h5py (it would come back as a SystemError).
+            try:
+                scan.visited += 1
+                if int(linfo.type) == _LINK_HARD:
+                    found = int(linfo.u)
+                    scan.first.setdefault(found, bytes(raw))
+                    if found == addr:
+                        return True
+            except BaseException as exc:
+                failure.append(exc)
+                return True
+            return True if scan.visited >= SCALE_SCAN_LINKS else None
+
+        start = scan.visited
+        try:
+            _iterate_links(gid, visit, _link_index(gid), start, info=True)
+            if failure:
+                raise failure[0]
+        except Exception:
+            if _fatal(self._handle, self._fid, gid):
+                raise
+            log.debug("scale lookup: walking a group failed", exc_info=True)
+            scan.done = True
+            return None
+        if addr not in scan.first:
+            scan.done = True  # the end of the group, or SCALE_SCAN_LINKS links walked
+        return scan.first.get(addr)
+
+
+class _GroupScan:
+    """How far :meth:`_ScaleFinder._scan` walked one group: links visited, and the first
+    link name met for each hard-link address."""
+
+    __slots__ = ("done", "first", "visited")
+
+    def __init__(self) -> None:
+        self.visited = 0
+        self.first: dict[int, bytes] = {}
+        self.done = False
+
+
+def _ancestors(location: str) -> tuple[str, ...]:
+    """The group holding ``location``, then each ancestor up to ``/`` (none for ``/``)."""
+    groups: list[str] = []
+    current = normalize_path(location)
+    while current != "/":
+        current = _split(current)[0]
+        groups.append(current)
+    return tuple(groups)
+
+
+def _child_path(group: str, raw: bytes) -> str:
+    name = _decode(raw)
+    return f"/{name}" if group == "/" else f"{group}/{name}"
 
 
 def _is_printf_pattern(name: str) -> bool:

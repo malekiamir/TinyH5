@@ -1,4 +1,5 @@
-"""End-to-end targets of contract 8.4 and the large-file scenario L1 of 8.3.
+"""End-to-end targets of contract 8.4 and the large-file scenario L1 of 8.3 (Milestone 2), and
+the data grid's cold targets of M3 8.4.
 
 * Every ci fixture file opens and its root rows are painted within 1 s of the request
   (``ui_limit(1000)``: 1 s with ``TINYH5_STRICT_TIMING=1``, 5 s otherwise). "Painted" means
@@ -18,6 +19,17 @@
   the 44 MiB heap that the 32 MiB cache cannot keep [G7]. The 8.4 targets: root painted < 1 s,
   first page painted < 300 ms, the badges of one screen < 150 ms after the cap raise.
 
+M3 8.4 (``/grid_1e10x1e6``: stored data and fill; ``/contig_200g``: unallocated, served as
+fill), each **cold**: the file closed and opened again, then ``GridService.clear_caches`` (its
+BlockCache entries and chunk caches) and ``GridController.drop_tiles`` before the action:
+
+* Go to Row "1e10" (⌘G, typed, Return) and Ctrl/⌘+End: request to the first paint with every
+  visible cell filled within ``ui_limit(300)`` ms (31-34 ms and 5.4-5.7 ms measured [TS6]).
+* The scroll stop of G2 (the thumb dragged at random, the caches dropped before the last
+  move): filled within ``ui_limit(150)`` ms of the last move, its read uncached.
+* Down from row 10^10 - 2 shows 10^10 - 1 and stops; every grid signal that carries a row
+  delivers 10^10 - 1 unchanged as a Python int (rule 0.12).
+
 The large-fixture marker keeps L1 out of CI (``-m "not large_fixtures"``); ``tests/conftest.py``
 also skips such tests unless ``TINYH5_FIXTURE_PROFILE=full``, so run it as::
 
@@ -28,26 +40,34 @@ also skips such tests unless ``TINYH5_FIXTURE_PROFILE=full``, so run it as::
 from __future__ import annotations
 
 import os
+import random
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Final
 
 import pytest
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtGui import QCursor
 from PySide6.QtTest import QTest
 
 from tests.conftest import FixtureStore
 from tests.timing import ui_limit
 from tests.ui.test_responsiveness import (
+    FILLED_AFTER_STOP_MS,
+    JUMP_FILLED_MS,
     WAIT_MS,
+    GridDriver,
     Rig,
+    ci_file,
     ci_files,
     join,
     make_rig,
 )
+from tinyh5.core.scrollmap import thumb_travel
 from tinyh5.core.util import MiB
+from tinyh5.services.goto import GotoTarget
 from tinyh5.services.io_context import IoContext
 from tinyh5.services.types import Kind
 from tinyh5.services.worker_protocol import WOp
@@ -267,4 +287,215 @@ def test_l1_wide_2m(make_rig: Callable[..., Rig], ceiling: str) -> None:
         assert badges_ms < ui_limit(150), m.notes
         assert any(label.startswith("badges /wide") for label in labels)
         assert not any(op == WOp.BADGES for op, _g, _n in ops)
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# M3 8.4: cold jumps to row 10^10 - 1, the scroll stop, the last of 10^10 rows
+# =============================================================================================
+#: (fixture file, dataset): stored data (12 written chunks, the rest fill) and an unallocated
+#: contiguous dataset served as fill [TS6].
+COLD_DATASETS: Final = (
+    ("huge_sparse.h5", "/grid_1e10x1e6"),
+    ("huge_contig.h5", "/contig_200g"),
+)
+TEN_E10: Final = 10**10
+#: Go to Row's text: 0-based, so "1e10" is row 10^10, clamped to the last row (10^10 - 1) with
+#: a note on /grid_1e10x1e6 (10^10 rows); /contig_200g has 26,843,545,600 rows.
+GOTO_TEXT: Final = "1e10"
+
+
+def _cold_grid(rig: Rig, file_path: Path, path: str) -> tuple[int, GridDriver]:
+    """Open ``file_path`` and show ``path``, close the file, open it again and show ``path``,
+    then drop its caches and the view's tiles: the next read of the viewport is cold."""
+    g = rig.grid()
+    fid = rig.open(file_path)
+    g.show(fid, path)
+    rig.browse.close_file(fid)
+    rig.wait(lambda: rig.model.file_kind(fid) is None)
+    fid = rig.open(file_path)
+    g.show(fid, path)
+    g.cold(fid)
+    g.grid.focus_cells()
+    return fid, g
+
+
+def _row_shown(g: GridDriver, row: int) -> bool:
+    """``row`` is the current row and fully inside the viewport."""
+    rows = g.controller.rows
+    top = row * rows.item_px - rows.offset
+    return g.controller.selection.current[0] == row and 0 <= top <= rows.view_px - rows.item_px
+
+
+@pytest.mark.parametrize("how", ["goto", "ctrl_end"])
+@pytest.mark.parametrize(("file_name", "path"), COLD_DATASETS, ids=[p for _f, p in COLD_DATASETS])
+def test_cold_jump_to_the_end_region(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, file_name: str, path: str, how: str
+) -> None:
+    """Cold (the file reopened, ``clear_caches`` and ``drop_tiles`` first): Go to Row "1e10"
+    (⌘G, typed, Return) and Ctrl/⌘+End each fill and paint every visible cell within 300 ms of
+    the key (31-34 ms and 5.4-5.7 ms measured [TS6]), and the target row is current and fully
+    visible: 10^10 - 1 on ``/grid_1e10x1e6`` both ways; on ``/contig_200g`` row 10^10, and
+    26,843,545,599 for Ctrl+End."""
+    rig = make_rig()
+    _fid, g = _cold_grid(rig, ci_file(fixtures, file_name), path)
+    c = g.controller
+    nrows = c.rows.count
+    clock = g.clock()
+    if how == "goto":
+        action = rig.window.registry.action("data.goto_row")
+        rig.wait(action.isEnabled)
+        action.trigger()
+        field = g.panel.gobar.field
+        rig.wait(field.isVisible)
+        QTest.keyClicks(field, GOTO_TEXT)
+        expected = min(TEN_E10, nrows - 1)
+        t0 = time.perf_counter_ns()
+        QTest.keyClick(field, Qt.Key.Key_Return)
+    else:
+        expected = nrows - 1
+        t0 = time.perf_counter_ns()
+        g.key(Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+    clock.start(t0)
+    rig.wait(clock.ready)
+    ms = clock.ms
+    clock.close()
+    rig.watch.record(f"cold_{how}_{path.strip('/')}_ms", round(ms, 2))
+    sys.stdout.write(f"cold {how} on {path}: row {expected:,} filled and painted in {ms:.1f} ms\n")
+    assert _row_shown(g, expected), (c.selection.current, c.rows.first_item)
+    if how == "ctrl_end":
+        assert c.selection.current[1] == c.layout.visual_count - 1
+    assert ms <= ui_limit(JUMP_FILLED_MS)
+    assert rig.internal_errors() == []
+
+
+@pytest.mark.parametrize(("file_name", "path"), COLD_DATASETS, ids=[p for _f, p in COLD_DATASETS])
+def test_cold_scroll_stop(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, file_name: str, path: str
+) -> None:
+    """G2's measure on the 10^10-row datasets: the thumb dragged to random places for 1 s,
+    then the caches and tiles dropped, then one last move: filled and painted within 150 ms of
+    it, the last read uncached (fill values are no cache: ``cache_hits == 0``)."""
+    rig = make_rig()
+    fid, g = _cold_grid(rig, ci_file(fixtures, file_name), path)
+    c, bar = g.controller, g.grid.vbar
+    rng = random.Random(4)
+    x = bar.width() // 2
+    grab = bar.thumb_rect().height() / 2
+    travel = thumb_travel(bar.groove_px(), c.rows)
+
+    def at(pos: int) -> QPoint:
+        return QPoint(x, round(pos + grab))
+
+    clock = g.clock()
+    log = g.tile_log()
+    saved = QCursor.pos()
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at(0))
+    try:
+        assert bar.pressed
+        deadline = time.perf_counter() + 1.0
+        moves = 0
+        last = 0
+
+        def storm() -> Iterator[Callable[[], bool]]:
+            nonlocal moves, last
+            while time.perf_counter() < deadline:
+                last = rng.randint(0, travel)
+                QTest.mouseMove(bar, at(last))
+                moves += 1
+                yield lambda: True
+
+        g.script(storm())
+        g.cold(fid)
+        final = last
+        while final == last:  # the last move must move the thumb
+            final = rng.randint(0, travel)
+        since = len(log.tiles)
+        t0 = time.perf_counter_ns()
+        QTest.mouseMove(bar, at(final))
+        clock.start(t0)
+        rig.wait(clock.ready)
+        ms = clock.ms
+        read = [t for t in log.tiles[since:] if t.key.source == 0]
+    finally:
+        QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+        QCursor.setPos(saved)
+        clock.close()
+        log.close()
+    rig.watch.record(f"cold_scroll_stop_{path.strip('/')}_ms", round(ms, 2))
+    sys.stdout.write(
+        f"cold scroll stop on {path}: {moves} moves, filled and painted {ms:.1f} ms after the "
+        f"last; last read {[(t.cache_hits, t.fill_blocks, t.plan_blocks) for t in read]}\n"
+    )
+    assert moves >= 100
+    assert read, "the last move read nothing"
+    assert all(t.cache_hits == 0 for t in read), read
+    assert ms <= ui_limit(FILLED_AFTER_STOP_MS)
+    assert rig.internal_errors() == []
+
+
+def test_the_last_of_1e10_rows(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
+    """On ``/grid_1e10x1e6``: Go to "1e10" lands on row 9,999,999,999 (clamped, with the note);
+    every grid signal and text carrying that row gives it unchanged as a Python int (rule
+    0.12); Down from row 10^10 - 2 shows 10^10 - 1 fully and stops there."""
+    rig = make_rig()
+    fid = rig.open(ci_file(fixtures, "huge_sparse.h5"))
+    g = rig.grid()
+    g.show(fid, "/grid_1e10x1e6")
+    c, panel, grid = g.controller, g.panel, g.grid
+    last = TEN_E10 - 1
+    rows: dict[str, list[object]] = {}
+
+    def keep(name: str, value: object) -> None:
+        rows.setdefault(name, []).append(value)
+
+    c.currentChanged.connect(lambda cur: keep("GridController.currentChanged", cur[0]))
+    c.selectionChanged.connect(
+        lambda sel: keep("GridController.selectionChanged", sel.rows[0]) if sel else None
+    )
+    panel.selectionChanged.connect(
+        lambda sel: keep("GridPanel.selectionChanged", sel.rows[0]) if sel else None
+    )
+    panel.gobar.goRequested.connect(lambda target: keep("GoBar.goRequested", target.row))
+    grid.valueRequested.connect(lambda cell: keep("DataGrid.valueRequested", cell[0]))
+    action = rig.window.registry.action("data.goto_row")
+    rig.wait(action.isEnabled)
+    action.trigger()
+    field = panel.gobar.field
+    rig.wait(field.isVisible)
+    QTest.keyClicks(field, GOTO_TEXT)
+    note = panel.gobar.preview_label.text()
+    QTest.keyClick(field, Qt.Key.Key_Return)
+    rig.wait(lambda: _row_shown(g, last) and g.filled())
+    rig.wait(grid.cells.hasFocus)
+    QTest.keyClick(grid.cells, Qt.Key.Key_Space)  # the popover of row 10^10 - 1
+    rig.wait(lambda: "DataGrid.valueRequested" in rows)
+    for name in (
+        "GridController.currentChanged",
+        "GridController.selectionChanged",
+        "GridPanel.selectionChanged",
+        "GoBar.goRequested",
+        "DataGrid.valueRequested",
+    ):
+        assert rows.get(name), f"{name} was not emitted"
+        value = rows[name][-1]
+        assert type(value) is int, (name, type(value))
+        assert value == last, (name, value)
+    assert "9,999,999,999" in note, note
+    assert panel.position_text().startswith(f"Row {last:,} of 0–{last:,}")
+    assert grid.vbar.accessibleDescription() == f"Row {last:,} of 0–{last:,}"
+    panel.popup.close()
+
+    # Down from 10^10 - 2 shows 10^10 - 1 and stops
+    c.goto(GotoTarget(last - 1, None))
+    rig.wait(lambda: _row_shown(g, last - 1))
+    QTest.keyClick(grid.cells, Qt.Key.Key_Down)
+    assert _row_shown(g, last)
+    assert c.rows.offset == c.rows.max_offset
+    offset = c.rows.offset
+    QTest.keyClick(grid.cells, Qt.Key.Key_Down)
+    assert c.selection.current[0] == last
+    assert c.rows.offset == offset
+    g.settle()
+    assert c.cell_flags(last, 0) is not None  # the last row's cells are loaded
     assert rig.internal_errors() == []

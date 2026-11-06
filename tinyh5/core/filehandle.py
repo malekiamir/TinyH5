@@ -69,6 +69,13 @@ Facts measured on HDF5 2.0.0 (h5py 3.16, macOS arm64) that shape this module
 * A chunk cache costs more than its chunks: HDF5 keeps an entry record per cached chunk and a
   table of slots (:func:`rdcc_footprint`). With 40,000 cached 8-byte chunks and 100,003 slots,
   RSS stayed 15.6 MiB above a 0-byte cache, where 4 MiB had been reserved.
+* A chunk larger than the ``hdf5_caches`` account bypasses its dataset's cache, so a read that
+  cuts it into several blocks decodes it once per block (a 128 MiB gzip chunk: about 100 ms
+  each). While the user holds an approved temporary budget raise for such a dataset,
+  :meth:`DatasetPool.get` with a ``cache_allowance`` that covers one chunk reopens it with a
+  one-chunk cache, reserved beyond the budget (``force``): later blocks of the chunk then read
+  from that cache (0.73 ms for the 128 MiB chunk's next columns). It stays until
+  :meth:`LocalH5File.release_raised_cache`, a refresh or a close; an eviction closes it too.
 """
 
 from __future__ import annotations
@@ -79,6 +86,7 @@ import hashlib
 import itertools
 import logging
 import ntpath
+import operator
 import os
 import sys
 import threading
@@ -88,7 +96,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from types import TracebackType
-from typing import Any, Final, Self
+from typing import Any, Final, Self, SupportsIndex
 
 import h5py
 
@@ -367,6 +375,14 @@ def rdcc_footprint(rdcc: RdccParams, chunk_bytes: int) -> int:
     return rdcc.nbytes + entries * RDCC_ENTRY_OVERHEAD + rdcc.nslots * RDCC_SLOT_BYTES
 
 
+def one_chunk_rdcc(chunk_bytes: int) -> RdccParams:
+    """A cache of exactly one chunk of ``chunk_bytes`` (what :func:`rdcc_params` gives a chunk
+    larger than the per-dataset cap, and what a temporary raise gives a larger one)."""
+    if chunk_bytes < 1:
+        raise ValueError(f"chunk_bytes must be positive, got {chunk_bytes}")
+    return RdccParams(_slots(1), chunk_bytes, RDCC_W0, bypass=False)
+
+
 #: No chunk cache: HDF5 reads every chunk without keeping it.
 NO_RDCC: Final = RdccParams(RDCC_MIN_SLOTS, 0, RDCC_W0, bypass=True)
 #: Settings for virtual datasets: their sources inherit the VDS's dapl, so a 0-byte cache keeps
@@ -425,6 +441,17 @@ def virtual_source_files(dsid: Any) -> int:
 
 
 # --------------------------------------------------------------------------- dataset pool
+def _int_allowance(value: SupportsIndex) -> int:
+    """``cache_allowance`` as a non-negative int (``ValueError`` otherwise)."""
+    try:
+        allowance = operator.index(value)
+    except TypeError:
+        raise ValueError(f"cache_allowance must be an int, got {value!r}") from None
+    if allowance < 0:
+        raise ValueError(f"cache_allowance must be >= 0, got {allowance}")
+    return allowance
+
+
 @dataclass(frozen=True, slots=True)
 class _PoolEntry:
     path: str
@@ -435,6 +462,8 @@ class _PoolEntry:
     external: bool  # opened with the ${ORIGIN} efile prefix
     layout: int
     chunk_bytes: int | None
+    filtered: bool = False  # chunked with at least one filter
+    raised: bool = False  # opened with a one-chunk cache beyond the budget (approved raise)
 
 
 @dataclass(frozen=True, slots=True)
@@ -442,6 +471,7 @@ class _DatasetMeta:
     layout: int
     chunk_bytes: int | None
     external: bool
+    filtered: bool = False
 
 
 class _CacheShare:
@@ -543,13 +573,15 @@ def _probe_dataset(fid: Any, bname: bytes) -> _DatasetMeta:
         dcpl = probe.get_create_plist()
         layout = int(dcpl.get_layout())
         chunk_bytes: int | None = None
+        filtered = False
         if layout == h5py.h5d.CHUNKED:
             chunks = tuple(int(c) for c in dcpl.get_chunk())
             chunk_bytes = iprod(chunks) * int(probe.get_type().get_size())
+            filtered = int(dcpl.get_nfilters()) > 0
         external = layout == h5py.h5d.CONTIGUOUS and int(dcpl.get_external_count()) > 0
     finally:
         probe.close()
-    return _DatasetMeta(layout, chunk_bytes, external)
+    return _DatasetMeta(layout, chunk_bytes, external, filtered)
 
 
 def _make_dapl(rdcc: RdccParams | None, *, external: bool) -> Any:
@@ -578,10 +610,20 @@ class DatasetPool:
     one file descriptor and about 570 KiB each, until it is evicted): it opens them itself and
     closes them between groups of sources. A virtual dataset fetched here is pooled all the same.
 
+    A filtered chunked dataset whose chunks exceed the whole ``hdf5_caches`` limit bypasses its
+    cache. :meth:`get` with a ``cache_allowance`` (bytes of an approved temporary budget raise)
+    that covers :func:`rdcc_footprint` of one such chunk opens it with a one-chunk cache instead
+    (:func:`one_chunk_rdcc`), reserved in ``hdf5_caches`` beyond the limit (``force=True``):
+    every block of the chunk then reads from that cache instead of decoding the chunk again.
+    Calls without an allowance use such a dataset as it is. It is not closed to make room for
+    other reservations; :meth:`release_raised`, :meth:`refresh_all`, closing the pool, a budget
+    change or an eviction beyond ``max_open`` close it, and its next raised read reopens it.
+
     A dataset returned by :meth:`get` stays valid until it is evicted (also to make room for
     another file's reservation), the pool is closed or refreshed, the budget's ``hdf5_caches``
-    limit changes (applied at the next :meth:`get`), or, for datasets with external raw storage
-    only, :meth:`close_external` runs.
+    limit changes (applied at the next :meth:`get`), a raised read reopens it with its one-chunk
+    cache, :meth:`release_raised` closes that, or, for datasets with external raw storage only,
+    :meth:`close_external` runs.
     """
 
     def __init__(
@@ -642,6 +684,12 @@ class DatasetPool:
             entry = self._entries.get(_dataset_path(path))
             return entry.lease.nbytes if entry is not None and entry.lease is not None else 0
 
+    def is_raised(self, path: str) -> bool:
+        """Whether the dataset at ``path`` is pooled with a raised one-chunk cache."""
+        with self._lock:
+            entry = self._entries.get(_dataset_path(path))
+            return entry is not None and entry.raised
+
     def __len__(self) -> int:
         return self.open_count
 
@@ -652,9 +700,14 @@ class DatasetPool:
             return _dataset_path(path) in self._entries
 
     # ------------------------------------------------------------------ access
-    def get(self, path: str) -> Any:
+    def get(self, path: str, *, cache_allowance: int = 0) -> Any:
         """The pooled ``h5py.Dataset`` at ``path``, opening it (and evicting the least recently
         used one beyond ``max_open``) if needed.
+
+        ``cache_allowance`` is the user-approved temporary budget raise of the read that asks
+        (bytes, 0 for none): when it covers one chunk of a filtered dataset whose chunks bypass
+        the cache, the dataset is opened, or closed and opened again, with a one-chunk cache
+        (see the class docstring).
 
         Raises :class:`ObjectNotFoundError`, :class:`NotADatasetError`,
         :class:`BudgetExceededError` (a virtual dataset whose source files do not fit) or
@@ -662,12 +715,22 @@ class DatasetPool:
         elsewhere without the ``${ORIGIN}`` prefix); never reads dataset values.
         """
         name = _dataset_path(path)
+        allowance = _int_allowance(cache_allowance)
         with self._lock:
             self._check_open()
             self._apply_budget_change_locked()
             entry = self._entries.get(name)
+            if (
+                entry is not None
+                and not entry.raised
+                and self._raised_rdcc(entry.layout, entry.chunk_bytes, entry.filtered, allowance)
+                is not None
+            ):
+                log.info("reopening %s with a one-chunk cache (temporary raise)", name)
+                self._evict(name)
+                entry = None
             if entry is None:
-                entry = self._open_entry(name)
+                entry = self._open_entry(name, allowance)
                 self._entries[name] = entry
                 while len(self._entries) > self._max_open:
                     self._evict(next(iter(self._entries)))
@@ -683,6 +746,24 @@ class DatasetPool:
         with self._lock:
             self.get(name)
             return self._entries[name].rdcc
+
+    def release_raised(self, path: str) -> bool:
+        """If the dataset at ``path`` is pooled with a raised one-chunk cache, close it, return
+        that reservation to the budget and reopen it with its normal cache (when that fails it
+        stays closed: the next :meth:`get` reports why). Returns whether there was one."""
+        name = _dataset_path(path)
+        with self._lock:
+            entry = self._entries.get(name)
+            if entry is None or not entry.raised:
+                return False
+            self._evict(name)
+            try:
+                self._entries[name] = self._open_entry(name)
+            except Exception:
+                log.debug("reopening %s after its raise failed", name, exc_info=True)
+                return True
+            self._ticks[name] = self._share.tick()
+            return True
 
     # ------------------------------------------------------------------ maintenance
     def close_all(self) -> None:
@@ -709,11 +790,15 @@ class DatasetPool:
         ``DatasetID.refresh()`` reloads the object's metadata but reopens the dataset with the
         default dapl, so each refreshed dataset is closed and opened again with its own dapl
         (chunk cache and prefixes). A dataset that can no longer be opened is dropped from the
-        pool; the next :meth:`get` reports why.
+        pool; the next :meth:`get` reports why. Datasets with a raised one-chunk cache are
+        closed instead (a refresh ends a temporary raise's cache).
         """
         with self._lock:
             self._check_open()
             for name, entry in list(self._entries.items()):
+                if entry.raised:
+                    self._evict(name)
+                    continue
                 try:
                     self._entries[name] = self._reopen_refreshed(entry)
                 except Exception:
@@ -770,11 +855,31 @@ class DatasetPool:
 
     def _least_recent_holder(self) -> tuple[int, str] | None:
         """``(last use, path)`` of the least recently used entry holding a reservation (entries
-        are kept in order of use). Call with the share's lock held."""
+        are kept in order of use), raised one-chunk caches excepted: the user approved them
+        beyond the budget, and closing one would decode its chunk again on the next read. Call
+        with the share's lock held."""
         for name, entry in self._entries.items():
-            if entry.lease is not None and entry.lease.nbytes > 0:
+            if entry.lease is not None and entry.lease.nbytes > 0 and not entry.raised:
                 return self._ticks.get(name, 0), name
         return None
+
+    def _raised_rdcc(
+        self, layout: int, chunk_bytes: int | None, filtered: bool, allowance: int
+    ) -> RdccParams | None:
+        """The one-chunk cache a read with ``allowance`` gets for a dataset of this layout:
+        only a filtered chunked dataset whose chunks exceed the whole ``hdf5_caches`` limit
+        (they bypass the normal cache), and only when the allowance covers the cache's
+        :func:`rdcc_footprint`; ``None`` otherwise."""
+        if (
+            allowance <= 0
+            or layout != h5py.h5d.CHUNKED
+            or not chunk_bytes
+            or not filtered
+            or chunk_bytes <= self._budget.limit(HDF5_CACHES)
+        ):
+            return None
+        params = one_chunk_rdcc(chunk_bytes)
+        return params if allowance >= rdcc_footprint(params, chunk_bytes) else None
 
     def _evict(self, name: str) -> None:
         """Close the pooled dataset at ``name`` and release its reservation."""
@@ -783,7 +888,7 @@ class DatasetPool:
         if entry is not None:
             self._close_entry(entry)
 
-    def _open_entry(self, name: str) -> _PoolEntry:
+    def _open_entry(self, name: str, allowance: int = 0) -> _PoolEntry:
         bname = name.encode("utf-8", "surrogateescape")
         fid = self._file.id
         try:
@@ -800,7 +905,13 @@ class DatasetPool:
             raise self._translate(exc, name) from exc
         rdcc: RdccParams | None = None
         lease: BudgetLease | None = None
-        if meta.layout == h5py.h5d.CHUNKED and meta.chunk_bytes:
+        raised = self._raised_rdcc(meta.layout, meta.chunk_bytes, meta.filtered, allowance)
+        if raised is not None and meta.chunk_bytes:
+            # The user approved the raise: reserved beyond the budget, nothing closed for it.
+            rdcc = raised
+            footprint = rdcc_footprint(raised, meta.chunk_bytes)
+            lease = self._budget.reserve(HDF5_CACHES, footprint, force=True)
+        elif meta.layout == h5py.h5d.CHUNKED and meta.chunk_bytes:
             rdcc, lease = self._reserve_cache(meta.chunk_bytes)
         elif meta.layout == h5py.h5d.VIRTUAL:
             rdcc = VIRTUAL_RDCC
@@ -834,7 +945,16 @@ class DatasetPool:
                 lease.release()
             raise
         return _PoolEntry(
-            name, dataset, dapl, rdcc, lease, meta.external, meta.layout, meta.chunk_bytes
+            name,
+            dataset,
+            dapl,
+            rdcc,
+            lease,
+            meta.external,
+            meta.layout,
+            meta.chunk_bytes,
+            filtered=meta.filtered,
+            raised=raised is not None,
         )
 
     def _reserve_cache(self, chunk_bytes: int) -> tuple[RdccParams, BudgetLease | None]:
@@ -1032,8 +1152,16 @@ class FileHandle(ABC):
         """The ``h5py.File``, for metadata access only."""
 
     @abstractmethod
-    def dataset_for_read(self, path: str) -> Any:
-        """The pooled ``h5py.Dataset`` at ``path``. Only the Slicer reads values through it."""
+    def dataset_for_read(self, path: str, *, cache_allowance: int = 0) -> Any:
+        """The pooled ``h5py.Dataset`` at ``path``. Only the Slicer reads values through it.
+        ``cache_allowance`` is the approved temporary budget raise of the read (bytes): see
+        :meth:`DatasetPool.get` for the one-chunk cache it may give the dataset."""
+
+    @abstractmethod
+    def release_raised_cache(self, path: str) -> bool:
+        """End the raised one-chunk cache of the dataset at ``path`` (it is reopened with its
+        normal cache on next use and the reservation goes back to the budget). Returns ``True``
+        if one was dropped."""
 
     @abstractmethod
     def rdcc_for(self, path: str) -> RdccParams | None:
@@ -1462,18 +1590,30 @@ class LocalH5File(FileHandle):
                 self._pool.close_external()
             return file
 
-    def dataset_for_read(self, path: str) -> Any:
-        """The pooled ``h5py.Dataset`` at ``path`` (see :meth:`DatasetPool.get`). It stays valid
-        until the pool evicts it (also to make room for another reservation on the same
-        budget, in this file or another one: the next :meth:`h5` or :meth:`dataset_for_read`
-        call), :meth:`refresh` or :meth:`close`, a change of the ``hdf5_caches`` limit, or, for
-        datasets with external raw storage only, the next :meth:`h5` call; fetch it right before
-        each use, with no other pool call in between (:meth:`rdcc_for` included: any pool call
-        may apply a pending budget change by closing every pooled dataset)."""
+    def dataset_for_read(self, path: str, *, cache_allowance: int = 0) -> Any:
+        """The pooled ``h5py.Dataset`` at ``path`` (see :meth:`DatasetPool.get`, also for
+        ``cache_allowance``). It stays valid until the pool evicts it (also to make room for
+        another reservation on the same budget, in this file or another one: the next
+        :meth:`h5` or :meth:`dataset_for_read` call), :meth:`refresh` or :meth:`close`, a change
+        of the ``hdf5_caches`` limit, a raised read or :meth:`release_raised_cache` reopening
+        it, or, for datasets with external raw storage only, the next :meth:`h5` call; fetch it
+        right before each use, with no other pool call in between (:meth:`rdcc_for` included:
+        any pool call may apply a pending budget change by closing every pooled dataset)."""
         with self._lock:
             pool = self._require_pool()
             self._sync_metadata_locked()  # may close pooled datasets to make room: before get
+            if cache_allowance:
+                return pool.get(path, cache_allowance=cache_allowance)
             return pool.get(path)
+
+    def release_raised_cache(self, path: str) -> bool:
+        """See :meth:`FileHandle.release_raised_cache` (:meth:`DatasetPool.release_raised`); a
+        closed handle holds none (``False``)."""
+        with self._lock:
+            pool = self._pool
+            if self._file is None or pool is None:
+                return False
+            return pool.release_raised(path)
 
     def rdcc_for(self, path: str) -> RdccParams | None:
         with self._lock:

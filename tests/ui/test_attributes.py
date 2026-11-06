@@ -418,7 +418,16 @@ def test_vlen_values_are_read_with_the_vlen_flag(env: Env) -> None:
 
 def test_lease_released_when_the_popup_closes(env: Env, zoo: Path) -> None:
     file_id = env.open(zoo)
+    previews: list[object] = []
+    env.fake.attrPreviewsReady.connect(previews.append)
     env.show(file_id, "/attrs/on_dataset")
+    listing = env.panel.attributes_model.attr_list()
+    assert listing is not None
+    if any(r.vlen and r.truncated and r.error is None for r in listing.rows):
+        # the worker's previews of the variable-length rows replace the listing's lease (a few
+        # hundred bytes more) on a timer: read the account after them (wave-4 gate: the suite
+        # once took ``before`` first and saw 300 B extra)
+        env.qtbot.waitUntil(lambda: bool(previews), timeout=WAIT_MS)
     before = env.budget.used(DECODED_STRINGS)
     popup = env.show_more("big_f8")
     value = popup.value()

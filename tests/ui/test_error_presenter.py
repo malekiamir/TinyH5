@@ -1,5 +1,6 @@
 """ErrorPresenter: the table of contract 7.5 row by row, the [raise_budget] amount, the
-"no Settings in M2" rewrite (4.11, [C10]) and the ErrorState it feeds (8.2)."""
+"no Settings in M2" rewrite (4.11, [C10]) and the ErrorState it feeds (8.2); M3's "data"
+context and its three raise bands (M3 contract 4.5.5, lead note 13 L-1)."""
 
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtGui import QGuiApplication
 
+from tinyh5.core import sysmem
 from tinyh5.core.budget import DECODED_STRINGS, MemoryBudget
 from tinyh5.core.cost import OUTPUT_HINT
 from tinyh5.core.errors import (
@@ -30,9 +32,11 @@ from tinyh5.core.errors import (
     TinyH5Error,
     UnsupportedDtypeError,
 )
-from tinyh5.core.filehandle import LocalH5File
+from tinyh5.core.filehandle import LocalH5File, open_file
+from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.core.util import GiB, MiB, fmt_bytes
 from tinyh5.services.errorinfo import ErrorInfo, error_info, plain_error
+from tinyh5.ui import errors as errors_module
 from tinyh5.ui.errors import (
     CLOSE,
     COPY_DETAILS,
@@ -40,6 +44,8 @@ from tinyh5.ui.errors import (
     GOTO_PARENT,
     INTERNAL_PRESENTED,
     RAISE_BUDGET,
+    RAISE_SHARE,
+    RAISE_WARN_SHARE,
     REFRESH,
     REMOVE,
     RESTART_WORKER,
@@ -49,11 +55,14 @@ from tinyh5.ui.errors import (
     Presentation,
     budget_raise,
     guarded,
+    memory_ceiling_bytes,
     raise_label,
+    raise_room,
+    raise_warn_room,
     without_settings,
 )
 
-CONTEXTS = ("file", "object", "attr", "page")
+CONTEXTS = ("file", "object", "attr", "page", "data")
 
 
 def _info(exc: BaseException, **kwargs: str) -> ErrorInfo:
@@ -465,3 +474,156 @@ def test_titles_name_the_file_for_posix_and_windows_paths() -> None:
         assert _present(error).title == f"'{name}' changed on disk"
     unnamed = plain_error("FileOpenError", "Cannot open it.")
     assert _present(unnamed, "file").title == "Cannot open 'the file'"
+
+
+# ------------------------------------------------------------------ M3: the "data" context
+BUDGET_512 = 512 * MiB
+
+
+def _bigchunk_2g_refusal(ci_fixture_path) -> ErrorInfo:
+    """The real refusal of ``/bigchunk_2g`` at a 512 MiB budget (UX5): never decoded."""
+    budget = MemoryBudget(BUDGET_512)
+    handle = open_file(str(ci_fixture_path("huge_sparse.h5")), budget)
+    slicer = Slicer(budget)
+    try:
+        with pytest.raises(ChunkTooLargeError) as caught:
+            slicer.read(handle, ReadRequest("/bigchunk_2g", selection=(slice(0, 40), slice(0, 12))))
+        return error_info(caught.value)
+    finally:
+        slicer.close()
+        handle.close()
+
+
+def _present_data(error: ErrorInfo, ceiling: int, monkeypatch: pytest.MonkeyPatch) -> Presentation:
+    """What the grid's panel shows on a computer with ``ceiling`` bytes of memory."""
+    monkeypatch.setattr(sysmem, "memory_ceiling_bytes", lambda: ceiling)
+    return ErrorPresenter.present(
+        error,
+        context="data",
+        raise_room=raise_room(BUDGET_512, memory_ceiling_bytes()),
+        raise_warn_room=raise_warn_room(BUDGET_512, memory_ceiling_bytes()),
+    )
+
+
+def test_raise_room_formulas() -> None:
+    assert RAISE_SHARE == 0.9
+    assert RAISE_WARN_SHARE == 0.75
+    assert raise_room(BUDGET_512, 8 * GiB) == int(0.9 * 8 * GiB) - BUDGET_512
+    assert raise_warn_room(BUDGET_512, 8 * GiB) == int(0.75 * 8 * GiB) - BUDGET_512
+    assert raise_room(8 * GiB, 4 * GiB) == 0  # never negative
+    assert raise_warn_room(8 * GiB, 4 * GiB) == 0
+
+
+def test_data_context_has_its_generic_title() -> None:
+    p = _present(_info(ReadTooExpensiveError(10 * GiB, GiB)), "data")
+    assert p.title == "Cannot read these values"
+    assert _ids(p) == [RETRY]
+    # the M2 rows hold in the data context (4.6: filter, changed and gone files)
+    assert _present(_info(FilterUnavailableError(32767, "mystery")), "data").title == (
+        "Filter not available"
+    )
+    changed = _present(_info(FileChangedError("/d/zoo.h5"), file_path="/d/zoo.h5"), "data")
+    assert changed.actions == ((REFRESH, "Refresh File"), (CLOSE, "Close File"))
+    unsupported = _info(UnsupportedDtypeError("float128", "no NumPy equivalent"))
+    assert _present(unsupported, "data").title == "Values cannot be displayed"
+
+
+def test_band_1_offers_the_raise(ci_fixture_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """8 GiB computer, 512 MiB budget: the 3.5 GB raise ends at 4.0 GB, below 75 % (4.6)."""
+    error = _bigchunk_2g_refusal(ci_fixture_path)
+    p = _present_data(error, 8 * GiB, monkeypatch)
+    assert p.title == "Chunk too large for memory budget"
+    assert p.message == "Chunk too large for memory budget (2.0 GB chunk, 512 MB budget)"
+    assert p.actions == ((RAISE_BUDGET, "Read with a temporary 3.5 GB raise"),)
+    assert p.hint == "Raise the memory budget temporarily to read this dataset."
+    assert p.copy_text == error.full_text()
+    # without limits (an M2 caller, or no ceiling known) the offer is the same
+    assert ErrorPresenter.present(error, context="data").actions == p.actions
+
+
+def test_band_2_offers_the_raise_with_a_warning(
+    ci_fixture_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """5 GiB: budget plus raise lands between 75 % and 90 % of the computer's memory."""
+    error = _bigchunk_2g_refusal(ci_fixture_path)
+    p = _present_data(error, 5 * GiB, monkeypatch)
+    assert p.actions == ((RAISE_BUDGET, "Read with a temporary 3.5 GB raise"),)
+    assert p.message == (
+        "Chunk too large for memory budget (2.0 GB chunk, 512 MB budget). This raise uses most "
+        "of this computer's memory (5.0 GB); other apps may slow down until you stop it."
+    )
+    assert p.copy_text.startswith(p.message)  # Copy carries what is shown
+    # a message that already ends a sentence gains only the warning sentence
+    budget_error = _budget_refusal(3500 * MiB, 0)
+    q = _present_data(budget_error, 5 * GiB, monkeypatch)
+    assert q.title == "Not enough memory budget"
+    assert q.message == (
+        "This needs 3.4 GB of memory, but only 0 B of the memory budget is free. This raise "
+        "uses most of this computer's memory (5.0 GB); other apps may slow down until you "
+        "stop it."
+    )
+    assert _ids(q) == [RAISE_BUDGET]
+
+
+def test_band_3_explains_instead_of_offering(
+    ci_fixture_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4 GiB: the read would need more than 90 % of the computer's memory (13 L-1)."""
+    error = _bigchunk_2g_refusal(ci_fixture_path)
+    p = _present_data(error, 4 * GiB, monkeypatch)
+    assert p.title == "Chunk too large for memory budget"
+    assert p.message == "Chunk too large for memory budget (2.0 GB chunk, 512 MB budget)"
+    assert p.hint == "Reading one chunk needs 4.0 GB; this computer has 4.0 GB."
+    assert p.actions == ((COPY_DETAILS, "Copy Details"),)
+    assert "Reading one chunk needs 4.0 GB; this computer has 4.0 GB." in p.copy_text
+    assert "Raise the memory budget temporarily" not in p.copy_text
+    # a refusal whose peak nobody recorded still explains itself
+    bare = dataclasses.replace(
+        plain_error("ChunkTooLargeError", "Chunk too large."), extra=(("required_raise", 9 * GiB),)
+    )
+    q = _present_data(bare, 4 * GiB, monkeypatch)
+    assert q.hint == "Reading one chunk needs more memory than is free; this computer has 4.0 GB."
+    assert _ids(q) == [COPY_DETAILS]
+
+
+def test_band_edges_are_inclusive() -> None:
+    error = _chunk_error(int(1.5 * GiB))
+    amount = budget_raise(error)
+    assert amount is not None
+    at_room = ErrorPresenter.present(error, context="data", raise_room=amount)
+    assert _ids(at_room) == [RAISE_BUDGET]  # raise <= raise_room: offered
+    at_warn = ErrorPresenter.present(error, context="data", raise_warn_room=amount)
+    assert at_warn.message == error.user_message  # raise <= raise_warn_room: no warning
+    above = ErrorPresenter.present(error, context="data", raise_room=amount - 1)
+    assert _ids(above) == [COPY_DETAILS]
+
+
+def test_budget_refusal_in_data_context_offers_the_raise() -> None:
+    error = _budget_refusal(80 * MiB, 10 * MiB)
+    p = _present(error, "data")
+    assert p.actions == ((RAISE_BUDGET, raise_label(70 * MiB)),)
+    assert p.hint == "Close files you are not using, or read it once with a temporary budget raise."
+    without_amount = plain_error("BudgetExceededError", "x")
+    assert _ids(_present(without_amount, "data")) == [RETRY]
+
+
+def test_m2_contexts_ignore_the_bands() -> None:
+    error = _chunk_error(int(1.5 * GiB))
+    for context in ("file", "object", "attr", "page"):
+        with_room = ErrorPresenter.present(
+            error,
+            context=context,
+            raise_room=0,
+            raise_warn_room=0,
+        )
+        assert with_room == ErrorPresenter.present(error, context=context)
+
+
+def test_memory_ceiling_is_looked_up_at_each_call(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sysmem, "memory_ceiling_bytes", lambda: 3 * GiB)
+    assert memory_ceiling_bytes() == 3 * GiB
+    monkeypatch.setattr(errors_module, "memory_ceiling_bytes", lambda: 6 * GiB)
+    error = _chunk_error(int(5.5 * GiB))
+    p = ErrorPresenter.present(error, context="data", raise_room=0)
+    assert p.hint is not None
+    assert p.hint.endswith("this computer has 6.0 GB.")

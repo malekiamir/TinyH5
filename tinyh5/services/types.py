@@ -267,6 +267,8 @@ class TaskInfo:
     label: str
     started_ns: int  #: time.monotonic_ns() when the task was added
     cancellable: bool
+    #: Share done, 0..1, when the task reports it (``TaskRegistry.set_progress``), else None.
+    progress: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

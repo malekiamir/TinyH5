@@ -137,6 +137,45 @@ def test_pair_meets_wcag_aa(theme: ThemeName, fg: str, bg: str, need: float) -> 
     assert ratio >= need, f"{theme}: {fg} on {bg} is {ratio:.2f}:1, needs {need}:1"
 
 
+#: The colour pairs the data grid adds to the table (M3 contract 4.4.2): ERROR, WARN, LINK and
+#: SPECIAL/MUTED cell texts on the zebra stripe, and the current cell's ring on a selected cell;
+#: the measured ratios (light, dark) [critic-spec contrast.out].
+GRID_PAIRS: dict[tuple[str, str], tuple[float, float]] = {
+    ("error", "alternate_base"): (5.26, 6.73),
+    ("warning", "alternate_base"): (5.48, 8.04),
+    ("accent_fg", "alternate_base"): (4.61, 7.29),
+    ("secondary_text", "alternate_base"): (5.58, 6.55),
+    ("selection_text", "selection"): (4.94, 4.94),
+}
+
+
+@pytest.mark.parametrize("theme", sorted(PALETTES))
+@pytest.mark.parametrize(("fg", "bg"), sorted(GRID_PAIRS))
+def test_grid_pairs_meet_text_contrast(theme: ThemeName, fg: str, bg: str) -> None:
+    pal = PALETTES[theme]
+    ratio = contrast(getattr(pal, fg), getattr(pal, bg))
+    assert ratio >= TEXT, f"{theme}: {fg} on {bg} is {ratio:.2f}:1, needs {TEXT}:1"
+    light, dark = GRID_PAIRS[(fg, bg)]
+    assert round(ratio, 2) == (light if theme == "light" else dark)
+    assert (fg, bg, TEXT) in PAIRS  # part of the table every theme change is checked against
+
+
+def test_grid_ring_on_a_selected_cell_needs_selection_text() -> None:
+    """``focus_ring`` on ``selection`` is 1.00:1 (light) and 2.13:1 (dark): a ring in that colour
+    vanishes on the selected current cell, so the grid draws it in ``selection_text`` there
+    (4.94:1); unselected cells keep ``focus_ring`` (3:1 on base and the zebra stripe), and an
+    unfocused grid a 1 px ``secondary_text`` ring (4.5:1 on base, zebra and inactive selection)."""
+    for pal in PALETTES.values():
+        assert contrast(pal.focus_ring, pal.selection) < UI
+        assert contrast(pal.selection_text, pal.selection) >= UI
+        for bg in ("base", "alternate_base"):
+            assert contrast(pal.focus_ring, getattr(pal, bg)) >= UI
+        for bg in ("base", "alternate_base", "selection_inactive"):
+            assert contrast(pal.secondary_text, getattr(pal, bg)) >= TEXT
+    assert round(contrast(LIGHT.focus_ring, LIGHT.selection), 2) == 1.0
+    assert round(contrast(DARK.focus_ring, DARK.selection), 2) == 2.13
+
+
 def test_documented_ratios_reproduce() -> None:
     """Spot values of the contract's 5.1 table (measured report, fact H7)."""
     assert round(contrast(LIGHT.text, LIGHT.base), 2) == 16.91

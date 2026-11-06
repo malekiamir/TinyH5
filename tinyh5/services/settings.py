@@ -13,23 +13,46 @@ another name); a copy of the damaged file is kept as ``settings.ini.corrupt`` an
 
 Keys: ``window/geometry``, ``window/state``, ``window/state_version``, ``splitter/<name>``
 (``splitter/main``), ``splitter/last_widths``, ``panels/sidebar``, ``panels/inspector``,
-``recent/files``, ``ui/theme``, ``tree/column_widths``.
+``recent/files``, ``ui/theme``, ``tree/column_widths``; Milestone 3 (contract 4.2.12):
+``grid/float_format``, ``grid/float_decimals``, ``grid/int_format``,
+``grid/thousands_separator``, ``grid/pin_index`` and ``center/dataset_tab``, stored as plain
+names, numbers and booleans. :meth:`Settings.number_format` reads the four number keys as one
+``cells.NumberFormat`` and :meth:`Settings.set_number_format` writes one back (the separator is
+stored by its name in ``cells.SEPARATORS``).
 """
 
 from __future__ import annotations
 
 import logging
+import operator
 import re
 import shutil
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Final, Literal, get_args
+from typing import Final, Literal, SupportsIndex, get_args
 
 from PySide6.QtCore import QByteArray, QSettings
 
+from tinyh5.services.cells import SEPARATORS, NumberFormat
 from tinyh5.services.recent import MAX_RECENT
 
-__all__ = ["DEFAULT_LAST_WIDTHS", "SETTINGS_VERSION", "Preference", "Settings"]
+__all__ = [
+    "DEFAULT_DATASET_TAB",
+    "DEFAULT_FLOAT_DECIMALS",
+    "DEFAULT_FLOAT_FORMAT",
+    "DEFAULT_INT_FORMAT",
+    "DEFAULT_LAST_WIDTHS",
+    "DEFAULT_PIN_INDEX",
+    "DEFAULT_THOUSANDS_SEPARATOR",
+    "FLOAT_DECIMALS_MAX",
+    "SETTINGS_VERSION",
+    "DatasetTab",
+    "FloatFormat",
+    "IntFormat",
+    "Preference",
+    "Settings",
+    "ThousandsSeparator",
+]
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +68,30 @@ _MAX_WIDTH: Final = 8_000
 _MAX_COLUMNS: Final = 64
 _SPLITTER_NAME = re.compile(r"[A-Za-z0-9_]+")
 
+#: Grid number formats, as stored: the names ``cells.NumberFormat`` uses for its
+#: ``float_mode`` and ``int_mode``.
+FloatFormat = Literal["auto", "fixed", "scientific"]
+IntFormat = Literal["plain", "grouped", "hex"]
+#: Names of the thousands separators (``cells.SEPARATORS`` maps them to the characters).
+ThousandsSeparator = Literal["comma", "underscore", "space", "apostrophe", "thin_space"]
+#: The center tab shown for a dataset row.
+DatasetTab = Literal["data", "summary"]
+_FLOAT_FORMATS: Final[tuple[str, ...]] = get_args(FloatFormat)
+_INT_FORMATS: Final[tuple[str, ...]] = get_args(IntFormat)
+_SEPARATORS: Final[tuple[str, ...]] = get_args(ThousandsSeparator)
+_DATASET_TABS: Final[tuple[str, ...]] = get_args(DatasetTab)
+#: Separator character -> its stored name (``cells.SEPARATORS`` inverted).
+_SEPARATOR_NAMES: Final[dict[str, str]] = {char: name for name, char in SEPARATORS.items()}
+DEFAULT_FLOAT_FORMAT: Final[FloatFormat] = "auto"
+DEFAULT_FLOAT_DECIMALS: Final = 6
+#: Decimals of the fixed and scientific float formats: 0..17 (17 significant digits identify
+#: every float64).
+FLOAT_DECIMALS_MAX: Final = 17
+DEFAULT_INT_FORMAT: Final[IntFormat] = "plain"
+DEFAULT_THOUSANDS_SEPARATOR: Final[ThousandsSeparator] = "comma"
+DEFAULT_PIN_INDEX: Final = True
+DEFAULT_DATASET_TAB: Final[DatasetTab] = "data"
+
 _K_GEOMETRY: Final = "window/geometry"
 _K_STATE: Final = "window/state"
 _K_STATE_VERSION: Final = "window/state_version"
@@ -52,6 +99,12 @@ _K_LAST_WIDTHS: Final = "splitter/last_widths"
 _K_RECENT: Final = "recent/files"
 _K_THEME: Final = "ui/theme"
 _K_COLUMNS: Final = "tree/column_widths"
+_K_FLOAT_FORMAT: Final = "grid/float_format"
+_K_FLOAT_DECIMALS: Final = "grid/float_decimals"
+_K_INT_FORMAT: Final = "grid/int_format"
+_K_SEPARATOR: Final = "grid/thousands_separator"
+_K_PIN_INDEX: Final = "grid/pin_index"
+_K_DATASET_TAB: Final = "center/dataset_tab"
 
 
 def _panel_key(name: str) -> str:
@@ -77,6 +130,23 @@ def _as_int(value: object) -> int | None:
         except ValueError:
             return None
     return None
+
+
+def _decimals(value: object) -> int:
+    """``value`` as a decimals count 0..FLOAT_DECIMALS_MAX; ``ValueError`` otherwise (bools and
+    non-integers included)."""
+    if isinstance(value, bool) or not isinstance(value, SupportsIndex):
+        raise ValueError(f"invalid float decimals {value!r}")
+    n = operator.index(value)
+    if not 0 <= n <= FLOAT_DECIMALS_MAX:
+        raise ValueError(f"float decimals {n} outside 0..{FLOAT_DECIMALS_MAX}")
+    return n
+
+
+def _choice(value: object, choices: tuple[str, ...], what: str) -> str:
+    if not isinstance(value, str) or value not in choices:
+        raise ValueError(f"unknown {what} {value!r}")
+    return str(value)  # a plain str, also for str subclasses such as numpy.str_
 
 
 def _widths(values: object, count: int | None) -> list[int] | None:
@@ -154,6 +224,11 @@ class Settings:
     def _list(self, key: str) -> list[object] | None:
         value = self._read(key, list)
         return value if isinstance(value, list) else None
+
+    def _name(self, key: str, choices: tuple[str, ...]) -> str | None:
+        """The stored name when it is one of ``choices`` (exact, case-sensitive), else None."""
+        value = self._read(key, str)
+        return value if isinstance(value, str) and value in choices else None
 
     # -- window ----------------------------------------------------------------------------
 
@@ -236,6 +311,102 @@ class Settings:
 
     def set_tree_column_widths(self, v: Sequence[int]) -> None:
         self._qs.setValue(_K_COLUMNS, [int(w) for w in v][:_MAX_COLUMNS])
+
+    # -- grid and center (Milestone 3) -----------------------------------------------------
+
+    def float_format(self) -> FloatFormat:
+        """How the grid shows floats: ``auto`` (default), ``fixed`` or ``scientific``."""
+        value = self._name(_K_FLOAT_FORMAT, _FLOAT_FORMATS)
+        if value == "fixed":
+            return "fixed"
+        if value == "scientific":
+            return "scientific"
+        return DEFAULT_FLOAT_FORMAT
+
+    def set_float_format(self, v: FloatFormat) -> None:
+        self._qs.setValue(_K_FLOAT_FORMAT, _choice(v, _FLOAT_FORMATS, "float format"))
+
+    def float_decimals(self) -> int:
+        """Decimals of the fixed and scientific float formats, 0..17; 6 by default."""
+        n = _as_int(self._read(_K_FLOAT_DECIMALS, str))
+        if n is None or not 0 <= n <= FLOAT_DECIMALS_MAX:
+            return DEFAULT_FLOAT_DECIMALS
+        return n
+
+    def set_float_decimals(self, v: int) -> None:
+        self._qs.setValue(_K_FLOAT_DECIMALS, _decimals(v))
+
+    def int_format(self) -> IntFormat:
+        """How the grid shows integers: ``plain`` (default), ``grouped`` or ``hex``."""
+        value = self._name(_K_INT_FORMAT, _INT_FORMATS)
+        if value == "grouped":
+            return "grouped"
+        if value == "hex":
+            return "hex"
+        return DEFAULT_INT_FORMAT
+
+    def set_int_format(self, v: IntFormat) -> None:
+        self._qs.setValue(_K_INT_FORMAT, _choice(v, _INT_FORMATS, "integer format"))
+
+    def thousands_separator(self) -> ThousandsSeparator:
+        """The name of the separator of grouped integers; ``comma`` by default."""
+        value = self._name(_K_SEPARATOR, _SEPARATORS)
+        if value == "underscore":
+            return "underscore"
+        if value == "space":
+            return "space"
+        if value == "apostrophe":
+            return "apostrophe"
+        if value == "thin_space":
+            return "thin_space"
+        return DEFAULT_THOUSANDS_SEPARATOR
+
+    def set_thousands_separator(self, v: ThousandsSeparator) -> None:
+        self._qs.setValue(_K_SEPARATOR, _choice(v, _SEPARATORS, "thousands separator"))
+
+    def number_format(self) -> NumberFormat:
+        """The grid's number formats as one ``cells.NumberFormat`` (each key validated on its
+        own: a damaged key reads as its default, the others keep their values)."""
+        return NumberFormat(
+            float_mode=self.float_format(),
+            float_decimals=self.float_decimals(),
+            int_mode=self.int_format(),
+            separator=SEPARATORS[self.thousands_separator()],
+        )
+
+    def set_number_format(self, v: NumberFormat) -> None:
+        """Store the four number keys of ``v``. Everything is checked before anything is
+        written: an unknown mode, decimals outside 0..17 or a separator that is not a value of
+        ``cells.SEPARATORS`` raises ``ValueError`` and leaves the file as it was."""
+        if not isinstance(v, NumberFormat):
+            raise TypeError(f"expected a NumberFormat, got {type(v).__name__}")
+        float_mode = _choice(v.float_mode, _FLOAT_FORMATS, "float format")
+        decimals = _decimals(v.float_decimals)
+        int_mode = _choice(v.int_mode, _INT_FORMATS, "integer format")
+        separator = _SEPARATOR_NAMES.get(str(v.separator))
+        if separator is None:
+            raise ValueError(f"unknown thousands separator {v.separator!r}")
+        self._qs.setValue(_K_FLOAT_FORMAT, float_mode)
+        self._qs.setValue(_K_FLOAT_DECIMALS, decimals)
+        self._qs.setValue(_K_INT_FORMAT, int_mode)
+        self._qs.setValue(_K_SEPARATOR, separator)
+
+    def pin_index(self) -> bool:
+        """Whether the grid's index column stays pinned at the left; True by default."""
+        return self._bool(_K_PIN_INDEX, DEFAULT_PIN_INDEX)
+
+    def set_pin_index(self, v: bool) -> None:
+        self._qs.setValue(_K_PIN_INDEX, bool(v))
+
+    def dataset_tab(self) -> DatasetTab:
+        """The center tab shown when a dataset is selected: ``data`` (default) or
+        ``summary`` (the last one chosen)."""
+        if self._name(_K_DATASET_TAB, _DATASET_TABS) == "summary":
+            return "summary"
+        return DEFAULT_DATASET_TAB
+
+    def set_dataset_tab(self, v: DatasetTab) -> None:
+        self._qs.setValue(_K_DATASET_TAB, _choice(v, _DATASET_TABS, "dataset tab"))
 
     def sync(self) -> None:
         """Write pending changes to disk now (also done by Qt on its own schedule)."""

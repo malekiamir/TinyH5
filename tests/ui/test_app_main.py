@@ -4,7 +4,15 @@ console script start, open the file, start a worker that loads no Qt, and exit 0
 traceback (``TINYH5_TEST_QUIT_AFTER_MS``) with the object selected; the same on macOS's own
 window system when ``TINYH5_NATIVE_GUI=1`` (a window appears for about 2 s; the macOS CI job sets
 it); and the in-process pieces: ``qt_argv``, logging, thread-start logging, ``build_services``
-and ``AppServices.shutdown``."""
+and ``AppServices.shutdown``.
+
+Milestone 3 (3.7, 4.7, 8.2): the macOS re-exec for ``MallocLargeCache=0`` in a real subprocess
+(started without the variable and without ``TINYH5_NO_REEXEC``: the log shows the re-exec, the
+new process has the policy, the command line still selects its object and nothing is opened
+twice), ``apply_allocator_policy`` in-process (``execv`` arguments, an ``OSError`` logged once
+with the environment restored, the guard, Linux and Windows), the ``GridService`` in
+``build_services`` and its shutdown before the browse service, and the number format and pinned
+index handed to the window's menus."""
 
 from __future__ import annotations
 
@@ -24,6 +32,15 @@ import pytest
 from PySide6.QtCore import QTimer
 from pytestqt.qtbot import QtBot
 
+import tinyh5.app as app_module
+from tests.conftest import (
+    CHILD_HOOK,
+    CHILD_HOOK_ENV,
+    MALLOC_USAGE,
+    REEXEC_GUARD_ENV,
+    _restore_environ,
+    _set_environ,
+)
 from tests.timing import limit
 from tinyh5 import __version__
 from tinyh5.app import (
@@ -31,7 +48,9 @@ from tinyh5.app import (
     LOG_MAX_BYTES,
     QUIT_AFTER_ENV,
     _ThreadLogger,
+    apply_allocator_policy,
     build_services,
+    hand_grid_settings,
     main,
     qt_argv,
     setup_logging,
@@ -39,8 +58,11 @@ from tinyh5.app import (
 )
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.util import KiB, MiB
+from tinyh5.services import runtime
 from tinyh5.services.browse import BrowseService
 from tinyh5.services.budget_bridge import BudgetBridge
+from tinyh5.services.cells import NumberFormat
+from tinyh5.services.grid_service import GridService
 from tinyh5.services.io_context import IoContext
 from tinyh5.services.io_service import IoService
 from tinyh5.services.page_cost import PageRouter
@@ -62,10 +84,14 @@ NATIVE_GUI_ENV = "TINYH5_NATIVE_GUI"
 
 
 def app_env(tmp_path: Path, **extra: str) -> dict[str, str]:
+    """The environment of an application subprocess: offscreen, its own app folder, and none of
+    the variables this test session sets for its own processes (the worker's read-path guard
+    hook, the re-exec guard) unless the test passes them in ``extra``."""
     env = dict(os.environ)
     env["QT_QPA_PLATFORM"] = "offscreen"
     env[APP_DIR_ENV] = str(tmp_path / "app")
-    env.pop("TINYH5_WATCHDOG", None)
+    for name in ("TINYH5_WATCHDOG", CHILD_HOOK_ENV, REEXEC_GUARD_ENV):
+        env.pop(name, None)
     env.update(extra)
     return env
 
@@ -80,6 +106,63 @@ def run(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str
         timeout=RUN_TIMEOUT_S,
         check=False,
     )
+
+
+# ---------------------------------------------------------------------------------------------
+# the test session's own environment
+# ---------------------------------------------------------------------------------------------
+def test_app_env_drops_the_session_variables_unless_passed(tmp_path: Path) -> None:
+    """tests/conftest.py sets the re-exec guard for the whole session and the worker's guard
+    hook while the read-path guard is installed; an application subprocess gets neither unless
+    the test asks for it."""
+    assert os.environ[REEXEC_GUARD_ENV] == "1"
+    if os.environ.get("TINYH5_READ_GUARD", "1") != "0":
+        assert os.environ[CHILD_HOOK_ENV] == CHILD_HOOK == "tests.guard:install"
+    env = app_env(tmp_path)
+    assert REEXEC_GUARD_ENV not in env
+    assert CHILD_HOOK_ENV not in env
+    assert env["QT_QPA_PLATFORM"] == "offscreen"
+    kept = app_env(tmp_path, **{REEXEC_GUARD_ENV: "1", CHILD_HOOK_ENV: CHILD_HOOK})
+    assert kept[REEXEC_GUARD_ENV] == "1"
+    assert kept[CHILD_HOOK_ENV] == CHILD_HOOK
+
+
+def test_session_variables_are_restored_afterwards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What tests/conftest.py replaces in ``os.environ`` (the re-exec guard in
+    ``pytest_configure``, the worker hook in ``_read_path_guard``) is put back afterwards: an
+    unset variable is removed again, a set one gets its earlier value back, and setting a
+    variable twice keeps the first saved value."""
+    unset, preset = "TINYH5_TEST_SESSION_UNSET", "TINYH5_TEST_SESSION_SET"
+    monkeypatch.delenv(unset, raising=False)
+    monkeypatch.setenv(preset, "before")
+    saved: dict[str, str | None] = {}
+    _set_environ(unset, "1", saved)
+    _set_environ(preset, "during", saved)
+    _set_environ(preset, "again", saved)
+    assert (os.environ[unset], os.environ[preset]) == ("1", "again")
+    assert saved == {unset: None, preset: "before"}
+    _restore_environ(saved)
+    assert unset not in os.environ
+    assert os.environ[preset] == "before"
+    assert saved == {}
+
+
+def test_macos_test_runs_need_the_allocator_policy() -> None:
+    """Rule 0.24: on macOS a pytest session without ``MallocLargeCache=0`` stops with a usage
+    error naming the command; elsewhere (and with the variable) it runs."""
+    command = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-q", "--co"]
+    target = str(REPO / "tests" / "test_guard.py")
+    without = {k: v for k, v in os.environ.items() if k != "MallocLargeCache"}
+    done = run([*command, target], without)
+    if sys.platform == "darwin":
+        assert done.returncode == pytest.ExitCode.USAGE_ERROR, done.stdout + done.stderr
+        assert MALLOC_USAGE in done.stderr, done.stderr
+        assert MALLOC_USAGE == "On macOS run the tests as: MallocLargeCache=0 uv run pytest …"
+    else:
+        assert done.returncode == pytest.ExitCode.OK, done.stdout + done.stderr
+    done = run([*command, target], {**without, "MallocLargeCache": "0"})
+    assert done.returncode == pytest.ExitCode.OK, done.stdout + done.stderr
+    assert "test_guard.py" in done.stdout
 
 
 # ---------------------------------------------------------------------------------------------
@@ -320,6 +403,7 @@ def test_build_services_without_the_worker(qtbot: QtBot, app_paths: AppPaths) ->
         assert isinstance(services.recent, RecentFiles)
         assert isinstance(services.stat, StatProbe)
         assert isinstance(services.sample, SampleFile)
+        assert isinstance(services.grid, GridService)
         assert services.paths == app_paths
         assert services.budget is budget
         assert services.recent.paths() == ["/data/a.h5"]
@@ -448,3 +532,202 @@ def test_shutdown_app_exits_at_once_when_the_io_thread_hangs(
         "logging.shutdown",
         ("_exit", 0),
     ]
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 3: the allocator policy (3.7), the grid service, the grid settings (4.7)
+# ---------------------------------------------------------------------------------------------
+REEXEC_LINE = "re-executing the app with MallocLargeCache=0 for the macOS allocator policy"
+
+
+def test_macos_reexec_gives_the_ui_process_the_allocator_policy(
+    tmp_path: Path, ci_fixture_path: Callable[[str], Path]
+) -> None:
+    """Started without ``MallocLargeCache`` and without the re-exec guard, the app re-executes
+    itself once on macOS with the variable set, before Qt; the new process logs the policy, the
+    command line still opens zoo.h5 and selects /dtypes, and nothing opens it again (13 L-2).
+    Elsewhere nothing is re-executed."""
+    zoo = ci_fixture_path("zoo.h5")
+    env = app_env(tmp_path, **{QUIT_AFTER_ENV: str(QUIT_AFTER_MS)})
+    env.pop(runtime.MALLOC_LARGE_CACHE_ENV, None)
+    assert REEXEC_GUARD_ENV not in env
+    done = run([sys.executable, "-m", "tinyh5", str(zoo), "/dtypes"], env)
+    _check_session(done, tmp_path, zoo, "/dtypes")
+    log_text = (tmp_path / "app" / "log" / "tinyh5.log").read_text(encoding="utf-8")
+    lines = log_text.splitlines()
+    starts = [i for i, line in enumerate(lines) if f"TinyH5 {__version__} starting" in line]
+    assert len(starts) == 1, log_text  # the first process re-executes before it starts
+    if sys.platform == "darwin":
+        reexecs = [i for i, line in enumerate(lines) if REEXEC_LINE in line]
+        assert len(reexecs) == 1, log_text
+        assert reexecs[0] < starts[0]
+        assert "allocator policy: MallocLargeCache=0" in log_text, log_text
+        assert "could not re-execute" not in log_text
+    else:
+        assert REEXEC_LINE not in log_text
+
+
+class _Execd(Exception):
+    """Stands for a successful ``os.execv`` (which never returns)."""
+
+
+@pytest.mark.parametrize("before", [None, "1"])
+def test_reexec_runs_this_interpreter_with_its_own_command_line(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, before: str | None
+) -> None:
+    name = runtime.MALLOC_LARGE_CACHE_ENV
+    monkeypatch.delenv(REEXEC_GUARD_ENV, raising=False)
+    if before is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, before)
+    orig = ["/v/bin/python3", "-X", "dev", "-m", "tinyh5", "zoo.h5", "/dtypes"]
+    monkeypatch.setattr(sys, "orig_argv", orig)
+    calls: list[tuple[str, list[str], str | None]] = []
+
+    def fake_execv(path: str, argv: list[str]) -> None:
+        calls.append((path, list(argv), os.environ.get(name)))
+        raise _Execd
+
+    monkeypatch.setattr(os, "execv", fake_execv)
+    with caplog.at_level(logging.INFO, logger="tinyh5.app"), pytest.raises(_Execd):
+        apply_allocator_policy("darwin")
+    # every argument kept, so qt_argv still drops Cocoa's launch echoes after the re-exec
+    assert calls == [(sys.executable, [sys.executable, *orig[1:]], "0")]
+    assert [r.getMessage() for r in caplog.records] == [REEXEC_LINE]
+
+
+@pytest.mark.parametrize("before", [None, "1"])
+def test_a_failing_execv_is_logged_once_and_the_app_continues(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, before: str | None
+) -> None:
+    """3.7: an ``OSError`` from ``execv`` is logged once (a warning, not an error) and the app
+    runs on without the policy; the environment is what it was."""
+    name = runtime.MALLOC_LARGE_CACHE_ENV
+    monkeypatch.delenv(REEXEC_GUARD_ENV, raising=False)
+    if before is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, before)
+    monkeypatch.setattr(sys, "orig_argv", ["/v/bin/python3", "-m", "tinyh5"])
+
+    def failing_execv(path: str, argv: list[str]) -> None:
+        raise OSError(8, "Exec format error", path)
+
+    monkeypatch.setattr(os, "execv", failing_execv)
+    with caplog.at_level(logging.INFO, logger="tinyh5.app"):
+        assert apply_allocator_policy("darwin") is False
+    assert os.environ.get(name) == before
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert [r.getMessage() for r in warnings] == [
+        "could not re-execute the app with MallocLargeCache=0; running without the allocator policy"
+    ]
+    assert warnings[0].levelno == logging.WARNING
+    assert warnings[0].exc_info is not None
+
+
+def test_no_reexec_when_guarded_set_frozen_or_not_macos(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    name = runtime.MALLOC_LARGE_CACHE_ENV
+    execs: list[object] = []
+    monkeypatch.setattr(os, "execv", lambda *a: execs.append(a))
+    monkeypatch.setattr(sys, "orig_argv", ["/v/bin/python3", "-m", "tinyh5"])
+    # the test session's guard (tests/conftest.py) with the variable set: nothing to do
+    assert os.environ[REEXEC_GUARD_ENV] == "1"
+    assert apply_allocator_policy("darwin") is (os.environ.get(name) == "0")
+    # the guard alone stops it, without the policy
+    monkeypatch.delenv(name, raising=False)
+    with caplog.at_level(logging.INFO, logger="tinyh5.app"):
+        assert apply_allocator_policy("darwin") is False
+    assert "allocator policy: MallocLargeCache=unset" in caplog.messages
+    # the variable alone stops it, with the policy
+    monkeypatch.delenv(REEXEC_GUARD_ENV)
+    monkeypatch.setenv(name, "0")
+    assert apply_allocator_policy("darwin") is True
+    # Windows: nothing at all; a frozen bundle: LSEnvironment's job (M6)
+    monkeypatch.delenv(name)
+    assert apply_allocator_policy("win32") is False
+    monkeypatch.setattr(runtime, "needs_reexec", lambda **_k: False)
+    assert apply_allocator_policy("darwin") is False
+    assert execs == []
+    # Linux: glibc's mallopt in-process, no re-exec
+    applied: list[str] = []
+
+    def fake_policy(platform: str = sys.platform) -> bool:
+        applied.append(platform)
+        return True
+
+    monkeypatch.setattr(runtime, "apply_malloc_policy", fake_policy)
+    with caplog.at_level(logging.INFO, logger="tinyh5.app"):
+        assert apply_allocator_policy("linux") is True
+    assert applied == ["linux"]
+    assert "allocator policy: glibc mallopt applied" in caplog.messages
+    assert execs == []
+
+
+def test_main_applies_the_allocator_policy_before_the_fault_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``main`` sets up logging, then the policy (which may re-execute), then the fault log, so
+    a re-executed process never leaves the first one's fault log open."""
+    order: list[str] = []
+
+    def step(name: str, result: object = None) -> Callable[..., Any]:
+        def run_step(*_args: object) -> object:
+            order.append(name)
+            return result
+
+        return run_step
+
+    monkeypatch.setenv(APP_DIR_ENV, str(tmp_path / "app"))
+    monkeypatch.setattr(app_module, "setup_logging", step("logging"))
+    monkeypatch.setattr(app_module, "apply_allocator_policy", step("policy", True))
+    monkeypatch.setattr(app_module, "rotate_fault_log", step("rotate"))
+    monkeypatch.setattr(app_module, "enable_fault_log", step("fault log"))
+    monkeypatch.setattr(app_module, "_run", step("qt", 0))
+    monkeypatch.setattr(app_module._ThreadLogger, "install", lambda _self: None)
+    monkeypatch.setattr(logging, "shutdown", step("logging.shutdown"))
+    assert main([]) == 0
+    assert order == ["logging", "policy", "rotate", "fault log", "qt", "logging.shutdown"]
+
+
+def test_appservices_stop_the_grid_service_before_the_browse_service(
+    qtbot: QtBot, app_paths: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    order: list[str] = []
+    grid = services.grid
+    assert isinstance(grid, GridService)
+    for name, service in (("grid", grid), ("browse", services.browse)):
+        real = service.shutdown
+
+        def record(*args: Any, _name: str = name, _real: Any = real) -> Any:
+            order.append(_name)
+            return _real(*args)
+
+        monkeypatch.setattr(service, "shutdown", record)
+    assert services.shutdown(2.0) is True
+    assert order == ["grid", "browse"]
+    assert services.shutdown(2.0) is True  # idempotent: nothing stopped twice
+    assert order == ["grid", "browse"]
+
+
+def test_the_grid_settings_are_handed_to_the_window(
+    make_main_window: Callable[..., Any], settings: Settings
+) -> None:
+    fmt = NumberFormat("scientific", 3, "grouped", "_")
+    settings.set_number_format(fmt)
+    settings.set_pin_index(False)
+    window = make_main_window(show=False)
+    hand_grid_settings(window, settings)
+    registry = window.registry
+    checked = [
+        action_id
+        for action_id in ("data.float_scientific", "data.decimals_3", "data.int_grouped")
+        if registry.action(action_id).isChecked()
+    ]
+    assert checked == ["data.float_scientific", "data.decimals_3", "data.int_grouped"]
+    assert registry.action("data.sep_underscore").isChecked()
+    assert not registry.action("data.float_auto").isChecked()
+    assert not registry.action("data.pin_index").isChecked()

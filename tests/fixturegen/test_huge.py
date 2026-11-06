@@ -1,4 +1,5 @@
-"""huge_sparse.h5 and huge_contig.h5, generated at the ci profile into temporary directories."""
+"""huge_sparse.h5 (``/sparse``, the big chunks and the 10**10 x 10**6 ``/grid_1e10x1e6``) and
+huge_contig.h5, generated at the ci profile into temporary directories."""
 
 from __future__ import annotations
 
@@ -169,6 +170,102 @@ def test_bigchunk_chunk_info(sparse: Generated, name: str, chunk_bytes: int) -> 
     assert int(mask) == 0
     head = zlib.decompressobj().decompress(raw, MiB)
     np.testing.assert_array_equal(np.frombuffer(head, dtype="<f8"), np.full(MiB // 8, big["value"]))
+
+
+GRID_SHAPE = (10**10, 10**6)
+GRID_GRID = (9_765_625, 977)  # chunk rows and columns; the last column is 576 wide
+
+
+def _grid_expected(r0: int, r1: int, c0: int, c1: int) -> np.ndarray[Any, Any]:
+    rows = np.arange(r0, r1, dtype=np.int64)[:, None] * 10**6
+    return rows + np.arange(c0, c1, dtype=np.int64)[None, :]
+
+
+def test_grid_shape_type_and_storage(sparse: Generated) -> None:
+    path, info = sparse
+    grid = info["grid_1e10x1e6"]
+    assert grid["path"] == "/grid_1e10x1e6"
+    assert grid["shape"] == list(GRID_SHAPE)
+    assert grid["chunks"] == [1024, 1024]
+    assert grid["chunk_grid"] == list(GRID_GRID)
+    assert grid["dtype"] == "int64"
+    assert grid["fillvalue"] == -1
+    assert grid["filters"] == [2, 1]
+    assert grid["gzip_level"] == 1
+    assert grid["logical_bytes"] == 8 * 10**16
+    assert grid["chunk_bytes"] == 8 * MiB
+    assert grid["formula"] == "row * 10**6 + col"
+    with h5py.File(path, "r") as f:
+        dset = f["/grid_1e10x1e6"]
+        assert tuple(int(s) for s in dset.shape) == GRID_SHAPE
+        assert dset.dtype == np.dtype("<i8")
+        assert dset.chunks == (1024, 1024)
+        assert dset.maxshape == GRID_SHAPE  # fixed dimensions
+        dcpl = dset.id.get_create_plist()
+        assert [int(dcpl.get_filter(i)[0]) for i in range(int(dcpl.get_nfilters()))] == [2, 1]
+        assert dcpl.get_filter(1)[2] == (1,)  # gzip level 1
+        fill = np.zeros((), dtype="<i8")
+        dcpl.get_fill_value(fill)
+        assert int(fill) == -1
+        assert int(dcpl.get_alloc_time()) == h5py.h5d.ALLOC_TIME_INCR
+        assert int(dset.id.get_storage_size()) < MiB
+    # The default libver (earliest): superblock version 0 and a version 1 B-tree chunk index.
+    # A Fixed Array index made a 190 GB sparse file [TS10]; this one stays small.
+    with path.open("rb") as fh:
+        assert fh.read(9)[8] == 0
+    assert path.stat().st_size < 64 * MiB
+
+
+def test_grid_written_chunks_match_info(sparse: Generated) -> None:
+    path, info = sparse
+    grid = info["grid_1e10x1e6"]
+    written = [(int(ci), int(cj)) for ci, cj in grid["written_chunks"]]
+    last_row, last_col = GRID_GRID[0] - 1, GRID_GRID[1] - 1
+    assert len(written) == len(set(written)) == 12
+    assert written[:5] == [
+        (0, 0),
+        (0, last_col),
+        (last_row, 0),
+        (last_row, last_col),
+        (GRID_GRID[0] // 2, GRID_GRID[1] // 2),
+    ]
+    assert written == [tuple(c) for c in huge.GRID_WRITTEN]
+    assert tuple(grid["unwritten_chunk"]) not in written
+    with h5py.File(path, "r") as f:
+        dsid = f["/grid_1e10x1e6"].id
+        assert int(dsid.get_num_chunks()) == 12
+        stored = {tuple(int(x) for x in dsid.get_chunk_info(i).chunk_offset) for i in range(12)}
+        assert stored == {(ci * 1024, cj * 1024) for ci, cj in written}
+        for ci, cj in written:
+            chunk = dsid.get_chunk_info_by_coord((ci * 1024, cj * 1024))
+            assert int(chunk.size) > 0
+            assert int(chunk.filter_mask) == 0
+
+
+def test_grid_values_follow_the_formula(sparse: Generated) -> None:
+    path, info = sparse
+    windows: list[tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]] = []
+    with h5py.File(path, "r") as f, allow_direct_reads():
+        dset = f["/grid_1e10x1e6"]
+        for ci, cj in info["grid_1e10x1e6"]["written_chunks"]:
+            r0, r1, c0, c1 = huge.grid_chunk_bounds(ci, cj)
+            assert r1 - r0 == 1024
+            assert c1 - c0 == (576 if cj == GRID_GRID[1] - 1 else 1024)
+            # Both corners in one read (each read decodes the whole chunk).
+            got = dset[r0 : r1 : r1 - r0 - 1, c0:c1]
+            windows.append((got, _grid_expected(r0, r1, c0, c1)[:: r1 - r0 - 1]))
+        last = int(dset[GRID_SHAPE[0] - 1, GRID_SHAPE[1] - 1])
+        first = int(dset[0, 0])
+        unwritten_r, unwritten_c = (1024 * k for k in info["grid_1e10x1e6"]["unwritten_chunk"])
+        fill = dset[unwritten_r : unwritten_r + 3, unwritten_c + 500 : unwritten_c + 510]
+        middle = int(dset[GRID_SHAPE[0] // 2, GRID_SHAPE[1] // 2])
+    for got, want in windows:
+        assert got.dtype == np.dtype("<i8")
+        np.testing.assert_array_equal(got, want)
+    assert first == 0
+    assert last == 10**16 - 1 == (GRID_SHAPE[0] - 1) * 10**6 + GRID_SHAPE[1] - 1
+    assert middle == (GRID_SHAPE[0] // 2) * 10**6 + GRID_SHAPE[1] // 2  # in the middle chunk
+    np.testing.assert_array_equal(fill, np.full((3, 10), -1, dtype=np.int64))
 
 
 EXPECTED_CONTIG: dict[str, tuple[tuple[int, ...], np.dtype[Any], float, int]] = {

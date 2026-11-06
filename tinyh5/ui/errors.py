@@ -3,8 +3,9 @@ actions a panel shows (contract 4.11, 7.5).
 
 :meth:`ErrorPresenter.present` maps an error and the context it happened in (``"file"``: a
 failed open; ``"object"``: inspecting or summarising an object; ``"attr"``: reading an
-attribute value; ``"page"``: listing a group's links) to a :class:`Presentation`. Panels show
-it with ``ErrorState`` or a ``Banner`` and wire each action id to exactly one handler:
+attribute value; ``"page"``: listing a group's links; ``"data"``: reading a dataset's values
+for the data grid, M3) to a :class:`Presentation`. Panels show it with ``ErrorState`` or a
+``Banner`` and wire each action id to exactly one handler:
 
 ========================  ====================================================================
 ``retry``                 re-issue the request that failed (a page: the tree's retry)
@@ -28,6 +29,20 @@ the user there (``BUDGET_HINT``, ``cost.OUTPUT_HINT``, the virtual-dataset hint)
 once with a temporary budget raise." when it offers ``raise_budget``, else to ".". M5 removes
 the rewrite.
 
+The data context (M3 contract 4.5.5 and lead note 13 L-1): ``ChunkTooLargeError`` and
+``BudgetExceededError`` offer [raise_budget] with :func:`budget_raise`'s amount in three bands
+of this computer's memory ceiling, given as ``raise_room`` / ``raise_warn_room`` (the panel
+computes them with :func:`raise_room` and :func:`raise_warn_room` from the budget's total and
+:func:`memory_ceiling_bytes`; ``None`` leaves that limit out):
+
+* raise ≤ ``raise_warn_room``: the offer;
+* ``raise_warn_room`` < raise ≤ ``raise_room`` (budget plus raise between 75 % and 90 % of the
+  ceiling): the offer, and the message gains :data:`RAISE_WARN_SENTENCE`;
+* raise > ``raise_room``: no raise (only Copy Details) and the hint
+  :data:`RAISE_REFUSED_HINT` ("Reading one chunk needs 4.0 GB; this computer has 4.0 GB.").
+
+The M2 contexts ignore the two limits and keep their M2 offers.
+
 Also here: :func:`guarded`, the decorator that keeps a UI slot's exception from escaping into
 Qt (logged once per class and method, contract 3.7). Thread: UI (the presenter itself is pure).
 """
@@ -43,6 +58,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final, Literal, cast
 
+from tinyh5.core import sysmem
 from tinyh5.core.util import MiB, fmt_bytes
 from tinyh5.services.errorinfo import ErrorInfo
 from tinyh5.ui.theme import log_override_error
@@ -54,6 +70,10 @@ __all__ = [
     "GOTO_PARENT",
     "INTERNAL_PRESENTED",
     "RAISE_BUDGET",
+    "RAISE_REFUSED_HINT",
+    "RAISE_SHARE",
+    "RAISE_WARN_SENTENCE",
+    "RAISE_WARN_SHARE",
     "REFRESH",
     "REMOVE",
     "REOPEN",
@@ -65,11 +85,27 @@ __all__ = [
     "Presentation",
     "budget_raise",
     "guarded",
+    "memory_ceiling_bytes",
     "raise_label",
+    "raise_room",
+    "raise_warn_room",
     "without_settings",
 ]
 
-type Context = Literal["file", "object", "attr", "page"]
+type Context = Literal["file", "object", "attr", "page", "data"]
+
+#: A temporary raise is offered while the budget plus the raise stays within this share of the
+#: computer's memory ceiling (M3 lead note 13 L-1: "unless the read would need more than 90 %").
+RAISE_SHARE: Final = 0.9
+#: Above this share the offer carries :data:`RAISE_WARN_SENTENCE` (13 L-1).
+RAISE_WARN_SHARE: Final = 0.75
+#: Added to the message of an offer in the warning band; ``{ram}`` is the ceiling.
+RAISE_WARN_SENTENCE: Final = (
+    "This raise uses most of this computer's memory ({ram}); other apps may slow down until "
+    "you stop it."
+)
+#: The hint of a refusal whose raise exceeds :func:`raise_room` (no raise is offered).
+RAISE_REFUSED_HINT: Final = "Reading one chunk needs {peak}; this computer has {ram}."
 
 # Action ids (contract 4.11). Every id has exactly one handler, wired by whoever shows it.
 RETRY: Final = "retry"
@@ -147,6 +183,52 @@ def raise_label(nbytes: int) -> str:
     return f"Read with a temporary {fmt_bytes(nbytes)} raise"
 
 
+def memory_ceiling_bytes() -> int:
+    """This computer's memory for the raise bands: ``core.sysmem.memory_ceiling_bytes()``,
+    looked up at each call (physical RAM, lowered to a cgroup limit on Linux). Tests may patch
+    this name or the core one."""
+    return sysmem.memory_ceiling_bytes()
+
+
+def raise_room(budget_total: int, ceiling: int) -> int:
+    """The largest temporary raise offered with a budget of ``budget_total`` bytes on a
+    computer with ``ceiling`` bytes: ``max(0, int(RAISE_SHARE × ceiling) - budget_total)``."""
+    return max(0, int(RAISE_SHARE * ceiling) - int(budget_total))
+
+
+def raise_warn_room(budget_total: int, ceiling: int) -> int:
+    """The largest raise offered without the memory warning:
+    ``max(0, int(RAISE_WARN_SHARE × ceiling) - budget_total)``."""
+    return max(0, int(RAISE_WARN_SHARE * ceiling) - int(budget_total))
+
+
+#: The peak a refused read needed, from core's cost description ("needs about 4.0 GB: ...").
+_NEEDS_RE: Final = re.compile(r"\bneeds (?:about )?(\d[\d.,]*\s?[KMGTPE]?B)\b")
+
+
+def _peak_text(error: ErrorInfo) -> str | None:
+    """What the refused read needed at its peak, as shown text: the cost description's figure,
+    else ``needed``, else the one chunk's decoded size; ``None`` when nothing says."""
+    match = _NEEDS_RE.search(error.detail or "")
+    if match:
+        return match.group(1)
+    for key in ("needed", "chunk_bytes"):
+        value = error.get(key)
+        if isinstance(value, int) and value > 0:
+            return fmt_bytes(value)
+    return None
+
+
+def _with_sentence(message: str, sentence: str) -> str:
+    """``message`` followed by ``sentence`` (a full stop added when the message has none)."""
+    message = message.rstrip()
+    if not message:
+        return sentence
+    if message[-1] not in ".!?":
+        message += "."
+    return f"{message} {sentence}"
+
+
 def _file_name(error: ErrorInfo) -> str:
     path = error.file_path
     if not path:
@@ -177,7 +259,32 @@ _GENERIC_TITLES: Final[dict[Context, str]] = {
     "object": "Cannot read this object",
     "attr": "Cannot read this attribute",
     "page": "Cannot list the links of this group",
+    "data": "Cannot read these values",
 }
+
+
+def _raise_bands(
+    text: _Text, error: ErrorInfo, raise_room: int | None, raise_warn_room: int | None
+) -> _Text:
+    """The data context's raise offer within this computer's memory (13 L-1): kept, kept with
+    the warning sentence, or replaced by the "this computer has" hint and Copy Details."""
+    if not any(action == RAISE_BUDGET for action, _ in text.actions):
+        return text
+    amount = budget_raise(error)
+    if amount is None:
+        return text
+    if raise_room is not None and amount > raise_room:
+        ram = fmt_bytes(memory_ceiling_bytes())
+        peak = _peak_text(error)
+        if peak is None:
+            hint = f"Reading one chunk needs more memory than is free; this computer has {ram}."
+        else:
+            hint = RAISE_REFUSED_HINT.format(peak=peak, ram=ram)
+        return dataclasses.replace(text, hint=hint, actions=_COPY)
+    if raise_warn_room is not None and amount > raise_warn_room:
+        sentence = RAISE_WARN_SENTENCE.format(ram=fmt_bytes(memory_ceiling_bytes()))
+        return dataclasses.replace(text, message=_with_sentence(text.message, sentence))
+    return text
 
 
 def _text(error: ErrorInfo, context: Context) -> _Text:
@@ -229,7 +336,7 @@ def _text(error: ErrorInfo, context: Context) -> _Text:
         actions = ((RAISE_BUDGET, raise_label(amount)),) if amount is not None else _COPY
         return _Text("Chunk too large for memory budget", message, hint, "error", "error", actions)
     if kind == "BudgetExceededError":
-        amount = budget_raise(error) if context == "attr" else None
+        amount = budget_raise(error) if context in ("attr", "data") else None
         actions = ((RAISE_BUDGET, raise_label(amount)),) if amount is not None else _RETRY
         return _Text("Not enough memory budget", message, hint, "error", "error", actions)
     if kind == "UnsupportedDtypeError":
@@ -259,11 +366,24 @@ class ErrorPresenter:
     """``ErrorInfo`` -> :class:`Presentation` (pure; any thread)."""
 
     @staticmethod
-    def present(error: ErrorInfo, *, context: Context) -> Presentation:
-        """The presentation of ``error`` raised in ``context`` (table of contract 7.5)."""
+    def present(
+        error: ErrorInfo,
+        *,
+        context: Context,
+        raise_room: int | None = None,
+        raise_warn_room: int | None = None,
+    ) -> Presentation:
+        """The presentation of ``error`` raised in ``context`` (table of contract 7.5; the
+        data context of M3 4.5.5). ``raise_room`` / ``raise_warn_room`` bound the data
+        context's temporary raise (module notes; ``None``: no such bound)."""
         if context not in _GENERIC_TITLES:
             raise ValueError(f"unknown error context {context!r}")
         text = _text(error, context)
+        if context == "data":
+            banded = _raise_bands(text, error, raise_room, raise_warn_room)
+            if banded.message != text.message:  # the raise warning: Copy carries it too
+                error = dataclasses.replace(error, user_message=banded.message)
+            text = banded
         offers_raise = any(action == RAISE_BUDGET for action, _ in text.actions)
 
         def clean(value: str) -> str:

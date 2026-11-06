@@ -5,7 +5,15 @@ they are opened, used, closed and last referenced on the I/O thread, so no h5py 
 handle or core exception ever reaches the UI thread [G3][G4]. It also keeps what the thread
 learns about each file: the index each listed group iterates (group hints), the metadata-cache
 cap it raised (contract 7.1), whether the file holds a local heap too large for any cap
-(``huge_heap``) and the liveness state last reported.
+(``huge_heap``), the liveness state last reported and the file root's fixed-size convention
+attributes (:meth:`IoContext.root_attrs`, M3 contract 4.2.8).
+
+The context owns one :class:`~tinyh5.core.slicer.Slicer` for the thread (:attr:`IoContext.slicer`,
+with its own ``BlockCache``): every grid read of ``grid_jobs`` goes through it, and
+:func:`job_inspect` shares its NodeInfo snapshots, so the Inspector, the summary and the grid
+describe a dataset with one object (M3 contract 4.2.8 [RD6][UX2]). Its snapshots are charged to
+``decoded_strings`` while their file is open; closing or refreshing a file drops what the Slicer
+knows about it, and :meth:`IoContext.close_all` closes the Slicer before the handles.
 
 The ``job_*`` functions are the units ``BrowseService`` submits to the ``IoService``, always as
 ``functools.partial(job, **plain_values)``; each runs on the I/O thread as ``job(ctx, token)``
@@ -29,14 +37,14 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
 from tinyh5.core.budget import DECODED_STRINGS, MemoryBudget
 from tinyh5.core.dtypes import DtypeInfo
 from tinyh5.core.errors import BrokenLinkError, FileChangedError, FileGoneError, TinyH5Error
-from tinyh5.core.filehandle import MDC_CEILING, MDC_HEADROOM, MDC_MAX_SIZE, LocalH5File
+from tinyh5.core.filehandle import MDC_CEILING, MDC_HEADROOM, MDC_MAX_SIZE, FileHandle, LocalH5File
 from tinyh5.core.nodeinfo import (
     DEFAULT_MAX_ATTRS,
     STORAGE_SIZE_IO_MAX_CHUNKS,
@@ -50,8 +58,10 @@ from tinyh5.core.nodeinfo import (
     list_attrs,
     read_attr,
 )
-from tinyh5.core.util import MiB, ceil_div, fmt_shape, measure_graph_bytes
+from tinyh5.core.slicer import Slicer
+from tinyh5.core.util import KiB, MiB, ceil_div, fmt_shape, measure_graph_bytes
 from tinyh5.services.badges import BADGE_SLICE_MS, BadgeRows, compute_badges
+from tinyh5.services.colspec import CONVENTION_NAMES
 from tinyh5.services.describe import PREVIEW_CHARS, format_value
 from tinyh5.services.errorinfo import error_info
 from tinyh5.services.page_cost import PAGE_SIZE
@@ -77,6 +87,7 @@ __all__ = [
     "EXTERNAL_NOT_CHECKED_NOTE",
     "EXTERNAL_STAT_TIMEOUT_S",
     "MDC_RAISE_STEP",
+    "ROOT_ATTR_VALUE_LIMIT",
     "IoContext",
     "attr_text_nbytes",
     "external_target_folder",
@@ -90,6 +101,7 @@ __all__ = [
     "job_open",
     "job_page",
     "job_refresh",
+    "listed_conventions",
     "page_nbytes",
 ]
 
@@ -105,6 +117,9 @@ EXTERNAL_STAT_TIMEOUT_S: Final = 1.0
 EXTERNAL_NOT_CHECKED_NOTE: Final = (
     "The target file's storage did not answer within 1 s, so it was not opened."
 )
+#: Bytes of each fixed-size root attribute :meth:`IoContext.root_attrs` keeps (convention names
+#: only; M3 contract 4.2.8).
+ROOT_ATTR_VALUE_LIMIT: Final = 4 * KiB
 #: Group hints kept per file (index type of listed groups); the oldest are forgotten first.
 _MAX_HINTS_PER_FILE: Final = 4_096
 #: Link kinds of inspected paths kept per file (see ``_OpenFile.link_kinds``).
@@ -171,6 +186,33 @@ def _round_up(n: int, step: int) -> int:
     return ceil_div(n, step) * step
 
 
+def listed_conventions(
+    handle: FileHandle, path: str, wanted: Callable[[str], bool], *, value_limit: int
+) -> tuple[dict[str, object], frozenset[str]]:
+    """``(fixed values, variable-length names)`` of the attributes of ``path`` whose names
+    ``wanted`` accepts, from one core ``list_attrs`` that reads no variable-length data
+    (``read_vlen=False``: ``H5Aread`` of such data holds the GIL for the whole read and cannot be
+    sized first, M2 contract 3.3). A fixed-size value of at most ``value_limit`` bytes is
+    returned as core read it; a value holding variable-length data is named in the second item
+    (``WOp.CONVENTIONS`` reads it in the worker, M3 contract 3.5). Attributes that cannot be read,
+    that are empty, larger than ``value_limit`` or that hold references (h5py objects, which
+    must not leave this thread) are left out. Thread: I/O. Raises what ``list_attrs`` raises."""
+    fixed: dict[str, object] = {}
+    vlen: set[str] = set()
+    for attr in list_attrs(handle, path, value_limit=value_limit, read_vlen=False):
+        if attr.error is not None or not wanted(attr.name):
+            continue
+        dtype = attr.dtype
+        if dtype is not None and dtype.has_refs:
+            continue
+        holds_vlen = dtype is not None and (dtype.has_vlen or dtype.is_object)
+        if holds_vlen and attr.truncated:
+            vlen.add(attr.name)
+        elif not attr.truncated and attr.value is not None:
+            fixed[attr.name] = attr.value
+    return fixed, frozenset(vlen)
+
+
 @dataclass(eq=False)
 class _OpenFile:
     handle: LocalH5File
@@ -181,11 +223,18 @@ class _OpenFile:
     #: Kind of the last link of recently inspected paths (unresolved), so an attribute job
     #: knows without describing the object again whether it would open an external file.
     link_kinds: dict[str, NodeKind] = field(default_factory=dict)
+    #: The root's fixed-size convention attributes (``None``: not read yet; M3 4.2.8).
+    root_attrs: dict[str, object] | None = None
 
 
 class IoContext:
     """Everything the I/O thread owns. Every method runs on the I/O thread (in manual mode:
     the thread that runs the jobs); none is thread-safe.
+
+    :attr:`slicer` is created on first use (``Slicer(budget)``, its own BlockCache); closing or
+    refreshing a file first makes it forget the file (``Slicer.invalidate``), and
+    :meth:`close_all` closes it before the handles, which returns its NodeInfo snapshots and
+    cached blocks to the budget (M3 contract 4.2.8).
 
     ``mdc_ceiling`` and ``handle_mdc_max`` are test hooks for contract 7.1: the highest cap
     :meth:`tune_metadata` may apply and the cap each handle starts with.
@@ -209,6 +258,37 @@ class IoContext:
         self.mdc_ceiling = int(mdc_ceiling)
         self.handle_mdc_max = int(handle_mdc_max)
         self._files: dict[int, _OpenFile] = {}
+        self._slicer: Slicer | None = None
+
+    @property
+    def slicer(self) -> Slicer:
+        """The I/O thread's Slicer (and its BlockCache), created on first use. Thread: I/O."""
+        if self._slicer is None:
+            self._slicer = Slicer(self.budget)
+        return self._slicer
+
+    def root_attrs(self, file_id: int) -> dict[str, object]:
+        """The fixed-size convention attributes (``colspec.CONVENTION_NAMES``) of the file's
+        root of at most :data:`ROOT_ATTR_VALUE_LIMIT` bytes each, read once per file and kept
+        until it is closed or refreshed (a copy of the dict is returned). Variable-length ones
+        are not read here (no ``H5Aread`` of variable-length data on this thread). A root whose
+        attributes cannot be listed gives ``{}``; a changed or gone file raises. Thread: I/O."""
+        entry = self._entry(file_id)
+        if entry.root_attrs is None:
+            try:
+                fixed, _ = listed_conventions(
+                    entry.handle,
+                    "/",
+                    CONVENTION_NAMES.__contains__,
+                    value_limit=ROOT_ATTR_VALUE_LIMIT,
+                )
+            except (FileChangedError, FileGoneError):
+                raise
+            except TinyH5Error:
+                log.debug("the root attributes of %s cannot be listed", entry.path, exc_info=True)
+                fixed = {}
+            entry.root_attrs = fixed
+        return dict(entry.root_attrs)
 
     # ------------------------------------------------------------------ files
     def open(self, file_id: int, path: str) -> FileOpened:
@@ -230,13 +310,23 @@ class IoContext:
         return self._opened(file_id, entry, root, entries, elapsed)
 
     def close(self, file_id: int) -> None:
-        """Close the file's handle (unknown ids are ignored)."""
+        """Close the file's handle (unknown ids are ignored); the Slicer forgets the file
+        first."""
         entry = self._files.pop(file_id, None)
         if entry is not None:
+            if self._slicer is not None:
+                self._slicer.invalidate(entry.handle)
             entry.handle.close()
 
     def close_all(self) -> None:
-        """Close every handle (the I/O thread's ``finally``)."""
+        """Close the Slicer, then every handle (the I/O thread's ``finally``). A later use of
+        :attr:`slicer` creates a new one."""
+        slicer, self._slicer = self._slicer, None
+        if slicer is not None:
+            try:
+                slicer.close()
+            except Exception:
+                log.exception("closing the I/O thread's Slicer failed")
         for file_id in list(self._files):
             try:
                 self.close(file_id)
@@ -248,6 +338,9 @@ class IoContext:
         again. If reopening fails the file is forgotten (its handle is closed) and the error
         propagates."""
         entry = self._entry(file_id)
+        if self._slicer is not None:
+            self._slicer.invalidate(entry.handle)
+        entry.root_attrs = None
         try:
             entry.handle.refresh()
             root, entries, elapsed = _root_of(entry.handle)
@@ -608,8 +701,19 @@ def job_inspect(
     """The NodeInfo of ``path`` for the Inspector or the summary. Soft links are described
     resolved; an external link is resolved only once its target folder answered a stat within
     1 s (else the unresolved record comes with a note); new-style groups get their child count.
-    Storage sizes above the chunk limit are left to the worker (``storage_pending``)."""
+    Storage sizes above the chunk limit are left to the worker (``storage_pending``).
+
+    Datasets share one NodeInfo with the grid (M3 contract 4.2.8): a snapshot the I/O thread's
+    Slicer keeps for ``path`` is delivered as it is when the path's last link is a hard link to
+    a dataset (``kind is DATASET``; whether it is soft or external cannot be known before
+    inspecting, and one ``inspect_node`` of a path gives the Slicer and the Inspector the same
+    answer); otherwise the path is inspected, and a dataset's snapshot is handed to
+    ``Slicer.adopt_info``, whose returned object is delivered."""
     handle = ctx.handle(file_id)
+    cached = ctx.slicer.peek_info(handle, path)
+    if cached is not None and cached.kind is NodeKind.DATASET:
+        ctx.note_link_kind(file_id, path, cached.kind)
+        return Inspected(token_id, view, file_id, path, cached, measure_graph_bytes(cached), None)
     info = inspect_node(
         handle, path, resolve_links=False, storage_size_max_chunks=STORAGE_SIZE_IO_MAX_CHUNKS
     )
@@ -628,6 +732,11 @@ def job_inspect(
         if info.index_type == "creation_order" and info.child_count is None:
             info = dataclasses.replace(info, child_count=count_children(handle, path))
         ctx.tune_metadata(file_id)
+    elif info.is_dataset:
+        try:
+            info = ctx.slicer.adopt_info(handle, path, info)
+        except ValueError:  # a snapshot the Slicer cannot keep under this path: not shared
+            log.warning("the NodeInfo of %s cannot be shared with the grid", path, exc_info=True)
     return Inspected(token_id, view, file_id, path, info, measure_graph_bytes(info), note)
 
 

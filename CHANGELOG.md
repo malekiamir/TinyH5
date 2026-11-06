@@ -6,6 +6,238 @@ cut, if anything, so nothing is left as a silent gap.
 
 ## [Unreleased]
 
+### Milestone 3: Data grid
+
+#### Added
+
+- A **Data | Summary** tab bar above the center for dataset rows (View > Show Data ⌥⌘1 / Alt+1,
+  Show Summary ⌥⌘0 / Alt+0); Data by default, then the last tab chosen for datasets
+  (remembered). Groups, links, files and error rows keep the Milestone 2 summary with no tab
+  bar. The Summary tab inspects a dataset only when it is shown.
+- **The data grid.** A custom-painted grid (header strip, pinned index column, row labels,
+  cells, two scroll bars) for datasets of any size up to 2^63 − 1 rows and 10^6 columns and
+  more: exact 64-bit scrolling (the thumb dragged anywhere lands on the nearest row, the end of
+  the track is exactly the last row, wheel steps and arrow keys move exactly one row),
+  blit scrolling that paints only the exposed strip, only the tiles on screen read (aligned to
+  the chunk grid, at most 2 MiB and 256 chunks each, one coalesced request per change plus a
+  prefetch in the scroll direction), placeholders with the cells' exact geometry so nothing
+  moves when values arrive, and fast scrolling that reads only where it stops. Its cells part
+  is a `QTableView` shell that gives screen readers a table of the visible window with the
+  64-bit row numbers as row headers.
+- Layouts: a value card for scalars (fields of compound scalars, Copy Value, Show Full Value);
+  null dataspaces and zero-size shapes with their own states; 1-D (index and value column);
+  2-D; N-D with Rows / Columns dimension pickers and one slider per other dimension
+  (Previous / Next with auto-repeat, a value field that also takes 64-bit indices, Play), slice
+  changes through a single-flight throttle; compound datasets with one column per leaf field
+  (dotted names, nested compounds flattened). Headers show the name and the type; a dimension
+  with one attached 1-D scale of its length labels the rows, the columns or the slider readout
+  with the scale's values (netCDF coordinate variables included).
+- Value renderers: floats in auto (shortest round trip), fixed or scientific notation with 0-17
+  decimals; integers plain, grouped (comma, underscore, space, apostrophe or thin space) or hex
+  (two's complement at the type's width); NaN, Inf and NaT styled; complex numbers; float16,
+  long double, big-endian types; enums by label (the raw value in the tooltip, unlabelled values
+  in a warning style); bool; bitfields (hex, the set bits in the tooltip); fixed and
+  variable-length strings (escaped, cut at 200 characters, the full value in a popup); opaque
+  bytes as hex; fixed arrays and variable-length sequences as previews; object and region
+  references as links (Return or a click goes to the target; a region selects its bounding
+  box there); timestamps from NumPy datetime64 / timedelta64, pandas, CF `units = "… since …"`,
+  PyTables Time64 and HDF5 TIME, in UTC with per-column precision ("Show Times as Numbers"
+  switches one column back). A number wider than its column is shown in scientific notation
+  with fewer digits, or as `###`, never cut at the end. Tooltips and the value popup (Space,
+  Return or a double-click on any loaded cell) give the exact value.
+- **Go to Row** (⌘G / Ctrl+G, or start typing a digit or `-` in the grid): an inline bar with a
+  live preview that accepts `1e9`, `50%`, `-1`, `end-5`, grouped and locale digits, Unicode
+  digits, `0x10` and an optional column (`1e6, 7` or a field name); out-of-range rows clamp
+  with a note.
+- Keyboard and mouse: arrows, Page Up/Down, Home/End and ⌘↑/⌘↓ (Ctrl+Up/Down) to the first or
+  last row, ⌘Home/⌘End, ⌘←/⌘→, Shift to extend, Escape to collapse, `.` / `,` for the next or
+  previous slice, Menu and Shift+F10 for the context menu, Tab to leave the grid; click,
+  Shift-click, ⌘/Ctrl-click ranges, drags, a header click selects a column, the index a row,
+  the corner everything; columns are reordered by dragging their header, resized at its edge,
+  fitted by a double-click, and hidden or shown again; every column command also has a key
+  (Data > Move Column Left / Right, Widen / Narrow Column, Hide Column, Show All Columns, Fit
+  Column Width) and the index column can be unpinned. Right-click acts on the clicked cell.
+- **Copy** (⌘C / Ctrl+C while the grid has focus) puts the selection on the clipboard as
+  tab-separated text with full-precision values (shortest round-trip floats, plain integers,
+  enum labels, decoded text, ISO-like timestamps, paths for references), built on the I/O
+  thread with a progress task; a selection of several ranges copies the rows and columns they
+  touch. Copy with Headers (⌥⇧⌘C / Alt+Shift+H) adds column names and row numbers. Above
+  100,000 cells a banner offers "Copy First N Rows". Select All (⌘A / Ctrl+A) follows the focus:
+  a text view's text, else the grid. Copy as Code gives the h5py lines that read exactly the
+  grid selection in grid orientation (slider indices, `.T` for transposed views, `.fields(…)`
+  for some fields, member lookups for nested ones, the low-level hyperslab form for types
+  slicing cannot read), and the Inspector's code view follows the selection.
+- A **Data** menu: Show Full Value, Previous / Next Slice, Play Slices, Swap Row and Column
+  Dimensions, the column commands, Pin Index Column, Show Times as Numbers, Cycle Float Format,
+  Cycle Integer Format and the Number Format submenu (float mode, decimals, integers, thousands
+  separator). Number formats and the pinned index are remembered in the settings file. View >
+  Focus Center (⌘2 / Ctrl+2) focuses the grid.
+- Designed states with exact texts: opening (skeleton rows after 120 ms), cells loading
+  (skeleton bars in place), a long read of a large chunk (a task with "Discard Result"), null
+  dataspace, zero-size shapes ("No rows (shape 0 × 5)" …), errors (filter not available, chunk
+  too large for the memory budget with the temporary raise, corrupt data, file changed or
+  deleted), partial failures ("⚠" cells and a banner with Retry), missing virtual-dataset
+  sources (a banner with Show Sources), conversion notes ("80-bit long double shown as
+  float64"), a held raise (a banner with Stop Raise), copy refused, cancelled or failed. Banners
+  never move the cells: what is known at open sits above the grid, what comes later below it.
+- Core read path: object-holding outputs zero-initialised (the GIL hold of `np.empty` on
+  65,536 objects was 28 ms); `Slicer.info` and the chunk listing bounded for datasets with more
+  than 25,000 chunks; unallocated contiguous data served as fill with no data call and no cache
+  entry; 2-D contiguous reads capped at an 8 MiB file span per block; one `NodeInfo` per
+  dataset shared by the Inspector and the grid; a one-chunk chunk cache held while a temporary
+  raise is approved, so a chunk larger than the cache is decoded once, not once per read;
+  dimension-scale paths found without `H5Iget_name` (157.8 ms with the GIL held behind 100,000
+  links before); `core.scrollmap` and `core.refs`.
+- The background worker's new jobs: the paths of reference targets (one link walk, cached per
+  file), variable-length convention attributes (CF `units`, `calendar` …) and the full text of
+  cell values above 64 KiB.
+- macOS: the app re-executes itself once at start with `MallocLargeCache=0` (and gives it to
+  the worker), so decoded chunks do not stay in the process footprint; Linux sets glibc's mmap
+  and trim thresholds with `mallopt` instead.
+- Accessibility: accessible names for every part of the grid, the slice bar and the go bar; a
+  focus ring on the current cell that stays visible on a selected cell; five colour pairs added
+  to the WCAG AA token test; the visible window as an accessible table.
+- The watchdog's stall reports and the debug overlay include the grid's paint times.
+- Fixtures: `/grid_1e10x1e6` in `huge_sparse.h5` (10^10 × 10^6 int64, 12 written chunks), 13
+  renderer cases in `zoo.h5` `/dtypes` and 4 zero-size and 2-D compound shapes in `/shapes`.
+- Tests: 6,799 pass in about 11 minutes locally (9 skipped on this OS, without full-profile
+  fixtures or without `TINYH5_NATIVE_GUI=1`; 2 strict xfails track the upstream bugs listed under
+  Milestone 1). New: the 64-bit scroll mapping at 10^10 and 2^63 − 1 rows (first, last and
+  middle rows reachable, exact steps); unit and component tests of every grid module; the
+  responsiveness scenarios G1-G7 on the grid (wheel and thumb storms, 500 jumps, N-D play, a
+  2,340-field compound, copy, frame pacing at device pixel ratios 1 and 2); cold jumps to row
+  10^10 − 1; the scripted memory session in a fresh process (`tests/system/`, `-m memory`);
+  the robustness walk now opens every dataset's grid and goes to its end.
+- CI: the macOS jobs set `MallocLargeCache=0`; new jobs `memory-cap` (Linux, 768 MB hard cap,
+  no swap, the session with and without the glibc variables) and `memory` (macOS, Windows).
+- `scripts/measure_m3.py` and the Milestone 3 section of `docs/PERFORMANCE.md`, measured in the
+  running application (macOS arm64, offscreen and native): a cold jump to row
+  10^10 − 1 filled and painted in 13.7 ms (target 300 ms) and every jump of the run within
+  53 ms; cells filled 0.5-1.3 ms after a wheel storm and 15-17 ms after an uncached thumb storm
+  on big_table; 60 Hz scrolling at device pixel ratios 1 and 2 with 2 of 13,104 frames dropped
+  (worst p95 3.75 ms); a slice step over 4 MiB chunks shown in 35 ms; 100,000 cells on the
+  clipboard in 61-140 ms; five memory sessions at 0.276-0.282 × the budget above their
+  baselines (allowed 1.15) with a largest gap of 54-56 ms; all 39 measuring windows of the
+  scenarios G1-G7 within 100 ms largest gap and 50 ms p99\*; the robustness walk over all 26
+  ci files clean. The limits missed are reported, not relaxed (Known limitations).
+
+#### Changed from the specification
+
+- Above 100,000 cells Copy offers "Copy First N Rows" (or "Copy First 100,000 Columns"), not
+  Export (PROMPT 4.4): export is Milestone 5.
+- Headers do not use pandas index or column labels or NetCDF auxiliary `coordinates` (PROMPT
+  4.4): they need the adapters of Milestone 5. Dimension scales (NetCDF coordinate variables)
+  are used.
+- Decoding a chunk larger than its chunk cache (90-140 ms for a 128 MiB gzip chunk) runs as one
+  I/O-thread task, beyond PROMPT 3's "about 30 ms": it holds the GIL for under 1 ms, so the
+  window does not stall, but other panels' requests wait. Read boxes (one decode serves every
+  tile of up to 16 MiB of the chunk) and a 40 ms quiet wait while scrolling such datasets limit
+  how often. A read with a temporary raise of a 2 GB chunk occupies the I/O thread for 1.6-2.3 s
+  and cannot be stopped within PROMPT 3's 200 ms: its task offers "Discard Result" (the result is
+  dropped, the decode finishes), and the raised one-chunk cache makes it happen once per chunk.
+- Screen readers see the visible window as a table, not all 10^10 rows: PySide6 cannot expose
+  a custom accessible table interface.
+- Tab leaves the grid; the arrow keys move between columns (no keyboard trap, as everywhere in
+  TinyH5).
+- Slice changes are not debounced by a trailing timer: a single-flight scheme reads the first
+  position at once, keeps one read in flight, shows the intermediate slices and always reads the
+  final position.
+- Number formats are global; only "Show Times as Numbers" is per column (for the session), and
+  there is no global "show all times as numbers" setting.
+- On macOS the app re-executes itself once at start to set `MallocLargeCache=0` (about 20-35 ms
+  more to the window).
+- The temporary raise is offered unless the read would need more than 90 % of this computer's
+  memory (then the message explains why); above 75 % the offer carries a warning.
+- Wide compounds are read in aligned groups of 64 top-level fields, and all fields at once when
+  a row holds at most 1 KiB (PROMPT 4.4 says only the visible fields are read): one block that
+  serves every column took 13.9 ms against 24-36 ms for subsets, and stable groups make later
+  windows cache hits.
+- About 30 Number Format radio items (float mode, decimals 0-17, integer format, thousands
+  separator) have no shortcut (PROMPT 5): they are reached from the Data menu like the theme
+  items (⌃F2 on macOS, Alt mnemonics elsewhere); the two Cycle actions have shortcuts.
+- The ci fixture set grew to 53.8 MiB (56,379,099 bytes), above the "about 52 MB" planned: the
+  1 MiB `long_text` value and the 1 MiB `vlen_f8_big` row live in the global heap, which
+  filters never compress.
+
+#### Fixed
+
+- `core.util.measure_graph_bytes` could skip objects: NumPy returns a new mapping proxy for each
+  `dtype.fields` access, and the walk kept the id of a freed one, so a later object at the same
+  address was not counted. Charges of column specs and NodeInfos could come out short depending
+  on allocator state; every visited object is now kept until the walk ends (+0.8 % time).
+- A parentless QObject (the grid's accessible model, M2's `NavigationController`) left in a
+  garbage cycle could be destroyed by the cyclic garbage collector on the I/O thread and
+  deadlock against the UI thread on Qt's signal mutex (seen once in a strict test run); both
+  are Qt children of their windows now.
+- Copy as Code of big-endian variable-length numbers (h5py 3.16 reads the elements unswapped)
+  swaps them back.
+
+#### Deferred
+
+- Export (CSV/NPY of a selection, a range or a whole dataset, streamed in the worker) and column
+  statistics with a live "approximate · 37% scanned": Milestone 5. The above-100,000-cells
+  banner gains Export then.
+- Plotting, the Plot tab and "Plot selected", the linked cursor (the grid exposes
+  `DataGrid.scroll_to_row` for it): Milestone 4.
+- The image tab, whole-file search, the command palette (⌘K / Ctrl+K stays reserved), the
+  Settings dialog and the adapters (pandas index and column labels, NetCDF auxiliary
+  `coordinates`, PyTables `FIELD_n_NAME`, pandas time zones of table-format columns,
+  non-standard CF calendars): Milestone 5. Installers, file associations and `LSEnvironment`
+  in the macOS bundle (the bundle's form of the re-exec): Milestone 6.
+- The memory session's steps "plot 3 columns full-range", "zoom 20×", "build a histogram"
+  (Milestone 4) and "export 1 GB to CSV" (Milestone 5).
+- **The Linux `memory-cap` job (no OOM kill under a 768 MB cap) and the Windows `memory` job
+  have never run**: the repository has no remote, and no Linux or Windows machine or container
+  was available. Both jobs are written and non-blocking until their first numbers (Linux
+  `VmHWM` and `memory.peak` with and without the glibc variables) are in
+  `docs/PERFORMANCE.md`; the memory session is verified on macOS only, and the 768 MB cap is
+  provisional.
+
+#### Known limitations
+
+- A read with a temporary raise of a 2 GB chunk occupies the I/O thread for 1.6-2.3 s; other
+  panels wait; "Discard Result" drops the result but cannot stop the decode. A raise approved
+  from the copy banner stays held for the dataset (with the "Raise held" banner) until Stop
+  Raise or another selection.
+- The first read of a chunked dataset with more than 25,000 chunks walks its chunk index once
+  (up to 65,536 written chunks): 82.5 ms median (80-91 ms) on the I/O thread, during which other panels' requests
+  wait; the window does not (it stays within about 5 ms).
+- At 2560 × 1440 on a 2x display a jump (thumb drag, Page, End, Go to Row) repaints the whole
+  grid in 19-26 ms offscreen (the 25 ms strict limit was
+  missed by one frame of 25.66 ms in one of three repeats), so thumb drags run below 60 fps there; wheel and arrow scrolling blit.
+- The text Copy places on the clipboard is outside the memory budget (at most 16,000,000
+  characters per copy).
+- Non-standard CF calendars (`noleap`, `360_day`, `julian`, `all_leap`) and `months`/`years`
+  units stay numeric with the reason in the header tooltip; pandas table-format time zones are
+  shown as UTC (the zone lives only in a pickle, which TinyH5 never runs).
+- Long double is shown as float64 on macOS and Windows.
+- Following a reference needs the background worker to find the target's path; without it the
+  cell shows the target's address only. An object no link leads to shows its address with
+  "(no path)".
+- A dimension scale that is neither a link named after its NAME nor among the first 1,000 links
+  of the dataset's group and of each ancestor gets no path: it labels nothing in the grid, and
+  the Inspector shows its name without a link.
+- The first time a session draws a character the data font lacks (CJK text, for example), Qt
+  looks up a fallback font: the window pauses once for about 30-50 ms.
+- Copying one row of 100,000 columns pauses the window for about 80 ms while the request is
+  built.
+- Widen / Narrow Column use `]` / `[`, which need AltGr on some keyboard layouts (German,
+  French); the Data menu reaches them there.
+- With the focus in the grid of a zero-size dataset (a header strip and no rows) Copy copies
+  nothing, where Copy in the tree copies the row's path.
+- Targets missed on this Mac (reported, limits unchanged): the cells are filled 141-168 ms
+  after an uncached thumb drag over the 128 MiB-chunk dataset, against a strict 150 ms (a 40 ms
+  quiet wait plus one 93 ms decode); one full repaint of 25.66 ms at 2560 × 1440 on a 2x display
+  against 25 ms; opening the grid of the 2,340-field compound takes 43 ms (40.9-50.2 ms) as one
+  I/O task, above PROMPT 3's "about 30 ms"; Milestone 2's Close All of 200 files takes 50-62 ms
+  against its strict 50 ms. Finding a reference target's path in a 2,000,004-link file takes
+  2.8 s in the worker.
+- Not verified: real ⌘G, ⌘A and ⌘↑/⌘↓ key events through the macOS menu bar
+  (posting key events needs a permission this machine's sessions did not have; the tests send
+  Qt key events), and VoiceOver on the grid's accessible table.
+- Every timing is from macOS arm64, mostly offscreen; Windows and Linux paint, blit at
+  fractional scaling (125 %, 150 %) and allocator behaviour are unmeasured.
+
 ### Milestone 2: Browse
 
 #### Added

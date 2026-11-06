@@ -1,4 +1,4 @@
-"""Robustness walk through the real window (contract 8.5).
+"""Robustness walk through the real window (M2 contract 8.5; the data grid's steps: M3 8.7).
 
 For each ci fixture file (parametrized, so a failure names its file) one window on the real
 services opens **every** ci fixture file (the bad ones, ``mat73.mat``, ``userblock.h5``, the VDS
@@ -12,7 +12,13 @@ sources, ``zoo_external.h5`` and its raw file too), then walks the file under te
    truncated attribute (waiting for its value or its error, then closing the popup). The only
    sampling: ci ``wide_group.h5`` ``/wide`` is paged to exhaustion but only every 100th of its
    20,004 children is selected (contract 11.1 #8).
-3. Close every file.
+3. For every DATASET row selected (M3 8.7): its Data tab (the default for a fresh INI) waits
+   for the first viewport filled, or for its designed state (null, zero-size, a value card,
+   the error state); then Ctrl/⌘+End (the last row **and** the last column: ``/sparse``'s
+   131,372 and ``/grid_1e10x1e6``'s 10^6 columns) and every slider of the slice bar moved to
+   its last index, and the walk waits again (the current cell must be the last one and every
+   slider at its end).
+4. Close every file.
 
 Pass: the visited links equal a core walk's (``child_entries`` breadth first, pages of 1,000,
 hard-link cycles counted once and not entered, as the tree detects them from ancestor
@@ -20,9 +26,12 @@ addresses); the file row is FILE exactly when core opens the file; no unhandled 
 (pytest-qt's capture is on; the crash handler is not installed [S11]); no ``ERROR`` record from a
 ``tinyh5.*`` logger (rule 0.11) and no Qt warning beyond the ignore list
 (``qt_log_level_fail = WARNING``); every error the service delivered is a ``TinyH5Error``
-presentation (``ErrorInfo.internal`` False); after closing, every handle is closed and
-``hdf5_caches`` is back to 0. The walk's runtime per file is printed and attached to the JUnit
-XML (``robustness_walk_s``).
+presentation (``ErrorInfo.internal`` False), the grid's included; one grid view (a
+``GridService.open``) per DATASET row the walk selected; the grid meets exactly the designed
+refusals of ``EXPECTED_REFUSALS`` at the rig's 512 MiB (where ``/bigchunk_128m`` reads and only
+the 2 GiB chunk is refused), each shown as that dataset's error state; after closing, every
+handle is closed and ``hdf5_caches`` is back to 0. The walk's runtime per file is printed and
+attached to the JUnit XML (``robustness_walk_s``).
 
 The walk runs from a 1 ms ``PreciseTimer`` inside one ``qtbot.waitUntil``: each step starts as
 soon as the previous one has loaded (a 10 ms poll per row would cost over a minute for zoo.h5).
@@ -30,16 +39,18 @@ soon as the previous one has loaded (a 10 ms poll per row would cost over a minu
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final
 
 import pytest
 from PySide6.QtCore import QObject, Qt, QTimer
+from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
 from tests.conftest import FixtureStore, _load_fixturegen_common
@@ -51,6 +62,7 @@ from tests.ui.test_responsiveness import (
     join,
     make_rig,
     selection_loaded,
+    viewport_filled,
 )
 from tinyh5.core.budget import HDF5_CACHES, MemoryBudget
 from tinyh5.core.errors import TinyH5Error
@@ -79,6 +91,27 @@ STEP_S: Final = 30.0
 #: paths), so the walk gets its own pytest timeout with room for a slower CI runner.
 WALK_MS: Final = 840_000
 WALK_TIMEOUT_S: Final = 900
+#: The designed refusals the grid steps meet at the rig's 512 MiB, per file: (dataset, viewport,
+#: error kind). Nothing else may fail. Each is a first viewport, after which the grid shows the
+#: dataset's error state (4.6) in place of the cells, so the walk has no last viewport to go
+#: to: CorruptFileError x4 as in 8.7, FilterUnavailableError and ChunkTooLargeError x1 each
+#: where the core walk of 8.7 counted first and last viewports (x2 each) [TS13].
+EXPECTED_REFUSALS: Final[dict[str, frozenset[tuple[str, str, str]]]] = {
+    "bad_corrupt.h5": frozenset(
+        {
+            ("/corrupt/fl", "first", "CorruptFileError"),
+            ("/corrupt/gz", "first", "CorruptFileError"),
+        }
+    ),
+    "bad_truncated.h5": frozenset(
+        {
+            ("/tail/late", "first", "CorruptFileError"),
+            ("/tail/partial", "first", "CorruptFileError"),
+        }
+    ),
+    "bad_filter.h5": frozenset({("/gz", "first", "FilterUnavailableError")}),
+    "huge_sparse.h5": frozenset({("/bigchunk_2g", "first", "ChunkTooLargeError")}),
+}
 
 
 # ---------------------------------------------------------------------------------------------
@@ -139,12 +172,15 @@ class Walker(QObject):
     """Expands, then selects, from a 1 ms timer (UI thread); see the module docstring."""
 
     def __init__(self, rig: Rig, fid: int, file_name: str) -> None:
-        super().__init__()
+        # a Qt child of the window: destroyed with it on the UI thread (rule [C3]), never left
+        # to a cyclic GC pass that an I/O thread might run (the wave-3b deadlock)
+        super().__init__(rig.window)
         self.rig = rig
         self.fid = fid
         self.file_name = file_name
         self.visited: list[str] = []
         self.to_select: list[str] = ["/"]
+        self.kinds: dict[str, Kind] = {"/": Kind.FILE}
         self.selected = 0
         self.shown_more = 0
         self.attr_errors: list[str] = []
@@ -152,6 +188,12 @@ class Walker(QObject):
         self.phase = "expand"
         self.todo: deque[str] = deque()
         self.active: list[tuple[str, FNode]] = []
+        #: The data grid (M3 8.7): every DATASET row selected, the grid steps run for it, the
+        #: outcome of each viewport ("first" and "end") and the error kinds each one met.
+        self.datasets_selected: list[str] = []
+        self.grid_outcomes: list[GridOutcome] = []
+        self._grid_stage: str | None = None
+        self._stage_kinds: set[str] = set()
         self._next = 0
         self._current: str | None = None
         self._attrs: list[str] | None = None
@@ -162,6 +204,26 @@ class Walker(QObject):
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.setInterval(1)
         self.timer.timeout.connect(self._tick)
+        grid = rig.services.grid
+        self._signals = ((grid.tilesReady, self._on_tiles), (grid.failed, self._on_failed))
+        for signal, slot in self._signals:
+            signal.connect(slot)
+
+    def close(self) -> None:
+        for signal, slot in self._signals:
+            with contextlib.suppress(RuntimeError, TypeError):
+                signal.disconnect(slot)
+
+    # The grid opens when the row is selected, while the walk still waits for the Inspector:
+    # its failures are recorded from the selection on (the first viewport's kinds), and from
+    # Ctrl/⌘+End on for the end's.
+    def _on_tiles(self, delivery: Any) -> None:
+        if delivery.path == self._current:
+            self._stage_kinds.update(f.error.kind for f in delivery.failed)
+
+    def _on_failed(self, failed: Any) -> None:
+        if failed.path == self._current and failed.error.kind != "Cancelled":
+            self._stage_kinds.add(failed.error.kind)
 
     @property
     def done(self) -> bool:
@@ -257,6 +319,7 @@ class Walker(QObject):
                 self.todo.append(child)
             if row % every == 0:
                 self.to_select.append(child)
+                self.kinds[child] = Kind(kinds[row])
 
     def _select_step(self) -> None:
         rig = self.rig
@@ -269,6 +332,8 @@ class Walker(QObject):
                 return
             if not self._show_more_step():
                 return
+            if self.kinds.get(current) == Kind.DATASET and not self._grid_step(current):
+                return
             self.selected += 1
             self._current = None
         if self._next >= len(self.to_select):
@@ -280,8 +345,9 @@ class Walker(QObject):
         if flat is None:
             self._fail(f"{path} is not a visible row to select")
             return
-        rig.view.select_flat(flat)
         self._current = path
+        self._stage_kinds = set()
+        rig.view.select_flat(flat)
         self._attrs = None
         self._wait_for(f"the inspector and summary of {path}")
 
@@ -311,6 +377,92 @@ class Walker(QObject):
             self._wait_for(f"Show more of {self._current}:{name}")
             return False
         return True
+
+    def _grid_step(self, path: str) -> bool:
+        """The Data tab of the selected dataset (M3 8.7): wait for its first viewport filled
+        (or its designed state); then Ctrl/⌘+End (the last row and the last column) and every
+        slider at its last index, and wait again. True when done."""
+        window = self.rig.window
+        panel = window.grid_panel()
+        c = panel.controller
+        if self._grid_stage is None:
+            self._grid_stage = "first"
+            self.datasets_selected.append(path)
+            self._wait_for(f"the first viewport of {path}")
+        if self._grid_stage == "first":
+            if not (
+                window.center().page() == "data"
+                and panel.current() == (self.fid, path)
+                and c.phase not in ("idle", "opening")
+                and viewport_filled(c, panel.grid)
+            ):
+                self._what = f"the first viewport of {path} ({_grid_state(window)})"
+                self._overdue()
+                return False
+            self._note_stage(path, "first", c.phase)
+            grid = panel.grid
+            if c.phase != "ready" or grid.isHidden() or c.rows.count == 0:
+                self._grid_stage = None
+                return True  # a designed state, a value card or no rows: no end to go to
+            QTest.keyClick(grid.cells, Qt.Key.Key_End, Qt.KeyboardModifier.ControlModifier)
+            bar = panel.slicebar
+            if bar is not None:
+                for row in list(bar.rows.values()):
+                    row.move_to(row.extent - 1)
+            self._grid_stage = "end"
+            self._stage_kinds = set()
+            self._wait_for(f"the end of {path}")
+            return False
+        bar = panel.slicebar
+        settled = c.phase != "ready" or (
+            viewport_filled(c, panel.grid)
+            and (bar is None or (not bar.throttle.busy() and c.spec == bar.spec))
+        )
+        if not settled:
+            self._what = f"the end of {path} ({_grid_state(window)})"
+            self._overdue()
+            return False
+        if c.phase == "ready":
+            last = (c.rows.count - 1, c.layout.visual_count - 1)
+            if c.selection.current != last:
+                self._fail(f"{path}: Ctrl+End made {c.selection.current} current, not {last}")
+                return False
+            spec = c.spec
+            if bar is not None and spec is not None:
+                ends = {d: row.extent - 1 for d, row in bar.rows.items()}
+                if any(spec.index[d] != end for d, end in ends.items()):
+                    self._fail(f"{path}: the sliders did not reach {ends} ({spec.index})")
+                    return False
+        self._note_stage(path, "end", c.phase)
+        self._grid_stage = None
+        return True
+
+    def _note_stage(self, path: str, stage: str, phase: str) -> None:
+        self.grid_outcomes.append(GridOutcome(path, stage, phase, frozenset(self._stage_kinds)))
+
+    def refusals(self) -> Counter[str]:
+        """Error kinds over the viewports the walk reached (one per kind and viewport)."""
+        return Counter(kind for o in self.grid_outcomes for kind in o.kinds)
+
+
+@dataclass(frozen=True)
+class GridOutcome:
+    """One viewport of the walk's grid steps: the dataset, ``"first"`` or ``"end"``, the grid's
+    phase then, and the error kinds the reads of that viewport met."""
+
+    path: str
+    stage: str
+    phase: str
+    kinds: frozenset[str]
+
+
+def _grid_state(window: MainWindow) -> str:
+    panel = window.grid_panel()
+    c = panel.controller
+    return (
+        f"center {window.center().page()}; grid {panel.current()} phase {c.phase} filled "
+        f"{c.filled} in flight {len(c.in_flight)}"
+    )
 
 
 def _panes(window: MainWindow) -> str:
@@ -352,19 +504,34 @@ def test_walk_every_object(
     target = next(p for p in paths if p.name == file_name)
     expected = core_walk(target)  # before the window opens anything
     rig = make_rig()
+    grid_opens: list[str] = []
+    service = rig.services.grid
+    real_open = service.open
+
+    def spy_open(view: Any, file_id: int, path: str) -> int:
+        if file_id == fid:
+            grid_opens.append(path)
+        return int(real_open(view, file_id, path))
+
+    service.open = spy_open  # type: ignore[method-assign]
     t0 = time.perf_counter()
     fids = rig.open_paths(paths)
     fid = fids[target]
     model = rig.model
     assert (model.file_kind(fid) == Kind.FILE) == expected.opens, model.file_kind(fid)
     walker = Walker(rig, fid, file_name)
-    walker.run(rig.qtbot)
+    try:
+        walker.run(rig.qtbot)
+    finally:
+        walker.close()
     walked_s = time.perf_counter() - t0
+    refusals = walker.refusals()
     summary = (
         f"{file_name}: {len(walker.visited):,} links visited, {walker.selected:,} rows "
         f"selected, {walker.shown_more:,} Show more ({len(walker.attr_errors)} refused or "
-        f"failed), {len(rig.errors):,} errors delivered, "
-        f"{walked_s:.1f} s"
+        f"failed), {len(walker.datasets_selected):,} datasets shown in the grid "
+        f"({len(walker.grid_outcomes):,} viewports, refusals {dict(sorted(refusals.items()))}), "
+        f"{len(rig.errors):,} errors delivered, {walked_s:.1f} s"
     )
     record_property("robustness_walk_s", round(walked_s, 2))
     record_property("robustness_walk", summary)
@@ -380,6 +547,17 @@ def test_walk_every_object(
     assert walker.selected == len(walker.to_select)
     internal = rig.internal_errors()
     assert not internal, [f"{e.kind}: {e.detail}" for e in internal[:10]]
+
+    # the data grid (M3 8.7): one grid view per DATASET row the walk selected, the expected
+    # designed refusals only
+    assert grid_opens == walker.datasets_selected
+    assert len(walker.datasets_selected) == sum(
+        1 for p in walker.to_select if walker.kinds.get(p) == Kind.DATASET
+    )
+    met = {(o.path, o.stage, kind) for o in walker.grid_outcomes for kind in o.kinds}
+    assert met == EXPECTED_REFUSALS.get(file_name, frozenset()), met
+    for o in walker.grid_outcomes:  # a refusal is shown as the dataset's error state
+        assert (o.phase == "error") == bool(o.kinds), o
 
     # close everything: every handle closes, the caches go back to 0
     for open_id, _name in model.files():

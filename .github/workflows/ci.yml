@@ -77,6 +77,10 @@ jobs:
       TINYH5_FIXTURE_PROFILE: ci
       # macOS runners have a window server: one launch test also runs on cocoa there.
       TINYH5_NATIVE_GUI: ${{ startsWith(matrix.os, 'macos') && '1' || '0' }}
+      # Only macOS's libmalloc reads it (other systems ignore it); tests/conftest.py stops a macOS
+      # pytest run without it, because each big chunk decode would otherwise stay in the process
+      # footprint for good (contract 3.7, rule 0.24).
+      MallocLargeCache: "0"
     defaults:
       run:
         shell: bash
@@ -138,5 +142,183 @@ jobs:
           path: |
             junit-${{ matrix.os }}.xml
             fixtures/manifest.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The scripted memory session (M3 contract 8.6, 8.8; tests/system/test_memory_session.py) runs
+  # in its own jobs: the main matrix excludes the `memory` marker. None of these jobs has run yet
+  # (the repository has no remote), so they do not fail the workflow until their first numbers
+  # are recorded in docs/PERFORMANCE.md (11.3 #2, #4).
+  #
+  # Linux: the whole pytest process tree (pytest, the session child, its spawned worker) runs in
+  # a transient systemd scope with a hard 768 MiB cap and no swap (hosted runners have
+  # passwordless sudo; ubuntu-24.04 has systemd 255; `systemd-run --scope -- runuser -u USER`
+  # keeps the runner user, systemd#23190; `--user` scopes are not relied on). The test asserts
+  # from inside that memory.max is the cap and memory.events reports no OOM kill, and its JSON
+  # records each process's VmHWM and the scope's memory.peak. The session runs twice, each in
+  # its own scope: with runtime.malloc_env("linux") (MALLOC_MMAP_THRESHOLD_/MALLOC_TRIM_THRESHOLD_)
+  # and without it (TINYH5_SESSION_MALLOC=0), so the glibc retention of 3.7 is measured.
+  memory-cap:
+    name: memory session under MemoryMax (Linux, no swap)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      TINYH5_SESSION_JSON_DIR: ${{ github.workspace }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Install Qt runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 \
+            libglib2.0-0t64 \
+            libxkbcommon-x11-0 libx11-xcb1 libxcb1 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 \
+            libxcb-xkb1 \
+            fonts-dejavu-core
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      # Outside the cap: generation peaks at about 360 MB RSS [TS12].
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Show the cgroup setup
+        run: |
+          stat -fc %T /sys/fs/cgroup
+          cat /proc/self/cgroup
+          swapon --show || true
+          systemctl --version | head -1
+
+      - name: Memory session under a hard cap, with runtime.malloc_env("linux")
+        run: |
+          sudo systemd-run --scope --quiet --collect \
+            --unit="tinyh5-memory-malloc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            -p MemoryMax=768M -p MemorySwapMax=0 \
+            -- runuser -u "$(id -un)" -- \
+            env "PATH=$PATH" "HOME=$HOME" "QT_QPA_PLATFORM=offscreen" "PYTHONUTF8=1" \
+                "PYTHONFAULTHANDLER=1" "UV_NO_PROGRESS=1" \
+                "TINYH5_FIXTURES=$TINYH5_FIXTURES" "TINYH5_FIXTURE_PROFILE=ci" \
+                "TINYH5_SESSION_JSON_DIR=$TINYH5_SESSION_JSON_DIR" \
+                "TINYH5_EXPECT_MEMORY_CAP=805306368" "TINYH5_SESSION_MALLOC=1" \
+            uv run --directory "$GITHUB_WORKSPACE" pytest -m memory -p no:cacheprovider -s \
+              --timeout=900 -o faulthandler_timeout=840 --junitxml=junit-memory-cap-malloc.xml
+
+      - name: Memory session under a hard cap, without the glibc variables
+        if: always()
+        run: |
+          sudo systemd-run --scope --quiet --collect \
+            --unit="tinyh5-memory-nomalloc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            -p MemoryMax=768M -p MemorySwapMax=0 \
+            -- runuser -u "$(id -un)" -- \
+            env "PATH=$PATH" "HOME=$HOME" "QT_QPA_PLATFORM=offscreen" "PYTHONUTF8=1" \
+                "PYTHONFAULTHANDLER=1" "UV_NO_PROGRESS=1" \
+                "TINYH5_FIXTURES=$TINYH5_FIXTURES" "TINYH5_FIXTURE_PROFILE=ci" \
+                "TINYH5_SESSION_JSON_DIR=$TINYH5_SESSION_JSON_DIR" \
+                "TINYH5_EXPECT_MEMORY_CAP=805306368" "TINYH5_SESSION_MALLOC=0" \
+            uv run --directory "$GITHUB_WORKSPACE" pytest -m memory -p no:cacheprovider -s \
+              --timeout=900 -o faulthandler_timeout=840 --junitxml=junit-memory-cap-nomalloc.xml
+
+      - name: Upload the session results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: memory-cap-results
+          path: |
+            junit-memory-cap-*.xml
+            memory-session-*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The same session without a cap: macOS (each process's peak phys_footprint) and Windows (peak
+  # working set; peak pagefile reported). Windows does not fail the workflow until its first
+  # numbers are recorded; macOS is the session verified locally (docs/PERFORMANCE.md).
+  memory:
+    name: memory session (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            experimental: false
+          - os: windows-latest
+            experimental: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      TINYH5_SESSION_JSON_DIR: ${{ github.workspace }}
+      # tests/conftest.py stops a macOS pytest run without it (contract 3.7, rule 0.24); the
+      # session child gets runtime.malloc_env() on every platform anyway.
+      MallocLargeCache: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Memory session
+        run: >-
+          uv run pytest -m memory -p no:cacheprovider -s
+          --timeout=900 -o faulthandler_timeout=840
+          --junitxml="junit-memory-${{ matrix.os }}.xml"
+
+      - name: Upload the session results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: memory-results-${{ matrix.os }}
+          path: |
+            junit-memory-${{ matrix.os }}.xml
+            memory-session-*.json
           if-no-files-found: warn
           retention-days: 14

@@ -4,16 +4,21 @@ A child of the main window's central widget, kept at its top-right corner, trans
 mouse events, painted in ``tooltip_bg`` / ``tooltip_text`` (12.62:1 light / 10.18:1 dark) in the
 data font and refreshed at 4 Hz while shown: watchdog ticks, lateness p50 / p99 / p99*
 (coordinated-omission corrected), max lateness and max raw gap, stall count with the last
-stall's duration and attributed task, I/O queue depth and busy task, worker state and budget
-used / total. Showing it starts the watchdog if it is not running (the app runs the watchdog
-only while the overlay is shown or ``TINYH5_WATCHDOG=1``, 4.20); hiding it stops a watchdog it
-started. The ``view.debug_overlay`` action calls :meth:`DebugOverlay.toggle`. UI thread only.
+stall's duration and attributed task, I/O queue depth and busy task, worker state, budget
+used / total and (Milestone 3, 4.7 [TS5]) the data grid's paint times: the last paint of a grid
+part and the 95th percentile over the paints its ``PaintTrace`` keeps (tile applications and
+opens, which the trace also records, are not paints). Showing it starts the watchdog if it is
+not running (the app runs the watchdog only while the overlay is shown or ``TINYH5_WATCHDOG=1``,
+4.20); hiding it stops a watchdog it started. The ``view.debug_overlay`` action calls
+:meth:`DebugOverlay.toggle`. UI thread only.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import time
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, Protocol
 
 from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QRectF, QSize, Qt, QTimer
@@ -27,17 +32,26 @@ from tinyh5.ui.theme import log_override_error
 from tinyh5.ui.theme.fonts import fallback_data_font
 from tinyh5.ui.theme.manager import ThemeManager
 from tinyh5.ui.theme.tokens import Space
-from tinyh5.ui.watchdog import EventLoopWatchdog
+from tinyh5.ui.watchdog import EventLoopWatchdog, UiTraceSource
 
 if TYPE_CHECKING:
     from tinyh5.services.ports import WorkerState
 
-__all__ = ["REFRESH_MS", "DebugOverlay", "IoStatusSource", "WorkerStateSource"]
+__all__ = [
+    "NOT_PAINTS",
+    "REFRESH_MS",
+    "DebugOverlay",
+    "IoStatusSource",
+    "WorkerStateSource",
+    "paint_summary",
+]
 
 log = logging.getLogger(__name__)
 
 #: Refresh period while shown (4 Hz).
 REFRESH_MS: Final = 250
+#: ``PaintTrace`` parts that are not paints (the controller's opens and tile applications).
+NOT_PAINTS: Final = frozenset({"open", "tiles"})
 
 
 class IoStatusSource(Protocol):
@@ -58,6 +72,20 @@ def _ms(value: float) -> str:
     return f"{value:,.1f}"
 
 
+def paint_summary(entries: Sequence[tuple[str, int, float]]) -> str:
+    """The overlay's grid line for ``PaintTrace`` entries ``(part, started_ns, duration_ms)``:
+    ``"last 1.2 ms (cells) · p95 3.4 ms · 512 paints"`` (nearest-rank 95th percentile over the
+    paints kept), or ``"no paints yet"``."""
+    paints = [(part, ms) for part, _ns, ms in entries if part not in NOT_PAINTS]
+    if not paints:
+        return "no paints yet"
+    last_part, last_ms = paints[-1]
+    durations = sorted(ms for _part, ms in paints)
+    p95 = durations[max(0, math.ceil(0.95 * len(durations)) - 1)]
+    noun = "paint" if len(paints) == 1 else "paints"
+    return f"last {_ms(last_ms)} ms ({last_part}) · p95 {_ms(p95)} ms · {len(paints):,} {noun}"
+
+
 class DebugOverlay(QWidget):
     """Top-right numbers panel over the central widget. Thread: UI."""
 
@@ -71,6 +99,7 @@ class DebugOverlay(QWidget):
         io: IoStatusSource | None = None,
         worker: WorkerStateSource | None = None,
         budget: MemoryBudget | None = None,
+        paint_trace: UiTraceSource | None = None,
     ) -> None:
         super().__init__(parent)
         self._watchdog = watchdog
@@ -78,6 +107,7 @@ class DebugOverlay(QWidget):
         self._io = io
         self._worker = worker
         self._budget = budget
+        self._paint_trace = paint_trace
         self._started_watchdog = False
         self._lines: list[str] = []
         self.setObjectName("debugOverlay")
@@ -117,6 +147,13 @@ class DebugOverlay(QWidget):
 
     def is_active(self) -> bool:
         return not self.isHidden()
+
+    def set_paint_trace(self, source: UiTraceSource | None) -> None:
+        """The data grid's ``PaintTrace`` entries (``GridController.paint_trace.entries``), or
+        ``None`` when no grid exists (the line then reads "not connected")."""
+        self._paint_trace = source
+        if self.is_active():
+            self.refresh()
 
     def text(self) -> str:
         """The lines shown now, joined by newlines."""
@@ -174,7 +211,19 @@ class DebugOverlay(QWidget):
             lines.append(f"Budget     {fmt_bytes(snap.used)} / {fmt_bytes(snap.total)}{over}")
         else:
             lines.append("Budget     not connected")
+        lines.append(f"Grid paint {self._paint_text()}")
         return lines
+
+    def _paint_text(self) -> str:
+        source = self._paint_trace
+        if source is None:
+            return "not connected"
+        try:
+            return paint_summary(source())
+        except Exception:
+            log.warning("reading the grid's paint trace failed", exc_info=True)
+            self._paint_trace = None
+            return "not connected"
 
     # ------------------------------------------------------------------ Qt overrides
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802

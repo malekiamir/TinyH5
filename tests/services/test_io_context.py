@@ -1,6 +1,8 @@
 """``services.io_context`` (contract 4.4, 7.1 and 8.1): every job on every ci fixture, page
 chaining, sliced badges, counts, cycles, metadata-cache tuning, liveness confirmation, the
-external-link stat guard and the budget rules of the UI holders it produces.
+external-link stat guard and the budget rules of the UI holders it produces; M3 (contract
+4.2.8): the I/O thread's Slicer, the NodeInfo the Inspector and the grid share, and the root's
+convention attributes.
 
 Jobs run on the test thread exactly as the I/O thread runs them (``job(ctx, token)``)."""
 
@@ -27,6 +29,7 @@ from tests.services.plain import assert_plain
 from tests.timing import limit
 from tinyh5.core import filehandle as fh_mod
 from tinyh5.core import nodeinfo as ni
+from tinyh5.core import slicer as slicer_mod
 from tinyh5.core.budget import DECODED_STRINGS, HDF5_CACHES, MemoryBudget
 from tinyh5.core.errors import BudgetExceededError, TinyH5Error
 from tinyh5.core.filehandle import (
@@ -46,11 +49,13 @@ from tinyh5.services import badges as badges_mod
 from tinyh5.services import io_context as ioc
 from tinyh5.services import statprobe as statprobe_mod
 from tinyh5.services.badges import BADGE_SLICE_MS
+from tinyh5.services.colspec import CONVENTION_NAMES
 from tinyh5.services.errorinfo import error_info
 from tinyh5.services.io_context import (
     ATTR_TEXT_MAX,
     EXTERNAL_NOT_CHECKED_NOTE,
     MDC_RAISE_STEP,
+    ROOT_ATTR_VALUE_LIMIT,
     IoContext,
     external_target_folder,
     job_attr_value,
@@ -63,6 +68,7 @@ from tinyh5.services.io_context import (
     job_open,
     job_page,
     job_refresh,
+    listed_conventions,
     page_nbytes,
 )
 from tinyh5.services.page_cost import PAGE_SIZE
@@ -312,7 +318,10 @@ def _walk_every_job(ctx: IoContext, budget: MemoryBudget) -> None:
                         assert_plain(value)
                         assert value.lease.nbytes == value.nbytes
                         value.release()
-    assert budget.used(DECODED_STRINGS) == 0
+    # Every UI holder was released; what stays charged is the NodeInfo cache of the I/O
+    # thread's Slicer, which the dataset inspects share with the grid while the file is open
+    # (M3 contract 3.6, 4.2.8).
+    assert budget.used(DECODED_STRINGS) == ctx.slicer.info_nbytes
 
 
 def test_open_failure_closes_on_this_thread(fixtures: FixtureStore, budget: MemoryBudget) -> None:
@@ -1129,3 +1138,200 @@ def test_refresh_lists_the_root_again(scratch: Path, ctx: IoContext) -> None:
     assert second.root_page.names == first.root_page.names
     assert second.file_id == 1
     assert_plain(second)
+
+
+# ---------------------------------------------------------------------------------- M3: Slicer
+def _spy_inspects(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Paths every ``inspect_node`` call (the Slicer's and the Inspector's) describes."""
+    calls: list[str] = []
+    for module in (ioc, slicer_mod):
+        original = module.inspect_node
+
+        def spy(handle: Any, path: str, *args: Any, _o: Any = original, **kwargs: Any) -> Any:
+            calls.append(path)
+            return _o(handle, path, *args, **kwargs)
+
+        monkeypatch.setattr(module, "inspect_node", spy)
+    return calls
+
+
+def test_inspect_shares_the_dataset_nodeinfo_with_the_slicer(
+    fixtures: FixtureStore, ctx: IoContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3 4.2.8 [RD6]: a dataset's inspect is adopted by the I/O thread's Slicer and the
+    object the Slicer keeps is delivered; the next inspect (and the grid's ``Slicer.info``)
+    reuse it without describing the dataset again."""
+    open_ok(ctx, fixtures.path("zoo", "zoo.h5"))
+    handle = ctx.handle(1)
+    calls = _spy_inspects(monkeypatch)
+    first = job_inspect(ctx, token(), token_id=1, view=VIEW, file_id=1, path="/dtypes/int32")
+    assert calls == ["/dtypes/int32"]
+    assert ctx.slicer.peek_info(handle, "/dtypes/int32") is first.info
+    assert ctx.slicer.info(handle, "/dtypes/int32") is first.info
+    again = job_inspect(ctx, token(), token_id=2, view=VIEW, file_id=1, path="/dtypes/int32")
+    assert again.info is first.info
+    assert again.nbytes == first.nbytes
+    assert calls == ["/dtypes/int32"]  # served from the shared snapshot
+    assert ctx.link_kind(1, "/dtypes/int32") is NodeKind.DATASET
+    assert ctx.budget.used(DECODED_STRINGS) == ctx.slicer.info_nbytes > 0
+
+
+def test_the_grid_first_then_the_inspector_share_one_nodeinfo(
+    fixtures: FixtureStore, ctx: IoContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    open_ok(ctx, fixtures.path("zoo", "zoo.h5"))
+    handle = ctx.handle(1)
+    wide = ctx.slicer.info(handle, "/dtypes/compound_wide")
+    calls = _spy_inspects(monkeypatch)
+    inspected = job_inspect(
+        ctx, token(), token_id=1, view=VIEW, file_id=1, path="/dtypes/compound_wide"
+    )
+    assert inspected.info is wide
+    assert calls == []
+
+
+def test_links_and_groups_are_inspected_as_in_m2(
+    fixtures: FixtureStore, ctx: IoContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A soft link's snapshot in the Slicer is not taken for the link (its ``kind`` is the
+    link's): the path is inspected as in M2, and the resolved dataset is adopted under the
+    link's path (the Slicer keeps its equal snapshot); groups and broken links are never
+    adopted."""
+    open_ok(ctx, fixtures.path("zoo", "zoo.h5"))
+    handle = ctx.handle(1)
+    by_slicer = ctx.slicer.info(handle, "/links/soft")
+    assert by_slicer.kind is NodeKind.SOFT_LINK
+    calls = _spy_inspects(monkeypatch)
+    soft = job_inspect(ctx, token(), token_id=1, view=VIEW, file_id=1, path="/links/soft").info
+    assert calls == ["/links/soft", "/links/soft"]  # unresolved, then resolved (M2)
+    assert (soft.kind, soft.target_kind) == (NodeKind.SOFT_LINK, NodeKind.DATASET)
+    assert soft is by_slicer
+    group = job_inspect(ctx, token(), token_id=2, view=VIEW, file_id=1, path="/groups").info
+    assert group.is_group
+    assert ctx.slicer.peek_info(handle, "/groups") is None
+    broken = job_inspect(
+        ctx, token(), token_id=3, view=VIEW, file_id=1, path="/links/soft_broken"
+    ).info
+    assert broken.kind is NodeKind.BROKEN_LINK
+    assert ctx.slicer.peek_info(handle, "/links/soft_broken") is None
+
+
+def test_close_and_refresh_make_the_slicer_forget_the_file(
+    fixtures: FixtureStore, tmp_path: Path, budget: MemoryBudget
+) -> None:
+    path = tmp_path / "zoo copy.h5"
+    shutil.copy(fixtures.path("zoo", "zoo.h5"), path)
+    ctx = IoContext(budget)
+    try:
+        open_ok(ctx, path)
+        info = job_inspect(
+            ctx, token(), token_id=1, view=VIEW, file_id=1, path="/dtypes/int16"
+        ).info
+        assert ctx.slicer.peek_info(ctx.handle(1), "/dtypes/int16") is info
+        assert budget.used(DECODED_STRINGS) == ctx.slicer.info_nbytes > 0
+        job_refresh(ctx, token(), file_id=1)
+        assert ctx.slicer.info_nbytes == 0
+        assert ctx.slicer.peek_info(ctx.handle(1), "/dtypes/int16") is None
+        assert budget.used(DECODED_STRINGS) == 0
+        job_inspect(ctx, token(), token_id=2, view=VIEW, file_id=1, path="/dtypes/int16")
+        assert ctx.slicer.info_nbytes > 0
+        job_close(ctx, token(), file_id=1)
+        assert ctx.slicer.info_nbytes == 0
+        assert budget.used(DECODED_STRINGS) == 0
+    finally:
+        ctx.close_all()
+    assert budget.used() == 0
+
+
+def test_close_all_closes_the_slicer_before_the_handles(
+    fixtures: FixtureStore, budget: MemoryBudget, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ctx = IoContext(budget)
+    open_ok(ctx, fixtures.path("zoo", "zoo.h5"))
+    slicer = ctx.slicer
+    assert ctx.slicer is slicer  # created once, on first use
+    job_inspect(ctx, token(), token_id=1, view=VIEW, file_id=1, path="/dtypes/float64")
+    assert slicer.info_nbytes > 0
+    order: list[str] = []
+    original_slicer_close = slicer.close
+    handle = ctx.handle(1)
+    original_handle_close = handle.close
+
+    def slicer_close() -> None:
+        order.append("slicer")
+        original_slicer_close()
+
+    def handle_close() -> None:
+        order.append("handle")
+        original_handle_close()
+
+    monkeypatch.setattr(slicer, "close", slicer_close)
+    monkeypatch.setattr(handle, "close", handle_close)
+    ctx.close_all()
+    assert order == ["slicer", "handle"]
+    assert budget.used() == 0
+    assert ctx.slicer is not slicer  # a later use gets a new one
+    ctx.close_all()
+
+
+def test_root_attrs_are_fixed_size_conventions(
+    fixtures: FixtureStore, ctx: IoContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``root_attrs``: the root's fixed-size convention attributes (pandas_store's
+    ``PYTABLES_FORMAT_VERSION``), read once per file until a refresh."""
+    open_ok(ctx, fixtures.path("pandas_store", "pandas_store.h5"))
+    listings: list[str] = []
+    original = ni.list_attrs
+
+    def spy(handle: Any, path: str, **kwargs: Any) -> Any:
+        listings.append(path)
+        assert kwargs["read_vlen"] is False
+        assert kwargs["value_limit"] == ROOT_ATTR_VALUE_LIMIT
+        return original(handle, path, **kwargs)
+
+    monkeypatch.setattr(ioc, "list_attrs", spy)
+    root = ctx.root_attrs(1)
+    assert "PYTABLES_FORMAT_VERSION" in root
+    assert set(root) <= set(CONVENTION_NAMES)
+    assert_plain(root, max_items=None)
+    root["PYTABLES_FORMAT_VERSION"] = "changed by the caller"
+    assert ctx.root_attrs(1) != root  # a copy is returned
+    assert listings == ["/"]  # read once
+    job_refresh(ctx, token(), file_id=1)
+    ctx.root_attrs(1)
+    assert listings == ["/", "/"]  # a refresh reads it again
+    with pytest.raises(TinyH5Error, match="no longer open"):
+        ctx.root_attrs(9)
+
+
+def test_root_attrs_without_conventions(fixtures: FixtureStore, ctx: IoContext) -> None:
+    open_ok(ctx, fixtures.path("wide_group", "wide_group.h5"))
+    assert ctx.root_attrs(1) == {}
+
+
+@pytest.fixture
+def conventions_file(tmp_path: Path) -> Path:
+    path = tmp_path / "conventions.h5"
+    with h5py.File(path, "w") as f:
+        d = f.create_dataset("d", data=np.arange(4.0))
+        d.attrs["units"] = "hours since 2000-01-01"  # variable-length: left to the worker
+        d.attrs.create("calendar", np.bytes_("standard"))  # fixed-size: read here
+        d.attrs["_FillValue"] = np.float64(-1.0)
+        d.attrs["missing_value"] = np.zeros(1_000)  # 8,000 bytes: larger than the limit
+        d.attrs["comment"] = "not a convention"
+        d.attrs["CLASS"] = d.ref  # a reference: never read for the grid
+        d.attrs.create("tz", data=h5py.Empty("f4"))
+    return path
+
+
+def test_listed_conventions(conventions_file: Path, ctx: IoContext) -> None:
+    open_ok(ctx, conventions_file)
+    wanted = {"units", "calendar", "_FillValue", "missing_value", "CLASS", "tz"}.__contains__
+    fixed, vlen = listed_conventions(ctx.handle(1), "/d", wanted, value_limit=4 * KiB)
+    assert vlen == {"units"}
+    assert set(fixed) == {"calendar", "_FillValue"}
+    assert fixed["calendar"] == b"standard"
+    assert fixed["_FillValue"] == -1.0
+    assert_plain(fixed, max_items=None)
+    nothing, none = listed_conventions(ctx.handle(1), "/d", lambda _: False, value_limit=4 * KiB)
+    assert (nothing, none) == ({}, frozenset())

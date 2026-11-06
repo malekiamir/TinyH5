@@ -19,13 +19,24 @@ Added by wave 3 (W3-A):
 * ``app_paths``: an ``AppPaths`` (config, log, cache) in the test's temp folder.
 * ``services``: the real ``AppServices`` of ``app.build_services``: a thread-mode ``IoService``
   (payload checks on), the real ``WorkerClient`` (its process is spawned on the first
-  event-loop pass), ``BrowseService``, stat probe, budget bridge, sample file, on a 512 MiB
-  budget. Shut down after the test; the shutdown must be clean and every HDF5 cache released.
+  event-loop pass), ``BrowseService``, the data grid's ``GridService`` (``services.grid``, M3
+  4.3), stat probe, budget bridge, sample file, on a 512 MiB budget. Shut down after the test
+  (the grid service first); the shutdown must be clean, every HDF5 cache and every stored
+  tile's ``read_scratch`` lease released.
 * ``make_main_window``: ``make_main_window(**kwargs)`` builds a ``MainWindow`` on ``services``,
   the ``icons_theme`` theme and the ``settings`` INI (``settings=`` another one, ``platform=``
   another shortcut table, ``show=False``), restores its layout and shows it. Every window made
   is released, closed and deleted after the test.
 * ``main_window``: one such window, shown.
+
+Added by wave 3b (W3-A2):
+
+* ``grid_window``: a :class:`GridWindow`: a shown, active ``MainWindow`` of 1200 x 800 (the
+  product's default, wider than the offscreen screen) with helpers for the Data tab:
+  ``open("zoo.h5")`` (a ci fixture name or a path) -> file id, ``go(file_id, path)``,
+  ``show(file_id, path)`` (go, then wait until the Data tab's grid has opened and, with
+  ``settle``, filled its viewport), ``settle()``, ``panel`` / ``controller`` / ``grid``.
+  Dataset rows open on the Data tab (``center/dataset_tab`` is ``data`` on a fresh INI).
 """
 
 from __future__ import annotations
@@ -33,6 +44,7 @@ from __future__ import annotations
 import contextlib
 import sys
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple, NoReturn
 
@@ -204,7 +216,7 @@ def app_paths(tmp_path: Path) -> AppPaths:
 def services(qapp: QApplication, app_paths: AppPaths, app_runtime: None) -> Iterator[Any]:
     """The real ``AppServices`` (thread-mode I/O, real worker); shut down cleanly after."""
     from tinyh5.app import build_services
-    from tinyh5.core.budget import HDF5_CACHES, MemoryBudget
+    from tinyh5.core.budget import HDF5_CACHES, READ_SCRATCH, MemoryBudget
     from tinyh5.core.util import MiB
 
     budget = MemoryBudget(SERVICES_BUDGET_MIB * MiB)
@@ -215,6 +227,7 @@ def services(qapp: QApplication, app_paths: AppPaths, app_runtime: None) -> Iter
         clean = built.shutdown(2.0)
         assert clean, "the I/O thread did not stop within 2 s"
         assert budget.used(HDF5_CACHES) == 0, "an HDF5 handle was left open"
+        assert budget.used(READ_SCRATCH) == 0, "a grid tile's read lease was not released"
 
 
 @pytest.fixture
@@ -259,3 +272,111 @@ def make_main_window(
 def main_window(make_main_window: Callable[..., Any]) -> Any:
     """A shown ``MainWindow`` on the real services."""
     return make_main_window()
+
+
+# ---------------------------------------------------------------------------------------------
+# wave 3b: the main window's data grid
+# ---------------------------------------------------------------------------------------------
+#: Waits behind the I/O thread and the worker (contract 8 general rules: 10-30 s).
+GRID_WAIT_MS = 30_000
+
+
+@dataclass
+class GridWindow:
+    """A shown, active ``MainWindow`` (1200 x 800) on the real services, with helpers for the
+    Data tab (``grid_window``). Everything waits with ``qtbot.waitUntil`` (rule 0.7)."""
+
+    qtbot: Any
+    window: Any  #: tinyh5.ui.main_window.MainWindow
+    fixture_path: Callable[[str], Path]
+
+    @property
+    def panel(self) -> Any:
+        """The Data tab's ``GridPanel``."""
+        return self.window.grid_panel()
+
+    @property
+    def controller(self) -> Any:
+        """The panel's ``GridController``."""
+        return self.panel.controller
+
+    @property
+    def grid(self) -> Any:
+        """The panel's ``DataGrid``."""
+        return self.panel.grid
+
+    def open(self, path: Path | str) -> int:
+        """Open ``path`` (a ci fixture's file name, or a path) and wait until its file row has
+        settled and is selected; returns its file id."""
+        from tinyh5.services.types import Kind
+
+        target = Path(path)
+        if not target.is_absolute() and not target.exists():
+            target = self.fixture_path(str(path))
+        window = self.window
+        model = window.model()
+        before = {fid for fid, _ in model.files()}
+        window.opener().open_paths([str(target)])
+
+        def settled() -> bool:
+            new = [fid for fid, _ in model.files() if fid not in before]
+            return bool(new) and model.file_kind(new[0]) in (Kind.FILE, Kind.FILE_ERROR)
+
+        self.qtbot.waitUntil(settled, timeout=GRID_WAIT_MS)
+        file_id: int = next(fid for fid, _ in model.files() if fid not in before)
+        self.qtbot.waitUntil(
+            lambda: (
+                (ref := window.tree_view().current_ref()) is not None and ref.file_id == file_id
+            ),
+            timeout=GRID_WAIT_MS,
+        )
+        return file_id
+
+    def go(self, file_id: int, path: str) -> None:
+        """Navigate to ``path`` and wait until it is the tree's current row."""
+        window = self.window
+        window.navigation().go(file_id, path)
+
+        def there() -> bool:
+            ref = window.tree_view().current_ref()
+            return ref is not None and (ref.file_id, ref.path) == (file_id, path)
+
+        self.qtbot.waitUntil(there, timeout=GRID_WAIT_MS)
+
+    def wait_shown(self, file_id: int, path: str, *, settle: bool = True) -> Any:
+        """Wait until the Data tab shows ``path``'s grid opened (the ``"ready"``, ``"empty"`` or
+        ``"error"`` phase) and, with ``settle``, its viewport filled; returns the panel."""
+        window, panel = self.window, self.panel
+        c = panel.controller
+        self.qtbot.waitUntil(
+            lambda: window.center().page() == "data" and panel.current() == (file_id, path),
+            timeout=GRID_WAIT_MS,
+        )
+        self.qtbot.waitUntil(lambda: c.phase not in ("idle", "opening"), timeout=GRID_WAIT_MS)
+        if settle and c.phase == "ready":
+            self.settle()
+        return panel
+
+    def show(self, file_id: int, path: str, *, settle: bool = True) -> Any:
+        """Select the dataset ``path`` (Data tab) and wait as :meth:`wait_shown`."""
+        self.go(file_id, path)
+        return self.wait_shown(file_id, path, settle=settle)
+
+    def settle(self) -> None:
+        """Wait until every tile the viewport needs is stored and no read is in flight."""
+        c = self.controller
+        self.qtbot.waitUntil(lambda: c.filled and not c.in_flight, timeout=GRID_WAIT_MS)
+
+
+@pytest.fixture
+def grid_window(
+    qtbot: Any, make_main_window: Callable[..., Any], ci_fixture_path: Callable[[str], Path]
+) -> GridWindow:
+    """A shown, active 1200 x 800 ``MainWindow`` with the Data tab helpers of
+    :class:`GridWindow`."""
+    window = make_main_window()
+    window.resize(1200, 800)
+    qtbot.waitUntil(lambda: window.splitter().width() == 1200, timeout=10_000)
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow, timeout=10_000)
+    return GridWindow(qtbot, window, ci_fixture_path)

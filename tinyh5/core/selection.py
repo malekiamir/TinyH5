@@ -496,6 +496,7 @@ def plan_slab_blocks(
     axis: int = 0,
     target_bytes: int = BLOCK_TARGET_BYTES,
     clip: bool = False,
+    max_span_bytes: int | None = None,
 ) -> BlockPlan:
     """Slabs for contiguous, compact and virtual layouts.
 
@@ -508,14 +509,30 @@ def plan_slab_blocks(
     first to the last: a one-row selection reads one row, and a step of ``R`` or more reads only
     the selected rows. Block boundaries then depend on the selection. The Slicer clips virtual
     datasets, where each row read may open another source file.
+
+    ``max_span_bytes`` caps the bytes of the file one block spans, for row-major contiguous
+    data where a block of a few requested columns still covers every byte between its first and
+    last element (a 40 × 15 window of a 2,048 × 32,768 float64 dataset read 2,048 rows of
+    256 KiB each: 9.92 ms, 262 ms cold, against 0.45 ms for the window itself). The span of
+    ``R`` rows is ``(R - 1) × stride[axis] + other + bytes_per_element`` with the C-order
+    strides ``stride[d] = bytes_per_element × Π_{e > d} shape[e]`` and
+    ``other = Σ_{d ≠ axis} (w_d - 1) × stride[d]`` over the bounding-box extents ``w_d``; ``R``
+    shrinks until the span fits, unless ``other + bytes_per_element`` alone exceeds the cap (no
+    row count can help: ``R`` stays). ``None`` keeps the uncapped rows.
     """
     bpe, target = _check_sizes(bytes_per_element, target_bytes)
     ax = _norm_axis(axis, sel.ndim)
+    if max_span_bytes is not None:
+        max_span_bytes = _int_arg(max_span_bytes, "max_span_bytes")
+        if max_span_bytes < 1:
+            raise SelectionError(f"max_span_bytes must be >= 1, got {max_span_bytes}")
     if sel.ndim == 0:
         return _scalar_plan("slab", sel, None, bpe, target)
     widths = [stop - start for start, stop in zip(sel.starts, sel.bbox_stop, strict=True)]
     size = sel.shape[ax]
     rows = clamp(target // _row_bytes(bpe, widths, ax), 1, max(1, size))
+    if max_span_bytes is not None:
+        rows = _span_capped_rows(rows, sel.shape, widths, bpe=bpe, axis=ax, cap=max_span_bytes)
     count = longest = total = 0
     if not sel.is_empty:
         start, step, n = sel.starts[ax], sel.steps[ax], sel.counts[ax]
@@ -544,6 +561,21 @@ def plan_slab_blocks(
         target_bytes=target,
         clipped=clip,
     )
+
+
+def _span_capped_rows(
+    rows: int, shape: tuple[int, ...], widths: Sequence[int], *, bpe: int, axis: int, cap: int
+) -> int:
+    """``rows`` lowered so that a block of that many rows along ``axis`` spans at most ``cap``
+    bytes of a row-major file (see :func:`plan_slab_blocks`); never below 1."""
+    strides = [bpe * iprod(shape[d + 1 :]) for d in range(len(shape))]
+    step = strides[axis]
+    if step <= 0:  # zero-byte elements or an empty trailing axis: nothing to cap
+        return rows
+    other = sum(max(0, w - 1) * strides[d] for d, w in enumerate(widths) if d != axis)
+    if other + bpe >= cap:
+        return rows
+    return max(1, min(rows, (cap - other - bpe) // step + 1))
 
 
 def _clipped_slab_stats(

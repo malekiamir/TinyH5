@@ -19,12 +19,13 @@ before any data is touched, then done block by block so that memory stays bounde
    member by member: the file's own type for raw members, h5py's type for the rest.
 3. Blocks: on the chunk grid for chunked data (:func:`plan_chunk_blocks`), slabs otherwise
    (:func:`plan_slab_blocks`; clipped to the selected rows for virtual datasets, where every
-   row read may open another source file). Variable-length and object data is capped by
-   bytes, not rows: a per-dataset estimator probes at most 64 elements once and then follows
-   the blocks it reads with an exponential moving average. The probe runs only after the read
-   was priced and checked with a default of :data:`DEFAULT_OBJECT_BYTES` per object (so a
-   chunk too large for the budget is refused before any value is touched); the read is then
-   priced again.
+   row read may open another source file; for contiguous data of two or more dimensions a
+   block spans at most :data:`SLAB_SPAN_MAX_BYTES` of the file). Variable-length and object
+   data is capped by bytes, not rows: a per-dataset estimator probes at most 64 elements once
+   and then follows the blocks it reads with an exponential moving average. The probe runs
+   only after the read was priced and checked with a default of :data:`DEFAULT_OBJECT_BYTES`
+   per object (so a chunk too large for the budget is refused before any value is touched);
+   the read is then priced again.
 4. Cost: :func:`~tinyh5.core.cost.estimate` with the pooled dataset's chunk cache (for a
    virtual dataset: the chunks and filters of the source datasets the selection touches, read
    from their creation properties, and the source files held open); while the peak exceeds
@@ -33,8 +34,9 @@ before any data is touched, then done block by block so that memory stays bounde
    what still does not fit. The peak is reserved in ``read_scratch`` (borrowing from the rest
    of the budget) for the duration of the read.
 5. Per block: a :class:`~tinyh5.core.blockcache.BlockCache` hit, or fill values for a chunk that
-   was never written (no data call; the chunks holding data are listed once per file
-   generation), or one read through the pooled dataset (h5py's
+   was never written or for a contiguous dataset whose storage was never allocated (no data
+   call and no cache entry; the chunks holding data are listed once per file generation), or
+   one read through the pooled dataset (h5py's
    ``dset[...]`` / ``dset.astype(...)[...]``, which converts byte order and selects compound
    members inside one ``H5Dread``). Read blocks are cached; their selected part is copied into
    a fresh output array. The lease then shrinks to the output's measured size. The pooled
@@ -50,6 +52,16 @@ Everything cached for a file (metadata, estimates, blocks) is dropped when its h
 or refreshed, or when the file is found changed on disk: a new handle on the same unchanged
 file starts again at generation 0 with the same key, and the files virtual sources, external
 raw storage and external links read may have changed in between.
+
+A read that carries an approved temporary budget raise (``allow_temporary_budget``) fetches
+its dataset from the pool with that ``cache_allowance``: a filtered dataset whose chunks bypass
+the chunk cache then gets a one-chunk cache, reserved beyond the budget, so each chunk is
+decoded once rather than once per block (see
+:meth:`~tinyh5.core.filehandle.FileHandle.dataset_for_read`). It stays until the caller ends
+the raise with :meth:`~tinyh5.core.filehandle.FileHandle.release_raised_cache`. The first such
+read is priced as a bypassing read (two chunks of decode memory); later reads of the dataset
+with an allowance are priced with the cache (one chunk) and count the cache's reservation as
+part of the approved raise.
 
 Facts measured with h5py 3.16 / HDF5 2.0 (macOS arm64) that this module relies on:
 
@@ -76,6 +88,18 @@ Facts measured with h5py 3.16 / HDF5 2.0 (macOS arm64) that this module relies o
 * With fill time "never", HDF5 writes nothing into the output for storage that was never
   written: a chunk never written or a contiguous dataset never allocated left whatever the
   buffer held (h5py's own reads allocate with ``np.zeros``).
+* Reading an unallocated contiguous dataset kept a 2 MiB block of fill values in the block
+  cache per read: 500 random jumps over a 200 GB one reached 946 MB of RSS. Such blocks are
+  served from the fill value without a data call and without a cache entry.
+* ``np.empty`` of an output that holds Python objects sets each object field to ``None``
+  element by element, holding the GIL: 28.21 ms for 65,536 rows of a 7-field table with one
+  string field, against 1.69 ms for ``np.zeros`` (whose zeroed pointers read as ``None``).
+* A 2-D contiguous slab spans whole rows of the file between its first and last element: a
+  40 × 15 window of a 2,048 × 32,768 float64 dataset read in 2 MiB blocks took 9.92 ms
+  (262 ms cold) against 0.45 ms for the window alone.
+* ``H5Dget_storage_size`` and ``H5Dget_num_chunks`` walk the whole chunk index holding the GIL
+  (37.9 ms at 400,000 chunks); an ``H5Dchunk_iter`` walk calls back into Python per chunk, so
+  other threads run (155 ms for the same index, a 1 ms ticker late by at most 5.16 ms).
 * A missing virtual-dataset source reads as the VDS fill value. A missing external raw-data file
   fails every read of the dataset ("unable to open external raw data file"), even of a
   selection that lies entirely in a segment whose file exists.
@@ -121,7 +145,13 @@ import numpy as np
 from h5py import h5d, h5f, h5i, h5p, h5s, h5t
 
 from tinyh5.core.blockcache import ENTRY_OVERHEAD, BlockCache, BlockKey
-from tinyh5.core.budget import DECODED_STRINGS, READ_SCRATCH, BudgetLease, MemoryBudget
+from tinyh5.core.budget import (
+    DECODED_STRINGS,
+    HDF5_CACHES,
+    READ_SCRATCH,
+    BudgetLease,
+    MemoryBudget,
+)
 from tinyh5.core.cost import (
     SOURCE_FILE_OVERHEAD,
     CostInputs,
@@ -156,9 +186,11 @@ from tinyh5.core.filehandle import (
     RdccParams,
     hdf5_path,
     raise_open_file_limit_once,
+    rdcc_footprint,
 )
 from tinyh5.core.filters import FilterInfo, filters_of
 from tinyh5.core.nodeinfo import (
+    STORAGE_SIZE_IO_MAX_CHUNKS,
     FillInfo,
     Layout,
     NodeInfo,
@@ -182,6 +214,7 @@ from tinyh5.core.selection import (
 from tinyh5.core.sniff import sniff_format
 from tinyh5.core.util import (
     NDARRAY_OVERHEAD,
+    MiB,
     ceil_div,
     iprod,
     measure_graph_bytes,
@@ -196,6 +229,7 @@ __all__ = [
     "FD_RESERVE",
     "MAX_INDEXED_CHUNKS",
     "MAX_OPEN_SOURCES",
+    "SLAB_SPAN_MAX_BYTES",
     "VLEN_EMA_ALPHA",
     "VLEN_PROBE_ELEMENTS",
     "ReadPlan",
@@ -234,6 +268,11 @@ FD_RESERVE: Final = 64
 #: without a data call; beyond this HDF5 reads them as the fill value itself. Listing takes
 #: 0.36 µs per chunk (24 ms for this many) and keeps 8 bytes per chunk (512 KiB).
 MAX_INDEXED_CHUNKS: Final = 1 << 16
+#: Bytes of the file one block of a contiguous dataset of two or more dimensions may span
+#: (:func:`plan_slab_blocks`' ``max_span_bytes``): the 40 × 15 window over 2,048 × 32,768 float64
+#: then reads 32-row blocks (7.75 MiB each) instead of all 2,048 rows, and a 256 × 64 slider tile
+#: of a (4, 1024, 4096) float64 stack one 256-row block (0.53 ms).
+SLAB_SPAN_MAX_BYTES: Final = 8 * MiB
 #: Seconds between checks, during a read, that no other program changed the file: one
 #: ``os.stat`` per block (1.8 µs locally) would add up on network storage.
 CHANGE_CHECK_SECONDS: Final = 0.1
@@ -444,6 +483,7 @@ class _Context:
     written chunks, found while reading."""
 
     __slots__ = (
+        "allowance",
         "caching",
         "dataset",
         "estimate_key",
@@ -471,6 +511,7 @@ class _Context:
         caching: bool = False,
         estimate_key: _EstimateKey | None = None,
         virtual: _VirtualSession | None = None,
+        allowance: int = 0,
     ) -> None:
         self.handle = handle
         self.recipe = recipe
@@ -481,6 +522,7 @@ class _Context:
         self.caching = caching
         self.estimate_key = estimate_key
         self.virtual = virtual  # set for virtual datasets: opens them block by block
+        self.allowance = allowance  # approved raise: blocks read from the file may raise the cache
         self.mtype: Any = None
         self.fill: np.ndarray[Any, Any] | None = None
         self.fill_ready = False
@@ -497,6 +539,7 @@ class _Context:
             generation=prep.generation,
             caching=prep.caching,
             estimate_key=prep.estimate_key,
+            allowance=prep.plan.request.allow_temporary_budget,
         )
 
 
@@ -563,7 +606,7 @@ def _h5py_skips_vlen_byteswap() -> bool:
         ) as f:
             dataset = f.create_dataset("v", shape=(1,), dtype=h5py.vlen_dtype(np.dtype(">i4")))
             dataset[0] = np.array([1, 2], ">i4")
-            out = np.empty(1, dtype=object)
+            out = np.zeros(1, dtype=object)
             native = h5py.vlen_dtype(np.dtype("=i4"))
             dataset.id.read(h5s.ALL, h5s.ALL, out, mtype=h5t.py_create(native))
             return [int(v) for v in out[0]] != [1, 2]
@@ -680,12 +723,20 @@ def _metadata_text(dt: np.dtype[Any]) -> str:
     return "; ".join(parts)
 
 
+def _new_array(shape: tuple[int, ...], dt: np.dtype[Any]) -> np.ndarray[Any, Any]:
+    """An array to fill: ``np.zeros`` when ``dt`` holds Python objects (``np.empty`` sets each
+    object field to ``None`` one element at a time, holding the GIL), else ``np.empty``."""
+    if dt.hasobject:
+        return np.zeros(shape, dtype=dt)
+    return np.empty(shape, dtype=dt)
+
+
 def _block_array(raw: Any, dt: np.dtype[Any], shape: tuple[int, ...]) -> np.ndarray[Any, Any]:
     """h5py's return value as an array of ``shape`` (a scalar read returns a scalar)."""
     sub = dt.subdtype[1] if dt.subdtype is not None else ()
     if isinstance(raw, np.ndarray) and raw.shape == shape + tuple(sub):
         return raw
-    flat: np.ndarray[Any, Any] = np.empty(1, dtype=dt)
+    flat: np.ndarray[Any, Any] = _new_array((1,), dt)
     flat[0] = raw  # stores an object (bytes, an element array) as one element
     return flat.reshape(shape + tuple(sub))
 
@@ -1249,6 +1300,28 @@ def _pooled_type(handle: FileHandle, path: str) -> Any:
     return handle.dataset_for_read(path).id.get_type()
 
 
+def _pooled_dataset(handle: FileHandle, path: str, allowance: int) -> Any:
+    """The pooled dataset at ``path`` for one block of a read. A read with an approved raise
+    passes it on as ``cache_allowance``, so a filtered dataset whose chunks bypass the cache is
+    kept (or reopened) with a one-chunk cache."""
+    if allowance > 0:
+        return handle.dataset_for_read(path, cache_allowance=allowance)
+    return handle.dataset_for_read(path)
+
+
+def _unallocated_contiguous(info: NodeInfo, *, swmr: bool) -> bool:
+    """A contiguous dataset whose storage was never allocated, so every element reads as the
+    fill value: no stored bytes (and the size was computed), no external raw storage, and not
+    an SWMR file, whose writer may allocate it at any time."""
+    return (
+        info.layout is Layout.CONTIGUOUS
+        and info.storage_bytes == 0
+        and not info.storage_pending
+        and not info.external_files
+        and not swmr
+    )
+
+
 def _external_error(exc: BaseException, handle: FileHandle, recipe: _Recipe) -> FileOpenError:
     """Which external raw-data file HDF5 could not open, and why: HDF5 only says "unable to open
     external raw data file". The first file that is missing, else the first this process may
@@ -1294,9 +1367,13 @@ class _TooManyChunks(Exception):
 def _list_written(dsid: Any, info: NodeInfo) -> _Written:
     """The chunks of a chunked dataset that hold data; ``None`` when every block is to be read:
     all chunks hold data, more than :data:`MAX_INDEXED_CHUNKS` do, or they cannot be listed
-    (HDF5 then reads unwritten chunks as the fill value itself). They are counted from the
-    stored size when unfiltered (each chunk takes exactly its size), else by
-    ``H5Dget_num_chunks``, and listed by one ``H5Dchunk_iter`` walk."""
+    (HDF5 then reads unwritten chunks as the fill value itself). Up to
+    :data:`~tinyh5.core.nodeinfo.STORAGE_SIZE_IO_MAX_CHUNKS` grid chunks they are counted first,
+    from the stored size when unfiltered (each chunk takes exactly its size), else by
+    ``H5Dget_num_chunks``, and listed only when there are few enough; larger grids (and
+    snapshots whose stored size was not computed) skip the count, which walks the whole index
+    holding the GIL, and go straight to the listing. The listing is one ``H5Dchunk_iter``
+    walk, stopped after :data:`MAX_INDEXED_CHUNKS` written chunks."""
     shape, chunks = info.shape, info.chunks
     if not shape or chunks is None:
         return None
@@ -1314,17 +1391,20 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
         offsets.append(tuple(int(v) for v in stored.chunk_offset))
 
     try:
-        if info.filters:
-            count = int(dsid.get_num_chunks())
-        else:
-            count = info.storage_bytes // max(1, info.chunk_bytes or 0)
-        if count >= total or count > MAX_INDEXED_CHUNKS:
-            return None
+        if total <= STORAGE_SIZE_IO_MAX_CHUNKS and not info.storage_pending:
+            if info.filters:
+                count = int(dsid.get_num_chunks())
+            else:
+                count = info.storage_bytes // max(1, info.chunk_bytes or 0)
+            if count >= total or count > MAX_INDEXED_CHUNKS:
+                return None
         dsid.chunk_iter(visit)
     except _TooManyChunks:
         return None
     except Exception:
         log.debug("listing the chunks of %s failed; reading them all", info.path, exc_info=True)
+        return None
+    if len(offsets) >= total:  # every chunk holds data
         return None
     strides = tuple(iprod(grid[d + 1 :]) for d in range(len(grid)))
     coords = np.array(offsets, dtype=np.int64).reshape(len(offsets), len(grid))
@@ -1434,9 +1514,14 @@ class _InfoCache:
             self._follow_limit_locked()
             return None if entry is None else entry.info
 
-    def put(self, key: _InfoKey, info: NodeInfo) -> NodeInfo:
+    def put(self, key: _InfoKey, info: NodeInfo, *, keep_existing: bool = False) -> NodeInfo:
         """Keep ``info`` under ``key`` if it fits. Returns it, with its type description replaced
-        by an identical one already kept."""
+        by an identical one already kept. With ``keep_existing`` a snapshot already kept under
+        ``key`` stays and is returned instead (``info`` is then dropped)."""
+        if keep_existing:
+            kept = self._kept(key)
+            if kept is not None:
+                return kept
         dti = info.dtype_info
         fill = None if dti is None else _rebased_fill(info.fill, dti)
         if fill is not info.fill:
@@ -1447,6 +1532,9 @@ class _InfoCache:
         type_bytes = 0 if dti is None else measure_graph_bytes(dti)
         type_key: _TypeKey | None = None if dti is None else (dti.long, dti.short, dti.size)
         with self._lock:
+            if keep_existing and key in self._entries:  # adopted meanwhile by another thread
+                self._entries.move_to_end(key)
+                return self._entries[key].info
             self._drop_locked(key)  # another thread inspected it too
             shared = None if type_key is None else self._types.get(type_key)
             if shared is not None and (dti is None or not _same_type(shared.dtype_info, dti)):
@@ -1470,6 +1558,15 @@ class _InfoCache:
                 needed = own
             self._entries[key] = _InfoEntry(info, needed, type_key)
             return info
+
+    def _kept(self, key: _InfoKey) -> NodeInfo | None:
+        """The snapshot kept under ``key`` (marked as just used), or ``None``; never trims."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            self._entries.move_to_end(key)
+            return entry.info
 
     def written(self, key: _InfoKey) -> _Written | _Unknown:
         """The written chunks kept for ``key``, or ``_NOT_LISTED``."""
@@ -1612,17 +1709,56 @@ class Slicer:
         return self._cache
 
     # ------------------------------------------------------------------ metadata
+    @property
+    def info_nbytes(self) -> int:
+        """Bytes the NodeInfo snapshots (and their written-chunk lists) hold in the
+        ``decoded_strings`` account. Any thread."""
+        return self._infos.nbytes
+
     def info(self, handle: FileHandle, path: str) -> NodeInfo:
         """:func:`inspect_node` of ``path``, cached per (file key, path, generation) within the
         ``decoded_strings`` account; identical type descriptions are shared between
-        snapshots."""
+        snapshots. The stored size of datasets with more than
+        :data:`~tinyh5.core.nodeinfo.STORAGE_SIZE_IO_MAX_CHUNKS` chunks is not computed (its
+        walk of the chunk index holds the GIL: 37.9 ms at 400,000 chunks): such snapshots are
+        ``storage_pending``."""
         norm = normalize_path(path)
         key: _InfoKey = (handle.key, norm, handle.generation)
         self._watch(handle)
         cached = self._infos.get(key)
         if cached is not None:
             return cached
-        return self._infos.put(key, inspect_node(handle, norm))
+        info = inspect_node(handle, norm, storage_size_max_chunks=STORAGE_SIZE_IO_MAX_CHUNKS)
+        return self._infos.put(key, info)
+
+    def peek_info(self, handle: FileHandle, path: str) -> NodeInfo | None:
+        """The snapshot :meth:`info` keeps for ``path`` in the handle's current generation, or
+        ``None``; makes no HDF5 call. Any thread."""
+        try:
+            key: _InfoKey = (handle.key, normalize_path(path), handle.generation)
+        except TinyH5Error:  # a handle that was never opened has nothing cached
+            return None
+        return self._infos.get(key)
+
+    def adopt_info(self, handle: FileHandle, path: str, info: NodeInfo) -> NodeInfo:
+        """Keep ``info`` (inspected elsewhere, e.g. for the Inspector) as the snapshot of
+        ``path`` in the handle's current generation, unless one is kept already: then that one
+        stays. Returns the snapshot to use from now on (the kept one, or ``info`` with its fill
+        value and type description possibly replaced by shared, equal ones), so that both users
+        share one object. ``info`` must describe the dataset at ``path`` (``ValueError``
+        otherwise). Any thread; no HDF5 call."""
+        norm = normalize_path(path)
+        given: object = info
+        if not isinstance(given, NodeInfo):
+            raise ValueError(f"a NodeInfo is needed, not {type(given).__name__}")
+        if not info.is_dataset:
+            kind = info.object_kind.value.replace("_", " ")
+            raise ValueError(f"only dataset snapshots can be adopted, not a {kind} ('{norm}')")
+        if info.path != norm:
+            raise ValueError(f"the snapshot of '{info.path}' cannot be kept for '{norm}'")
+        key: _InfoKey = (handle.key, norm, handle.generation)
+        self._watch(handle)
+        return self._infos.put(key, info, keep_existing=True)
 
     def vlen_estimate(
         self, handle: FileHandle, path: str, fields: Iterable[str] | None = None
@@ -1732,8 +1868,8 @@ class Slicer:
             out: np.ndarray[Any, Any]
             if plan.direct:  # HDF5 may write nothing into parts of it (fill time "never")
                 out = np.zeros(out_shape, dtype=recipe.out_dtype)
-            else:
-                out = np.empty(out_shape, dtype=recipe.out_dtype)
+            else:  # every element is assigned below; zeros only when it holds objects
+                out = _new_array(out_shape, recipe.out_dtype)
             used = hits = fills = 0
             with contextlib.closing(self._walk(handle, prep)) as walk:
                 for block, dest, src, ctx in walk:
@@ -1964,7 +2100,8 @@ class Slicer:
             return replace(cost, output_bytes=0) if streaming else cost
 
         bytes_per_element = recipe.out_dtype.itemsize + vlen_bytes
-        room = headroom(self._budget, request.allow_temporary_budget)
+        allowance = request.allow_temporary_budget + self._raised_credit(request, rdcc, chunk_bytes)
+        room = headroom(self._budget, allowance)
         target = request.target_block_bytes
         whole = self._whole_chunk_target(info, norm, bytes_per_element, request.block_axis)
         blocks = None
@@ -1989,10 +2126,29 @@ class Slicer:
             cost,
             inputs,
             self._budget,
-            allow_temporary_budget=request.allow_temporary_budget,
+            allow_temporary_budget=allowance,
             max_total_work=request.max_total_work,
         )
         return blocks, cost, max(1, inputs.source_files)
+
+    def _raised_credit(
+        self, request: ReadRequest, rdcc: RdccParams | None, chunk_bytes: int
+    ) -> int:
+        """Bytes of the dataset's raised one-chunk cache when a read with an approved raise finds
+        one held (a cache that holds a chunk larger than the whole ``hdf5_caches`` limit exists
+        only by a raise): the cache was reserved beyond the budget for that raise and replaces
+        the second chunk of decode memory the raise was sized for, so the read may use it on
+        top of its allowance. 0 otherwise."""
+        if (
+            request.allow_temporary_budget <= 0
+            or rdcc is None
+            or rdcc.bypass
+            or chunk_bytes <= 0
+            or rdcc.nbytes < chunk_bytes
+            or chunk_bytes <= self._budget.limit(HDF5_CACHES)
+        ):
+            return 0
+        return rdcc_footprint(rdcc, chunk_bytes)
 
     def _virtual_plan(
         self,
@@ -2253,7 +2409,15 @@ class Slicer:
             )
         # A virtual dataset reads no row it does not need: each may open another source file.
         clip = info.layout is Layout.VIRTUAL
-        return plan_slab_blocks(norm, bytes_per_element, axis=axis, target_bytes=target, clip=clip)
+        span = SLAB_SPAN_MAX_BYTES if info.layout is Layout.CONTIGUOUS and norm.ndim >= 2 else None
+        return plan_slab_blocks(
+            norm,
+            bytes_per_element,
+            axis=axis,
+            target_bytes=target,
+            clip=clip,
+            max_span_bytes=span,
+        )
 
     # ------------------------------------------------------------------ vlen estimator
     def _probe_leased(
@@ -2320,9 +2484,11 @@ class Slicer:
             virtual=session,
         )
 
+        allowance = request.allow_temporary_budget
+
         def read(block: Block) -> np.ndarray[Any, Any]:
             if session is None:
-                ctx.dataset = handle.dataset_for_read(recipe.path)  # see _prepare
+                ctx.dataset = _pooled_dataset(handle, recipe.path, allowance)  # see _prepare
             return self._read_block(ctx, block)
 
         start = norm.starts
@@ -2409,6 +2575,8 @@ class Slicer:
             return "fill"
         if ctx.virtual is not None:
             ctx.dataset = ctx.virtual.ready(block)
+        elif ctx.allowance > 0:  # see _read_block
+            ctx.dataset = _pooled_dataset(ctx.handle, ctx.recipe.path, ctx.allowance)
         source: list[SelItem] = []
         for a, item in zip(block.start, src, strict=True):
             if isinstance(item, slice):
@@ -2423,10 +2591,13 @@ class Slicer:
         return "read"
 
     def _fill_for(self, ctx: _Context, block: Block) -> np.ndarray[Any, Any] | None:
-        """The fill element if ``block`` lies in a chunk that was never written and the dataset
-        defines what such chunks read as; ``None`` otherwise (the block must be read)."""
+        """The fill element if ``block`` lies in a chunk that was never written, or in a
+        contiguous dataset whose storage was never allocated, and the dataset defines what such
+        storage reads as; ``None`` otherwise (the block must be read)."""
         if block.chunk is None:
-            return None
+            if ctx.recipe.info.layout is not Layout.CONTIGUOUS:
+                return None
+            return self._fill_element(ctx)  # None unless the dataset is unallocated
         fill = self._fill_element(ctx)
         if fill is None:
             return None
@@ -2450,6 +2621,11 @@ class Slicer:
 
     @staticmethod
     def _fill_element(ctx: _Context) -> np.ndarray[Any, Any] | None:
+        """What storage that was never written reads as, in the output dtype (read-only, 0-d),
+        decided once per read: for chunked datasets (their unwritten chunks) and unallocated
+        contiguous ones, when the fill value is defined (by the writer or HDF5's default), is
+        written into the output (fill time not "never"), can be read, and the output holds no
+        objects or sub-arrays; else ``None``."""
         if ctx.fill_ready:
             return ctx.fill
         ctx.fill_ready = True
@@ -2458,8 +2634,11 @@ class Slicer:
         fill = info.fill
         dti = info.dtype_info
         out_dtype = recipe.out_dtype
+        layout_ok = info.layout is Layout.CHUNKED or _unallocated_contiguous(
+            info, swmr=ctx.handle.is_swmr
+        )
         if (
-            info.layout is not Layout.CHUNKED
+            not layout_ok
             or fill is None
             or dti is None
             or dti.read_dtype is None
@@ -2471,7 +2650,7 @@ class Slicer:
         ):
             return None
         try:
-            source: np.ndarray[Any, Any] = np.empty((), dtype=dti.read_dtype)
+            source: np.ndarray[Any, Any] = _new_array((), dti.read_dtype)
             source[()] = fill.value
             if out_dtype.names is not None:
                 element: np.ndarray[Any, Any] = np.empty((), dtype=out_dtype)
@@ -2491,6 +2670,12 @@ class Slicer:
         recipe = ctx.recipe
         if ctx.virtual is not None:
             ctx.dataset = ctx.virtual.ready(block)
+        elif ctx.allowance > 0:
+            # A read with an approved raise fetches the dataset again right before it touches
+            # the file, with its allowance: the pool may give it a one-chunk cache, so the
+            # chunk decodes once for all its blocks. Blocks served from the block cache or as
+            # fill values never raise it.
+            ctx.dataset = _pooled_dataset(ctx.handle, recipe.path, ctx.allowance)
         dataset = ctx.dataset
         selection = block.slices()
         try:

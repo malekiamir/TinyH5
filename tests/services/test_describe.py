@@ -270,6 +270,10 @@ def test_shape_words(zoo_by_path: dict[str, NodeInfo]) -> None:
     assert shape("/shapes/scalar_f8") == "scalar"
     assert shape("/shapes/null_f4") == "empty (null dataspace)"
     assert shape("/shapes/zero_2d") == "0 × 5"
+    assert shape("/shapes/zero_cols") == "5 × 0"
+    assert shape("/shapes/zero_3d") == "2 × 0 × 3"
+    assert shape("/shapes/zero_compound") == "0"
+    assert shape("/shapes/compound_2d") == "1,000 × 4"
     assert shape("/shapes/six_d") == "2 × 3 × 4 × 2 × 3 × 4"
     resizable = overview_rows(zoo_by_path["/layouts/resizable"], budget_total=BUDGET)
     assert "unlimited" in _row(resizable, "Max shape").value

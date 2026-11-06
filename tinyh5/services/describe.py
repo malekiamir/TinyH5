@@ -59,6 +59,7 @@ __all__ = [
     "OverviewRow",
     "Severity",
     "chunk_warning",
+    "decode_bytes",
     "display_text",
     "format_value",
     "group_count_text",
@@ -181,6 +182,16 @@ def display_text(text: str, *, keep_lines: bool = False) -> str:
     and tabs."""
     pattern = _UNSAFE_LONG_RE if keep_lines else _UNSAFE_RE
     return pattern.sub(_escape_char, text)
+
+
+def decode_bytes(raw: bytes, *, keep_lines: bool = False) -> str:
+    """``raw`` decoded as UTF-8 and made safe as :func:`display_text` does: bytes that are not
+    UTF-8 become ``\\xNN`` and control characters escapes. The same text as
+    ``display_text(raw.decode("utf-8", "surrogateescape"), keep_lines=...)``, about twice as
+    fast: the decoder writes the escapes of undecodable bytes itself (C level), so the regex's
+    Python callback runs only for control characters (1 MB of invalid UTF-8: 92 ms instead of
+    231 ms, contract RN9)."""
+    return display_text(raw.decode("utf-8", "backslashreplace"), keep_lines=keep_lines)
 
 
 def _plural(n: int, word: str, plural: str | None = None) -> str:
@@ -900,6 +911,10 @@ def _is_h5py_empty(value: object) -> bool:
 
 
 def _text_of(raw: str | bytes, style: _Style, *, top: bool) -> str:
+    if top and isinstance(raw, bytes):
+        return decode_bytes(raw, keep_lines=style.long)
+    # Quoted (nested) strings escape their backslashes first, so undecodable bytes must stay
+    # surrogates until display_text writes their escapes.
     text = raw.decode("utf-8", "surrogateescape") if isinstance(raw, bytes) else raw
     if top:
         return display_text(text, keep_lines=style.long)

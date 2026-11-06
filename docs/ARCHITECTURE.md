@@ -5,25 +5,30 @@ inspect and plot on a 4 GB laptop without freezing, exhausting memory or crashin
 shape the design: every read is a bounded hyperslab whose cost is estimated first; one global
 memory budget covers every byte TinyH5 holds; the UI thread never touches HDF5; files open
 read-only; features are identical on Windows, macOS and Linux; and no file, however broken,
-takes the app down. Milestones 1 (core) and 2 (browse) are built; the grid, plots and scans of
-Milestones 3-5 are designed here, not yet code.
+takes the app down. Milestones 1 (core), 2 (browse) and 3 (data grid) are built; the plots and
+scans of Milestones 4-5 are designed here, not yet code.
 
 ## 1. Module map
 
 Dependencies point one way, `ui → services → core`; `tinyh5/app.py` is the composition root.
 `tests/architecture.py` enforces it: `core` imports neither layer above it, h5py only in `core`,
 no Qt in `core` or the Qt-free services modules (marked QF), no `processEvents`, `repaint` or
-`Signal(int)`, no argument-less `QSettings()`, and `ui` imports no file handle, slicer or HDF5
-call from `core`. A read-path guard fails any test that reads dataset values outside
-`core/slicer.py`.
+`Signal(int)`, no argument-less `QSettings()`, `ui` imports no file handle, slicer, HDF5 call
+or reference resolver from `core`, nothing under `tinyh5/` calls `H5Iget_name`/`H5Rget_name`
+(they hold the GIL for 12-160 ms), and the grid uses no `QStaticText` or `QStyledItemDelegate`.
+A read-path guard fails any test that reads dataset values outside `core/slicer.py`.
 
 **core** (no Qt, `mypy --strict`). `errors` (typed `TinyH5Error`s with message, detail and hint);
 `budget`, `sysmem`; `sniff` (signature detection, friendly HDF4 / MAT v5 / NetCDF-3 messages);
 `filehandle` (`LocalH5File`: lock retry with `locking=False`, SWMR refresh, change and deletion
 detection, dataset pool, a metadata-cache cap that can be raised per file); `dtypes`, `filters`;
 `nodeinfo` (lazy metadata, `child_entries` pages that read each child's kind inside the
-iteration, `locate_child`, bounded attributes, storage size skipped above 25,000 chunks);
-`selection`, `cost`, `slicer` (**the only code that reads dataset values**), `blockcache`.
+iteration, `locate_child`, bounded attributes, storage size skipped above 25,000 chunks,
+dimension-scale paths by a bounded link lookup); `selection`, `cost`, `slicer` (**the only code
+that reads dataset values**; unallocated contiguous data served as fill, 2-D slabs capped at
+an 8 MiB file span, one NodeInfo per dataset shared with the Inspector), `blockcache`;
+`scrollmap` (exact 64-bit scroll arithmetic in Python ints: thumb, wheel, keys); `refs`
+(`RefCell` records of object and region references, and one `H5Lvisit` walk that finds paths).
 
 **services** (QF modules may run in the worker). `io_service`: the I/O thread and its queue.
 `io_context` (QF): the I/O thread's open files and every I/O job. `browse`: `BrowseService`, the
@@ -33,16 +38,27 @@ drops results for files no longer open, names same-named files by folder and pol
 and `worker_client`: the worker process. `badges` (QF): per-row badges, shared by both.
 `types`, `requests`, `errorinfo`, `ports` (QF): the plain records and protocols that cross
 threads. Also `statprobe`, `budget_bridge`, `tasks`, `settings` (one INI file), `recent`, `cli`,
-`paths`, `sample`, `codegen` (copy as code), `describe` (display rows), `navigation` (history),
-`latency`, `runtime`.
+`paths`, `sample`, `codegen` (copy as code, also of a grid selection), `describe` (display
+rows), `navigation` (history), `latency`, `runtime` (the allocator policy). The data grid adds
+the QF modules `gridgeom` (column layout, 64-bit selection, slice spec, tile keys and tile
+geometry), `goto` (Go to Row's grammar), `timefmt`, `colspec` and `cells` (one column spec per
+leaf field and every value renderer), `grid_types` (the payloads) and `grid_jobs` (the I/O
+thread's grid jobs), and `grid_service` (`GridService`, the grid's facade: I/O thread or
+worker, generations, copy tasks, the address → path cache).
 
 **ui**. `tree/` (flat tree model, view, delegate, filter, panel), `inspector/`, `center/`
 (welcome, object summary, empty selection), `breadcrumb`, `statusbar` (memory gauge, tasks),
 `navigation`, `open_flows`, `actions` (every menu entry is a registry action with explicit
 per-platform shortcuts), `main_window`, `crash`, `watchdog`, `debug_overlay`, `theme/` (Fusion
-+ `TinyStyle` + a token palette), `widgets/` (empty, loading, partial and error states). The UI
-calls `BrowseService` and receives its signals; it never sees an h5py object, a file handle or
-a core exception.
++ `TinyStyle` + a token palette), `widgets/` (empty, loading, partial and error states, the value
+popup). `grid/` is the data grid: `view` (`DataGrid`, a painted composite: header strip, pinned
+index, row labels, cells, two 64-bit `LogicalScrollBar`s; the cells part is a `QTableView`
+shell that only gives focus and a screen-reader table of the visible window), `painter`,
+`controller` (one dataset view's state and requests), `tilestore`, `textcache`, `a11y`,
+`slicebar`, `gobar`, `valuecard` and `panel` (`GridPanel`: banners, states, position line).
+`center/tabs` shows Data | Summary for datasets. The UI calls `BrowseService` and
+`GridService` and receives their signals; it never sees an h5py object, a file handle or a core
+exception.
 
 ## 2. Thread and process model
 
@@ -73,7 +89,14 @@ a core exception.
   process is still delivered, and the worker's log records are forwarded over the pipe and
   logged under `tinyh5.worker`. A crash fails the outstanding requests and respawns it;
   a fourth crash in 60 s leaves it unavailable, with degraded texts and a Restart action.
-  Milestones 4-5 add the long scans.
+  The grid adds three jobs: `LOCATE_ADDRS` (the paths of reference targets, one link walk at
+  1.2-1.4 µs per link), `CONVENTIONS` (variable-length convention attributes such as CF `units`)
+  and `READ_CELL` (the full text of a cell value above 64 KiB). Milestones 4-5 add the long
+  scans. Milestone 3 adds no thread: a third GIL-active thread tripled the UI's stalls.
+- **Allocator policy.** On macOS every gzip chunk decode otherwise leaves its decoded size in
+  the process footprint for good (libmalloc's large cache), so the app re-executes itself once
+  at start with `MallocLargeCache=0`, and the worker and every test process get it too; on Linux
+  the app sets glibc's mmap and trim thresholds with `mallopt` instead.
 - **Helper threads** (`tinyh5-worker-writer`, `-reader`, `tinyh5-statprobe`,
   `tinyh5-statprobe-stat`) only block in GIL-releasing waits (pipe, queue, `os.stat` with a
   timeout), so the UI process has two GIL-active threads. The stat probe answers liveness
@@ -109,7 +132,14 @@ raise). HDF5 metadata caches are reserved by force in `hdf5_caches` at
 oversize local heaps. When a group's local heap does not fit the 32 MiB cap, the file's cap is
 raised to the heap plus 4 MiB, in 4 MiB steps, at most 128 MiB (52 MiB for the 2,000,004-link
 group); a heap that cannot fit marks the file `huge_heap` and its badges go to the worker. The
-`worker` account mirrors the child's own budget use.
+`worker` account mirrors the child's own budget use. The grid's holders: each stored tile keeps
+the `read_scratch` lease of its read, resized to the tile's measured bytes (at most 64 tiles
+and 16 MiB beyond the tiles under the viewport); formatted cell texts are one
+`decoded_strings` lease of at most 4 MiB, evicted least recently used, which chunks under the
+viewport may force up to 1.5 MiB; the open dataset's column specs, the address → path cache
+(10,000 per file) and the per-dataset view states (32) are charged there too, and a copy's TSV
+borrows while it is built. A temporary raise approved for a chunk larger than `hdf5_caches`
+holds a one-chunk cache, forced into that account, until Stop Raise or another selection.
 
 **Cost estimator** (core, before every read). `peak` = output + one block (vlen estimates
 included) + decode memory (one or two chunks, or a virtual dataset's largest source chunk) +
@@ -135,11 +165,47 @@ dropped; a page becomes one row insert and a lease growth, badges an LRU entry a
 "Show links N–M" rows move the window, and Go to Path to a deep child asks the worker for its
 position and moves the window around it.
 
-**Grid (M3, designed).** The windowed model maps a 64-bit scrollbar position to a row window
-plus a prefetch margin and paints placeholders; it advances its generation and posts one
-coalesced request. The I/O thread drops it if stale, and the Slicer checks the file, rejects
-unavailable filters, plans chunk-aligned blocks (1-4 MB slabs for contiguous data), reserves
-`peak`, serves blocks from the `BlockCache` or the fill value of unwritten chunks, and reads the
-rest in one `H5Dread` per block (which releases the GIL). The result crosses as a queued signal;
-the model stores it and the delegate paints values over the placeholders. Failures travel the
-same way and appear inline with Details and Copy.
+**Grid (M3).** No Qt item view holds the 10^10 rows (a `QHeaderView` overflows at 89,478,486
+rows of 24 px): rows, columns, pixel offsets and selections are Python ints in
+`core.scrollmap.Axis`, `ColumnLayout` (runs of widths, 10^6 columns and more) and
+`Selection64`, and no Qt int range, row count or `Signal(int)` ever carries one.
+
+1. *Viewport change.* A wheel step, key or small drag moves the axis by exact rows or pixels
+   and blits the painted parts with `QWidget.scroll`, painting only the exposed strip; a jump
+   (thumb, Go to Row, End) repaints everything. The controller then computes the visible rows
+   and columns and, in one call proportional to the tiles returned, the **tiles** they need.
+2. *Tiles and keys.* A tile is the request and display unit: 4,096 rows of a 1-D dataset,
+   1,024 rows of a record (all fields up to 1 KiB per row, aligned groups of 64 fields above),
+   256 rows × 64 columns of a matrix, each halved until it holds at most 2 MiB and spans at most
+   256 chunks; powers of two, so tiles stay aligned to the chunk grid and to each other. A
+   `TileKey` is (source: data or a dimension scale, the row and column dimensions, the slice
+   index, tile row, tile column); keys stay valid for the life of the view.
+3. *Requests.* Missing = needed − stored − in flight − failed. When that is not empty the
+   controller submits **one** visible job for all missing tiles, nearest the centre first,
+   under the coalescing key `("grid-vis", view)`: a newer one stops the older one at its next
+   tile, and tiles it already delivered are kept. Datasets whose filtered chunks are larger than
+   32 MiB and than their chunk cache wait until the viewport has been still for 40 ms, unless
+   the read boxes were delivered before. After a scroll the next tile row (or column) in the
+   scroll direction is prefetched at prefetch priority (key `("grid-pre", view)`); jumps
+   prefetch nothing.
+4. *Generations.* `GridService.bump` changes the view's generation only when what the cells
+   mean changes: another dataset, a slice or dimension change, a refresh, close or change on
+   disk, an approved raise. **Never on scroll**: scrolling relies on keys and coalescing, and
+   bumping per scroll would drop the prefetches. Popover reads and copies have views of their
+   own, so a slice change cancels a popover explicitly and lets a copy finish.
+5. *I/O thread.* `job_grid_tiles` reads each tile through the Slicer (chunk-aligned blocks,
+   the BlockCache, fill values; heavy datasets read a read box of up to 16 MiB once and cut its
+   tiles as copies), clips strings at 4 KiB and sequences at 256 elements, turns references
+   into `RefCell`s, transposes when the row dimension follows the column dimension, resizes the
+   tile's lease to its bytes and returns a continuation after 20 ms.
+6. *UI thread.* Results of an older generation or a closed file are released and dropped. Each
+   tile is stored under the dataset's epoch (file, refresh count, path), and only the
+   rectangles of arriving tiles that intersect the viewport are updated. A paint reads the
+   tile store and formats at most one 128-row chunk per visible column into the text cache
+   (`drawText` of right-aligned text in a monospaced font); `data()`, paint and tooltips never
+   start I/O. 100 ms after scrolling stops the accessible table is synced to the window.
+
+Slider steps go through a single-flight throttle (the newest index is read once the shown one
+is done); reference targets are located by the worker and cached per file; Copy builds its TSV
+on the I/O thread in 20 ms slices; failures of tiles appear in their cells and in a banner below
+the grid, and a whole-dataset failure as the Data tab's error state with Details and Copy.

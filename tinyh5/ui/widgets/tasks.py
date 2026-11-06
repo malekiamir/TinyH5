@@ -6,6 +6,14 @@ and otherwise shows the ``activity`` icon and "1 task" / "2 tasks". Click, Enter
 opens :class:`TaskPopup`: per task its label, the elapsed time (refreshed every second while the
 popup is open) and a Cancel button that calls :meth:`TaskRegistry.cancel`. The indicator is
 an auto-raise tool button, which draws no panel, so it paints its 2 px focus ring itself.
+
+M3 (contract 4.5.5, 4.6 [UX24]): a task that reports progress (``TaskInfo.progress``) shows
+:func:`task_text`, ``"Copying 100,000 cells · 37%"``, in the popup, the indicator's tooltip and
+its accessible description. Progress arrives up to four times a second, so a ``changed`` that
+keeps the same tasks updates the popup's rows in place instead of rebuilding them (a rebuild
+would delete the Cancel button a keyboard user has focused). The grid's long reads
+("Reading … ; other panels wait until it finishes", 4.6) cannot be stopped inside HDF5: their
+button reads :data:`DISCARD_RESULT` (it drops the result when it arrives), not "Cancel".
 """
 
 from __future__ import annotations
@@ -44,13 +52,17 @@ from tinyh5.ui.theme.tokens import Space, Type
 from tinyh5.ui.widgets.states import scaled_font
 
 __all__ = [
+    "DISCARD_RESULT",
     "ELAPSED_REFRESH_MS",
+    "LONG_READ_SUFFIX",
     "MAX_POPUP_TASKS",
     "TaskIndicator",
     "TaskPopup",
+    "cancel_text",
     "format_elapsed",
     "place_above",
     "task_count_text",
+    "task_text",
 ]
 
 log = logging.getLogger(__name__)
@@ -77,6 +89,27 @@ def format_elapsed(ns: int) -> str:
 
 def task_count_text(n: int) -> str:
     return f"{n:,} task" if n == 1 else f"{n:,} tasks"
+
+
+#: The button of a task whose work cannot be stopped, only its result dropped (4.6).
+DISCARD_RESULT: Final = "Discard Result"
+#: How the grid's long-read task labels end (contract 4.6: "Reading {name}: decoding one
+#: {size} chunk; other panels wait until it finishes"): their button is :data:`DISCARD_RESULT`.
+LONG_READ_SUFFIX: Final = "; other panels wait until it finishes"
+
+
+def task_text(task: TaskInfo) -> str:
+    """The task's label, with ``" · 37%"`` (``round(100 × progress)``) when it reports
+    progress: ``"Copying 100,000 cells · 37%"``."""
+    if task.progress is None:
+        return task.label
+    return f"{task.label} · {round(100 * task.progress)}%"
+
+
+def cancel_text(task: TaskInfo) -> str:
+    """The text of the task's button: :data:`DISCARD_RESULT` for a long read (a running
+    ``H5Dread`` cannot be stopped; the button drops its result), else "Cancel"."""
+    return DISCARD_RESULT if task.label.endswith(LONG_READ_SUFFIX) else "Cancel"
 
 
 def place_above(popup: QWidget, anchor: QWidget) -> None:
@@ -163,7 +196,7 @@ class TaskIndicator(QToolButton):
             self._count = len(tasks)
             text = task_count_text(self._count)
             self.setText(text)
-            names = ", ".join(t.label for t in tasks[:5])
+            names = ", ".join(task_text(t) for t in tasks[:5])
             if len(tasks) > 5:
                 names += f", and {len(tasks) - 5:,} more"
             self.setToolTip(f"Background tasks: {names}" if tasks else "No background tasks")
@@ -240,21 +273,25 @@ class TaskPopup(QFrame):
         tasks = self._registry.tasks()
         shown = tasks[:MAX_POPUP_TASKS]
         now = time.monotonic_ns()
-        fm = QFontMetrics(self.font())
         for row, task in enumerate(shown):
-            name = QLabel(
-                fm.elidedText(task.label, Qt.TextElideMode.ElideMiddle, _LABEL_MAX_PX), self._rows
-            )
+            name = QLabel(self._rows)
             name.setTextFormat(Qt.TextFormat.PlainText)
-            name.setToolTip(task.label)
+            self._show_name(name, task)
             elapsed = QLabel(format_elapsed(now - task.started_ns), self._rows)
             elapsed.setFont(self._numeric)
             elapsed.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             elapsed.setAccessibleName(f"Elapsed time of {task.label}")
-            button = QPushButton("Cancel", self._rows)
-            button.setAccessibleName(f"Cancel {task.label}")
+            action = cancel_text(task)
+            button = QPushButton(action, self._rows)
+            button.setAccessibleName(f"{action} {task.label}")
             if task.cancellable:
-                button.setToolTip(f"Cancel {task.label}")
+                if action == DISCARD_RESULT:
+                    button.setToolTip(
+                        "Drop the result when it arrives. The read already running cannot be "
+                        "stopped."
+                    )
+                else:
+                    button.setToolTip(f"Cancel {task.label}")
                 button.clicked.connect(
                     lambda _checked=False, task_id=task.task_id: self._cancel(task_id)
                 )
@@ -271,6 +308,32 @@ class TaskPopup(QFrame):
         self._more.setText(f"and {rest:,} more" if rest > 0 else "")
         self._more.setVisible(rest > 0)
         self.adjustSize()
+
+    def update_rows(self) -> bool:
+        """Show the registry's tasks in the existing rows when they are the same tasks in the
+        same order (only progress changed): texts change in place, buttons and focus stay.
+        Returns False, changing nothing, when the rows must be rebuilt."""
+        tasks = self._registry.tasks()
+        shown = tasks[:MAX_POPUP_TASKS]
+        if len(shown) != len(self._row_widgets) or any(
+            new.task_id != old.task_id
+            for new, (old, *_widgets) in zip(shown, self._row_widgets, strict=True)
+        ):
+            return False
+        rest = len(tasks) - len(shown)
+        if (rest > 0) != (not self._more.isHidden()):
+            return False
+        rows: list[tuple[TaskInfo, QLabel, QLabel, QPushButton]] = []
+        for task, (_old, name, elapsed, button) in zip(shown, self._row_widgets, strict=True):
+            self._show_name(name, task)
+            rows.append((task, name, elapsed, button))
+        self._row_widgets = rows
+        self._more.setText(f"and {rest:,} more" if rest > 0 else "")
+        return True
+
+    def names_shown(self) -> list[str]:
+        """The full text of each row's name (:func:`task_text`; the label may be elided)."""
+        return [name.toolTip() for _task, name, _elapsed, _button in self._row_widgets]
 
     def tasks_shown(self) -> list[TaskInfo]:
         return [task for task, *_ in self._row_widgets]
@@ -314,6 +377,13 @@ class TaskPopup(QFrame):
         super().keyPressEvent(event)
 
     # ------------------------------------------------------------------ internals
+    def _show_name(self, name: QLabel, task: TaskInfo) -> None:
+        text = task_text(task)
+        fm = QFontMetrics(name.font())
+        name.setText(fm.elidedText(text, Qt.TextElideMode.ElideMiddle, _LABEL_MAX_PX))
+        name.setToolTip(text)
+        name.setAccessibleName(text)
+
     def _cancel(self, task_id: int) -> None:
         try:
             self._registry.cancel(task_id)
@@ -322,7 +392,7 @@ class TaskPopup(QFrame):
 
     def _on_changed(self) -> None:
         try:
-            if self.isVisible():
+            if self.isVisible() and not self.update_rows():
                 self.rebuild()
         except Exception:
             log.exception("updating the task list failed")

@@ -44,9 +44,13 @@ def _roundtrip(value: object) -> object:
 def test_wop_values() -> None:
     assert {op.value for op in WOp} == {
         "count", "page", "locate", "badges", "storage_size", "read_attr", "attr_previews",
+        "conventions", "locate_addrs", "read_cell",
         "close_file", "set_budget", "cancel", "ping", "shutdown",
     }  # fmt: skip
     assert WOp.ATTR_PREVIEWS in JOB_OPS
+    # M3 contract 3.5: the grid's three worker operations are jobs with one reply each.
+    assert {WOp.CONVENTIONS, WOp.LOCATE_ADDRS, WOp.READ_CELL} <= JOB_OPS
+    assert WOp("locate_addrs") is WOp.LOCATE_ADDRS
     assert set(WOp) == JOB_OPS | CONTROL_OPS
     assert not JOB_OPS & CONTROL_OPS
     assert WOp("page") is WOp.PAGE
@@ -116,6 +120,92 @@ def test_replies_pickle() -> None:
             assert value[3:] == page_value[3:]
         else:
             assert clone.value == reply.value
+        assert_plain(reply)
+
+
+def test_m3_request_fields_default_empty() -> None:
+    """The five M3 fields have defaults, so every M2 request stays valid and equal."""
+    request = WRequest(1, WOp.COUNT, "/x.h5", (1, 2, 3, 4), group="/wide")
+    assert (request.paths, request.names, request.addrs, request.index, request.fields) == (
+        (), (), (), (), (),
+    )  # fmt: skip
+    assert request == WRequest(1, WOp.COUNT, "/x.h5", (1, 2, 3, 4), group="/wide", paths=())
+    assert request != WRequest(1, WOp.COUNT, "/x.h5", (1, 2, 3, 4), group="/wide", addrs=(1,))
+    assert hash(request) == hash(_roundtrip(request))  # frozen, hashable, tuples only
+
+
+def test_m3_requests_and_replies_pickle() -> None:
+    """CONVENTIONS, LOCATE_ADDRS and READ_CELL requests and their reply values (contract 3.5)
+    are plain and survive the pipe unchanged, 64-bit numbers and unicode included."""
+    addrs = tuple(range(800, 800 + 4_096 * 8, 8))
+    requests = [
+        WRequest(
+            1,
+            WOp.CONVENTIONS,
+            "/data/données é 数据.h5",
+            (10, 20, 30, 40),
+            paths=("/netcdf/time", "/", "/données/温度"),
+            names=("units", "calendar", "time_units"),
+            priority=int(Priority.VISIBLE),
+        ),
+        WRequest(
+            2,
+            WOp.LOCATE_ADDRS,
+            "C:\\data\\x.h5",
+            (1, 2, 3, 4),
+            addrs=(*addrs[:-2], 2**63 - 1, 2**64 - 1),
+            priority=int(Priority.PREFETCH),
+        ),
+        WRequest(
+            3,
+            WOp.READ_CELL,
+            "/x.h5",
+            (1, 2, 3, 4),
+            group="/grid_1e10x1e6",
+            index=(9_999_999_999, 999_999),
+            value=3 * 2**30,
+        ),
+        WRequest(
+            4,
+            WOp.READ_CELL,
+            "/x.h5",
+            group="/dtypes/compound_refs",
+            index=(2,),
+            fields=("note",),
+            name="note",
+        ),
+        WRequest(5, WOp.READ_CELL, "/x.h5", group="/shapes/six_d", index=(0, 1, 2, 3, 4, 5)),
+    ]
+    for request in requests:
+        clone = _roundtrip(request)
+        assert clone == request
+        assert isinstance(clone, WRequest)
+        assert clone.op is request.op
+        assert all(type(a) is int for a in clone.addrs + clone.index)
+        assert_plain(request)
+    assert len(requests[1].addrs) == 4_096
+    err = plain_error("FileChangedError", "The file changed on disk.")
+    replies = [
+        WReply(
+            1,
+            True,
+            (
+                ("/netcdf/time", "units", "hours since 2000-01-01 00:00:00", None),
+                ("/netcdf/time", "calendar", None, None),
+                ("/", "time_units", None, "Attribute is longer than 4,096 characters"),
+            ),
+        ),
+        WReply(2, True, ((800, "/dtypes/int32"), (2**64 - 1, "/données/é"))),
+        WReply(3, True, ("9999999999999999", False)),
+        WReply(4, True, ("x" * 1_000_000, True)),
+        WReply(5, False, error=err),
+    ]
+    for reply in replies:
+        clone = _roundtrip(reply)
+        assert isinstance(clone, WReply)
+        assert (clone.rid, clone.ok, clone.value, clone.error) == (
+            reply.rid, reply.ok, reply.value, reply.error,
+        )  # fmt: skip
         assert_plain(reply)
 
 
