@@ -6,6 +6,250 @@ cut, if anything, so nothing is left as a silent gap.
 
 ## [Unreleased]
 
+### Milestone 4: Plotting
+
+#### Added
+
+- A **Plot** tab between Data and Summary (View > Show Plot ⌥⌘2 / Alt+2; the last tab chosen
+  for datasets is remembered). Switching between a dataset's tabs keeps its grid and its plot
+  open; leaving the dataset closes both and cancels their reads and scans. Every dataset that
+  has nothing to plot (null dataspace, zero size, a scalar, one value, text or other values)
+  gets a designed state with its reason and a Show Data button.
+- **What can be plotted:** a 1-D dataset; the fields of a compound (every numeric leaf, nested
+  ones by dotted name); the columns of a 2-D dataset and one of its rows (**Plot Row**); the
+  series of an N-D dataset along the grid's row dimension at the grid's slice; and other
+  equal-length 1-D datasets of the same file (**Add Dataset…**, ⌥⌘A / Ctrl+Shift+A: the row
+  dimension's scale first, then equal-length siblings among the first 1,000 links, then a path
+  field). Floats (float16 to long double, big-endian), integers (uint64 near 2^64 exactly),
+  booleans, enums (label ticks), bitfields, complex numbers (Magnitude, Phase, Real Part,
+  Imaginary Part), and times and durations (NumPy, pandas, CF `units`, PyTables and HDF5 TIME,
+  year 1 to 9999 exact, UTC ticks) all plot; X is the row index, the row dimension's scale or
+  any X-capable column. At most 8 series per plot.
+- **Entry points:** Plot (⌥⌘L / Alt+Shift+L) and Plot Selected (⌥⇧⌘L / Alt+Shift+S) in the
+  Plot menu and the grid's header and cell menus (only plottable columns count), Plot Row
+  (⌥⇧⌘O / Alt+Shift+O) in the index menu, Use Column as X Axis (⌥⌘J / Alt+Shift+J), and the
+  Plot tab's series panel: X, a checkable Y list (a "Columns" field with Go to Row's grammar
+  above 4,096 columns), chart type, complex part, bins, Log X, Log Y, Grid Lines and Legend.
+- **Charts:** Line (several series, an optional right axis that series move to only by your
+  choice; a banner suggests it when scales differ by more than 1,000×); Scatter while the drawn
+  points (rows × visible series) are at most 200,000, above that a **Density** heatmap of one
+  series (log colour scale, transparent empty bins, a colour bar), which can also be chosen at
+  any size; **Histogram** of one series with bins snapped to the divisors of 72,000 (10-2,400,
+  re-binned exactly without reading again), integer-width bins for integers and times, and Log
+  Y as the count axis. An X column found unsorted during the scan switches Line to Scatter
+  (or Density) with a notice.
+- **Large data:** lines are drawn by M4 decimation on buckets of one device pixel column each
+  (the view's real mapping, so a decimated curve lights the same pixels as drawing every
+  point); a min/max pyramid with levels 64× apart (first, last, extremes with their rows,
+  non-finite counts) is built in the background worker together with the column statistics
+  and the sortedness check. The first view is a coarse preview of whole chunks spread over the
+  whole range (≈ 400 ms of reading, dotted joins between the sampled stretches, an
+  "Approximate" chip), refined as the worker's levels arrive every 100 ms. Zoom and pan redraw
+  at once from the levels in memory, then the view is read again at screen resolution through
+  a single-flight, latest-wins request: raw M4 on the I/O thread when the range decodes at
+  most 24 MiB, the cache file's finer levels otherwise, and once the view settles the worker's
+  exact M4 for ranges up to 256 MiB. Unwritten chunks and unallocated storage are counted by
+  arithmetic, never read: `/contig_200g` (2.68 × 10^10 rows) plots without a read.
+- **Plot cache:** the pyramids and statistics of scans of at least 1 s are kept in
+  `pyramids/` under the cache folder (`~/Library/Caches/TinyH5` on macOS), keyed by file path,
+  size, modification time, dataset, column, complex part and type; at most 1 GiB, a quarter
+  per file, never written when the disk would keep less than 2 GiB free, least recently used
+  evicted first. A plot reopened from its cache file needs no scan. **Plot > Clear Plot
+  Cache…** empties it.
+- **Interaction:** wheel zoom around the pointer (X and every Y), wheel over an axis zooms that
+  axis, drag pans, Shift+drag zooms to a box, double-click, R or Home resets (Reset Zoom ⌘0 /
+  Ctrl+0; Zoom In / Out ⌘= / ⌘-); a crosshair with "Row · x · y (series)" in a readout under
+  the plot (bars and bins read out on histograms and density plots); **clicking a point** makes
+  its row current in the data grid once the double-click interval has passed (Show Row in Data
+  ⌥⌘↩ / Alt+Shift+Return brings the Data tab to it), and the grid's current row is a marker on
+  the plot when X is the row index. Log X and Log Y (non-positive values left out, said in the
+  status), grid lines, legend (click a sample to hide a series), a palette colour per series,
+  NaN and infinite values as gaps. **Show Data Below Plot** (⌥⌘U / Alt+Shift+U) moves the live
+  grid under the plot, where Copy, Go to Row and the column commands act on it.
+- **Export:** PNG at 2× (rendered on the UI thread, encoded and written on a helper thread),
+  SVG (scatter up to 10,000 points; density grids merged 2 × 2 until at most 131,072 bins) and
+  CSV of the plotted points (long form, full precision, times as ISO UTC text, written by the
+  I/O thread in slices); each written under a temporary name and renamed.
+- **Keyboard and accessibility:** 23 new actions with shortcuts (checked conflict-free on
+  macOS, Windows and Linux) and plot keys (R, Home, End, +, -, arrows, ⌘←/⌘→ to step through
+  points, Return, Escape, Menu); the series list is keyboard-operable (Space hides a series,
+  Delete removes it); the plot has an accessible name and a description of its content, and
+  Copy with the plot focused copies the selected point's stored values. Light and dark
+  palettes of 8 validated colours (3:1 contrast, colour-blind separation) and a contrast-safe
+  density colour range per theme follow theme switches live.
+- Settings: `plot/hist_bins`, `plot/hist_log_y`, `plot/grid_lines`, `plot/legend`,
+  `plot/data_below`, `plot/export_dir`, the series panel's width and state and the splitter
+  sizes; `plot/density_threshold` (200,000) and `plot/cache_cap_bytes` (1 GiB) have no control
+  until Milestone 5's Settings dialog. Per-dataset plot choices (series, X, chart, part, log
+  axes, ranges) are kept for the session (32 datasets).
+- Core: `core.decimate` (the Decimator: M4, pixel grids, the pyramid builder, serving and line
+  points), `core.stats` (streaming moments with pivot and scaling, unsigned-safe; fixed,
+  integer and adaptive histograms; a 2-D density; the sortedness check), `core.pyramidfile`
+  (the cache file format, positioned reads and writes, never mmap) and `Slicer.fill_runs`.
+- The background worker runs scans as resumable step jobs (one chunk per step, interleaved
+  round-robin with other jobs, progress messages every 100 ms, cancellation checked before
+  every chunk), closes files no queued job uses before a scan plans, and writes cache files
+  under a temporary name per process (left-overs are removed by age and after a crash).
+- pyqtgraph 0.14 draws the plots; it is imported on a helper thread after the window first
+  paints, so start-up and the first Plot click do not wait for it.
+- Fixtures: `/series_1e9` in `huge_sparse.h5` (10^9 float64 rows in 4 MiB chunks, 16 written,
+  the rest NaN fill; it exercises the worker scan, the coarse preview and the exact refinement
+  with a closed-form oracle).
+- Tests: 9,128 in all (CI's selection, without the 4 memory and full-profile tests: 9,116 passed,
+  6 skipped on this OS, 2 strict xfails in the final gate's runs); the suite runs as three
+  processes (core and services 4.5 min, ui 9 min, slow 2.5 min on an M1). New: the
+  PROMPT 7 core tests (M4 keeps each bucket's min and max exactly, the pyramid equals brute force,
+  streaming statistics match an exact reference and NumPy) with seeded property trials
+  (`TINYH5_PROPERTY_TRIALS`); the scanner, cache, jobs, service and worker step jobs on real and
+  fake workers; the plot widgets offscreen at device pixel ratios 1 and 2, including a rendered
+  check that the decimated curve lights the same pixels as drawing every point; the responsiveness
+  scenarios P1-P6 (first plot and refinement, zoom and pan storms, histogram, density and scatter,
+  crosshair and linked cursor, export); the memory session's plot steps; the robustness walk shows
+  every dataset's Plot tab. Architecture rules R13-R15 keep pyqtgraph in five modules and the core
+  plot modules pure.
+- CI: the test job runs as three pytest steps (core and services, ui, slow) with their own
+  JUnit files; an optional `perf-m4` job runs `measure_m4.py`.
+- `scripts/measure_m4.py` and the Milestone 4 section of `docs/PERFORMANCE.md`, measured in the
+  running application (macOS arm64, offscreen and native): the coarse preview of a 10^9-point zstd
+  column painted 443 ms after View > Show Plot (435-534 ms; target 1 s) and its overview complete in
+  13.0-13.8 s; previews of 10^8-point gzip, small-chunk and contiguous columns in 440-522 ms; every
+  one of 2,655 zoom and pan views of a plot reopened from its cache file painted at screen
+  resolution within 75 ms (target 100 ms); the overview's Cancel in 2.4-2.6 ms; every frame,
+  crosshair, hover, export and serve row of the contract met at device pixel ratios 1 and 2 (8 dense
+  series at 2560 × 1440 on a 2× display reported at 154 ms, 88 ms after the fallback); five memory
+  sessions with the plot steps at 0.539-0.623 × the budget above their baselines (allowed 1.15) with
+  no budget refusal; the robustness walk over all ci files clean. The limits missed are reported,
+  not relaxed (Known limitations).
+
+#### Changed from the specification
+
+- Before the pyqtgraph import starts on its helper thread, the UI thread creates every PySide
+  type pyqtgraph uses (about 820 names, about 50 ms in 4 ms slices). PySide 6.9 creates its types
+  lazily, and creating one on the helper thread while the UI thread painted with it crashed the
+  app (SIGSEGV in `QPainter.fillRect`, 2 of 40 launches under load; 0 of 80 after the change).
+- Raw values are read for a view whenever that is affordable, not only below "about 2× the
+  screen width in points" (PROMPT 4.5): exact M4 on the device-pixel grid for views that
+  decode at most 24 MiB on the I/O thread (up to 4 Mi rows) and 256 MiB in the worker; larger
+  views come from the finest pyramid level and the status says so.
+- The disk cache keeps the finest pyramid level only when the file fits a quarter of the cap
+  (level 1 takes 547 MB per 10^9 float64 points, so it is kept up to about 4.9 × 10^8 points);
+  its key adds the complex part and the type to PROMPT's (path, size, mtime, dataset,
+  column). One cache file is written per dataset scan, so a multi-column plot of a large
+  dataset reaches its cache for every column after one reopen per column.
+- The cache cap (1 GiB) and the density threshold (200,000) are settings without a control,
+  and the cache is cleared from Plot > Clear Plot Cache…, until the Settings dialog of
+  Milestone 5 (PROMPT 5 puts them in Settings).
+- The chart type is chosen from the whole dataset and does not change on zoom: a density plot
+  re-bins the visible ranges.
+- Histogram bins snap to the divisors of 72,000 (10-2,400) so they change exactly without a
+  rescan; integer columns get integer-width bins (PROMPT: "adjustable bins"). The bars' edges
+  are the exact fine edges, which can differ from `numpy.histogram(bins=n)`'s rounded ones by
+  one float step.
+- Lines are 1 px with antialiasing off for decimated data and on for sparse raw series; there
+  is no "smooth lines" option (wider or antialiased dense curves cost 18-1,020 ms per frame).
+- A non-finite value anywhere in a pixel's rows breaks the line in that pixel; an int64 column
+  holding exactly −2^63 (NumPy's NaT) shows a gap there, whether or not it is a time.
+- Log axes leave out values ≤ 0, and on Log Y a decimated pixel whose minimum is ≤ 0 shows a
+  gap; the status says so.
+- pyqtgraph is imported on a helper thread after the window first paints; a Plot tab shown
+  before that shows its loading state.
+- Scans run as resumable worker steps interleaved with other background jobs, not one job at a
+  time; columns that decode at most 48 MiB are scanned on the I/O thread in 20 ms slices
+  instead of the worker (PROMPT 3), which also works while the worker is down.
+- At the 256 MB minimum budget some scans need the temporary raise (the worker's share is
+  38.4 MB; a density scan needs about 300 MB of budget).
+- The Plot tab sits between Data and Summary (PROMPT 5 lists Data, Plot and Image).
+- N-D plots use the grid's slice when Plot is chosen; the Plot tab has no sliders. Plot Row
+  plots one row. A histogram or density plot shows one series at a time. Histograms have no
+  Log X.
+- Per-dataset plot settings last for the session; the plot's layout is persisted.
+- Scatter SVG export stops at 10,000 points (PNG is offered); density SVG export merges bins
+  2 × 2 until at most 131,072 remain (PNG keeps every bin).
+- Each series takes one of 8 validated palette colours (its row menu chooses another), and a
+  plot holds at most 8 series.
+- Nine plot commands have no shortcut: the four chart-type and four complex-part radios
+  (reached through Cycle Chart Type ⌥⌘Y / Alt+Shift+Y and Cycle Complex Part ⌥⇧⌘M /
+  Alt+Shift+M) and Clear Plot Cache…; a series' colour is reached through its row menu (Menu).
+- Add Dataset… adds datasets of the same file only.
+- Cancelling a worker scan takes longer than PROMPT 3's 200 ms when one chunk decodes longer
+  (chunks above about 150 MiB); a 2 GiB chunk keeps the 3 s kill.
+- Dense line plots whose frames take more than 50 ms switch to one bucket per logical pixel
+  (on a 2× display no longer pixel-identical to drawing every point).
+- Readouts and CSV texts are the grid's cell texts (`0x01` for a bitfield, `1,500 s` for a
+  duration, `NaN`), plus `RED (0)` for enums and the stored value after a complex part.
+- Number axes use no SI prefix: column specs carry no units for non-time columns yet.
+- Views against an X column are served by raw reads and the worker's exact M4 only (the cache
+  file's levels serve row-index plots).
+
+#### Deferred
+
+- Export of data (CSV/NPY of a selection, a range or a whole dataset, streamed by the worker)
+  and the memory session's "export 1 GB to CSV": Milestone 5 (M4's CSV is the plotted,
+  decimated data only).
+- The column statistics UI (min, max, mean, std, NaN count with "approximate · 37% scanned"):
+  Milestone 5; M4 computes the statistics in every scan and stores them in the cache file.
+- The image tab, whole-file search, the command palette (⌘K / Ctrl+K stays reserved), the
+  Settings dialog (density threshold, cache cap, cache folder) and the adapters (pandas index
+  labels as X, PyTables, NetCDF auxiliary coordinates): Milestone 5.
+- Installers, file associations, `LSEnvironment`, and the PyInstaller spec that keeps
+  `QtOpenGL`, `QtOpenGLWidgets`, `QtSvg` and `QtTest` for pyqtgraph: Milestone 6.
+- Recycling an idle worker whose memory stays high: moved to Milestone 5 (no measurement shows
+  a need).
+- Milestone 3's review, shortening `docs/ARCHITECTURE.md` to two pages, the one-time CJK
+  fallback-font pause and the 100,000-column copy pause wait for the user's decision.
+
+#### Known limitations
+
+- Every timing is from macOS arm64 (an 8 GB Apple M1), mostly offscreen; Windows and Linux
+  frame costs, file replacement and cold-disk scan rates are unmeasured, and the Linux
+  `memory-cap` and Windows `memory` CI jobs have still never run (no remote).
+- Targets missed on this Mac (reported, limits unchanged): in the zoom-and-pan storm P2 (a
+  wheel event every 10 ms on `/series_1e9`) the slowest event waited 102.7-128.3 ms for the
+  frame of a served view in 3 of 3 runs against a strict 100 ms (medians 7.0-8.5 ms; 40 ms
+  apart, 2,655 views all made it within 75 ms); the export scenario P6 had one 163.7 ms gap in
+  1 of 3 runs with no task or paint behind it; one memory session of five stalled 127.5 ms in
+  Milestone 3's jump step (the one-time CJK fallback-font lookup).
+- A 10^9-point overview takes about 13 s with zstd and about 26-30 s for a realistic gzip
+  column; the preview appears in under a second, and each 10^8 points add about 1-3 s.
+- The coarse preview of large contiguous (unchunked) datasets reads 1 MiB windows on the I/O
+  thread and leaves the window up to about 60 ms behind while it runs.
+- Eight dense (white-noise) series at 2560 × 1440 on a 2× display take about 154 ms per
+  frame with one bucket per device pixel and about 88 ms after the slow-frame fallback;
+  random-walk-like data takes 2-12 ms. Each crosshair move repaints the curves (2-6 ms for 8
+  series of about 4,600 points; a dense 8-series repaint on a 2× display about 33 ms); scatter
+  plots repaint from a cached image instead.
+- In the default 1200 × 800 window the plot area beside the tree, the Inspector and the series
+  panel is about 270-320 pt wide: histograms show at most that many bars and the default
+  density grid is about 110-155 × 307 bins; collapse the series panel or widen the window for
+  more.
+- A column of a 2-D dataset decodes whole chunks (one column of 262,144 × 256 f8 in 1024 × 256
+  chunks took 430 ms in the probes): large matrices plotted by column scan slowly.
+- Datasets whose chunks decode more than 32 MiB get no preview on the I/O thread; their first
+  curve comes from the worker's first partial (about 110 ms after the scan starts plus one
+  chunk's decode).
+- Under Log X, buckets narrower than the finest level held are drawn from the overview until
+  raw rows or the worker's refinement arrive; on a column larger than 256 MiB decoded with no
+  cache file the left end of a log axis stays approximate.
+- The histogram range is the finite min..max, so sentinel values (±DBL_MAX fills not marked
+  as missing) squeeze the useful bins; CF `_FillValue` of time columns is plotted as an
+  instant.
+- Zooming a density plot scans again (2.3-3.1 s for 10^8 rows against the row index; a whole
+  pass for an unsorted X).
+- Leaving a dataset cancels its overview scan; returning scans again unless an earlier scan
+  completed and was cached. A plot of several columns of one large dataset caches one column
+  per scan.
+- Zoom In / Zoom Out (⌘= / ⌘-, Ctrl+= / Ctrl+-) depend on where the keyboard layout puts `=`
+  and `-`; the Plot menu reaches them everywhere.
+- On a narrow plot long row numbers on the X axis can overlap (tick spacing does not measure
+  the labels' width).
+- The plot is opaque to screen readers apart from its name, description, readout and series
+  list; its accessible description repeats the row count when the status is the row count.
+  VoiceOver was not tried.
+- Not verified: the plot's shortcut keys as real key events through the macOS menu bar on an
+  active window (the tests send Qt key events).
+- The memory session with the plot steps peaks at 0.54-0.62 × the budget above its baselines
+  (allowed 1.15; Milestone 3's steps alone 0.28).
+
 ### Milestone 3: Data grid
 
 #### Added

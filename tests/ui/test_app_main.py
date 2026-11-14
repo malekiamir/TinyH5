@@ -12,10 +12,19 @@ new process has the policy, the command line still selects its object and nothin
 twice), ``apply_allocator_policy`` in-process (``execv`` arguments, an ``OSError`` logged once
 with the environment restored, the guard, Linux and Windows), the ``GridService`` in
 ``build_services`` and its shutdown before the browse service, and the number format and pinned
-index handed to the window's menus."""
+index handed to the window's menus.
+
+Milestone 4 (4.5.5, 3.9, 3.11): ``build_services(..., settings=None)`` builds the
+``PlotService`` as ``AppServices.plot``; the default I/O context owns the disk cache in
+``paths.cache_dir / "pyramids"`` with the cap of ``Settings.cache_cap_bytes()`` (the settings
+given, else ``Settings(paths.settings_file)``), and its first use removes temporary cache files
+older than an hour; a custom factory has no disk cache; ``app.main`` hands its own settings to
+``build_services``; ``AppServices.shutdown`` stops the plot service first (a failing stop is
+logged and the others still stop), also while a cache request is in flight."""
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import logging.handlers
 import os
@@ -29,7 +38,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QObject, QTimer
 from pytestqt.qtbot import QtBot
 
 import tinyh5.app as app_module
@@ -38,6 +47,7 @@ from tests.conftest import (
     CHILD_HOOK_ENV,
     MALLOC_USAGE,
     REEXEC_GUARD_ENV,
+    FixtureStore,
     _restore_environ,
     _set_environ,
 )
@@ -57,22 +67,29 @@ from tinyh5.app import (
     shutdown_app,
 )
 from tinyh5.core.budget import MemoryBudget
+from tinyh5.core.decimate import PixelGrid, Selector
 from tinyh5.core.util import KiB, MiB
 from tinyh5.services import runtime
 from tinyh5.services.browse import BrowseService
 from tinyh5.services.budget_bridge import BudgetBridge
 from tinyh5.services.cells import NumberFormat
+from tinyh5.services.cli import parse_cli
 from tinyh5.services.grid_service import GridService
 from tinyh5.services.io_context import IoContext
 from tinyh5.services.io_service import IoService
 from tinyh5.services.page_cost import PageRouter
 from tinyh5.services.paths import APP_DIR_ENV, AppPaths
+from tinyh5.services.plot_cache import CACHE_SUBDIR, TEMP_MAX_AGE_S
+from tinyh5.services.plot_service import PlotService
+from tinyh5.services.plot_types import CacheInfo
 from tinyh5.services.recent import RecentFiles
+from tinyh5.services.requests import CancelToken, Outcome, Priority
 from tinyh5.services.sample import SampleFile
 from tinyh5.services.settings import Settings
 from tinyh5.services.statprobe import StatProbe
 from tinyh5.services.tasks import TaskRegistry
 from tinyh5.services.worker_client import WorkerClient
+from tinyh5.ui.main_window import AppServices
 
 pytestmark = pytest.mark.gui
 
@@ -731,3 +748,328 @@ def test_the_grid_settings_are_handed_to_the_window(
     assert registry.action("data.sep_underscore").isChecked()
     assert not registry.action("data.float_auto").isChecked()
     assert not registry.action("data.pin_index").isChecked()
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 4: the plot service, the disk cache's folder and cap, the shutdown order (4.5.5)
+# ---------------------------------------------------------------------------------------------
+#: A temporary cache file name of a worker (``<16 hex>-<24 hex>.pyr.tmp.<pid>.<8 hex>``, 3.9).
+OLD_TEMP = "0123456789abcdef-0123456789abcdef01234567.pyr.tmp.4242.deadbeef"
+FRESH_TEMP = "fedcba9876543210-0123456789abcdef01234567.pyr.tmp.4243.cafef00d"
+
+
+def _context_facts(qtbot: QtBot, services: Any) -> dict[str, Any]:
+    """What the I/O thread's context says about the disk cache (a job on the I/O thread: the
+    context and its cache live there)."""
+
+    def probe(ctx: IoContext, _token: CancelToken) -> dict[str, Any]:
+        cache = ctx.plot_cache  # the first cache use of the session
+        return {
+            "root": ctx.cache_root,
+            "cache_root": None if cache is None else cache.root,
+            "cap": None if cache is None else cache.cap,
+        }
+
+    got: list[Outcome] = []
+    services.io.submit(Priority.VISIBLE, ("app-test", 0), probe, got.append, label="probe")
+    qtbot.waitUntil(lambda: bool(got), timeout=20_000)
+    assert got[0].ok, got[0].error
+    value = got[0].value
+    assert isinstance(value, dict)
+    return value
+
+
+def _plant_temps(root: Path) -> tuple[Path, Path]:
+    root.mkdir(parents=True)
+    old = root / OLD_TEMP
+    fresh = root / FRESH_TEMP
+    for path in (old, fresh):
+        path.write_bytes(b"\0" * 1000)
+    past = time.time() - TEMP_MAX_AGE_S - 600
+    os.utime(old, (past, past))
+    return old, fresh
+
+
+def test_build_services_builds_the_plot_service_with_the_disk_cache(
+    qtbot: QtBot, app_paths: AppPaths
+) -> None:
+    """Without ``settings`` the INI at ``paths.settings_file`` gives the cap; the cache folder is
+    ``paths.cache_dir / "pyramids"``; its first use removes the temporaries older than an hour
+    and keeps a live writer's; the plot service answers cache requests from it."""
+    app_paths.config_dir.mkdir(parents=True)
+    stored = Settings(app_paths.settings_file)
+    stored.set_cache_cap_bytes(5 * MiB)
+    stored.sync()
+    root = app_paths.cache_dir / CACHE_SUBDIR
+    old, fresh = _plant_temps(root)
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    try:
+        plot = services.plot
+        assert isinstance(plot, PlotService)
+        assert plot.parent() is None  # held by AppServices, like the grid service
+        facts = _context_facts(qtbot, services)
+        assert facts == {"root": root, "cache_root": root, "cap": 5 * MiB}
+        assert not old.exists()  # older than TEMP_MAX_AGE_S: removed at the first use
+        assert fresh.exists()  # a live writer's (modified now): kept
+        with qtbot.waitSignal(plot.cacheInfo, timeout=20_000) as info:
+            plot.cache_info()
+        assert info.args == [CacheInfo(1000, 1, 0)]  # the live writer's temporary is left
+    finally:
+        assert services.shutdown(2.0) is True
+    assert fresh.exists()  # shutting down deletes no cache file
+
+
+def test_build_services_takes_the_settings_it_is_given(
+    qtbot: QtBot, app_paths: AppPaths, settings: Settings
+) -> None:
+    """``app.main`` passes its own instance: its cap wins over the INI at
+    ``paths.settings_file`` (here absent, so its default would be 1 GiB)."""
+    assert settings.path != app_paths.settings_file
+    settings.set_cache_cap_bytes(0)  # 0: nothing is written to the disk cache
+    services = build_services(
+        MemoryBudget(256 * MiB), app_paths, start_worker=False, settings=settings
+    )
+    try:
+        root = app_paths.cache_dir / CACHE_SUBDIR
+        assert _context_facts(qtbot, services) == {"root": root, "cache_root": root, "cap": 0}
+        assert not app_paths.settings_file.exists()  # the default INI was never created
+    finally:
+        assert services.shutdown(2.0) is True
+
+
+def test_a_custom_io_context_factory_has_no_disk_cache(qtbot: QtBot, app_paths: AppPaths) -> None:
+    """13 L-4: tests and measurements that build their own context write no cache file."""
+    services = build_services(
+        MemoryBudget(256 * MiB),
+        app_paths,
+        start_worker=False,
+        io_context=lambda b, s: IoContext(b, stat_probe=s),
+    )
+    try:
+        plot = services.plot
+        assert isinstance(plot, PlotService)
+        facts = _context_facts(qtbot, services)
+        assert facts == {"root": None, "cache_root": None, "cap": None}
+        with qtbot.waitSignal(plot.cacheInfo, timeout=20_000) as info:
+            plot.clear_cache()
+        assert info.args == [CacheInfo(0, 0, 0)]
+        assert not (app_paths.cache_dir / CACHE_SUBDIR).exists()
+    finally:
+        assert services.shutdown(2.0) is True
+
+
+def test_main_hands_its_settings_to_build_services(
+    qapp: Any, app_paths: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_run`` reads ``Settings(paths.settings_file)`` once and passes that instance (4.5.5).
+    Everything before ``build_services`` that would change this test process (crash hooks, the
+    application event filter, the theme, the runtime switches) is replaced; the run stops at
+    ``build_services``."""
+    from PySide6.QtCore import QCoreApplication
+
+    import tinyh5.services.runtime as runtime_module
+    import tinyh5.ui.crash as crash_module
+    import tinyh5.ui.open_flows as open_flows_module
+    import tinyh5.ui.theme.manager as manager_module
+
+    class Stop(Exception):
+        pass
+
+    class Inert:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def install(self, *_args: Any) -> None:
+            pass
+
+    seen: dict[str, Any] = {}
+
+    def spy(budget: MemoryBudget, paths: AppPaths, **kwargs: Any) -> Any:
+        seen.update(kwargs, paths=paths)
+        raise Stop
+
+    monkeypatch.setattr(crash_module, "CrashHandler", Inert)
+    monkeypatch.setattr(open_flows_module, "AppEventFilter", Inert)
+    monkeypatch.setattr(manager_module, "ThemeManager", Inert)
+    monkeypatch.setattr(runtime_module, "configure_runtime", lambda: None)
+    monkeypatch.setattr(app_module, "build_services", spy)
+    names = (QCoreApplication.organizationName(), QCoreApplication.applicationName())
+    try:
+        with pytest.raises(Stop):
+            app_module._run(parse_cli([]), app_paths)
+    finally:
+        QCoreApplication.setOrganizationName(names[0])
+        QCoreApplication.setApplicationName(names[1])
+    given = seen["settings"]
+    assert isinstance(given, Settings)
+    assert given.path == app_paths.settings_file
+    assert seen["paths"] == app_paths
+    assert seen["recent"] == given.recent()
+
+
+@pytest.mark.allow_logged_errors  # the failing plot service stop is logged on purpose
+def test_appservices_stop_the_plot_service_first(
+    qtbot: QtBot,
+    app_paths: AppPaths,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """3.11: the plot service stops before the grid and browse services (it cancels its I/O
+    jobs and worker scans while the I/O thread and the worker still run); a stop that raises is
+    logged and the others still stop; a second shutdown stops nothing again."""
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    order: list[str] = []
+    plot = services.plot
+    assert isinstance(plot, PlotService)
+    real_plot = plot.shutdown
+
+    def plot_stop() -> None:
+        order.append("plot")
+        real_plot()
+        raise RuntimeError("a broken plot service stop")
+
+    monkeypatch.setattr(plot, "shutdown", plot_stop)
+    for name, service in (("grid", services.grid), ("browse", services.browse)):
+        real = service.shutdown
+
+        def record(*args: Any, _name: str = name, _real: Any = real) -> Any:
+            order.append(_name)
+            return _real(*args)
+
+        monkeypatch.setattr(service, "shutdown", record)
+    with caplog.at_level(logging.ERROR, logger="tinyh5.ui.main_window"):
+        assert services.shutdown(2.0) is True
+    assert order == ["plot", "grid", "browse"]
+    assert [r.getMessage() for r in caplog.records if r.name == "tinyh5.ui.main_window"] == [
+        "stopping the plot service failed"
+    ]
+    assert services.shutdown(2.0) is True
+    assert order == ["plot", "grid", "browse"]
+    assert services.stat.closed
+
+
+def test_shutdown_while_a_plot_cache_request_is_in_flight(
+    qtbot: QtBot, app_paths: AppPaths
+) -> None:
+    """Shutdown while busy: requests of the plot service still queued or running on the I/O
+    thread are cancelled; nothing is emitted afterwards and the I/O thread stops in time."""
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    plot = services.plot
+    assert isinstance(plot, PlotService)
+    emitted: list[object] = []
+    plot.cacheInfo.connect(emitted.append)
+    plot.failed.connect(emitted.append)
+    for _ in range(3):
+        plot.cache_info()
+        plot.clear_cache()
+    assert services.shutdown(2.0) is True
+    tick = QTimer()
+    tick.setSingleShot(True)
+    with qtbot.waitSignal(tick.timeout, timeout=10_000):  # queued deliveries get their pass
+        tick.start(50)
+    assert emitted == []
+
+
+def test_appservices_requires_a_plot_service(qtbot: QtBot, app_paths: AppPaths) -> None:
+    """Wave 3b: ``AppServices.plot`` is required (the window plots); ``shutdown`` stops it
+    once, first."""
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    fields = {f.name: getattr(services, f.name) for f in dataclasses.fields(services) if f.init}
+    assert isinstance(fields.pop("plot"), PlotService)
+    with pytest.raises(TypeError, match="plot"):
+        AppServices(**fields)
+    assert services.shutdown(2.0) is True
+
+
+def test_build_services_plots_and_shuts_down_while_a_worker_scan_runs(
+    qtbot: QtBot,
+    app_paths: AppPaths,
+    settings: Settings,
+    app_runtime: None,
+    fixtures: FixtureStore,
+) -> None:
+    """Wave-3a cross test (13 L-3): the ``AppServices.plot`` of ``build_services`` with the
+    default I/O context (its disk cache under ``paths.cache_dir / "pyramids"``) and the real
+    worker at 512 MiB plots ``/series_1e9`` through a ``PlotController`` (flow D: the coarse
+    preview, then the worker's scan); ``AppServices.shutdown`` while that scan is outstanding
+    (a step job of the client: the scan takes well under a second and may end before its first
+    100 ms partial, so the test waits for the submitted job, not for a partial) stops in time,
+    emits nothing afterwards, ends the worker process and leaves no lease held."""
+    from tinyh5.core.budget import PLOT_BUFFERS, READ_SCRATCH
+    from tinyh5.services.plot_types import ColumnRef, PlotUpdate
+    from tinyh5.ui.plot.controller import PlotController, PlotSpec
+
+    huge = fixtures.path("huge_sparse", "huge_sparse.h5")
+    budget = MemoryBudget(512 * MiB)
+    services = build_services(
+        budget, app_paths, start_worker=True, check_payloads=True, settings=settings
+    )
+    plot = services.plot
+    holder = QObject()  # the controller's parent (rule 25)
+    controller = PlotController(plot, services.browse, budget, settings, parent=holder)
+    updates: list[PlotUpdate] = []
+    after: list[object] = []
+    stopped = False
+
+    def on_update(update: PlotUpdate) -> None:
+        (after if stopped else updates).append(update)
+
+    plot.updated.connect(on_update)
+    plot.failed.connect(lambda f: after.append(f) if stopped else None)
+    try:
+        controller.set_plot_size(1200, 800)
+        controller.set_grid(PixelGrid(58.0, 1141.0))
+        file_id = services.browse.open_file(str(huge))
+        qtbot.waitUntil(lambda: services.browse.file_info(file_id) is not None, timeout=30_000)
+        # the worker answered its readiness PING (before it, an open is flow E: no scan)
+        worker = services.worker
+        assert isinstance(worker, WorkerClient)
+        qtbot.waitUntil(lambda: bool(worker.available) and worker.pid is not None, timeout=30_000)
+        root = app_paths.cache_dir / CACHE_SUBDIR
+        assert _context_facts(qtbot, services)["cache_root"] == root  # the default context
+        opens: list[Any] = []
+        plot.opened.connect(opens.append)
+        controller.open(
+            file_id,
+            "/series_1e9",
+            PlotSpec((ColumnRef("/series_1e9"),), None, "line", True, Selector.VALUE),
+        )
+        # the worker's scan is submitted (an outstanding step job of the client): it runs
+        qtbot.waitUntil(lambda: bool(worker._steps), timeout=30_000)
+        assert [o.flow for o in opens] == ["worker_scan"]
+        assert controller.phase in ("coarse", "scanning")
+        assert not any(u.result is not None for u in updates), "the scan ended before shutdown"
+        pid = worker.pid
+        assert pid is not None
+        assert all(u.partial.pid == pid for u in updates if u.partial is not None)
+        assert budget.used(PLOT_BUFFERS) > 0
+        assert worker._steps, "the scan ended before shutdown"
+        stopped = True
+        assert services.shutdown(5.0) is True
+    finally:
+        stopped = True
+        services.shutdown(5.0)
+    tick = QTimer()
+    tick.setSingleShot(True)
+    with qtbot.waitSignal(tick.timeout, timeout=10_000):  # queued deliveries get their pass
+        tick.start(100)
+    assert after == []  # nothing emitted after the shutdown
+    qtbot.waitUntil(lambda: not _alive(pid), timeout=10_000)
+    controller.close()
+    assert budget.used(PLOT_BUFFERS) == 0, budget.snapshot()
+    assert budget.used(READ_SCRATCH) == 0, budget.snapshot()
+    holder.deleteLater()
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie child of this process: reap it
+        done, _status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return False
+    return done == 0

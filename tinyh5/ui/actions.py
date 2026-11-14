@@ -1,5 +1,5 @@
 """Every command of the main window as one ``QAction`` (contract 4.16, section 6; Milestone 3
-contract 4.7 and 6.1). UI thread.
+contract 4.7 and 6.1; Milestone 4 contract 4.5.4 and 6.1). UI thread.
 
 :class:`ActionRegistry` creates the actions, gives each its explicit shortcuts for the platform
 it is built for, builds the menu bar, the tree's context menu and the data grid's context menu
@@ -23,18 +23,30 @@ handlers: the main window connects each action's ``triggered`` signal.
 * **Menu roles**: ``NoRole`` everywhere except Quit (``QuitRole``) and About (``AboutRole``):
   the default ``TextHeuristicRole`` moves items whose text looks like "Settings…", "Quit" or
   "About" on macOS [H13].
-* **Menu bar**: File, Edit, Go, View, Data, Help. On macOS one parentless ``QMenuBar(None)``,
-  which cocoa makes the native menu bar and which survives while no window is open [H13];
-  elsewhere ``window.menuBar()``.
-* Every entry of every menu and of both context menus is a registry action (the "Open Recent"
-  items are the one generated family, exempt from shortcuts like the :data:`SHORTCUT_EXEMPT`
-  ids: M2's five and the Number Format radios, :data:`DATA_FORMAT_IDS`, reached like the theme
-  radios through the menu bar, ⌃F2 on macOS and Alt mnemonics elsewhere).
+* **Menu bar**: File, Edit, Go, View, Data, Plot, Help. On macOS one parentless
+  ``QMenuBar(None)``, which cocoa makes the native menu bar and which survives while no window is
+  open [H13]; elsewhere ``window.menuBar()``.
+* Every entry of every menu and of the context menus (tree, data grid, plot) is a registry
+  action (the "Open Recent" items are the one generated family, exempt from shortcuts like the
+  :data:`SHORTCUT_EXEMPT` ids: M2's five, the Number Format radios, :data:`DATA_FORMAT_IDS`, the
+  plot's Chart Type and Complex Part radios, :data:`PLOT_RADIO_IDS`, and Clear Plot Cache…,
+  reached like the theme radios through the menu bar, ⌃F2 on macOS and Alt mnemonics elsewhere;
+  the radios also through Cycle Chart Type and Cycle Complex Part).
 * **Checked states**: the theme radios follow :meth:`ActionRegistry.set_theme_preference`, the
   Number Format radios :meth:`ActionRegistry.set_number_format`, Pin Index Column
-  :meth:`ActionRegistry.set_index_pinned`, Play Slices ``ActionContext.grid_playing``; the window
-  sets Show Times as Numbers for the current column (``action(...).setChecked``), as it sets the
-  panel toggles.
+  :meth:`ActionRegistry.set_index_pinned`, Play Slices ``ActionContext.grid_playing``, the Chart
+  Type radios ``ActionContext.plot_kind`` (the chart drawn) and the Complex Part radios
+  :meth:`ActionRegistry.set_plot_part`; the window sets Show Times as Numbers for the current
+  column and the plot's toggles (Show Data Below Plot, the log axes, Show Grid Lines, Show
+  Legend, Show Series on Right Axis) with ``action(...).setChecked``, as it sets the panel
+  toggles.
+* **Milestone 4** (4.5.4, 6.1): the Plot menu between Data and Help, Show Plot and Show Data
+  Below Plot in View, the plot entries of the grid's context menus, the plot's own context menu
+  (:meth:`ActionRegistry.plot_context_menu`), the plot fields of :class:`ActionContext` and
+  their enablement (Logarithmic X Axis on a histogram also carries
+  :data:`LOG_X_HISTOGRAM_TIP`, 4.6); the pure helpers :func:`chart_for_radio`,
+  :func:`part_for_radio`, :func:`cycled_chart`, :func:`cycled_part` and :func:`stepped_bins` give
+  the radios' values and the next values of the Cycle and Bins actions.
 """
 
 from __future__ import annotations
@@ -51,8 +63,11 @@ from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import QMainWindow, QMenu, QMenuBar, QWidget
 
+from tinyh5.core.decimate import Selector
+from tinyh5.core.stats import BIN_CHOICES, snap_bins
 from tinyh5.services.cells import SEPARATORS, FloatMode, IntMode, NumberFormat
 from tinyh5.services.describe import display_text
+from tinyh5.services.plot_types import MAX_SERIES, ChartType
 from tinyh5.services.settings import DEFAULT_PIN_INDEX, FLOAT_DECIMALS_MAX
 from tinyh5.services.types import Kind
 from tinyh5.ui.theme.icons import IconSet
@@ -62,16 +77,25 @@ __all__ = [
     "ACTION_IDS",
     "DATA_FORMAT_IDS",
     "GRID_COLUMN_ACTION_IDS",
+    "LOG_X_HISTOGRAM_TIP",
+    "PLOT_COMPLEX_IDS",
+    "PLOT_RADIO_IDS",
+    "PLOT_TYPE_IDS",
     "RECENT_ACTION_NAME",
     "SHORTCUT_EXEMPT",
     "ActionContext",
     "ActionRegistry",
     "GridArea",
     "Preference",
+    "chart_for_radio",
+    "cycled_chart",
     "cycled_number_format",
+    "cycled_part",
     "number_format_for",
     "number_format_radio_ids",
+    "part_for_radio",
     "shortcut_table",
+    "stepped_bins",
 ]
 
 log = logging.getLogger(__name__)
@@ -121,6 +145,84 @@ DATA_FORMAT_IDS: Final[tuple[str, ...]] = (
 #: The cycles of ``data.cycle_float`` and ``data.cycle_int`` (6.1).
 _FLOAT_CYCLE: Final[tuple[FloatMode, ...]] = ("auto", "fixed", "scientific")
 _INT_CYCLE: Final[tuple[IntMode, ...]] = ("plain", "grouped", "hex")
+
+
+# --------------------------------------------------------------------------- Plot radios
+#: (action id, chart type, menu text) of Plot > Chart Type, in the order of Cycle Chart Type.
+_TYPE_RADIOS: Final[tuple[tuple[str, ChartType, str], ...]] = (
+    ("plot.type_line", "line", "Line"),
+    ("plot.type_scatter", "scatter", "Scatter"),
+    ("plot.type_density", "density", "Density"),
+    ("plot.type_histogram", "histogram", "Histogram"),
+)
+#: (action id, complex part, menu text) of Plot > Complex Part, in the order of Cycle Complex
+#: Part (Magnitude is the default part of a complex series, 4.4.10).
+_COMPLEX_RADIOS: Final[tuple[tuple[str, Selector, str], ...]] = (
+    ("plot.complex_magnitude", Selector.ABS, "Magnitude"),
+    ("plot.complex_phase", Selector.PHASE, "Phase"),
+    ("plot.complex_real", Selector.REAL, "Real Part"),
+    ("plot.complex_imag", Selector.IMAG, "Imaginary Part"),
+)
+#: The Chart Type radio ids (6.1), in menu order.
+PLOT_TYPE_IDS: Final[tuple[str, ...]] = tuple(r[0] for r in _TYPE_RADIOS)
+#: The Complex Part radio ids (6.1), in menu order.
+PLOT_COMPLEX_IDS: Final[tuple[str, ...]] = tuple(r[0] for r in _COMPLEX_RADIOS)
+#: Every plot radio id (6.1), all exempt from shortcuts like M3's Number Format radios.
+PLOT_RADIO_IDS: Final[tuple[str, ...]] = PLOT_TYPE_IDS + PLOT_COMPLEX_IDS
+#: The tooltip of Logarithmic X Axis while a histogram is drawn (4.6, 1.3 #11).
+LOG_X_HISTOGRAM_TIP: Final = "Histogram bins are evenly spaced, so this axis stays linear."
+
+
+def chart_for_radio(action_id: str) -> ChartType:
+    """The chart type a Chart Type radio chooses. ``KeyError`` for another id."""
+    for radio_id, chart, _text in _TYPE_RADIOS:
+        if radio_id == action_id:
+            return chart
+    raise KeyError(action_id)
+
+
+def part_for_radio(action_id: str) -> Selector:
+    """The complex part a Complex Part radio chooses. ``KeyError`` for another id."""
+    for radio_id, part, _text in _COMPLEX_RADIOS:
+        if radio_id == action_id:
+            return part
+    raise KeyError(action_id)
+
+
+def cycled_chart(current: str, *, line_ok: bool = True, scatter_ok: bool = True) -> ChartType:
+    """``plot.cycle_type`` (6.1): the chart after ``current`` in line → scatter → density →
+    histogram → line, skipping Line when ``line_ok`` is false (X not sorted) and Scatter when
+    ``scatter_ok`` is false (more drawn points than the scatter limit), the radios the window
+    disables. A ``current`` outside the cycle starts it again; Density and Histogram are always
+    allowed, so there always is a next chart."""
+    order = [chart for _id, chart, _text in _TYPE_RADIOS]
+    allowed = {"line": line_ok, "scatter": scatter_ok, "density": True, "histogram": True}
+    start = order.index(current) + 1 if current in order else 0
+    for i in range(len(order)):
+        chart = order[(start + i) % len(order)]
+        if allowed[chart]:
+            return chart
+    raise AssertionError("density and histogram are always allowed")  # pragma: no cover
+
+
+def cycled_part(current: Selector | str) -> Selector:
+    """``plot.cycle_complex`` (6.1): Magnitude → Phase → Real Part → Imaginary Part →
+    Magnitude. A part outside the cycle (``Selector.VALUE``, a real series) starts it at
+    Magnitude."""
+    order = [part for _id, part, _text in _COMPLEX_RADIOS]
+    value = str(current)
+    for i, part in enumerate(order):
+        if part.value == value:
+            return order[(i + 1) % len(order)]
+    return order[0]
+
+
+def stepped_bins(bins: int, step: int) -> int:
+    """``plot.more_bins`` (``step`` 1) and ``plot.fewer_bins`` (``step`` -1): the entry
+    ``step`` places away in ``stats.BIN_CHOICES`` from ``bins`` snapped to it, held at the
+    first and last entries (10 and 2,400)."""
+    index = BIN_CHOICES.index(snap_bins(bins)) + int(step)
+    return BIN_CHOICES[min(max(index, 0), len(BIN_CHOICES) - 1)]
 
 
 def number_format_for(action_id: str, current: NumberFormat) -> NumberFormat:
@@ -174,17 +276,24 @@ def number_format_radio_ids(fmt: NumberFormat) -> tuple[str, ...]:
 
 
 # --------------------------------------------------------------------------- shortcuts
-#: Actions without a shortcut (contract 4.16; M3 6.1): reached through the menu (⌃F2 menu-bar
-#: access on macOS, Alt mnemonics elsewhere), the status-bar button or the platform convention.
-SHORTCUT_EXEMPT: Final = frozenset(
-    {
-        "help.about",
-        "view.theme_system",
-        "view.theme_light",
-        "view.theme_dark",
-        "view.restart_worker",
-    }
-) | frozenset(DATA_FORMAT_IDS)
+#: Actions without a shortcut (contract 4.16; M3 6.1; M4 6.1): reached through the menu (⌃F2
+#: menu-bar access on macOS, Alt mnemonics elsewhere), the status-bar button, the platform
+#: convention or, for the plot radios, Cycle Chart Type and Cycle Complex Part. Clear Plot Cache…
+#: is rare and destructive, like Restart Background Worker (11.1 #19).
+SHORTCUT_EXEMPT: Final = (
+    frozenset(
+        {
+            "help.about",
+            "view.theme_system",
+            "view.theme_light",
+            "view.theme_dark",
+            "view.restart_worker",
+        }
+    )
+    | frozenset(DATA_FORMAT_IDS)
+    | frozenset(PLOT_RADIO_IDS)
+    | {"plot.clear_cache"}
+)
 #: ``objectName`` of the generated "Open Recent" items (their ``data()`` is the path).
 RECENT_ACTION_NAME: Final = "file.recent"
 #: The column entries of the grid's context menu (cells and header), in menu order.
@@ -208,9 +317,9 @@ _FILE_ROWS: Final = frozenset({Kind.FILE, Kind.FILE_OPENING, Kind.FILE_ERROR})
 
 @dataclass(frozen=True, slots=True)
 class ActionContext:
-    """What the enablement rules look at (contract 4.16; M3 4.7). M2's fields keep their
-    order; ``row_state`` and ``expanded`` and every Milestone 3 field are additive, with
-    defaults."""
+    """What the enablement rules look at (contract 4.16; M3 4.7; M4 4.5.4). M2's fields keep
+    their order; ``row_state`` and ``expanded`` and every Milestone 3 and 4 field are additive,
+    with defaults."""
 
     selected: RowRef | None  #: current tree row (None: nothing selected)
     file_open: bool  #: the selected row's file is open (not opening, not failed)
@@ -237,6 +346,23 @@ class ActionContext:
     grid_columns_hidden: int = 0
     grid_time_column: bool = False  #: the current column is a time column (or shown as numbers)
     grid_value: bool = False  #: the current cell is loaded (Show Full Value works on it)
+    # Milestone 4 (4.5.4) [UX18]
+    plot_shown: bool = False  #: the Plot tab shows a plot of the selected dataset
+    plot_focus: bool = False  #: focus is on a part of the plot (view, series panel, banners)
+    plot_ready: bool = False  #: the plot's phase is coarse, scanning or ready
+    plot_kind: str = ""  #: the chart drawn: "line" | "scatter" | "density" | "histogram"
+    plot_series: int = 0  #: series in the plot
+    plot_complex: bool = False  #: the plot has a complex series (Complex Part applies)
+    plot_point: bool = False  #: a point (with a row) is selected
+    plot_bin: bool = False  #: a histogram bar or density bin is selected
+    plot_line_ok: bool = True  #: Line can be chosen (X sorted)
+    plot_scatter_ok: bool = True  #: Scatter can be chosen (drawn points <= the threshold)
+    plot_exportable: bool = False  #: the plot draws something an export can write
+    plot_cache_known: bool = True  #: the cache may hold files (False after a clear until a scan)
+    grid_column_plottable: bool = False  #: the grid's current column can be plotted
+    grid_column_x: bool = False  #: the current column is X-capable
+    grid_plot_columns: int = 0  #: PlotSelection.count (plottable columns only)
+    grid_matrix: bool = False  #: 2-D or N-D non-compound (Plot Row)
 
 
 EMPTY_CONTEXT: Final = ActionContext(
@@ -258,7 +384,7 @@ class _Spec:
 
 _R = QAction.MenuRole
 
-# Section 6 (M2) and 6.1 (M3), row by row, in menu order. ``mac`` is used for darwin, ``other``
+# Section 6 (M2) and 6.1 (M3, M4), row by row, in menu order. ``mac`` is used for darwin, ``other``
 # for win32 and Linux.
 _SPECS: Final[tuple[_Spec, ...]] = (
     _Spec("file.open", "Open...", ("Ctrl+O",), ("Ctrl+O",), "open"),
@@ -301,6 +427,14 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         checkable=True,
     ),
     _Spec("view.center_data", "Show Data", ("Ctrl+Alt+1",), ("Alt+1",)),
+    _Spec("view.center_plot", "Show Plot", ("Ctrl+Alt+2",), ("Alt+2",)),
+    _Spec(
+        "view.data_below",
+        "Show Data Below Plot",
+        ("Ctrl+Alt+U",),
+        ("Alt+Shift+U",),
+        checkable=True,
+    ),
     _Spec("view.center_summary", "Show Summary", ("Ctrl+Alt+0",), ("Alt+0",)),
     _Spec("view.focus_tree", "Focus Tree", ("Ctrl+1",), ("Ctrl+1",)),
     _Spec("view.focus_center", "Focus Center", ("Ctrl+2",), ("Ctrl+2",)),
@@ -360,6 +494,54 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         for group in (_FLOAT_RADIOS, _DECIMAL_RADIOS, _INT_RADIOS, _SEPARATOR_RADIOS)
         for radio_id, _value, text in group
     ),
+    # Milestone 4, 6.1: the Plot menu
+    _Spec("plot.plot", "Plot", ("Ctrl+Alt+L",), ("Alt+Shift+L",)),
+    _Spec("plot.plot_selected", "Plot Selected", ("Ctrl+Alt+Shift+L",), ("Alt+Shift+S",)),
+    _Spec("plot.plot_row", "Plot Row", ("Ctrl+Alt+Shift+O",), ("Alt+Shift+O",)),
+    _Spec("plot.use_as_x", "Use Column as X Axis", ("Ctrl+Alt+J",), ("Alt+Shift+J",)),
+    _Spec("plot.show_in_data", "Show Row in Data", ("Ctrl+Alt+Return",), ("Alt+Shift+Return",)),
+    _Spec("plot.reset_zoom", "Reset Zoom", ("Ctrl+0",), ("Ctrl+0",)),
+    _Spec("plot.zoom_in", "Zoom In", ("Ctrl+=",), ("Ctrl+=",)),
+    _Spec("plot.zoom_out", "Zoom Out", ("Ctrl+-",), ("Ctrl+-",)),
+    _Spec(
+        "plot.log_x",
+        "Logarithmic X Axis",
+        ("Ctrl+Alt+Shift+X",),
+        ("Ctrl+Shift+X",),
+        checkable=True,
+    ),
+    _Spec(
+        "plot.log_y",
+        "Logarithmic Y Axis",
+        ("Ctrl+Alt+Shift+Y",),
+        ("Ctrl+Shift+Y",),
+        checkable=True,
+    ),
+    _Spec("plot.grid_lines", "Show Grid Lines", ("Ctrl+Alt+G",), ("Alt+Shift+G",), checkable=True),
+    _Spec("plot.legend", "Show Legend", ("Ctrl+Alt+K",), ("Alt+Shift+K",), checkable=True),
+    _Spec(
+        "plot.right_axis",
+        "Show Series on Right Axis",
+        ("Ctrl+Alt+Shift+R",),
+        ("Ctrl+Shift+R",),
+        checkable=True,
+    ),
+    _Spec("plot.cycle_type", "Cycle Chart Type", ("Ctrl+Alt+Y",), ("Alt+Shift+Y",)),
+    *(_Spec(radio_id, text, (), (), checkable=True) for radio_id, _chart, text in _TYPE_RADIOS),
+    _Spec("plot.cycle_complex", "Cycle Complex Part", ("Ctrl+Alt+Shift+M",), ("Alt+Shift+M",)),
+    *(_Spec(radio_id, text, (), (), checkable=True) for radio_id, _part, text in _COMPLEX_RADIOS),
+    _Spec("plot.more_bins", "More Bins", ("Ctrl+Alt+B",), ("Alt+Shift+B",)),
+    _Spec("plot.fewer_bins", "Fewer Bins", ("Ctrl+Alt+Shift+B",), ("Ctrl+Shift+B",)),
+    _Spec("plot.export_png", "Export Plot as PNG…", ("Ctrl+Shift+E",), ("Ctrl+Shift+E",)),
+    _Spec("plot.export_svg", "Export Plot as SVG…", ("Ctrl+Alt+Shift+E",), ("Alt+Shift+W",)),
+    _Spec(
+        "plot.export_csv",
+        "Export Plotted Data as CSV…",
+        ("Ctrl+Alt+Shift+D",),
+        ("Alt+Shift+D",),
+    ),
+    _Spec("plot.add_dataset", "Add Dataset…", ("Ctrl+Alt+A",), ("Ctrl+Shift+A",)),
+    _Spec("plot.clear_cache", "Clear Plot Cache…", (), ()),
     _Spec("tree.toggle", "Expand", ("Space",), ("Space",), tree=True),
     _Spec("tree.activate", "Open", ("Return", "Enter"), ("Return", "Enter"), tree=True),
     _Spec("help.about", "About TinyH5", (), (), role=_R.AboutRole),
@@ -389,6 +571,20 @@ _NEEDS_GRID: Final = (
     "data.narrow_column",
 )
 _NEEDS_SLIDERS: Final = ("data.prev_slice", "data.next_slice", "data.play")
+# Milestone 4 (4.5.4)
+_NEEDS_PLOT_READY: Final = (
+    "plot.reset_zoom",
+    "plot.zoom_in",
+    "plot.zoom_out",
+    "plot.log_y",
+    "plot.grid_lines",
+    "plot.legend",
+    "plot.cycle_type",
+    "plot.type_density",
+    "plot.type_histogram",
+)
+_PLOT_EXPORTS: Final = ("plot.export_png", "plot.export_svg", "plot.export_csv")
+_BINS: Final = ("plot.more_bins", "plot.fewer_bins")
 
 
 def _is_mac(platform: str) -> bool:
@@ -461,6 +657,9 @@ class ActionRegistry(QObject):
         ]
         self.set_number_format(NumberFormat())
         self.set_index_pinned(DEFAULT_PIN_INDEX)
+        self._plot_groups = [self._radio_group(PLOT_TYPE_IDS), self._radio_group(PLOT_COMPLEX_IDS)]
+        self._actions["plot.type_line"].setChecked(True)
+        self.set_plot_part(Selector.ABS)
         self.update_state(EMPTY_CONTEXT)
 
     def _radio_group(self, action_ids: Iterable[str]) -> QActionGroup:
@@ -504,9 +703,9 @@ class ActionRegistry(QObject):
 
     # ------------------------------------------------------------------ menus
     def build_menu_bar(self, window: QMainWindow) -> QMenuBar:
-        """File, Edit, Go, View (Theme submenu), Data (Number Format submenu) and Help. macOS: a
-        parentless ``QMenuBar`` (native, survives without a window) [H13]; elsewhere
-        ``window.menuBar()``."""
+        """File, Edit, Go, View (Theme submenu), Data (Number Format submenu), Plot (Chart Type
+        and Complex Part submenus) and Help. macOS: a parentless ``QMenuBar`` (native, survives
+        without a window) [H13]; elsewhere ``window.menuBar()``."""
         if self._menubar is not None:
             return self._menubar
         bar = QMenuBar(None) if _is_mac(self._platform) else window.menuBar()
@@ -559,8 +758,13 @@ class ActionRegistry(QObject):
         view_menu.addAction(a["view.sidebar"])
         view_menu.addAction(a["view.inspector"])
         view_menu.addSeparator()
-        view_menu.addAction(a["view.center_data"])
-        view_menu.addAction(a["view.center_summary"])
+        for action_id in (
+            "view.center_data",
+            "view.center_plot",
+            "view.data_below",
+            "view.center_summary",
+        ):
+            view_menu.addAction(a[action_id])
         view_menu.addSeparator()
         for action_id in (
             "view.focus_tree",
@@ -586,6 +790,7 @@ class ActionRegistry(QObject):
         view_menu.addAction(a["view.restart_worker"])
 
         self._build_data_menu(bar.addMenu("&Data"))
+        self._build_plot_menu(bar.addMenu("&Plot"))
 
         help_menu = bar.addMenu("&Help")
         help_menu.setObjectName("menuHelp")
@@ -624,6 +829,42 @@ class ActionRegistry(QObject):
             sub.setObjectName(name)
             for radio_id, _value, _text in group:
                 sub.addAction(a[radio_id])
+
+    def _build_plot_menu(self, plot_menu: QMenu) -> None:
+        """M4 6.1's Plot entries in the table's order, in groups: what to plot; Show Row in
+        Data; zoom; axes and toggles; chart type (Cycle Chart Type, then the Chart Type radios),
+        complex part (likewise) and bins; exports; Add Dataset…; Clear Plot Cache… last."""
+        a = self._actions
+        plot_menu.setObjectName("menuPlot")
+        groups: tuple[tuple[str, ...], ...] = (
+            ("plot.plot", "plot.plot_selected", "plot.plot_row", "plot.use_as_x"),
+            ("plot.show_in_data",),
+            ("plot.reset_zoom", "plot.zoom_in", "plot.zoom_out"),
+            ("plot.log_x", "plot.log_y", "plot.grid_lines", "plot.legend", "plot.right_axis"),
+        )
+        for group in groups:
+            for action_id in group:
+                plot_menu.addAction(a[action_id])
+            plot_menu.addSeparator()
+        plot_menu.addAction(a["plot.cycle_type"])
+        chart_menu = plot_menu.addMenu("Chart &Type")
+        chart_menu.setObjectName("menuChartType")
+        for action_id in PLOT_TYPE_IDS:
+            chart_menu.addAction(a[action_id])
+        plot_menu.addAction(a["plot.cycle_complex"])
+        part_menu = plot_menu.addMenu("&Complex Part")
+        part_menu.setObjectName("menuComplexPart")
+        for action_id in PLOT_COMPLEX_IDS:
+            part_menu.addAction(a[action_id])
+        plot_menu.addAction(a["plot.more_bins"])
+        plot_menu.addAction(a["plot.fewer_bins"])
+        plot_menu.addSeparator()
+        for action_id in _PLOT_EXPORTS:
+            plot_menu.addAction(a[action_id])
+        plot_menu.addSeparator()
+        plot_menu.addAction(a["plot.add_dataset"])
+        plot_menu.addSeparator()
+        plot_menu.addAction(a["plot.clear_cache"])
 
     def context_menu(self, ref: RowRef, parent: QWidget) -> QMenu:
         """The tree's context menu for ``ref`` (contract 4.6), registry actions only. The
@@ -674,13 +915,15 @@ class ActionRegistry(QObject):
 
     def grid_context_menu(self, area: GridArea, parent: QWidget) -> QMenu:
         """The data grid's context menu for a right-click (or Menu / Shift+F10) on ``area``
-        (M3 4.7), registry actions only: cells: Copy, Copy with Headers, Copy as Code, Show Full
-        Value, then the column entries and Pin Index Column; header: the column entries (Hide
-        Column … Show Times as Numbers); index or corner: Select All and Pin Index Column. The
-        grid has made the clicked cell current first (4.4.7), so the entries act on it; their
-        enabled states follow the last :meth:`update_state`. The caller shows the menu with
-        ``popup()`` (never ``exec()``); it deletes itself when closed. ``ValueError`` for an
-        unknown area."""
+        (M3 4.7, M4 4.5.4), registry actions only: cells: Copy, Copy with Headers, Copy as Code,
+        Show Full Value, then Plot and Plot Selected, then the column entries and Pin Index
+        Column; header: Plot, Plot Selected and Use Column as X Axis, then the column entries
+        (Hide Column … Show Times as Numbers); index: Plot Row (on a matrix, the last
+        :meth:`update_state`'s ``grid_matrix``), then Select All and Pin Index Column; corner:
+        Select All and Pin Index Column. The grid has made the clicked cell current first
+        (4.4.7), so the entries act on it; their enabled states follow the last
+        :meth:`update_state`. The caller shows the menu with ``popup()`` (never ``exec()``); it
+        deletes itself when closed. ``ValueError`` for an unknown area."""
         if area not in _GRID_AREAS:
             raise ValueError(f"unknown grid area {area!r}")
         menu = QMenu(parent)
@@ -693,15 +936,49 @@ class ActionRegistry(QObject):
                 menu.addAction(a[action_id])
             menu.addAction(a["data.show_value"])
             menu.addSeparator()
+            menu.addAction(a["plot.plot"])
+            menu.addAction(a["plot.plot_selected"])
+            menu.addSeparator()
             for action_id in GRID_COLUMN_ACTION_IDS:
                 menu.addAction(a[action_id])
             menu.addAction(a["data.pin_index"])
         elif area == "header":
+            for action_id in ("plot.plot", "plot.plot_selected", "plot.use_as_x"):
+                menu.addAction(a[action_id])
+            menu.addSeparator()
             for action_id in GRID_COLUMN_ACTION_IDS:
                 menu.addAction(a[action_id])
         else:  # index, corner
+            if area == "index" and self._context.grid_matrix:
+                menu.addAction(a["plot.plot_row"])
+                menu.addSeparator()
             menu.addAction(a["data.select_all"])
             menu.addAction(a["data.pin_index"])
+        return menu
+
+    def plot_context_menu(self, parent: QWidget) -> QMenu:
+        """The plot's context menu (right-click, Menu or Shift+F10 on the plot; 4.5.4), registry
+        actions only: Reset Zoom, Zoom In, Zoom Out; Show Row in Data, Copy; the two log axes,
+        Show Grid Lines, Show Legend; Add Dataset…; the three exports. Enabled and checked states
+        follow the last :meth:`update_state` and the window. The caller shows the menu with
+        ``popup()`` (never ``exec()``); it deletes itself when closed."""
+        menu = QMenu(parent)
+        menu.setObjectName("plotContextMenu")
+        menu.setAccessibleName("Plot actions")
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        a = self._actions
+        groups: tuple[tuple[str, ...], ...] = (
+            ("plot.reset_zoom", "plot.zoom_in", "plot.zoom_out"),
+            ("plot.show_in_data", "edit.copy"),
+            ("plot.log_x", "plot.log_y", "plot.grid_lines", "plot.legend"),
+            ("plot.add_dataset",),
+            _PLOT_EXPORTS,
+        )
+        for i, group in enumerate(groups):
+            if i:
+                menu.addSeparator()
+            for action_id in group:
+                menu.addAction(a[action_id])
         return menu
 
     def set_recent(self, paths: Sequence[str]) -> None:
@@ -731,10 +1008,22 @@ class ActionRegistry(QObject):
         """Check or uncheck Pin Index Column (the persisted ``grid/pin_index``)."""
         self._actions["data.pin_index"].setChecked(bool(pinned))
 
+    def set_plot_part(self, part: Selector | str) -> None:
+        """Check the Complex Part radio of ``part`` (the shown plot's part, after a radio, a
+        Cycle Complex Part or a new plot). ``Selector.VALUE`` (a real series) changes nothing;
+        the radios are disabled then. Emits no ``triggered``."""
+        value = str(part)
+        for radio_id, radio_part, _text in _COMPLEX_RADIOS:
+            if radio_part.value == value:
+                self._actions[radio_id].setChecked(True)
+                return
+
     # ------------------------------------------------------------------ enablement
     def update_state(self, ctx: ActionContext) -> None:
-        """Enable each action by the table of contract 4.16 and M3 4.7 (Collapse All also only
-        while not filtering), set the row-dependent texts and Play Slices' checked state."""
+        """Enable each action by the tables of contract 4.16, M3 4.7 and M4 4.5.4 (Collapse All
+        also only while not filtering), set the row-dependent texts, Play Slices' checked state,
+        the Chart Type radio of the chart drawn (``plot_kind``) and Logarithmic X Axis's
+        tooltip (4.6: on a histogram it says why it is disabled)."""
         self._context = ctx
         sel = ctx.selected
         kind = sel.kind if sel is not None else None
@@ -772,7 +1061,25 @@ class ActionRegistry(QObject):
             "data.hide_column": ctx.grid_columns_visible >= 2,
             "data.show_columns": ctx.grid_columns_hidden >= 1,
             "data.time_as_number": ctx.grid_time_column,
+            # Milestone 4 (4.5.4)
+            "plot.plot": ctx.dataset_selected and (not ctx.grid_focus or ctx.grid_column_plottable),
+            "plot.plot_selected": ctx.grid_shown and ctx.grid_plot_columns >= 1,
+            "plot.plot_row": ctx.grid_matrix,
+            "plot.use_as_x": ctx.grid_column_x,
+            "plot.add_dataset": ctx.plot_shown and ctx.plot_ready and ctx.plot_series < MAX_SERIES,
+            "view.center_plot": ctx.dataset_selected,
+            "plot.log_x": ctx.plot_ready and ctx.plot_kind != "histogram",
+            "plot.type_line": ctx.plot_ready and ctx.plot_line_ok,
+            "plot.type_scatter": ctx.plot_ready and ctx.plot_scatter_ok,
+            "plot.cycle_complex": ctx.plot_complex,
+            "plot.show_in_data": ctx.plot_point,
+            "plot.right_axis": ctx.plot_series >= 2 and ctx.plot_kind == "line",
+            "plot.clear_cache": ctx.plot_cache_known,
         }
+        # Copy: M3's rule, or a selected point, bar or bin of the focused plot (its readout)
+        enabled["edit.copy"] = enabled["edit.copy"] or (
+            ctx.plot_focus and (ctx.plot_point or ctx.plot_bin)
+        )
         for action_id in _ROW_OF_OPEN_FILE:
             enabled[action_id] = row_of_open
         for action_id in _NEEDS_FILES:
@@ -781,6 +1088,14 @@ class ActionRegistry(QObject):
             enabled[action_id] = ctx.grid_shown
         for action_id in _NEEDS_SLIDERS:
             enabled[action_id] = ctx.grid_sliders
+        for action_id in _NEEDS_PLOT_READY:
+            enabled[action_id] = ctx.plot_ready
+        for action_id in _PLOT_EXPORTS:
+            enabled[action_id] = ctx.plot_ready and ctx.plot_exportable
+        for action_id in _BINS:
+            enabled[action_id] = ctx.plot_kind == "histogram"
+        for action_id in PLOT_COMPLEX_IDS:
+            enabled[action_id] = ctx.plot_complex
         # The filtered tree shows matches only and ignores Collapse All, as it ignores Expand /
         # Collapse: enabled only when it can act (product decision; 4.16 says files >= 1).
         enabled["view.collapse_all"] = ctx.files >= 1 and not ctx.filtering
@@ -789,6 +1104,14 @@ class ActionRegistry(QObject):
         play = a["data.play"]
         if play.isChecked() != ctx.grid_playing:
             play.setChecked(ctx.grid_playing)
+        for radio_id, chart, _text in _TYPE_RADIOS:  # the chart drawn (5.2 may switch it)
+            if chart == ctx.plot_kind and not a[radio_id].isChecked():
+                a[radio_id].setChecked(True)
+        log_x = a["plot.log_x"]
+        if ctx.plot_kind == "histogram":  # 4.6: the reason it is disabled
+            self._set_tip(log_x, LOG_X_HISTOGRAM_TIP)
+        else:
+            self._sync_tip(log_x)
         if sel is not None:
             self._apply_row_texts(sel, ctx.row_state, ctx.expanded)
         else:
@@ -828,6 +1151,13 @@ class ActionRegistry(QObject):
             action.setText(text)
             self._sync_tip(action)
 
+    @staticmethod
+    def _set_tip(action: QAction, tip: str) -> None:
+        if action.toolTip() != tip:
+            action.setToolTip(tip)
+        if action.statusTip() != tip:
+            action.setStatusTip(tip)
+
     def _sync_tip(self, action: QAction) -> None:
         """Tooltip and status tip "Text (Shortcut)" (contract 4.16)."""
         text = action.text().replace("&&", "\0").replace("&", "").replace("\0", "&")
@@ -842,8 +1172,7 @@ class ActionRegistry(QObject):
                 else QKeySequence.SequenceFormat.PortableText
             )
             tip = f"{text} ({shortcut.toString(fmt)})"
-        action.setToolTip(tip)
-        action.setStatusTip(tip)
+        self._set_tip(action, tip)
 
     def _rebuild_recent(self) -> None:
         menu = self._recent_menu

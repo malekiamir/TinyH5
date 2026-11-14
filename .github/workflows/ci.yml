@@ -123,16 +123,41 @@ jobs:
       - name: Generate fixtures (ci profile)
         run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
 
+      # The suite runs as three pytest processes (M4 contract 8.8): in one process it peaked at
+      # 845-1,101 MB, mostly from the M1/M2 tests [TS26]; three steps take the same total time
+      # with a lower peak per process, and a failure is named by its group. Together they select
+      # every test of `-m "not memory and not large_fixtures"` exactly once: (a) and (b) the
+      # tests that are not slow, by directory (tests/system holds test_session_command.py, a
+      # gui, darwin-only test that runs the memory session's command with its plot steps),
+      # (c) every slow one. The later two run even when an earlier one failed.
       # Per-test limits (pyproject.toml has the local ones): pytest-timeout fails a test after
       # 900 s, and faulthandler dumps every thread's stack at 840 s first, for hangs inside C code
       # that the timeout signal cannot interrupt (on Windows the timeout ends the whole run).
-      - name: Run tests
+      - name: Run tests (core, services, fixtures, system)
         run: >-
-          uv run pytest
-          -m "not large_fixtures and not memory"
+          uv run pytest tests/core tests/services tests/fixturegen tests/system tests/test_*.py
+          -m "not slow and not memory and not large_fixtures"
           --timeout=900
           -o faulthandler_timeout=840
-          --junitxml="junit-${{ matrix.os }}.xml"
+          --junitxml="junit-core-${{ matrix.os }}.xml"
+
+      - name: Run tests (ui)
+        if: always()
+        run: >-
+          uv run pytest tests/ui
+          -m "not slow and not memory and not large_fixtures"
+          --timeout=900
+          -o faulthandler_timeout=840
+          --junitxml="junit-ui-${{ matrix.os }}.xml"
+
+      - name: Run tests (slow)
+        if: always()
+        run: >-
+          uv run pytest tests
+          -m "slow and not memory and not large_fixtures"
+          --timeout=900
+          -o faulthandler_timeout=840
+          --junitxml="junit-slow-${{ matrix.os }}.xml"
 
       - name: Upload test results
         if: always()
@@ -140,8 +165,68 @@ jobs:
         with:
           name: test-results-${{ matrix.os }}
           path: |
-            junit-${{ matrix.os }}.xml
+            junit-*-${{ matrix.os }}.xml
             fixtures/manifest.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Milestone 4's measurements (contract 8.8, 8.9), on request only and never failing the run:
+  # scripts/measure_m4.py generates its measurement files in its work folder (deleted with
+  # --clean), measures the first plot, zoom and the frame costs, and uploads its JSON without
+  # writing docs/PERFORMANCE.md (--no-write).
+  perf-m4:
+    name: perf-m4 (macos-latest, measurements)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      # tests/conftest.py and the measurement children need it on macOS (rule 0.24).
+      MallocLargeCache: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Measure the plot (generate, first plot, zoom, costs)
+        run: >-
+          uv run python scripts/measure_m4.py
+          --only generate,first_plot,zoom,costs
+          --results out
+          --clean
+          --no-write
+
+      - name: Upload the measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-m4-results
+          path: out/
           if-no-files-found: warn
           retention-days: 14
 

@@ -21,11 +21,11 @@ the child re-imports the main module (``__mp_main__``). The ``tinyh5`` console s
 this module at its top, so a module-level Qt import would load PySide6 into every worker child.
 
 Shutdown (``aboutToQuit``): the window saves its layout and releases what it holds, then
-:meth:`~tinyh5.ui.main_window.AppServices.shutdown` stops the grid service, the browse service
-(its I/O thread closes every HDF5 handle), the worker process and the stat probe. If the I/O
-thread does not end within 1 s (a long HDF5 call holds h5py's lock), interpreter finalization
-would hang on that lock [Q10b], so the settings are written, logging is flushed and the process
-ends with ``os._exit``.
+:meth:`~tinyh5.ui.main_window.AppServices.shutdown` stops the plot service, the grid service, the
+browse service (its I/O thread closes every HDF5 handle), the worker process and the stat
+probe. If the I/O thread does not end within 1 s (a long HDF5 call holds h5py's lock),
+interpreter finalization would hang on that lock [Q10b], so the settings are written, logging is
+flushed and the process ends with ``os._exit``.
 
 ``TINYH5_TEST_QUIT_AFTER_MS`` (tests only): quit that many milliseconds after the first file
 opened or failed to open (after start-up when the command line names no file).
@@ -34,12 +34,14 @@ opened or failed to open (after start-up when the command line names no file).
 from __future__ import annotations
 
 import faulthandler
+import functools
 import logging
 import logging.handlers
 import os
 import sys
 import threading
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from types import FrameType
 from typing import IO, TYPE_CHECKING, Any, Final
 
@@ -226,11 +228,19 @@ def build_services(
     check_payloads: bool = False,
     io_context: Callable[[MemoryBudget, StatProbe], IoContext] | None = None,
     router: PageRouter | None = None,
+    settings: Settings | None = None,
 ) -> AppServices:
     """Every service of the window, built on the UI thread: the stat probe, the I/O service
     (thread mode; its ``IoContext`` is created on the I/O thread), the worker client, the
-    task registry, the browse service, the data grid's service (M3 4.3), the budget bridge, the
-    recent list and the sample file.
+    task registry, the browse service, the data grid's service (M3 4.3), the plot service
+    (M4 4.3), the budget bridge, the recent list and the sample file.
+
+    ``settings``: the plot service's settings (``app.main`` passes its own instance); ``None``
+    reads ``Settings(paths.settings_file)``. The default I/O context owns the plot's disk cache
+    in ``paths.cache_dir / "pyramids"`` with the cap ``Settings.cache_cap_bytes()`` (M4 3.9,
+    4.5.5); its first use in the session removes temporary cache files older than an hour
+    (``IoContext.plot_cache``). A custom ``io_context`` factory passes no cache folder: no disk
+    cache (13 L-4: tests never write under the user's cache folder).
 
     ``start_worker``: start the worker process on the next event-loop pass
     (``QTimer.singleShot(0, ...)``), i.e. once the window is shown; the spawn itself runs on the
@@ -245,22 +255,32 @@ def build_services(
     from tinyh5.services.browse import BrowseService  # noqa: PLC0415
     from tinyh5.services.budget_bridge import BudgetBridge  # noqa: PLC0415
     from tinyh5.services.grid_service import GridService  # noqa: PLC0415
-    from tinyh5.services.io_context import IoContext  # noqa: PLC0415
     from tinyh5.services.io_service import IoService  # noqa: PLC0415
+    from tinyh5.services.plot_cache import CACHE_SUBDIR  # noqa: PLC0415
+    from tinyh5.services.plot_service import PlotService  # noqa: PLC0415
     from tinyh5.services.recent import RecentFiles  # noqa: PLC0415
     from tinyh5.services.sample import SampleFile  # noqa: PLC0415
+    from tinyh5.services.settings import Settings  # noqa: PLC0415
     from tinyh5.services.statprobe import StatProbe  # noqa: PLC0415
     from tinyh5.services.tasks import TaskRegistry  # noqa: PLC0415
     from tinyh5.services.worker_client import WorkerClient  # noqa: PLC0415
     from tinyh5.ui.main_window import AppServices  # noqa: PLC0415
 
+    if settings is None:
+        settings = Settings(paths.settings_file)
     stat = StatProbe()
-    make_context = io_context or (lambda b, s: IoContext(b, stat_probe=s))
+    make_context = io_context
+    if make_context is None:
+        cache_root = paths.cache_dir / CACHE_SUBDIR
+        cache_cap = settings.cache_cap_bytes()
+        log.info("plot cache: %s, cap %s bytes", cache_root, f"{cache_cap:,}")
+        make_context = functools.partial(_default_io_context, cache_root=cache_root, cap=cache_cap)
     io = IoService(lambda: make_context(budget, stat), mode="thread", check_payloads=check_payloads)
     worker = WorkerClient(budget)
     tasks = TaskRegistry()
     browse = BrowseService(io, worker, tasks, budget, stat, router)
     grid = GridService(io, worker, browse, tasks, budget)
+    plot = PlotService(io, worker, browse, tasks, budget, settings)
     bridge = BudgetBridge(budget)
     sample = SampleFile()
     services = AppServices(
@@ -275,10 +295,23 @@ def build_services(
         sample=sample,
         paths=paths,
         grid=grid,
+        plot=plot,
     )
     if start_worker:
         QTimer.singleShot(0, worker.start)
     return services
+
+
+def _default_io_context(
+    budget: MemoryBudget, stat: StatProbe, *, cache_root: Path, cap: int
+) -> IoContext:
+    """The app's I/O context with the plot's disk cache in ``cache_root`` and its cap (M4 3.9).
+    Runs on the I/O thread (``IoService``'s factory), which owns the context's cache."""
+    from tinyh5.services.io_context import IoContext  # noqa: PLC0415
+
+    ctx = IoContext(budget, stat_probe=stat, cache_root=cache_root)
+    ctx.set_plot_cache_cap(cap)
+    return ctx
 
 
 # ---------------------------------------------------------------------------------------------
@@ -376,7 +409,9 @@ def _run(args: CliArgs, paths: AppPaths) -> int:
     )
     font = data_font()
     budget = MemoryBudget()
-    services = build_services(budget, paths, start_worker=True, recent=settings.recent())
+    services = build_services(
+        budget, paths, start_worker=True, recent=settings.recent(), settings=settings
+    )
     window = MainWindow(
         services,
         theme,

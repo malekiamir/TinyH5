@@ -18,6 +18,13 @@
     a Fixed Array index (``libver="latest"``) made a 190,858,942,357-byte sparse file and failed
     the write ("chunk index must be less than 2^32"); the apparent-size check below (< 64 MiB)
     catches that.
+    ``/series_1e9`` (Milestone 4's 10**9-point column, created last so no earlier object or chunk
+    moves): float64, shape ``(10**9,)``, chunks ``(2**19,)`` (4 MiB; 1,908 chunks, the last one
+    partial), shuffle + Zstd 3, fill NaN; only the 16 chunks of :data:`SERIES_WRITTEN` are
+    written, with the closed-form saw of :func:`series_values`. 4 MiB rather than 8 MiB chunks:
+    a worker line scan of 8 MiB chunks at the 256 MiB session budget leaves 0.9 MiB of the
+    worker's 38.4 MiB share, 4 MiB chunks leave 5.9 MiB; the 16 written chunks decode 64 MiB,
+    more than the I/O thread's 48 MiB scan limit, so the column still takes the worker path.
 ``huge_contig.h5``
     Contiguous datasets of 100 to 400 GB that are never written: storage stays 0 and every read
     returns the fill value. Never write to them (one element would allocate everything).
@@ -35,6 +42,7 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 import h5py
+import hdf5plugin
 import numpy as np
 
 from fixturegen.common import (
@@ -115,6 +123,36 @@ GRID_WRITTEN: Final[tuple[tuple[int, int], ...]] = (
 )
 #: A chunk of ``/grid_1e10x1e6`` that is never written (it reads the fill value).
 GRID_UNWRITTEN: Final = (2, 2)
+
+SERIES_NAME: Final = "series_1e9"
+SERIES_PATH: Final = "/series_1e9"
+SERIES_ROWS: Final = 10**9
+#: 2**19 float64 rows: 4 MiB decoded per chunk.
+SERIES_CHUNK_ROWS: Final = 1 << 19
+SERIES_CHUNK_BYTES: Final = SERIES_CHUNK_ROWS * 8
+#: 1,908 chunks; the last one (1907) holds 182,784 rows.
+SERIES_CHUNK_COUNT: Final = -(-SERIES_ROWS // SERIES_CHUNK_ROWS)
+SERIES_ZSTD_LEVEL: Final = 3
+#: The filter pipeline in order: shuffle, then Zstandard (hdf5plugin).
+SERIES_FILTERS: Final = (2, int(hdf5plugin.Zstd.filter_id))  # 32015
+#: The written chunks, the same in every profile: the first four, the last three (1907 is the
+#: partial one) and nine spread between them, among them the run 953-956 around the middle.
+# fmt: off
+SERIES_WRITTEN: Final = (
+    0, 1, 2, 3, 270, 424, 953, 954, 955, 956, 1190, 1466, 1568, 1904, 1906, 1907,
+)
+# fmt: on
+#: A chunk of ``/series_1e9`` that is never written (it reads NaN).
+SERIES_UNWRITTEN: Final = 4
+#: The saw: ``(i % SERIES_SAW_PERIOD) - SERIES_SAW_OFFSET``, then the two spike rules.
+SERIES_SAW_PERIOD: Final = 65_536
+SERIES_SAW_OFFSET: Final = 32_768
+SERIES_SPIKE_UP: Final = (1_000_003, 7, 1e6)  # (modulus, remainder, value)
+SERIES_SPIKE_DOWN: Final = (999_983, 11, -1e6)
+#: The two spike rules first hold together at i = 599,991,799,977, far beyond the column.
+SERIES_FORMULA: Final = (
+    "(i % 65536) - 32768; 1e6 where i % 1000003 == 7; -1e6 where i % 999983 == 11"
+)
 
 
 @dataclass(frozen=True)
@@ -245,6 +283,24 @@ def grid_values(r0: int, r1: int, c0: int, c1: int) -> np.ndarray[Any, np.dtype[
     return rows[:, None] + np.arange(c0, c1, dtype=np.int64)[None, :]
 
 
+def series_chunk_bounds(chunk: int) -> tuple[int, int]:
+    """``(row0, row1)`` of chunk ``chunk`` of ``/series_1e9``, clipped to its length."""
+    r0 = chunk * SERIES_CHUNK_ROWS
+    return r0, min(r0 + SERIES_CHUNK_ROWS, SERIES_ROWS)
+
+
+def series_values(r0: int, r1: int) -> np.ndarray[Any, np.dtype[np.float64]]:
+    """The values of ``/series_1e9[r0:r1]`` wherever they were written: the saw
+    ``(i % 65,536) - 32,768``, ``1e6`` where ``i % 1,000,003 == 7`` and ``-1e6`` where
+    ``i % 999,983 == 11`` (the two never coincide below 10**9). Every value is an integer,
+    exact in float64."""
+    rows = np.arange(r0, r1, dtype=np.int64)
+    values = (rows % SERIES_SAW_PERIOD).astype(np.float64) - float(SERIES_SAW_OFFSET)
+    for modulus, remainder, value in (SERIES_SPIKE_UP, SERIES_SPIKE_DOWN):
+        values[rows % modulus == remainder] = value
+    return values
+
+
 def _filter_ids(dcpl: Any) -> list[int]:
     return [int(dcpl.get_filter(i)[0]) for i in range(int(dcpl.get_nfilters()))]
 
@@ -302,6 +358,22 @@ def _write_grid(f: h5py.File) -> None:
     for ci, cj in GRID_WRITTEN:
         r0, r1, c0, c1 = grid_chunk_bounds(ci, cj)
         dset[r0:r1, c0:c1] = grid_values(r0, r1, c0, c1)
+
+
+def _write_series(f: h5py.File) -> None:
+    dset = f.create_dataset(
+        SERIES_PATH,
+        shape=(SERIES_ROWS,),
+        dtype="<f8",
+        chunks=(SERIES_CHUNK_ROWS,),
+        shuffle=True,
+        fillvalue=np.nan,
+        track_times=False,
+        **hdf5plugin.Zstd(clevel=SERIES_ZSTD_LEVEL),
+    )
+    for chunk in SERIES_WRITTEN:
+        r0, r1 = series_chunk_bounds(chunk)
+        dset[r0:r1] = series_values(r0, r1)  # one whole chunk (4 MiB) at a time
 
 
 def _write_bigchunk(f: h5py.File, spec: BigChunkSpec) -> bytes:
@@ -407,6 +479,50 @@ def _verify_grid(f: h5py.File) -> None:
     _check(int(dset[probe[0], probe[2]]) == GRID_FILL, f"{GRID_PATH}: unwritten chunk value")
 
 
+def _verify_series(f: h5py.File) -> None:
+    dset = f[SERIES_PATH]
+    dsid = dset.id
+    _check(tuple(int(s) for s in dset.shape) == (SERIES_ROWS,), f"{SERIES_PATH} shape")
+    _check(dset.dtype == np.dtype("<f8"), f"{SERIES_PATH} dtype {dset.dtype}")
+    _check(tuple(dset.chunks) == (SERIES_CHUNK_ROWS,), f"{SERIES_PATH} chunks {dset.chunks}")
+    _check(dset.maxshape == (SERIES_ROWS,), f"{SERIES_PATH} maxshape {dset.maxshape}")
+    dcpl = dsid.get_create_plist()
+    ids = _filter_ids(dcpl)
+    _check(ids == list(SERIES_FILTERS), f"{SERIES_PATH} filters {ids}")
+    _check(int(dcpl.get_alloc_time()) == h5py.h5d.ALLOC_TIME_INCR, f"{SERIES_PATH} alloc time")
+    fill = np.zeros((), dtype="<f8")
+    dcpl.get_fill_value(fill)
+    _check(bool(np.isnan(fill)), f"{SERIES_PATH} fill value {fill}")
+    expected = {(chunk * SERIES_CHUNK_ROWS,) for chunk in SERIES_WRITTEN}
+    stored = {
+        tuple(int(x) for x in dsid.get_chunk_info(i).chunk_offset)
+        for i in range(int(dsid.get_num_chunks()))
+    }
+    _check(stored == expected, f"{SERIES_PATH} stores chunks {sorted(stored)}")
+    for chunk in SERIES_WRITTEN:
+        info = dsid.get_chunk_info_by_coord((chunk * SERIES_CHUNK_ROWS,))
+        _check(
+            info.byte_offset is not None and int(info.size) > 0 and int(info.filter_mask) == 0,
+            f"{SERIES_PATH} chunk {chunk} is not stored as written: {info}",
+        )
+    # Values of the first, a middle and the last (partial) chunk; each read decodes one 4 MiB
+    # chunk (tests/fixturegen/test_huge.py reads every written chunk whole).
+    for chunk in (SERIES_WRITTEN[0], SERIES_WRITTEN[len(SERIES_WRITTEN) // 2], SERIES_WRITTEN[-1]):
+        r0, r1 = series_chunk_bounds(chunk)
+        got = np.asarray(dset[r0:r1])
+        _check(
+            np.array_equal(got, series_values(r0, r1)),
+            f"{SERIES_PATH} values in chunk {chunk} do not follow {SERIES_FORMULA}",
+        )
+    _check(SERIES_UNWRITTEN not in SERIES_WRITTEN, f"{SERIES_PATH}: {SERIES_UNWRITTEN} is written")
+    probe = series_chunk_bounds(SERIES_UNWRITTEN)
+    _check(
+        dsid.get_chunk_info_by_coord((probe[0],)).byte_offset is None,
+        f"{SERIES_PATH} chunk {SERIES_UNWRITTEN} should not be allocated",
+    )
+    _check(bool(np.isnan(dset[probe[0]])), f"{SERIES_PATH}: unwritten chunk value")
+
+
 def _verify_bigchunk(f: h5py.File, spec: BigChunkSpec, stream: bytes) -> None:
     dset = f[spec.path]
     dsid = dset.id
@@ -436,8 +552,8 @@ def _verify_bigchunk(f: h5py.File, spec: BigChunkSpec, stream: bytes) -> None:
 
 def generate_sparse(ctx: FixtureContext) -> FixtureResult:
     """huge_sparse.h5: a 1.1 TB chunked dataset with a few written chunks, two datasets
-    holding one 128 MiB and one 2 GiB chunk, and a 10**10 x 10**6 int64 grid with 12 written
-    chunks."""
+    holding one 128 MiB and one 2 GiB chunk, a 10**10 x 10**6 int64 grid with 12 written
+    chunks and a 10**9-point float64 column with 16 written chunks."""
     written = pick_sparse_chunks(ctx.rng(SPARSE_NAME), ctx.profile.sparse_chunks)
     final = ctx.path(SPARSE_FILE)
     streams: dict[str, bytes] = {}
@@ -450,11 +566,15 @@ def generate_sparse(ctx: FixtureContext) -> FixtureResult:
                 streams[spec.name] = _write_bigchunk(f, spec)
             ctx.log(f"{GRID_PATH}: writing {len(GRID_WRITTEN)} chunks of {GRID_CHUNKS}")
             _write_grid(f)
+            # Last, so that no object or chunk written above moves.
+            ctx.log(f"{SERIES_PATH}: writing {len(SERIES_WRITTEN)} chunks of {SERIES_CHUNK_ROWS}")
+            _write_series(f)
         with h5py.File(partial, "r") as f:
             _verify_sparse(f, written)
             for spec in BIG_CHUNKS:
                 _verify_bigchunk(f, spec, streams[spec.name])
             _verify_grid(f)
+            _verify_series(f)
         size = partial.stat().st_size
         _check(size < 64 * _MIB, f"{SPARSE_FILE} is {size} bytes; it should stay small")
 
@@ -505,6 +625,23 @@ def generate_sparse(ctx: FixtureContext) -> FixtureResult:
         "unwritten_chunk": list(GRID_UNWRITTEN),
         "formula": GRID_FORMULA,
         "chunk_index": "v1 B-tree (default libver)",
+    }
+    info[SERIES_NAME] = {
+        "path": SERIES_PATH,
+        "shape": [SERIES_ROWS],
+        "chunks": [SERIES_CHUNK_ROWS],
+        "chunk_grid": [SERIES_CHUNK_COUNT],
+        "dtype": "float64",
+        # A string: JSON has no NaN (json.dumps would write the non-standard token NaN).
+        "fillvalue": "nan",
+        "filters": list(SERIES_FILTERS),
+        "zstd_level": SERIES_ZSTD_LEVEL,
+        "logical_bytes": SERIES_ROWS * 8,
+        "chunk_bytes": SERIES_CHUNK_BYTES,
+        # Chunk indices along the only axis (chunk c holds rows [c * 2**19, (c + 1) * 2**19)).
+        "written_chunks": list(SERIES_WRITTEN),
+        "unwritten_chunk": SERIES_UNWRITTEN,
+        "formula": SERIES_FORMULA,
     }
     return FixtureResult(SPARSE_NAME, files=[SPARSE_FILE], info=info)
 

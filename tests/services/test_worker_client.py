@@ -12,12 +12,14 @@ run everywhere.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import errno
 import gc
 import logging
 import multiprocessing
 import multiprocessing.context
 import os
+import pickle
 import queue
 import signal
 import sys
@@ -37,20 +39,22 @@ from pytestqt.qtbot import QtBot
 
 from tests import guard
 from tests.conftest import FixtureStore
+from tests.fakes import worker as fake_worker
 from tests.services.plain import assert_plain
-from tests.timing import ui_limit
+from tests.timing import limit, ui_limit
 from tinyh5.core.budget import WORKER, MemoryBudget
 from tinyh5.core.filehandle import FileKey, LocalH5File
 from tinyh5.core.nodeinfo import child_entries
 from tinyh5.core.util import MiB
 from tinyh5.services import worker_client as wc
+from tinyh5.services.plot_types import ColumnRef, ScanPartial, ScanResult, ScanSpec
 from tinyh5.services.ports import WorkerPort
 from tinyh5.services.requests import Priority
 from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV, malloc_env
 from tinyh5.services.types import Kind
 from tinyh5.services.worker_client import WorkerClient
 from tinyh5.services.worker_main import CHILD_HOOK_ENV
-from tinyh5.services.worker_protocol import WOp, WReply
+from tinyh5.services.worker_protocol import WOp, WProgress, WReply, WRequest
 
 pytestmark = pytest.mark.gui
 
@@ -92,6 +96,10 @@ def _key(path: Path) -> tuple[int, int, int, int]:
 
 def _state(client: WorkerClient) -> str:
     return client.state  # a call, so the type checker does not narrow the property
+
+
+def _pid(port: WorkerPort) -> int | None:
+    return port.pid  # a call, so the type checker does not narrow the property
 
 
 def _hard_kill(pid: int) -> None:
@@ -744,6 +752,155 @@ def test_submit_passes_the_m3_fields_through_as_plain_values(
     assert got.items == []
 
 
+# ------------------------------------------------------------------ step jobs (M4 4.2.6)
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Spec:
+    """Stands for a ``plot_types.ScanSpec`` (a frozen, plain record)."""
+
+    path: str
+    n: int
+    key: dict[str, object]
+
+
+def _drain(client: WorkerClient) -> list[WRequest]:
+    """The requests waiting in the writer's queue of a client that was not started."""
+    sent: list[WRequest] = []
+    while True:
+        try:
+            item = client._shared.queue.get_nowait()
+        except queue.Empty:
+            return sent
+        if item[0] == "send":
+            sent.append(item[1])
+
+
+def test_submit_passes_the_spec_through_and_keeps_on_progress(
+    make_client: Callable[..., WorkerClient],
+) -> None:
+    """``spec`` becomes ``WRequest.spec`` as given (the same object, never converted);
+    ``on_progress`` is kept beside ``on_reply`` and dropped by ``cancel`` (M4 4.2.6)."""
+    client = make_client()  # not started: the requests wait in the writer's queue
+    got = Replies()
+    progress: list[WProgress] = []
+    spec = _Spec("/series_1e9", 10**9, {"size": np.int64(2**40)})
+    scan = client.submit(
+        WOp.SCAN,
+        file_path="/data/données.h5",
+        file_key=(1, 2, 3, 4),
+        group="/series_1e9",
+        spec=spec,
+        priority=Priority.METADATA,
+        on_reply=got,
+        on_progress=progress.append,
+    )
+    view = client.submit(
+        WOp.M4_RANGE,
+        file_path="/data/données.h5",
+        file_key=(1, 2, 3, 4),
+        spec=spec,
+        on_reply=got,
+    )
+    count = client.submit(WOp.COUNT, file_path="/x.h5", file_key=(1, 2, 3, 4), on_reply=got)
+    first, second, third = _drain(client)
+    assert (first.rid, first.op, first.priority) == (scan, WOp.SCAN, int(Priority.METADATA))
+    assert first.spec is spec
+    assert (second.rid, second.op, second.spec) == (view, WOp.M4_RANGE, spec)
+    assert (third.rid, third.spec) == (count, None)
+    assert client._progress == {scan: progress.append}  # only the request that gave one
+    assert set(client._callbacks) == {scan, view, count}
+    client.cancel(scan)
+    assert scan not in client._progress
+    assert scan not in client._callbacks
+    client.close()
+    assert client._progress == {}
+    assert got.items == []
+    assert progress == []
+
+
+def test_on_progress_is_dropped_with_the_reply(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], wide: Path
+) -> None:
+    client = make_client()
+    client.start()
+    _ready(qtbot, client)
+    got = Replies()
+    progress: list[WProgress] = []
+    rid = _count(client, wide, got, on_progress=progress.append)
+    assert rid in client._progress
+    qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    assert got.last.value == WIDE_LINKS
+    assert client._progress == {}
+    assert progress == []
+
+
+def test_on_progress_is_dropped_when_the_worker_is_unavailable(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], wide: Path
+) -> None:
+    client = make_client()
+    client._set_state("unavailable")  # as after a fourth crash (degraded mode)
+    got = Replies()
+    progress: list[WProgress] = []
+    _count(client, wide, got, on_progress=progress.append)
+    qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    assert got.last.error is not None
+    assert got.last.error.kind == "WorkerUnavailable"
+    assert client._progress == {}
+    assert progress == []
+
+
+@FREEZE
+def test_on_progress_is_dropped_on_a_crash(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], wide: Path
+) -> None:
+    client = make_client()
+    client.start()
+    pid = _ready(qtbot, client)
+    os.kill(pid, signal.SIGSTOP)  # nothing is answered before the crash
+    got = Replies()
+    progress: list[WProgress] = []
+    rids = [_count(client, wide, got, on_progress=progress.append) for _ in range(2)]
+    assert set(client._progress) == set(rids)
+    qtbot.waitUntil(lambda: _sent(client, rids[0]), timeout=REPLY_MS)
+    os.kill(pid, signal.SIGKILL)
+    qtbot.waitUntil(lambda: len(got.items) == 2, timeout=REPLY_MS)
+    assert {r.error.kind for r in got.items if r.error is not None} == {"WorkerCrashed"}
+    assert client._progress == {}
+    assert progress == []
+    _respawned(qtbot, client, pid)
+
+
+def test_worker_restarted_error() -> None:
+    """The reply of a step job whose process the client ended (M4 3.7, 4.2.6)."""
+    error = wc.WORKER_RESTARTED
+    assert "WORKER_RESTARTED" in wc.__all__
+    assert error.kind == "WorkerRestarted"
+    assert error.user_message == "The background worker was restarted before this work finished."
+    assert error.hint == "TinyH5 restarted it. Try again."
+    assert error.kind not in {wc.WORKER_CRASHED.kind, wc.WORKER_UNAVAILABLE.kind}
+    assert error == fake_worker.WORKER_RESTARTED  # the fake answers its step jobs alike
+    assert_plain(error)
+    assert pickle.loads(pickle.dumps(error)) == error  # noqa: S301
+
+
+def test_pid_names_the_current_process(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient]
+) -> None:
+    client = make_client()
+    port: WorkerPort = client
+    assert _pid(port) is None  # nothing runs before start()
+    client.start()
+    pid = _ready(qtbot, client)
+    assert _pid(port) == pid
+    info = client.worker_info
+    assert info is not None
+    assert info["pid"] == pid
+    client.restart()
+    new_pid = _respawned(qtbot, client, pid)
+    assert _pid(port) == new_pid != pid
+    client.close()
+    assert _pid(port) is None  # the process ended with the client
+
+
 # ------------------------------------------------------------------ allocator policy (M3 3.7)
 #: The variables a spawned worker must start with on this platform.
 POLICY = malloc_env()
@@ -999,3 +1156,359 @@ def test_grid_jobs_in_the_worker_process(
     for reply in got.items:
         assert_plain(reply, max_items=None)
     assert budget.used(WORKER) == got.items[-1].worker_used > 0
+
+
+# ------------------------------------------------------------------ step jobs in a real child
+#: The scan column: float64 in gzip 8 MiB chunks (2**20 rows), the saw of ``/series_1e9``, so
+#: the file stays small while each chunk takes a real gzip decode [SC15].
+SCAN_CHUNK = 1 << 20
+SCAN_CHUNKS = 16
+SCAN_N = SCAN_CHUNK * SCAN_CHUNKS
+#: Budget of the step-job tests: the panel harness's 512 MiB (worker share 76.8 MiB).
+STEP_BUDGET = 512 * MiB
+#: Repeats of the cancel timing (rule 44: the median of at least 5).
+CANCEL_REPEATS = 5
+
+
+@pytest.fixture(scope="module")
+def gzip_column(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("scan") / "gzip_8m.h5"
+    with h5py.File(path, "w") as f:
+        ds = f.create_dataset(
+            "/col",
+            shape=(SCAN_N,),
+            dtype="f8",
+            chunks=(SCAN_CHUNK,),
+            compression="gzip",
+            compression_opts=1,
+            shuffle=True,
+        )
+        for k in range(SCAN_CHUNKS):
+            rows = np.arange(k * SCAN_CHUNK, (k + 1) * SCAN_CHUNK, dtype=np.int64)
+            ds[k * SCAN_CHUNK : (k + 1) * SCAN_CHUNK] = (rows % 65_536).astype(np.float64)
+    return path
+
+
+def _scan_spec(scan_id: int, *, partial_ms: float = 0.0) -> ScanSpec:
+    return ScanSpec(
+        view=("plot", 0),
+        gen=1,
+        scan_id=scan_id,
+        path="/col",
+        refs=(ColumnRef("/col"),),
+        roles=("y",),
+        n=SCAN_N,
+        pyramid=True,
+        emit_from=1,
+        ui_from=2,
+        file_levels=(),
+        cache_dir=None,
+        cache_cap=0,
+        cache_min_free=0,
+        cache_final=None,
+        cache_key=None,
+        min_cache_s=0.0,
+        hist=None,
+        density=None,
+        known_stats=(),
+        partial_ms=partial_ms,
+        hist_ms=0.0,
+        density_ms=0.0,
+    )
+
+
+class Progress:
+    """``on_progress`` of a request: every ``WProgress`` with the parent's ``worker`` mirror
+    as it was when the message was delivered."""
+
+    def __init__(self, budget: MemoryBudget) -> None:
+        self.budget = budget
+        self.items: list[WProgress] = []
+        self.mirrored: list[int] = []
+
+    def __call__(self, progress: WProgress) -> None:
+        assert threading.current_thread() is threading.main_thread()
+        self.items.append(progress)
+        self.mirrored.append(self.budget.used(WORKER))
+
+
+def _scan(
+    client: WorkerClient,
+    path: Path,
+    got: Replies,
+    progress: Progress,
+    scan_id: int = 1,
+    **kw: Any,
+) -> int:
+    return client.submit(
+        WOp.SCAN,
+        file_path=str(path),
+        file_key=_key(path),
+        group="/col",
+        spec=_scan_spec(scan_id),
+        priority=Priority.METADATA,
+        on_reply=got,
+        on_progress=progress,
+        **kw,
+    )
+
+
+def _spy_on_sends(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """The rids the writer thread sends (or keeps for the next process) from now on: the
+    requests still live when it takes them (it skips the others)."""
+    sent: list[int] = []
+    real = wc._send_job
+
+    def spy(shared: Any, request: WRequest) -> None:
+        with shared.lock:
+            live = request.rid in shared.live
+        if live:
+            sent.append(request.rid)
+        real(shared, request)
+
+    monkeypatch.setattr(wc, "_send_job", spy)
+    return sent
+
+
+def test_progress_reaches_on_progress_and_mirrors_the_worker_usage(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], gzip_column: Path
+) -> None:
+    """A real child's ``WProgress`` messages reach ``on_progress`` on the UI thread before the
+    reply, each mirrored into the parent's ``worker`` account first; the reply is the exact
+    ``ScanResult``."""
+    budget = MemoryBudget(STEP_BUDGET)
+    client = make_client(budget=budget)
+    client.start()
+    _ready(qtbot, client)
+    got = Replies()
+    progress = Progress(budget)
+    rid = _scan(client, gzip_column, got, progress)
+    qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    reply = got.last
+    assert reply.ok, reply.error
+    result = reply.value
+    assert isinstance(result, ScanResult)
+    assert result.rows_done == SCAN_N
+    assert result.stats[0].n_finite == SCAN_N
+    assert (result.stats[0].min, result.stats[0].max) == (0.0, 65_535.0)
+    assert progress.items, "no progress arrived"
+    assert all(p.rid == rid for p in progress.items)
+    assert all(isinstance(p.value, ScanPartial) for p in progress.items)
+    assert all(p.files_open == 1 for p in progress.items)
+    assert progress.mirrored == [p.worker_used for p in progress.items]
+    assert max(progress.mirrored) > 0  # the scan's reservation, seen from the parent
+    rows = [p.value.rows_done for p in progress.items if isinstance(p.value, ScanPartial)]
+    assert rows == sorted(rows)
+    assert rid not in client._progress
+    assert rid not in client._steps
+
+
+def test_progress_stops_after_cancel_and_cancel_answers_quickly(
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    gzip_column: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+) -> None:
+    """Cancelling a running scan of gzip 8 MiB chunks: nothing more reaches the request, and
+    the child answers its CANCEL within ``limit(200, 1000)`` ms (median of 5; measured 2.0-23.3
+    ms in the prototype [SC15]); the parent's mirror returns to the child's usage."""
+    budget = MemoryBudget(STEP_BUDGET)
+    client = make_client(budget=budget)
+    client.start()
+    _ready(qtbot, client)
+    answered: dict[int, float] = {}
+    real_emit = wc._emit
+
+    def spy(shared: Any, bridge_ref: Any, item: object) -> None:
+        if isinstance(item, wc._Reply) and item.reply.rid > 0:
+            answered.setdefault(item.reply.rid, time.perf_counter())
+        real_emit(shared, bridge_ref, item)
+
+    monkeypatch.setattr(wc, "_emit", spy)
+    latencies: list[float] = []
+    for i in range(CANCEL_REPEATS):
+        got = Replies()
+        progress = Progress(budget)
+        rid = _scan(client, gzip_column, got, progress, scan_id=i + 1)
+        qtbot.waitUntil(lambda p=progress: bool(p.items), timeout=REPLY_MS)  # type: ignore[misc]
+        t0 = time.perf_counter()
+        client.cancel(rid)
+        qtbot.waitUntil(lambda r=rid: r in answered, timeout=REPLY_MS)  # type: ignore[misc]
+        latencies.append((answered[rid] - t0) * 1e3)
+        seen = len(progress.items)
+        qtbot.wait(50)  # any late message is dispatched by now
+        assert len(progress.items) == seen
+        assert got.items == []
+        assert rid not in client._progress
+    latencies.sort()
+    median = latencies[len(latencies) // 2]
+    record_property("cancel_to_reply_ms", {"median": median, "max": latencies[-1]})
+    assert median <= limit(200, 1000), latencies
+    qtbot.waitUntil(lambda: client._deadlines == {}, timeout=REPLY_MS)
+
+
+def test_progress_of_an_ended_process_is_dropped(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], budget: MemoryBudget
+) -> None:
+    """``_Progress`` of an epoch that is not the current one, or that the client ended, never
+    reaches ``on_progress`` and never moves the mirror; the current one does."""
+    client = make_client()
+    client.start()
+    _ready(qtbot, client)
+    got = Replies()
+    progress = Progress(budget)
+    rid = client.submit(
+        WOp.SCAN,
+        file_path="/nowhere.h5",
+        file_key=(1, 2, 3, 4),
+        spec=_scan_spec(1),
+        on_reply=got,
+        on_progress=progress,
+    )
+    with client._shared.lock:
+        epoch = client._shared.epoch
+    before = budget.used(WORKER)
+    client._on_item(wc._Progress(epoch - 1, WProgress(rid, "old", before + 1_000_000, 1)))
+    assert progress.items == []
+    assert budget.used(WORKER) == before
+    client._on_item(wc._Progress(epoch, WProgress(rid, "now", before + 4_096, 1)))
+    assert [p.value for p in progress.items] == ["now"]
+    assert progress.mirrored == [before + 4_096]
+    with client._shared.lock:
+        client._shared.ended.add(epoch)
+    client._on_item(wc._Progress(epoch, WProgress(rid, "ended", 1, 1)))
+    assert [p.value for p in progress.items] == ["now"]
+    with client._shared.lock:
+        client._shared.ended.discard(epoch)
+    client.cancel(rid)
+    client._on_item(wc._Progress(epoch, WProgress(rid, "cancelled", 1, 1)))
+    assert [p.value for p in progress.items] == ["now"]
+
+
+@FREEZE
+def test_restart_answers_a_scan_worker_restarted_and_resends_one_shots(
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    gzip_column: Path,
+    wide: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``restart()`` with a SCAN in flight and a COUNT waiting in the same (frozen) process:
+    the scan is answered ``WORKER_RESTARTED`` at once on the UI thread and never sent to the new
+    process; the COUNT is sent again and answered there."""
+    budget = MemoryBudget(STEP_BUDGET)
+    client = make_client(budget=budget)
+    client.start()
+    pid = _ready(qtbot, client)
+    scan_got = Replies()
+    progress = Progress(budget)
+    scan = _scan(client, gzip_column, scan_got, progress)
+    qtbot.waitUntil(lambda: bool(progress.items), timeout=REPLY_MS)
+    os.kill(pid, signal.SIGSTOP)  # the scan stays outstanding in this process
+    count_got = Replies()
+    count = _count(client, wide, count_got)
+    qtbot.waitUntil(lambda: _sent(client, count), timeout=REPLY_MS)
+    assert _sent(client, scan)
+    sends = _spy_on_sends(monkeypatch)
+    seen = len(progress.items)
+    client.restart()
+    assert [r.rid for r in scan_got.items] == [scan]  # answered inside restart()
+    assert scan_got.last.error == wc.WORKER_RESTARTED
+    assert scan not in client._callbacks
+    assert scan not in client._steps
+    with client._shared.lock:
+        assert scan not in client._shared.live
+        assert scan not in client._shared.sent
+        assert scan not in client._shared.backlog
+    _respawned(qtbot, client, pid)
+    qtbot.waitUntil(lambda: bool(count_got.items), timeout=REPLY_MS)
+    assert count_got.last.value == WIDE_LINKS
+    assert count in sends
+    assert scan not in sends
+    assert len(progress.items) == seen
+    assert len(scan_got.items) == 1
+    assert _gone(pid)
+
+
+@FREEZE
+def test_the_kill_of_an_overdue_cancel_answers_a_scan_worker_restarted(  # noqa: PLR0917
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    gzip_column: Path,
+    long_attr: Path,
+    wide: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long job runs between two steps of a METADATA scan and is cancelled while it is stuck
+    (frozen): the kill after ``kill_after_s`` answers the scan ``WORKER_RESTARTED`` and never
+    re-sends it; a COUNT waiting in the killed process is answered by the new one; the kill is
+    not a crash."""
+    budget = MemoryBudget(LONG_BUDGET)
+    client = make_client(kill_after_s=0.3, budget=budget)
+    states: list[object] = []
+    client.stateChanged.connect(states.append)
+    client.start()
+    pid = _ready(qtbot, client)
+    scan_got = Replies()
+    progress = Progress(budget)
+    scan = _scan(client, gzip_column, scan_got, progress)
+    qtbot.waitUntil(lambda: bool(progress.items), timeout=REPLY_MS)
+    stuck = Replies()
+    long_rid = _long_job(client, long_attr, stuck)  # VISIBLE: runs before the next scan step
+    _freeze_while_running(qtbot, client, long_rid, pid)
+    count_got = Replies()
+    count = _count(client, wide, count_got)
+    qtbot.waitUntil(lambda: _sent(client, count), timeout=REPLY_MS)
+    sends = _spy_on_sends(monkeypatch)
+    client.cancel(long_rid)
+    qtbot.waitUntil(lambda: bool(scan_got.items), timeout=REPLY_MS)
+    assert scan_got.last.rid == scan
+    assert scan_got.last.error == wc.WORKER_RESTARTED
+    _respawned(qtbot, client, pid)
+    qtbot.waitUntil(lambda: bool(count_got.items), timeout=REPLY_MS)
+    assert count_got.last.value == WIDE_LINKS
+    assert count in sends
+    assert scan not in sends
+    assert long_rid not in sends
+    assert stuck.items == []
+    assert len(scan_got.items) == 1
+    assert client.state == "ready"
+    assert "unavailable" not in states
+    assert _gone(pid)
+
+
+def test_a_step_job_answered_before_a_restart_is_delivered(
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    gzip_column: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reader took a scan's reply but the UI thread had not dispatched it when the client
+    ended the process: it is delivered as the scan's result, not ``WORKER_RESTARTED``."""
+    budget = MemoryBudget(STEP_BUDGET)
+    client = make_client(budget=budget)
+    client.start()
+    pid = _ready(qtbot, client)
+    arrived = threading.Event()
+    wanted: list[int] = []
+    real_emit = wc._emit
+
+    def spy(shared: Any, bridge_ref: Any, item: object) -> None:
+        real_emit(shared, bridge_ref, item)
+        if isinstance(item, wc._Reply) and item.reply.rid in wanted:
+            arrived.set()
+
+    monkeypatch.setattr(wc, "_emit", spy)
+    got = Replies()
+    progress = Progress(budget)
+    rid = _scan(client, gzip_column, got, progress)
+    wanted.append(rid)
+    assert arrived.wait(REPLY_MS / 1000)  # the UI thread dispatches nothing meanwhile
+    client.restart()
+    assert got.items == []  # not failed: its reply is on its way
+    _respawned(qtbot, client, pid)
+    qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    assert len(got.items) == 1
+    assert got.last.ok, got.last.error
+    assert isinstance(got.last.value, ScanResult)

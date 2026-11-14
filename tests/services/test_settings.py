@@ -1,6 +1,6 @@
 """Settings over one INI file: typed round trips across processes, validation, corruption
 (contract 4.13, 8.1) [S13][S14][S15]; the six Milestone 3 keys (M3 contract 4.2.12, 8.1.2);
-AppPaths."""
+the Plot tab and the eleven plot keys of Milestone 4 (M4 contract 4.2.8, 8.1.2); AppPaths."""
 
 from __future__ import annotations
 
@@ -11,24 +11,44 @@ import sys
 from pathlib import Path
 from typing import Any, get_args
 
+import numpy as np
 import platformdirs
 import pytest
 from PySide6.QtCore import QByteArray, QSettings
 
+from tinyh5.core import stats
 from tinyh5.services import cells
 from tinyh5.services import settings as settings_module
 from tinyh5.services.paths import APP_DIR_ENV, AppPaths
 from tinyh5.services.settings import (
+    BELOW_SIZE_MAX,
+    CACHE_CAP_MAX_BYTES,
+    DEFAULT_BELOW_SIZES,
+    DEFAULT_CACHE_CAP_BYTES,
+    DEFAULT_DATA_BELOW,
     DEFAULT_DATASET_TAB,
+    DEFAULT_DENSITY_THRESHOLD,
     DEFAULT_FLOAT_DECIMALS,
     DEFAULT_FLOAT_FORMAT,
+    DEFAULT_HIST_BINS,
+    DEFAULT_HIST_LOG_Y,
     DEFAULT_INT_FORMAT,
     DEFAULT_LAST_WIDTHS,
     DEFAULT_PIN_INDEX,
+    DEFAULT_PLOT_GRID_LINES,
+    DEFAULT_PLOT_LEGEND,
+    DEFAULT_SERIES_PANEL,
     DEFAULT_THOUSANDS_SEPARATOR,
+    DENSITY_THRESHOLD_MAX,
+    DENSITY_THRESHOLD_MIN,
     FLOAT_DECIMALS_MAX,
+    HIST_BIN_CHOICES,
+    SERIES_PANEL_WIDTH_MAX,
+    SERIES_PANEL_WIDTH_MIN,
     SETTINGS_VERSION,
+    DatasetTab,
     Settings,
+    snap_hist_bins,
 )
 
 RECENT = [
@@ -64,6 +84,16 @@ print(json.dumps({
     "thousands_separator": s.thousands_separator(),
     "pin_index": s.pin_index(),
     "dataset_tab": s.dataset_tab(),
+    "density_threshold": s.density_threshold(),
+    "hist_bins": s.hist_bins(),
+    "hist_log_y": s.hist_log_y(),
+    "plot_grid_lines": s.plot_grid_lines(),
+    "plot_legend": s.plot_legend(),
+    "data_below": s.data_below(),
+    "export_dir": s.export_dir(),
+    "cache_cap_bytes": s.cache_cap_bytes(),
+    "series_panel": list(s.series_panel()),
+    "below_sizes": list(s.below_sizes()),
 }))
 """
 
@@ -85,6 +115,20 @@ DEFAULTS: dict[str, Any] = {
     "pin_index": True,
     "dataset_tab": "data",
 }
+#: What a fresh process reads for the eleven plot keys of a file that has none (M4 4.2.8).
+PLOT_DEFAULTS: dict[str, Any] = {
+    "density_threshold": 200_000,
+    "hist_bins": 100,
+    "hist_log_y": False,
+    "plot_grid_lines": True,
+    "plot_legend": True,
+    "data_below": False,
+    "export_dir": "",
+    "cache_cap_bytes": 1 << 30,
+    "series_panel": [240, False],
+    "below_sizes": [600, 300],
+}
+DEFAULTS.update(PLOT_DEFAULTS)
 
 
 def read_in_subprocess(path: Path) -> dict[str, Any]:
@@ -149,6 +193,7 @@ def test_round_trip_through_a_subprocess(tmp_path: Path) -> None:
         "thousands_separator": "thin_space",
         "pin_index": False,
         "dataset_tab": "summary",
+        **PLOT_DEFAULTS,
     }
 
 
@@ -204,7 +249,19 @@ def test_bad_values_read_as_defaults(tmp_path: Path) -> None:
         "thousands_separator=,\n"
         "pin_index=perhaps\n"
         "[center]\n"
-        "dataset_tab=plot\n",
+        "dataset_tab=image\n"
+        "[plot]\n"
+        "density_threshold=999\n"
+        "hist_bins=0\n"
+        "hist_log_y=perhaps\n"
+        "grid_lines=2\n"
+        "legend=nope\n"
+        "data_below=yes\n"
+        "export_dir=relative/folder\n"
+        "cache_cap_bytes=-1\n"
+        "series_panel_width=159\n"
+        "series_panel_collapsed=maybe\n"
+        "below_sizes=600\n",
     )
     got = read_in_subprocess(ini)
     assert got == DEFAULTS
@@ -355,7 +412,7 @@ M3_VALUES: dict[str, list[Any]] = {
     "int_format": ["plain", "grouped", "hex"],
     "thousands_separator": ["comma", "underscore", "space", "apostrophe", "thin_space"],
     "pin_index": [True, False],
-    "dataset_tab": ["data", "summary"],
+    "dataset_tab": ["data", "plot", "summary"],
 }
 
 
@@ -469,7 +526,7 @@ def test_m3_values_written_by_hand(tmp_path: Path, line: str, key: str, expected
         ("set_float_decimals", True),
         ("set_int_format", "octal"),
         ("set_thousands_separator", ","),
-        ("set_dataset_tab", "plot"),
+        ("set_dataset_tab", "image"),
     ],
 )
 def test_m3_setters_refuse_unknown_values(settings: Settings, setter: str, value: object) -> None:
@@ -480,8 +537,6 @@ def test_m3_setters_refuse_unknown_values(settings: Settings, setter: str, value
 
 
 def test_m3_decimals_accept_numpy_integers(settings: Settings) -> None:
-    import numpy as np
-
     settings.set_float_decimals(np.int64(9))  # type: ignore[arg-type]
     assert settings.float_decimals() == 9
     settings.sync()
@@ -675,3 +730,459 @@ def test_set_number_format_needs_a_number_format(settings: Settings) -> None:
     with pytest.raises(TypeError, match="NumberFormat"):
         settings.set_number_format({"float_mode": "auto"})  # type: ignore[arg-type]
     assert settings.number_format() == cells.NumberFormat()
+
+
+# -- Milestone 4: the Plot tab and the plot keys (contract 4.2.8) ------------------------------
+
+#: The contract's histogram bin choices (4.1.2 ``stats.BIN_CHOICES``), copied from the contract.
+CONTRACT_BIN_CHOICES = (
+    10, 20, 25, 40, 50, 100, 120, 200, 250, 360, 400, 500, 600, 720, 800,
+    900, 1_000, 1_200, 1_440, 1_600, 1_800, 2_000, 2_400,
+)  # fmt: skip
+
+
+def _plot_values(folder: Path) -> list[dict[str, Any]]:
+    """Five sets of accepted values of the twelve keys (the dataset tab and the eleven plot
+    keys) as a fresh process reads them; the export folders exist."""
+    first = folder / "exports é, 数据; #1"
+    second = folder / "second"
+    first.mkdir()
+    second.mkdir()
+    return [
+        {
+            "dataset_tab": "plot",
+            "density_threshold": DENSITY_THRESHOLD_MIN,
+            "hist_bins": 10,
+            "hist_log_y": True,
+            "plot_grid_lines": False,
+            "plot_legend": False,
+            "data_below": True,
+            "export_dir": str(first),
+            "cache_cap_bytes": 0,
+            "series_panel": [SERIES_PANEL_WIDTH_MIN, True],
+            "below_sizes": [1, 1],
+        },
+        {
+            "dataset_tab": "summary",
+            "density_threshold": DENSITY_THRESHOLD_MAX,
+            "hist_bins": 2_400,
+            "hist_log_y": False,
+            "plot_grid_lines": True,
+            "plot_legend": True,
+            "data_below": False,
+            "export_dir": str(second),
+            "cache_cap_bytes": CACHE_CAP_MAX_BYTES,  # beyond 32 bits
+            "series_panel": [SERIES_PANEL_WIDTH_MAX, False],
+            "below_sizes": [BELOW_SIZE_MAX, BELOW_SIZE_MAX],
+        },
+        {
+            "dataset_tab": "data",
+            "density_threshold": 199_999,
+            "hist_bins": 1_440,
+            "hist_log_y": True,
+            "plot_grid_lines": True,
+            "plot_legend": False,
+            "data_below": True,
+            "export_dir": "",
+            "cache_cap_bytes": (5 << 30) + 7,
+            "series_panel": [241, True],
+            "below_sizes": [750, 2],
+        },
+        {
+            "dataset_tab": "plot",
+            "density_threshold": 200_001,
+            "hist_bins": 360,
+            "hist_log_y": False,
+            "plot_grid_lines": False,
+            "plot_legend": True,
+            "data_below": False,
+            "export_dir": str(first),
+            "cache_cap_bytes": 1,
+            "series_panel": [400, False],
+            "below_sizes": [3_000, 4_500],
+        },
+        {
+            "dataset_tab": "data",
+            "density_threshold": 1_000_000,
+            "hist_bins": 25,
+            "hist_log_y": True,
+            "plot_grid_lines": True,
+            "plot_legend": True,
+            "data_below": True,
+            "export_dir": str(second),
+            "cache_cap_bytes": 1 << 30,
+            "series_panel": [160, False],
+            "below_sizes": [600, 300],
+        },
+    ]
+
+
+def _store(s: Settings, values: dict[str, Any]) -> None:
+    """Write ``values`` (keys as in the subprocess reader) through the public setters."""
+    s.set_dataset_tab(values["dataset_tab"])
+    s.set_density_threshold(values["density_threshold"])
+    s.set_hist_bins(values["hist_bins"])
+    s.set_hist_log_y(values["hist_log_y"])
+    s.set_plot_grid_lines(values["plot_grid_lines"])
+    s.set_plot_legend(values["plot_legend"])
+    s.set_data_below(values["data_below"])
+    s.set_export_dir(values["export_dir"])
+    s.set_cache_cap_bytes(values["cache_cap_bytes"])
+    s.set_series_panel(*values["series_panel"])
+    s.set_below_sizes(*values["below_sizes"])
+
+
+def _read_back(s: Settings) -> dict[str, Any]:
+    """The twelve keys as this process reads them (same shapes as the subprocess reader)."""
+    return {
+        "dataset_tab": s.dataset_tab(),
+        "density_threshold": s.density_threshold(),
+        "hist_bins": s.hist_bins(),
+        "hist_log_y": s.hist_log_y(),
+        "plot_grid_lines": s.plot_grid_lines(),
+        "plot_legend": s.plot_legend(),
+        "data_below": s.data_below(),
+        "export_dir": s.export_dir(),
+        "cache_cap_bytes": s.cache_cap_bytes(),
+        "series_panel": list(s.series_panel()),
+        "below_sizes": list(s.below_sizes()),
+    }
+
+
+def test_plot_defaults(settings: Settings) -> None:
+    assert get_args(DatasetTab) == ("data", "plot", "summary")
+    assert settings.dataset_tab() == DEFAULT_DATASET_TAB == "data"
+    assert settings.density_threshold() == DEFAULT_DENSITY_THRESHOLD == 200_000
+    assert settings.hist_bins() == DEFAULT_HIST_BINS == 100
+    assert settings.hist_log_y() is DEFAULT_HIST_LOG_Y is False
+    assert settings.plot_grid_lines() is DEFAULT_PLOT_GRID_LINES is True
+    assert settings.plot_legend() is DEFAULT_PLOT_LEGEND is True
+    assert settings.data_below() is DEFAULT_DATA_BELOW is False
+    assert settings.export_dir() == ""
+    assert settings.cache_cap_bytes() == DEFAULT_CACHE_CAP_BYTES == 1 << 30
+    assert settings.series_panel() == DEFAULT_SERIES_PANEL == (240, False)
+    assert settings.below_sizes() == DEFAULT_BELOW_SIZES == (600, 300)
+    assert (DENSITY_THRESHOLD_MIN, DENSITY_THRESHOLD_MAX) == (1_000, 10_000_000)
+    assert CACHE_CAP_MAX_BYTES == 64 * 2**30
+    assert (SERIES_PANEL_WIDTH_MIN, SERIES_PANEL_WIDTH_MAX) == (160, 640)
+    assert not settings.path.exists()  # reading never creates the file
+
+
+@pytest.mark.parametrize("index", range(5))
+def test_plot_keys_round_trip_through_a_subprocess(tmp_path: Path, index: int) -> None:
+    """The twelve keys (the dataset tab with ``plot`` and the eleven plot keys) survive a
+    restart with their types (INI loses them [S14]), each set read back in this process too."""
+    ini = tmp_path / "settings.ini"
+    chosen = _plot_values(tmp_path)[index]
+    s = Settings(ini)
+    _store(s, chosen)
+    assert _read_back(s) == chosen
+    s.sync()
+    got = read_in_subprocess(ini)
+    assert {key: got[key] for key in chosen} == chosen
+    for key in ("density_threshold", "hist_bins", "cache_cap_bytes"):
+        assert type(got[key]) is int
+    for key in ("hist_log_y", "plot_grid_lines", "plot_legend", "data_below"):
+        assert type(got[key]) is bool
+    assert [type(v) for v in got["series_panel"]] == [int, bool]
+    assert [type(v) for v in got["below_sizes"]] == [int, int]
+    assert {key: got[key] for key in M3_VALUES if key != "dataset_tab"} == {
+        key: DEFAULTS[key] for key in M3_VALUES if key != "dataset_tab"
+    }  # the plot keys write nothing else
+
+
+def test_plot_keys_are_stored_as_plain_values(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    folder = tmp_path / "out"
+    folder.mkdir()
+    s = Settings(ini)
+    s.set_dataset_tab("plot")
+    s.set_density_threshold(150_000)
+    s.set_hist_bins(200)
+    s.set_hist_log_y(True)
+    s.set_plot_grid_lines(False)
+    s.set_plot_legend(False)
+    s.set_data_below(True)
+    s.set_export_dir(str(folder))
+    s.set_cache_cap_bytes(5 * 2**30)
+    s.set_series_panel(300, True)
+    s.set_below_sizes(640, 320)
+    s.sync()
+    lines = ini.read_text("utf-8").splitlines()
+    for line in (
+        "[center]",
+        "dataset_tab=plot",
+        "[plot]",
+        "density_threshold=150000",
+        "hist_bins=200",
+        "hist_log_y=true",
+        "grid_lines=false",
+        "legend=false",
+        "data_below=true",
+        f"export_dir={folder}",
+        "cache_cap_bytes=5368709120",
+        "series_panel_width=300",
+        "series_panel_collapsed=true",
+        "below_sizes=640, 320",
+    ):
+        assert line in lines, line
+
+
+@pytest.mark.parametrize(
+    ("line", "key"),
+    [
+        ("density_threshold=999", "density_threshold"),
+        ("density_threshold=10000001", "density_threshold"),
+        ("density_threshold=2e5", "density_threshold"),
+        ("density_threshold=true", "density_threshold"),
+        ("density_threshold=", "density_threshold"),
+        ("density_threshold=200000, 300000", "density_threshold"),  # a list
+        ("hist_bins=0", "hist_bins"),
+        ("hist_bins=-100", "hist_bins"),
+        ("hist_bins=100.0", "hist_bins"),
+        ("hist_bins=many", "hist_bins"),
+        ("hist_bins=false", "hist_bins"),
+        ("hist_log_y=maybe", "hist_log_y"),
+        ("hist_log_y=2", "hist_log_y"),
+        ("grid_lines=nope", "plot_grid_lines"),
+        ("legend=", "plot_legend"),
+        ("data_below=yes", "data_below"),
+        ("export_dir=relative/folder", "export_dir"),
+        ("export_dir=12", "export_dir"),
+        ("export_dir=/a, /b", "export_dir"),  # a list
+        ("cache_cap_bytes=-1", "cache_cap_bytes"),
+        ("cache_cap_bytes=68719476737", "cache_cap_bytes"),  # 64 GiB + 1
+        ("cache_cap_bytes=1GiB", "cache_cap_bytes"),
+        ("cache_cap_bytes=99999999999999999999999999999", "cache_cap_bytes"),
+        ("below_sizes=600", "below_sizes"),
+        ("below_sizes=600, 300, 100", "below_sizes"),
+        ("below_sizes=0, 300", "below_sizes"),
+        ("below_sizes=600, -1", "below_sizes"),
+        ("below_sizes=600, 8001", "below_sizes"),
+        ("below_sizes=600, true", "below_sizes"),
+        ("below_sizes=a, b", "below_sizes"),
+    ],
+)
+def test_plot_bad_values_read_as_defaults(tmp_path: Path, line: str, key: str) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(ini, f"[plot]\n{line}\n")
+    s = Settings(ini)
+    got = getattr(s, key)()
+    assert (list(got) if isinstance(got, tuple) else got) == DEFAULTS[key]
+    assert s.status_ok()
+    assert read_in_subprocess(ini)[key] == DEFAULTS[key]
+
+
+def test_plot_values_written_by_hand(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(
+        ini,
+        "[center]\ndataset_tab=plot\n"
+        "[plot]\ndensity_threshold= 5000 \nhist_log_y=TRUE\ngrid_lines=0\nlegend=1\n"
+        "cache_cap_bytes=0\nbelow_sizes= 700 , 200\n",
+    )
+    s = Settings(ini)
+    assert s.dataset_tab() == "plot"
+    assert s.density_threshold() == 5_000
+    assert s.hist_log_y() is True
+    assert s.plot_grid_lines() is False
+    assert s.plot_legend() is True
+    assert s.cache_cap_bytes() == 0  # the disk cache is off
+    assert s.below_sizes() == (700, 200)
+
+
+def test_dataset_tab_names_are_exact(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    for text in ("Plot", '"plot "', "plots", "image"):  # a quoted value keeps its blank
+        write_ini(ini, f"[center]\ndataset_tab={text}\n")
+        assert Settings(ini).dataset_tab() == "data", text
+
+
+def test_hist_bin_choices_divide_the_fine_bins() -> None:
+    """The choices are the contract's: divisors of 72,000 from 10 to 2,400, ascending, so a
+    display re-bin merges whole fine bins [DC16]."""
+    assert HIST_BIN_CHOICES == CONTRACT_BIN_CHOICES
+    assert HIST_BIN_CHOICES is stats.BIN_CHOICES  # one tuple: plot/hist_bins snaps to it (4.2.8)
+    assert all(72_000 % n == 0 for n in HIST_BIN_CHOICES)
+    assert list(HIST_BIN_CHOICES) == sorted(set(HIST_BIN_CHOICES))
+    assert DEFAULT_HIST_BINS in HIST_BIN_CHOICES
+
+
+def _brute_snap(n: int) -> int:
+    best = HIST_BIN_CHOICES[0]
+    for choice in HIST_BIN_CHOICES:
+        if abs(choice - n) < abs(best - n):  # strictly nearer: a tie keeps the smaller
+            best = choice
+    return best
+
+
+def test_snap_hist_bins_is_nearest_with_ties_to_the_smaller() -> None:
+    for n in range(-10, 5_000):
+        assert snap_hist_bins(n) == _brute_snap(n) == stats.snap_bins(n), n
+    for choice in HIST_BIN_CHOICES:
+        assert snap_hist_bins(choice) == choice
+    assert snap_hist_bins(15) == 10  # a tie between 10 and 20
+    assert snap_hist_bins(75) == 50  # a tie between 50 and 100
+    assert snap_hist_bins(2_200) == 2_000  # a tie between 2,000 and 2,400
+    assert snap_hist_bins(10**30) == 2_400
+    assert snap_hist_bins(-5) == 10
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected"),
+    [("1", 10), ("15", 10), ("16", 20), ("99", 100), ("110", 100), ("111", 120),
+     ("2200", 2_000), ("2201", 2_400), ("100000", 2_400), ("99999999999999999999", 2_400)],
+)  # fmt: skip
+def test_hist_bins_snap_when_read(tmp_path: Path, stored: str, expected: int) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(ini, f"[plot]\nhist_bins={stored}\n")
+    assert Settings(ini).hist_bins() == expected
+    assert read_in_subprocess(ini)["hist_bins"] == expected
+
+
+def test_set_hist_bins_stores_the_snapped_value(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    s.set_hist_bins(130)
+    assert s.hist_bins() == 120
+    s.set_hist_bins(np.int64(1_441))  # type: ignore[arg-type]
+    assert s.hist_bins() == 1_440
+    s.sync()
+    assert "hist_bins=1440" in ini.read_text("utf-8").splitlines()
+
+
+def test_series_panel_validates_each_part(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    cases = [
+        ("series_panel_width=159\nseries_panel_collapsed=true\n", (240, True)),
+        ("series_panel_width=641\n", (240, False)),
+        ("series_panel_width=wide\nseries_panel_collapsed=false\n", (240, False)),
+        ("series_panel_width=160\nseries_panel_collapsed=maybe\n", (160, False)),
+        ("series_panel_width=640\nseries_panel_collapsed=1\n", (640, True)),
+        ("series_panel_width=300, 400\n", (240, False)),
+    ]
+    for text, expected in cases:
+        write_ini(ini, "[plot]\n" + text)
+        assert Settings(ini).series_panel() == expected, text
+
+
+@pytest.mark.parametrize(
+    ("width", "stored"),
+    [(0, 160), (-40, 160), (159, 160), (160, 160), (333, 333), (640, 640), (641, 640),
+     (10**12, 640)],
+)  # fmt: skip
+def test_set_series_panel_clamps_the_width(settings: Settings, width: int, stored: int) -> None:
+    """A splitter reports 0 for a collapsed pane: the width is clamped, never refused."""
+    settings.set_series_panel(width, collapsed=width <= 0)
+    assert settings.series_panel() == (stored, width <= 0)
+
+
+@pytest.mark.parametrize(
+    ("plot", "grid", "stored"),
+    [(600, 0, (600, 1)), (0, 0, (1, 1)), (-5, 300, (1, 300)), (9_000, 300, (BELOW_SIZE_MAX, 300)),
+     (1, 1, (1, 1)), (BELOW_SIZE_MAX, 2, (BELOW_SIZE_MAX, 2))],
+)  # fmt: skip
+def test_set_below_sizes_clamps_into_the_valid_range(
+    tmp_path: Path, plot: int, grid: int, stored: tuple[int, int]
+) -> None:
+    """A collapsed pane (0) is kept as 1 px, so the restored splitter keeps it collapsed."""
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    s.set_below_sizes(plot, grid)
+    assert s.below_sizes() == stored
+    s.sync()
+    assert read_in_subprocess(ini)["below_sizes"] == list(stored)
+
+
+@pytest.mark.parametrize(
+    ("setter", "args"),
+    [
+        ("set_dataset_tab", ("Plot",)),
+        ("set_density_threshold", (999,)),
+        ("set_density_threshold", (10_000_001,)),
+        ("set_density_threshold", (200_000.0,)),
+        ("set_density_threshold", ("200000",)),
+        ("set_density_threshold", (True,)),
+        ("set_hist_bins", (0,)),
+        ("set_hist_bins", (-1,)),
+        ("set_hist_bins", (100.0,)),
+        ("set_hist_bins", (True,)),
+        ("set_hist_bins", ("100",)),
+        ("set_cache_cap_bytes", (-1,)),
+        ("set_cache_cap_bytes", (CACHE_CAP_MAX_BYTES + 1,)),
+        ("set_cache_cap_bytes", (1.5,)),
+        ("set_cache_cap_bytes", (None,)),
+        ("set_export_dir", ("relative/folder",)),
+        ("set_export_dir", ("/bad\0path",)),
+        ("set_export_dir", (None,)),
+        ("set_export_dir", (Path("/tmp"),)),
+        ("set_series_panel", (240.0, False)),
+        ("set_series_panel", (True, False)),
+        ("set_series_panel", ("240", False)),
+        ("set_below_sizes", (600.0, 300)),
+        ("set_below_sizes", (600, "300")),
+        ("set_below_sizes", (None, 300)),
+    ],
+)
+def test_plot_setters_refuse_bad_values(
+    settings: Settings, setter: str, args: tuple[Any, ...]
+) -> None:
+    with pytest.raises(ValueError, match=r"unknown|invalid|outside"):
+        getattr(settings, setter)(*args)
+    settings.sync()
+    assert read_in_subprocess(settings.path) == DEFAULTS  # nothing was written
+
+
+def test_plot_setters_accept_numpy_integers(settings: Settings) -> None:
+    settings.set_density_threshold(np.int32(50_000))  # type: ignore[arg-type]
+    settings.set_cache_cap_bytes(np.uint64(2**35))  # type: ignore[arg-type]
+    settings.set_series_panel(np.int16(200), np.bool_(True))  # type: ignore[arg-type]
+    settings.set_below_sizes(np.intp(500), np.int64(250))  # type: ignore[arg-type]
+    settings.sync()
+    got = read_in_subprocess(settings.path)
+    assert got["density_threshold"] == 50_000
+    assert got["cache_cap_bytes"] == 2**35
+    assert got["series_panel"] == [200, True]
+    assert got["below_sizes"] == [500, 250]
+
+
+def test_export_dir_must_be_an_existing_folder(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    s = Settings(ini)
+    s.set_export_dir(str(folder))
+    assert s.export_dir() == str(folder)
+    s.sync()
+    assert read_in_subprocess(ini)["export_dir"] == str(folder)
+    folder.rmdir()  # gone since it was chosen: the dialog starts in Documents
+    assert s.export_dir() == ""
+    assert read_in_subprocess(ini)["export_dir"] == ""
+    folder.write_text("now a file", encoding="utf-8")
+    assert s.export_dir() == ""
+    folder.unlink()
+    folder.mkdir()  # back again: remembered
+    assert Settings(ini).export_dir() == str(folder)
+    s.set_export_dir("")  # forget it
+    assert s.export_dir() == ""
+    s.sync()
+    assert "export_dir=" in ini.read_text("utf-8").splitlines()
+
+
+def test_cache_cap_beyond_32_bits_survives_a_restart(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    for cap in (2**31 - 1, 2**31, 2**32 + 1, CACHE_CAP_MAX_BYTES):
+        s.set_cache_cap_bytes(cap)
+        s.sync()
+        assert Settings(ini).cache_cap_bytes() == cap
+    assert read_in_subprocess(ini)["cache_cap_bytes"] == CACHE_CAP_MAX_BYTES
+
+
+def test_plot_keys_of_a_corrupt_file_read_as_defaults(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    ini.write_bytes(b"[plot\nhist_bins=200\n[center\ndataset_tab=plot\n")
+    s = Settings(ini)
+    assert not s.status_ok()
+    assert s.dataset_tab() == "data"
+    assert _read_back(s) == {"dataset_tab": "data", **PLOT_DEFAULTS}

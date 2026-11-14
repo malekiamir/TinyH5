@@ -4,12 +4,13 @@ A cross-platform, **read-only** HDF5 viewer. Open any HDF5 file, from 1 KB to hu
 gigabytes, on a laptop with 4 GB of RAM; browse it, inspect it and plot its columns, and the
 application never freezes, never runs out of memory and never crashes.
 
-**Status: pre-alpha.** Milestone 3 (Data grid) is done: the window opens files, browses them
-in a lazy tree, shows each object's metadata, attributes and an h5py snippet, and shows any
-dataset's values in a grid that scrolls through 10^10 rows and 10^6 columns. There is no
-plotting yet (Milestone 4). The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md),
-measurements in [docs/PERFORMANCE.md](docs/PERFORMANCE.md), and progress in
-[CHANGELOG.md](CHANGELOG.md).
+**Status: pre-alpha.** Milestone 4 (Plotting) is done: the window opens files, browses them
+in a lazy tree, shows each object's metadata, attributes and an h5py snippet, shows any
+dataset's values in a grid that scrolls through 10^10 rows and 10^6 columns, and plots columns
+of 10^9 points and more (a preview in well under a second, refined in the background). Data
+export and column statistics come in Milestone 5. The design is in
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), measurements in
+[docs/PERFORMANCE.md](docs/PERFORMANCE.md), and progress in [CHANGELOG.md](CHANGELOG.md).
 
 ## Running it
 
@@ -52,6 +53,18 @@ What it shows:
   Headers adds names and row numbers), and Copy as Code (⇧⌘P / Ctrl+Shift+P) gives the h5py
   lines that read exactly that selection. Space, Return or a double-click shows a cell's full
   value.
+- **Plot** (center, ⌥⌘2 / Alt+2): line, scatter, density and histogram charts of a dataset's
+  columns, fields, rows or N-D series, up to 8 series, against the row index, a dimension
+  scale or another column (Plot ⌥⌘L / Alt+Shift+L from the grid; Plot Selected; Plot Row; Use
+  Column as X Axis; Add Dataset… for an equal-length dataset). Any size plots at once: a coarse
+  preview of a 10^9-point column appears in well under a second and is refined from a
+  background scan, whose overview is cached on disk (Plot > Clear Plot Cache… empties it), so
+  zooming a reopened plot is redrawn at screen resolution within milliseconds. Wheel zooms,
+  drag pans, Shift+drag zooms to a box, double-click or R resets; the crosshair reads out row,
+  x and y, and clicking a point selects its row in the data grid (View > Show Data Below Plot
+  keeps the grid under the plot). Log axes, grid lines, legend, a right axis, complex parts,
+  histogram bins (exact re-binning) and export as PNG (2×), SVG or CSV of the plotted points
+  are in the Plot menu, each with a shortcut.
 - **Summary** (center) and **Inspector** (right): shape, type with compound fields expanded,
   logical and stored size, layout, chunks, filters (with an install hint when one is missing),
   fill value, dimension scales, virtual sources, attributes with "Show more" (previews of
@@ -91,6 +104,15 @@ uv run pytest                                 # also regenerates stale ci fixtur
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
+The whole suite (about 9,100 tests) peaks near 1 GB in one process; CI runs it as three
+processes, which is also the way to run it on a small machine:
+
+```sh
+MallocLargeCache=0 uv run pytest tests/core tests/services tests/fixturegen tests/system tests/test_*.py -m "not slow and not memory and not large_fixtures"
+MallocLargeCache=0 uv run pytest tests/ui -m "not slow and not memory and not large_fixtures"
+MallocLargeCache=0 uv run pytest tests -m "slow and not memory and not large_fixtures"
+```
+
 **On macOS run the tests as `MallocLargeCache=0 uv run pytest …`** (and every script that reads
 data, such as `measure_m3.py`): without it, every decoded gzip chunk stays in the process's
 memory footprint for good (libmalloc's large-allocation cache), and the tests that decode
@@ -114,11 +136,14 @@ The memory session (`pytest -m memory`, about 25 s) runs the window in a fresh p
 PROMPT 7's formula; it is left out of the main CI matrix and has its own jobs.
 
 Measurements: `uv run python scripts/measure_m1.py` (core),
-`uv run python scripts/measure_m2.py [--wide-2m PATH] [--native]` (browsing) and
+`uv run python scripts/measure_m2.py [--wide-2m PATH] [--native]` (browsing),
 `MallocLargeCache=0 uv run python scripts/measure_m3.py [--wide-2m PATH] [--native] [--cold]`
-(the data grid, about 30 minutes; `--only jump,copy` runs some parts) rewrite their sections of
-`docs/PERFORMANCE.md`. Run them on a quiet machine: each part reports the swap and load around
-it and is flagged noisy when they moved.
+(the data grid, about 30 minutes; `--only jump,copy` runs some parts) and
+`MallocLargeCache=0 uv run python scripts/measure_m4.py [--native]` (plotting, about 25
+minutes; it writes measurement files of up to 1.4 GB into a temporary folder one part at a time,
+skips a file when the disk would keep less than 3 GiB free, and deletes them) rewrite their
+sections of `docs/PERFORMANCE.md`. Run them on a quiet machine: each part reports the swap and
+load around it and is flagged noisy when they moved.
 
 ## License
 

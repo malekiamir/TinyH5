@@ -1335,3 +1335,106 @@ def test_listed_conventions(conventions_file: Path, ctx: IoContext) -> None:
     assert_plain(fixed, max_items=None)
     nothing, none = listed_conventions(ctx.handle(1), "/d", lambda _: False, value_limit=4 * KiB)
     assert (nothing, none) == ({}, frozenset())
+
+
+# ---------------------------------------------------------------------------------- M4: cache
+def _pyramid_file(path: Path) -> Path:
+    """A small committed-looking pyramid file (one level of a 100-row column)."""
+    from tinyh5.core.decimate import PyramidLevel, aggregate_uniform, level_bucket
+    from tinyh5.core.pyramidfile import PyramidWriter
+    from tinyh5.core.stats import Moments
+
+    values = np.arange(100.0)
+    writer = PyramidWriter(str(path), 100, np.dtype("f8"), (1,), {"k": str(path)})
+    rec = aggregate_uniform(values, 0, level_bucket(1))
+    writer.write(PyramidLevel.from_records(1, 100, 0, rec))
+    moments = Moments()
+    moments.update(values)
+    writer.finish(moments.result(rows=100, exact=True), {"sorted": None, "first_break_row": None})
+    return Path(writer.path)
+
+
+def test_without_a_cache_root_the_disk_cache_is_off(budget: MemoryBudget) -> None:
+    """``cache_root=None`` (every M2/M3 construction): no cache, nothing written, and
+    ``AppPaths.default()`` is never a fallback (M4 4.2.7)."""
+    ctx = IoContext(budget)
+    try:
+        assert ctx.cache_root is None
+        assert ctx.plot_cache is None
+        ctx.set_plot_cache_cap(5)  # remembered, harmless
+        assert ctx.plot_cache is None
+        with pytest.raises(ValueError, match="negative"):
+            ctx.set_plot_cache_cap(-1)
+    finally:
+        ctx.close_all()
+
+
+def test_the_plot_cache_and_its_first_use_cleanup(budget: MemoryBudget, tmp_path: Path) -> None:
+    """With a root: one ``PlotCache`` with the default cap (1 GiB), a cap set later; its first
+    use removes temporaries older than ``TEMP_MAX_AGE_S`` and keeps fresh ones."""
+    from tinyh5.services.plot_cache import CACHE_CAP_DEFAULT, TEMP_MAX_AGE_S, CacheKey
+
+    root = tmp_path / "cache" / "pyramids"
+    root.mkdir(parents=True)
+    key = CacheKey("/f.h5", 1, 2, "/d", "c", "<f8", (3,))
+    old = root / f"{key.name()}.tmp.123.0badc0de"
+    fresh = root / f"{key.name()}.tmp.124.0badc0df"
+    for p in (old, fresh):
+        p.write_bytes(b"\0" * 10)
+    past = time.time() - TEMP_MAX_AGE_S - 60
+    os.utime(old, (past, past))
+    ctx = IoContext(budget, cache_root=root)
+    try:
+        assert ctx.cache_root == root
+        assert old.exists()  # nothing happens before the first use
+        cache = ctx.plot_cache
+        assert cache is not None
+        assert cache is ctx.plot_cache  # one cache
+        assert cache.root == root
+        assert cache.cap == CACHE_CAP_DEFAULT
+        assert not old.exists()
+        assert fresh.exists()
+        ctx.set_plot_cache_cap(64 * MiB)
+        assert cache.cap == 64 * MiB
+    finally:
+        ctx.close_all()
+
+
+def _closed(reader: Any) -> bool:
+    return bool(reader.closed)
+
+
+def test_pyramid_readers_are_an_lru_of_eight(budget: MemoryBudget, tmp_path: Path) -> None:
+    from tinyh5.core.pyramidfile import CacheFileError
+
+    files = [_pyramid_file(tmp_path / f"p{k}.pyr") for k in range(10)]
+    ctx = IoContext(budget, cache_root=tmp_path)
+    try:
+        readers = [ctx.pyramid_reader(str(p)) for p in files[:8]]
+        assert ctx.pyramid_reader(str(files[0])) is readers[0]  # p0 now most recently used
+        assert ioc.PYRAMID_READERS_MAX == 8
+        ninth = ctx.pyramid_reader(str(files[8]))
+        assert _closed(readers[1])  # the least recently used went
+        assert not _closed(readers[0])
+        assert not _closed(ninth)
+        assert len(ctx.reader_paths()) == 8
+        level = ninth.read_level(1, 0, 2)
+        assert level.count == 2
+        ctx.close_readers([str(files[8]), str(tmp_path / "unknown.pyr")])
+        assert _closed(ninth)
+        assert str(files[8]) not in ctx.reader_paths()
+        again = ctx.pyramid_reader(str(files[8]))
+        assert again is not ninth
+        assert not _closed(again)
+        with pytest.raises(FileNotFoundError):
+            ctx.pyramid_reader(str(tmp_path / "missing.pyr"))
+        bad = tmp_path / "bad.pyr"
+        bad.write_bytes(b"garbage")
+        with pytest.raises(CacheFileError):
+            ctx.pyramid_reader(str(bad))
+        assert str(bad) not in ctx.reader_paths()
+        held = [ctx.pyramid_reader(p) for p in ctx.reader_paths()]
+    finally:
+        ctx.close_all()
+    assert all(_closed(r) for r in held)  # close_all closes the readers (before the handles)
+    assert ctx.reader_paths() == []

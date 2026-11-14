@@ -30,6 +30,10 @@ texts or formats one chunk of ``TEXT_CHUNK_ROWS`` rows with ``cells.format_colum
 Arriving tiles emit :attr:`GridController.rectsDirty` for their rectangles inside the viewport
 only; reference addresses they hold go to ``GridPort.locate`` in one call.
 
+:meth:`GridController.plot_selection` tells Plot Selected which columns the selection spans
+(:class:`PlotSelection`, M4 contract 4.5.3): counted from the ranges and the layout's runs before
+any column is listed, so a selection of 10^6 columns costs microseconds [UX5].
+
 The controller never touches HDF5 and never formats more than a chunk per column per paint.
 
 Thread: UI only.
@@ -47,7 +51,7 @@ import posixpath
 import time
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
@@ -99,6 +103,8 @@ from tinyh5.services.gridgeom import (
     TileKey,
 )
 from tinyh5.services.io_context import attr_text_nbytes
+from tinyh5.services.plot_axes import plottable
+from tinyh5.services.plot_types import MAX_SERIES
 from tinyh5.services.ports import BrowsePort, GridPort
 from tinyh5.services.requests import Priority, ViewKey
 from tinyh5.ui.errors import guarded
@@ -119,6 +125,7 @@ __all__ = [
     "GridPhase",
     "GridViewState",
     "PaintTrace",
+    "PlotSelection",
 ]
 
 log = logging.getLogger(__name__)
@@ -189,6 +196,26 @@ class CopyDecision:
     rows_that_fit: int
     columns_that_fit: int
     ranges: int
+
+
+@dataclass(frozen=True, slots=True)
+class PlotSelection:
+    """What Plot Selected plots (M4 contract 4.5.3, 7 #2 [UX5]): ``columns`` are the plottable
+    logical columns the selection spans, in file order (``None`` when there are more than the
+    limit, so the caller shows the "at most 8 series" notice without a list); ``count`` is the
+    number of distinct plottable columns, counted before listing; ``skipped`` the selected
+    columns that cannot be plotted (``plot_axes.plottable`` gives a kind); ``rows`` is
+    ``(min r0, max r1)`` of the ranges when they do not cover every row (the plot zooms X to
+    them), else ``None``. Positions are Python ints."""
+
+    columns: tuple[int, ...] | None
+    count: int
+    skipped: int
+    rows: tuple[int, int] | None
+
+
+#: Plot Selected with nothing to plot (no dataset open, a scalar, an empty grid).
+_NO_PLOT_SELECTION: Final = PlotSelection((), 0, 0, None)
 
 
 class PaintTrace:
@@ -416,6 +443,10 @@ class GridController(QObject):
         self._plain_columns: tuple[ColumnSpec, ...] = ()
         self._columns: tuple[ColumnSpec, ...] = ()
         self._numbers_spec: ColumnSpec | None = None
+        #: ``_plain_columns`` (by identity) and the running count of its plottable columns
+        self._plottable_memo: (
+            tuple[tuple[ColumnSpec, ...], np.ndarray[Any, Any], np.ndarray[Any, Any]] | None
+        ) = None
         self._attrs: dict[str, dict[str, object]] = {}
         self._root_attrs: dict[str, object] = {}
         self._pending: dict[str, frozenset[str]] = {}
@@ -841,6 +872,44 @@ class GridController(QObject):
         """Select every cell (10^16 at 10^10 × 10^6: the selection is ranges, not cells)."""
         self.selection.select_all()
         self._dirty_all()
+
+    def plot_selection(self, limit: int = MAX_SERIES) -> PlotSelection:
+        """The columns Plot Selected plots (:class:`PlotSelection`, M4 4.5.3 [UX5]): the
+        distinct columns the selection's ranges span (hidden columns are not selected), counted
+        before they are listed, so Select All of 10^6 columns costs O(ranges + layout runs),
+        never O(columns); only plottable columns count against ``limit``. A matrix's columns
+        share one type; a compound's leaves are checked one by one (once per spec set). With no
+        dataset open, a scalar or an empty grid: no columns, count 0."""
+        limit = operator.index(limit)
+        if limit < 0:
+            raise ValueError(f"limit must be >= 0, got {limit}")
+        geometry = self._geometry
+        if self._phase != "ready" or geometry is None or self._spec is None:
+            return _NO_PLOT_SELECTION
+        nrows, visual_count = self.rows.count, self.layout.visual_count
+        if geometry.kind == "scalar" or nrows == 0 or visual_count == 0 or not self._plain_columns:
+            return _NO_PLOT_SELECTION
+        row_spans, col_spans = self.selection.spans()
+        spans = self._logical_spans(col_spans)
+        total = sum(b - a for a, b in spans)
+        if total == 0:
+            return _NO_PLOT_SELECTION
+        rows: tuple[int, int] | None = None
+        if row_spans and row_spans != ((0, nrows),):
+            rows = (row_spans[0][0], row_spans[-1][1])
+        if self._multi():
+            ok, running = self._plottable_columns()
+            count = sum(int(running[b]) - int(running[a]) for a, b in spans)
+            columns: tuple[int, ...] | None = None
+            if count <= limit:
+                columns = tuple(a + int(i) for a, b in spans for i in np.flatnonzero(ok[a:b]))
+            return PlotSelection(columns, count, total - count, rows)
+        if plottable(self._plain_columns[0]) is not None:
+            return PlotSelection((), 0, total, rows)
+        listed = None
+        if total <= limit:
+            listed = tuple(c for a, b in spans for c in range(a, b))
+        return PlotSelection(listed, total, 0, rows)
 
     # =============================================================================== CellSource
     def column_cells(self, visual: int, logical: int, r0: int, r1: int) -> ColumnCells:
@@ -2411,6 +2480,39 @@ class GridController(QObject):
         if len(all_of_fields) != len(chosen):
             leaves = tuple(s.name for s in chosen)
         return GridSelection(spec, rows, None, fields, leaves, reordered)
+
+    def _logical_spans(self, col_spans: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Merged, sorted logical ``[a, b)`` spans of visual column spans: one pass over the
+        layout's runs (O(runs × spans), never per column)."""
+        visual_count = self.layout.visual_count
+        clipped = [(max(a, 0), min(b, visual_count)) for a, b in col_spans]
+        clipped = [(a, b) for a, b in clipped if a < b]
+        if not clipped:
+            return []
+        if not self.layout.reordered():
+            return _merge(clipped)
+        out: list[tuple[int, int]] = []
+        v = 0
+        for start, length in self.layout.snapshot().runs:
+            for a, b in clipped:
+                span = _clip_span(v, v + length, a, b)
+                if span is not None:
+                    out.append((start + span[0] - v, start + span[1] - v))
+            v += length
+        return _merge(out)
+
+    def _plottable_columns(self) -> tuple[np.ndarray[Any, Any], np.ndarray[Any, Any]]:
+        """Per logical column of a compound: whether it can be plotted, and the running count
+        (``running[c]`` plottable columns before ``c``); computed once per spec set."""
+        plain = self._plain_columns
+        memo = self._plottable_memo
+        if memo is not None and memo[0] is plain:
+            return memo[1], memo[2]
+        ok = np.fromiter((plottable(spec) is None for spec in plain), dtype=bool, count=len(plain))
+        running = np.zeros(len(plain) + 1, dtype=np.int64)
+        np.cumsum(ok, out=running[1:])
+        self._plottable_memo = (plain, ok, running)
+        return ok, running
 
     def _logical_extent(self, c0: int, c1: int) -> tuple[int, int]:
         """The smallest logical range holding the logical columns of visual ``[c0, c1)``

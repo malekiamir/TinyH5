@@ -19,6 +19,8 @@ failing datasets; keyboard column commands, go-to, select-all, state snapshots.
 
 from __future__ import annotations
 
+import gc
+import statistics
 import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
@@ -37,6 +39,7 @@ from tests.fakes.browse import FakeBrowse
 from tests.fakes.grid import FakeGrid
 from tests.fakes.worker import FakeWorker
 from tests.guard import allow_direct_reads
+from tests.timing import ui_limit
 from tinyh5.core.budget import DECODED_STRINGS, HDF5_CACHES, READ_SCRATCH, MemoryBudget
 from tinyh5.core.errors import FileChangedError
 from tinyh5.core.util import GiB, MiB
@@ -64,6 +67,7 @@ from tinyh5.services.gridgeom import (
 )
 from tinyh5.services.io_context import IoContext
 from tinyh5.services.io_service import IoService
+from tinyh5.services.plot_types import MAX_SERIES
 from tinyh5.services.ports import GridPort, WorkerPort
 from tinyh5.services.requests import Priority, ViewKey
 from tinyh5.services.statprobe import StatProbe
@@ -76,6 +80,7 @@ from tinyh5.ui.grid.controller import (
     GridController,
     GridViewState,
     PaintTrace,
+    PlotSelection,
 )
 from tinyh5.ui.grid.tilestore import TILE_STORE_MAX_TILES
 from tinyh5.ui.widgets.tasks import DISCARD_RESULT, cancel_text
@@ -1673,3 +1678,200 @@ def test_a_failing_first_request_made_from_a_slot_is_still_an_error(
     c.set_slice(spec.with_index(0, 1))  # another slice reads again
     assert phase_of(c) == "ready"
     assert rig.texts(0, 0, 1) == ["-30536"]  # 1 × 500 × 70 = 35,000 wraps in int16
+
+
+# =================================================================================== Plot Selected
+def _header_ctrl_click(c: GridController, visual: int) -> None:
+    """A Ctrl-click on a column header (``DataGrid._header_press``): one more full-height
+    range [UX5]."""
+    sel = c.selection
+    sel.ranges = [*sel.ranges, CellRange(0, c.rows.count, visual, visual + 1)]
+    sel.anchor = sel.current = (sel.current[0], visual)
+
+
+def _timed(fn: Callable[[], object], repeats: int = 7) -> tuple[float, float]:
+    """Median and max wall ms of ``fn`` with the collector frozen (rule 44)."""
+    gc.collect()
+    gc.freeze()
+    try:
+        times = []
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            fn()
+            times.append((time.perf_counter() - t0) * 1e3)
+    finally:
+        gc.unfreeze()
+    return statistics.median(times), max(times)
+
+
+def _compound_dtype(numeric: int, text: int) -> np.dtype[Any]:
+    """``numeric`` plottable fields of mixed kinds, then ``text`` string fields, interleaved
+    so the unplottable ones sit between plottable ones."""
+    kinds = ["<f8", "<i4", "<u8", "<f4", "|b1", "<i8", "<u2", "<f2", "<c16", "<M8[s]"]
+    fields: list[tuple[str, str]] = []
+    for i in range(numeric):
+        fields.append((f"n{i}", kinds[i % len(kinds)]))
+        if i in (2, 5) and text:
+            fields.append((f"s{len(fields)}", "S8"))
+            text -= 1
+    fields += [(f"t{i}", "S8") for i in range(text)]
+    return np.dtype(fields)
+
+
+def _structured_values(dtype: np.dtype[Any]) -> Callable[[tuple[Any, ...]], np.ndarray[Any, Any]]:
+    def values(selection: tuple[Any, ...]) -> np.ndarray[Any, Any]:
+        (sel,) = selection
+        rows = np.arange(sel.start, sel.stop) if isinstance(sel, slice) else np.array([sel])
+        out = np.zeros(rows.shape, dtype=dtype)
+        for name in dtype.names or ():
+            kind = dtype[name].kind
+            if kind == "S":
+                out[name] = b"txt"
+            elif kind == "M":
+                out[name] = rows.astype("M8[s]")
+            elif kind != "b":
+                out[name] = rows.astype(dtype[name])
+        return out if isinstance(sel, slice) else out[0]
+
+    return values
+
+
+def test_plot_selection_of_ctrl_clicked_columns_in_file_order(
+    make_rig: Callable[..., Rig],
+) -> None:
+    """M4 4.5.3 [UX5]: Ctrl-clicks on the headers of columns 2, 5 and 7 give (2, 5, 7); after
+    a column move the columns are listed in logical (file) order; whole columns leave
+    ``rows`` None, and only the selection's distinct columns count."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "float64", (1_000, 10), chunks=(100, 10))
+    c = rig.show(SYN, "/m")
+    c.selection.select_cols(2, 2)
+    _header_ctrl_click(c, 5)
+    _header_ctrl_click(c, 7)
+    _header_ctrl_click(c, 5)  # the same column twice: counted once
+    assert c.plot_selection() == PlotSelection((2, 5, 7), 3, 0, None)
+    c.layout.move(1, 6)  # visual order 0, 2, 3, 4, 5, 6, 1, 7, 8, 9
+    assert [c.layout.logical(v) for v in range(10)] == [0, 2, 3, 4, 5, 6, 1, 7, 8, 9]
+    c.selection.select_cols(2, 2)
+    _header_ctrl_click(c, 5)
+    assert c.plot_selection() == PlotSelection((3, 6), 2, 0, None)
+    c.selection.select_cols(5, 6)  # visual 5..6: logical 6 and 1
+    assert c.plot_selection() == PlotSelection((1, 6), 2, 0, None)
+    c.selection.select_cols(0, 9)
+    selected = c.plot_selection()
+    assert selected == PlotSelection(None, 10, 0, None)  # more than 8: not listed
+    assert c.plot_selection(limit=10) == PlotSelection(tuple(range(10)), 10, 0, None)
+    assert MAX_SERIES == 8
+    c.layout.hide(4)  # a hidden column is never selected
+    c.selection.select_all()
+    assert c.plot_selection(limit=9) == PlotSelection((0, 1, 2, 3, 5, 6, 7, 8, 9), 9, 0, None)
+    with pytest.raises(ValueError, match="limit"):
+        c.plot_selection(limit=-1)
+
+
+def test_plot_selection_of_some_rows_reports_their_span(make_rig: Callable[..., Rig]) -> None:
+    """7 #2: a selection covering only some rows plots the whole columns and zooms X to
+    (min r0, max r1) of the ranges."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "int16", (1_000, 6), chunks=(100, 6))
+    c = rig.show(SYN, "/m")
+    c.selection.click(10, 2)
+    c.selection.shift_click(20, 3)
+    assert c.plot_selection() == PlotSelection((2, 3), 2, 0, (10, 21))
+    c.selection.ctrl_click(500, 5)
+    assert c.plot_selection() == PlotSelection((2, 3, 5), 3, 0, (10, 501))
+    c.selection.select_rows(0, 999)  # every row of every column
+    assert c.plot_selection() == PlotSelection((0, 1, 2, 3, 4, 5), 6, 0, None)
+    c.selection.click(999, 0)  # one cell: the last row
+    assert c.plot_selection() == PlotSelection((0,), 1, 0, (999, 1000))
+
+
+def test_plot_selection_of_a_million_columns_is_counted_not_listed(
+    make_rig: Callable[..., Rig],
+) -> None:
+    """[UX5] Select All of 10^10 × 10^6: ``columns`` None and count 10^6, in at most
+    ``ui_limit(1)`` ms (median of 7 with the collector frozen, rule 44); a reordered layout
+    with a hidden column is counted from its runs."""
+    rig = make_rig("fake", delay_ms=None)
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "int64", (10**10, 10**6), chunks=(1024, 1024))
+    c = rig.show(SYN, "/m")
+    c.select_all()
+    assert c.plot_selection() == PlotSelection(None, 10**6, 0, None)
+    median, worst = _timed(c.plot_selection)
+    assert median <= ui_limit(1), (median, worst)
+    c.layout.move(10, 999_000)
+    c.layout.hide(500_000)
+    c.select_all()
+    assert c.plot_selection() == PlotSelection(None, 10**6 - 1, 0, None)
+    median, worst = _timed(c.plot_selection)
+    assert median <= ui_limit(1), (median, worst)
+    moved = c.layout.visual(10)
+    assert moved is not None
+    assert moved > 990_000
+    c.selection.select_cols(moved - 4, moved + 4)  # the moved column among its new neighbours
+    expected = tuple(sorted(c.layout.logical(v) for v in range(moved - 4, moved + 5)))
+    assert expected[0] == 10
+    assert c.plot_selection(limit=9) == PlotSelection(expected, 9, 0, None)
+
+
+def test_plot_selection_skips_unplottable_compound_fields(make_rig: Callable[..., Rig]) -> None:
+    """M4 4.5.3: 10 selected columns of which 8 are plottable give those 8 and ``skipped``
+    2; only the plottable ones count against the limit; a complex and a time field are
+    plottable, strings are not."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    dtype = _compound_dtype(8, 2)
+    assert len(dtype.names or ()) == 10
+    rig.fake.add_synthetic(SYN, "/c", dtype, (200,), chunks=(50,), values=_structured_values(dtype))
+    c = rig.show(SYN, "/c")
+    names = [c.header(i)[0] for i in range(10)]
+    text = [i for i, name in enumerate(names) if name is not None and name.startswith("s")]
+    plottable_columns = tuple(i for i in range(10) if i not in text)
+    assert len(text) == 2
+    assert text == [3, 7]  # between plottable fields
+    c.select_all()
+    assert c.plot_selection() == PlotSelection(plottable_columns, 8, 2, None)
+    assert c.plot_selection(limit=7) == PlotSelection(None, 8, 2, None)
+    c.selection.select_cols(3, 3)  # a text field alone
+    assert c.plot_selection() == PlotSelection((), 0, 1, None)
+    c.selection.click(5, 2)
+    c.selection.shift_click(9, 4)  # columns 2, 3 (text), 4 on rows 5..9
+    assert c.plot_selection() == PlotSelection((2, 4), 2, 1, (5, 10))
+    c.move_column(+1)  # keyboard move of the current column: logical order is kept
+    c.selection.select_all()
+    assert c.plot_selection() == PlotSelection(plottable_columns, 8, 2, None)
+
+
+def test_plot_selection_of_values_that_cannot_be_plotted(
+    make_rig: Callable[..., Rig], zoo: Path
+) -> None:
+    """A matrix of strings: every selected column skipped; scalars, empty datasets and a
+    closed view select nothing to plot; a 1-D dataset is its one column."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    c = rig.controller
+    assert c.plot_selection() == PlotSelection((), 0, 0, None)  # nothing open
+
+    def strings(selection: tuple[Any, ...]) -> np.ndarray[Any, Any]:
+        rows, cols = selection
+        n = (rows.stop - rows.start) if isinstance(rows, slice) else 1
+        m = (cols.stop - cols.start) if isinstance(cols, slice) else 1
+        return np.full((n, m), b"abc", dtype="S8").reshape(
+            [k for k, s in ((n, rows), (m, cols)) if isinstance(s, slice)]
+        )
+
+    rig.fake.add_synthetic(SYN, "/s", "S8", (40, 5), chunks=(10, 5), values=strings)
+    rig.show(SYN, "/s")
+    c.selection.select_cols(1, 3)
+    assert c.plot_selection() == PlotSelection((), 0, 3, None)
+    fid = rig.file(zoo)
+    rig.show(fid, "/shapes/scalar_f8")
+    assert c.plot_selection() == PlotSelection((), 0, 0, None)
+    rig.show(fid, "/dtypes/float64")
+    c.select_all()
+    assert c.plot_selection() == PlotSelection((0,), 1, 0, None)
+    c.close()
+    assert c.plot_selection() == PlotSelection((), 0, 0, None)

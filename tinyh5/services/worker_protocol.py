@@ -24,7 +24,16 @@ SET_BUDGET, CLOSE_FILE and SHUTDOWN get none). Reply values by operation:
   dataset), formatted with ``describe.format_value`` like ``READ_ATTR``;
 * ``PING``: the real worker answers a ``dict`` (``pid``, ``pyside6``, ``qt_modules``,
   ``budget_total``, ``files``, ``threads``, ``env_malloc``: the child's ``MallocLargeCache``
-  or ``None``; ``WorkerClient.worker_info``), ``FakeWorker`` ``None``.
+  or ``None``; ``WorkerClient.worker_info``), ``FakeWorker`` ``None``;
+* ``SCAN`` (M4 contract 3.7, 4.2.6): a ``plot_types.ScanResult``; the request's ``spec`` is
+  the dataset's ``plot_types.ScanSpec``. Before its reply the child may send any number of
+  :class:`WProgress` messages for it, each carrying a ``plot_types.ScanPartial``;
+* ``M4_RANGE``: a ``plot_types.ViewResult`` (``served=True, exact=True, level=0``); ``spec``
+  is a ``plot_types.RangeSpec``.
+
+``SCAN`` and ``M4_RANGE`` are the step jobs of :data:`STEP_OPS`: the child runs them one step
+at a time, interleaved with other jobs (M4 contract 3.7). Like every job they get exactly one
+:class:`WReply`.
 
 The real worker also sends ``WReply(rid=0, ok=True)`` usage updates after closing files without
 a job (idle close, ``CLOSE_FILE``); no job has rid 0 and ``WorkerClient`` consumes them. It
@@ -40,7 +49,16 @@ from typing import Final
 
 from tinyh5.services.errorinfo import ErrorInfo
 
-__all__ = ["CONTROL_OPS", "JOB_OPS", "WLog", "WOp", "WReply", "WRequest"]
+__all__ = [
+    "CONTROL_OPS",
+    "JOB_OPS",
+    "STEP_OPS",
+    "WLog",
+    "WOp",
+    "WProgress",
+    "WReply",
+    "WRequest",
+]
 
 
 class WOp(StrEnum):
@@ -54,6 +72,8 @@ class WOp(StrEnum):
     CONVENTIONS = "conventions"
     LOCATE_ADDRS = "locate_addrs"
     READ_CELL = "read_cell"
+    SCAN = "scan"
+    M4_RANGE = "m4_range"
     CLOSE_FILE = "close_file"
     SET_BUDGET = "set_budget"
     CANCEL = "cancel"
@@ -74,9 +94,16 @@ JOB_OPS: Final = frozenset(
         WOp.CONVENTIONS,
         WOp.LOCATE_ADDRS,
         WOp.READ_CELL,
+        WOp.SCAN,
+        WOp.M4_RANGE,
         WOp.PING,
     }
 )
+#: Jobs the child runs as resumable steps (a generator per job, M4 contract 3.7); a subset of
+#: :data:`JOB_OPS`. A client must never send one of them again to a new process (one it starts
+#: after ending the old one itself): the job would start over at its first row, so it is failed
+#: with ``worker_client.WORKER_RESTARTED`` instead.
+STEP_OPS: Final = frozenset({WOp.SCAN, WOp.M4_RANGE})
 #: Operations the child applies as soon as it reads them (no reply).
 CONTROL_OPS: Final = frozenset({WOp.CLOSE_FILE, WOp.SET_BUDGET, WOp.CANCEL, WOp.SHUTDOWN})
 
@@ -97,7 +124,7 @@ class WRequest:
     rows: tuple[tuple[int, str, int], ...] = ()  #: BADGES: ``(row, name, Kind)``
     #: SET_BUDGET: total; READ_ATTR and READ_CELL: allow_temporary_budget
     value: int = 0
-    priority: int = 0  #: a Priority value; the child runs the lowest ``(priority, rid)``
+    priority: int = 0  #: a Priority value; the child runs the lowest priority first
     #: CONVENTIONS: dataset and scale paths (``"/"`` for the root)
     paths: tuple[str, ...] = ()
     #: CONVENTIONS: the attribute names wanted on each of ``paths``
@@ -108,6 +135,9 @@ class WRequest:
     index: tuple[int, ...] = ()
     #: READ_CELL: the top-level member holding the cell's leaf (empty for a plain dataset)
     fields: tuple[str, ...] = ()
+    #: SCAN: a ``plot_types.ScanSpec``; M4_RANGE: a ``plot_types.RangeSpec`` (plain, picklable
+    #: records); ``None`` for every other operation
+    spec: object = None
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -118,6 +148,18 @@ class WReply:
     error: ErrorInfo | None = None
     worker_used: int = 0  #: the child's ``budget.used()`` when the reply was made
     elapsed_ms: float = 0.0
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class WProgress:
+    """A partial result of the running step job ``rid`` (``SCAN``), sent before its one
+    :class:`WReply` and at most once per step (M4 contract 3.7). It answers nothing: the
+    request stays outstanding until its reply."""
+
+    rid: int
+    value: object  #: a ``plot_types.ScanPartial``
+    worker_used: int  #: the child's ``budget.used()`` when the progress was made
+    files_open: int  #: open file handles in the child (PING reports them too)
 
 
 @dataclass(frozen=True, slots=True)

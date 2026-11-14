@@ -19,12 +19,22 @@ Keys: ``window/geometry``, ``window/state``, ``window/state_version``, ``splitte
 names, numbers and booleans. :meth:`Settings.number_format` reads the four number keys as one
 ``cells.NumberFormat`` and :meth:`Settings.set_number_format` writes one back (the separator is
 stored by its name in ``cells.SEPARATORS``).
+
+Milestone 4 (contract 4.2.8): ``center/dataset_tab`` gains ``plot``, and the plot keys are
+``plot/density_threshold``, ``plot/hist_bins``, ``plot/hist_log_y``, ``plot/grid_lines``,
+``plot/legend``, ``plot/data_below``, ``plot/export_dir``, ``plot/cache_cap_bytes``,
+``plot/series_panel_width``, ``plot/series_panel_collapsed`` and ``plot/below_sizes``, also
+stored as plain numbers, booleans and text (``below_sizes`` as a two-item list). Every getter
+validates and falls back to its default; the setters of the value keys refuse values outside
+their range with ``ValueError``, and the layout setters (series panel, the splitter under the
+plot) clamp widget sizes into range, since a splitter reports 0 for a collapsed pane.
 """
 
 from __future__ import annotations
 
 import logging
 import operator
+import os
 import re
 import shutil
 from collections.abc import Sequence
@@ -33,18 +43,35 @@ from typing import Final, Literal, SupportsIndex, get_args
 
 from PySide6.QtCore import QByteArray, QSettings
 
+from tinyh5.core.stats import BIN_CHOICES, snap_bins
 from tinyh5.services.cells import SEPARATORS, NumberFormat
 from tinyh5.services.recent import MAX_RECENT
 
 __all__ = [
+    "BELOW_SIZE_MAX",
+    "CACHE_CAP_MAX_BYTES",
+    "DEFAULT_BELOW_SIZES",
+    "DEFAULT_CACHE_CAP_BYTES",
     "DEFAULT_DATASET_TAB",
+    "DEFAULT_DATA_BELOW",
+    "DEFAULT_DENSITY_THRESHOLD",
     "DEFAULT_FLOAT_DECIMALS",
     "DEFAULT_FLOAT_FORMAT",
+    "DEFAULT_HIST_BINS",
+    "DEFAULT_HIST_LOG_Y",
     "DEFAULT_INT_FORMAT",
     "DEFAULT_LAST_WIDTHS",
     "DEFAULT_PIN_INDEX",
+    "DEFAULT_PLOT_GRID_LINES",
+    "DEFAULT_PLOT_LEGEND",
+    "DEFAULT_SERIES_PANEL",
     "DEFAULT_THOUSANDS_SEPARATOR",
+    "DENSITY_THRESHOLD_MAX",
+    "DENSITY_THRESHOLD_MIN",
     "FLOAT_DECIMALS_MAX",
+    "HIST_BIN_CHOICES",
+    "SERIES_PANEL_WIDTH_MAX",
+    "SERIES_PANEL_WIDTH_MIN",
     "SETTINGS_VERSION",
     "DatasetTab",
     "FloatFormat",
@@ -52,6 +79,7 @@ __all__ = [
     "Preference",
     "Settings",
     "ThousandsSeparator",
+    "snap_hist_bins",
 ]
 
 log = logging.getLogger(__name__)
@@ -74,8 +102,8 @@ FloatFormat = Literal["auto", "fixed", "scientific"]
 IntFormat = Literal["plain", "grouped", "hex"]
 #: Names of the thousands separators (``cells.SEPARATORS`` maps them to the characters).
 ThousandsSeparator = Literal["comma", "underscore", "space", "apostrophe", "thin_space"]
-#: The center tab shown for a dataset row.
-DatasetTab = Literal["data", "summary"]
+#: The center tab shown for a dataset row (Milestone 4 adds the Plot tab between the two).
+DatasetTab = Literal["data", "plot", "summary"]
 _FLOAT_FORMATS: Final[tuple[str, ...]] = get_args(FloatFormat)
 _INT_FORMATS: Final[tuple[str, ...]] = get_args(IntFormat)
 _SEPARATORS: Final[tuple[str, ...]] = get_args(ThousandsSeparator)
@@ -92,6 +120,33 @@ DEFAULT_THOUSANDS_SEPARATOR: Final[ThousandsSeparator] = "comma"
 DEFAULT_PIN_INDEX: Final = True
 DEFAULT_DATASET_TAB: Final[DatasetTab] = "data"
 
+# -- plot (Milestone 4, contract 4.2.8) ----------------------------------------------------------
+#: Drawn points (rows x visible series) above which a scatter becomes a density plot; the
+#: accepted range is a product decision, the default PROMPT's (contract 7 #10).
+DEFAULT_DENSITY_THRESHOLD: Final = 200_000
+DENSITY_THRESHOLD_MIN: Final = 1_000
+DENSITY_THRESHOLD_MAX: Final = 10_000_000
+#: Histogram display bins: ``core.stats.BIN_CHOICES``, the divisors of 72,000 in 10..2,400, so
+#: changing the bins re-bins the 72,000 fine counts exactly [DC16].
+HIST_BIN_CHOICES: Final[tuple[int, ...]] = BIN_CHOICES
+DEFAULT_HIST_BINS: Final = 100
+DEFAULT_HIST_LOG_Y: Final = False
+DEFAULT_PLOT_GRID_LINES: Final = True
+DEFAULT_PLOT_LEGEND: Final = True
+DEFAULT_DATA_BELOW: Final = False
+#: The disk cache's cap; 0 turns the disk cache off (contract 3.9, 11.3 #1).
+DEFAULT_CACHE_CAP_BYTES: Final = 1 << 30
+CACHE_CAP_MAX_BYTES: Final = 64 << 30
+#: The series panel beside the plot: (width in pixels, collapsed).
+DEFAULT_SERIES_PANEL: Final[tuple[int, bool]] = (240, False)
+SERIES_PANEL_WIDTH_MIN: Final = 160
+SERIES_PANEL_WIDTH_MAX: Final = 640
+#: The splitter of Show Data Below Plot: (plot height, grid height) in pixels.
+DEFAULT_BELOW_SIZES: Final[tuple[int, int]] = (600, 300)
+#: Plausible pane heights: as for widths, one of the largest screens; a larger stored value is
+#: damage (and ``QSplitter.setSizes`` takes C ints).
+BELOW_SIZE_MAX: Final = _MAX_WIDTH
+
 _K_GEOMETRY: Final = "window/geometry"
 _K_STATE: Final = "window/state"
 _K_STATE_VERSION: Final = "window/state_version"
@@ -105,6 +160,17 @@ _K_INT_FORMAT: Final = "grid/int_format"
 _K_SEPARATOR: Final = "grid/thousands_separator"
 _K_PIN_INDEX: Final = "grid/pin_index"
 _K_DATASET_TAB: Final = "center/dataset_tab"
+_K_DENSITY_THRESHOLD: Final = "plot/density_threshold"
+_K_HIST_BINS: Final = "plot/hist_bins"
+_K_HIST_LOG_Y: Final = "plot/hist_log_y"
+_K_GRID_LINES: Final = "plot/grid_lines"
+_K_LEGEND: Final = "plot/legend"
+_K_DATA_BELOW: Final = "plot/data_below"
+_K_EXPORT_DIR: Final = "plot/export_dir"
+_K_CACHE_CAP: Final = "plot/cache_cap_bytes"
+_K_PANEL_WIDTH: Final = "plot/series_panel_width"
+_K_PANEL_COLLAPSED: Final = "plot/series_panel_collapsed"
+_K_BELOW_SIZES: Final = "plot/below_sizes"
 
 
 def _panel_key(name: str) -> str:
@@ -141,6 +207,43 @@ def _decimals(value: object) -> int:
     if not 0 <= n <= FLOAT_DECIMALS_MAX:
         raise ValueError(f"float decimals {n} outside 0..{FLOAT_DECIMALS_MAX}")
     return n
+
+
+def _integer(value: object, what: str) -> int:
+    """``value`` as a Python int (NumPy integers included); ``ValueError`` for bools, floats,
+    strings and everything else that is not an integer."""
+    if isinstance(value, bool) or not isinstance(value, SupportsIndex):
+        raise ValueError(f"invalid {what} {value!r}")
+    return operator.index(value)
+
+
+def _in_range(value: object, lo: int, hi: int, what: str) -> int:
+    """``value`` as an int in ``lo..hi``; ``ValueError`` otherwise."""
+    n = _integer(value, what)
+    if not lo <= n <= hi:
+        raise ValueError(f"{what} {n:,} outside {lo:,}..{hi:,}")
+    return n
+
+
+def snap_hist_bins(n: int) -> int:
+    """The :data:`HIST_BIN_CHOICES` entry nearest to ``n`` (ties: the smaller):
+    ``core.stats.snap_bins``."""
+    return snap_bins(n)
+
+
+def _clamp(n: int, lo: int, hi: int) -> int:
+    return lo if n < lo else hi if n > hi else n
+
+
+def _export_dir_text(value: object) -> str:
+    """``value`` as the stored text of ``plot/export_dir``: ``""`` (no folder) or an absolute
+    path without NUL characters; ``ValueError`` otherwise."""
+    if not isinstance(value, str):
+        raise ValueError(f"invalid export folder {value!r}")
+    text = str(value)  # a plain str, also for str subclasses such as numpy.str_
+    if text and ("\0" in text or not os.path.isabs(text)):
+        raise ValueError(f"invalid export folder {text!r}: not an absolute path")
+    return text
 
 
 def _choice(value: object, choices: tuple[str, ...], what: str) -> str:
@@ -399,14 +502,152 @@ class Settings:
         self._qs.setValue(_K_PIN_INDEX, bool(v))
 
     def dataset_tab(self) -> DatasetTab:
-        """The center tab shown when a dataset is selected: ``data`` (default) or
+        """The center tab shown when a dataset is selected: ``data`` (default), ``plot`` or
         ``summary`` (the last one chosen)."""
-        if self._name(_K_DATASET_TAB, _DATASET_TABS) == "summary":
+        value = self._name(_K_DATASET_TAB, _DATASET_TABS)
+        if value == "plot":
+            return "plot"
+        if value == "summary":
             return "summary"
         return DEFAULT_DATASET_TAB
 
     def set_dataset_tab(self, v: DatasetTab) -> None:
         self._qs.setValue(_K_DATASET_TAB, _choice(v, _DATASET_TABS, "dataset tab"))
+
+    # -- plot (Milestone 4) ----------------------------------------------------------------
+
+    def _int(self, key: str, lo: int, hi: int, default: int) -> int:
+        """The stored int when it lies in ``lo..hi``, else ``default``."""
+        n = _as_int(self._read(key, str))
+        if n is None or not lo <= n <= hi:
+            return default
+        return n
+
+    def density_threshold(self) -> int:
+        """Drawn points (rows x visible series) above which a scatter is drawn as a density
+        plot: 1,000..10,000,000, 200,000 by default."""
+        return self._int(
+            _K_DENSITY_THRESHOLD,
+            DENSITY_THRESHOLD_MIN,
+            DENSITY_THRESHOLD_MAX,
+            DEFAULT_DENSITY_THRESHOLD,
+        )
+
+    def set_density_threshold(self, v: int) -> None:
+        n = _in_range(v, DENSITY_THRESHOLD_MIN, DENSITY_THRESHOLD_MAX, "density threshold")
+        self._qs.setValue(_K_DENSITY_THRESHOLD, n)
+
+    def hist_bins(self) -> int:
+        """Histogram bins: a stored positive count snapped to the nearest
+        :data:`HIST_BIN_CHOICES` entry (ties: the smaller); 100 by default or when the stored
+        value is not a positive integer."""
+        n = _as_int(self._read(_K_HIST_BINS, str))
+        if n is None or n < 1:
+            return DEFAULT_HIST_BINS
+        return snap_hist_bins(n)
+
+    def set_hist_bins(self, v: int) -> None:
+        """Store ``v`` snapped to :data:`HIST_BIN_CHOICES`; ``ValueError`` unless ``v`` is a
+        positive integer."""
+        n = _integer(v, "histogram bins")
+        if n < 1:
+            raise ValueError(f"invalid histogram bins {n:,}: not positive")
+        self._qs.setValue(_K_HIST_BINS, snap_hist_bins(n))
+
+    def hist_log_y(self) -> bool:
+        """A histogram's Log Y (its count axis); False by default."""
+        return self._bool(_K_HIST_LOG_Y, DEFAULT_HIST_LOG_Y)
+
+    def set_hist_log_y(self, v: bool) -> None:
+        self._qs.setValue(_K_HIST_LOG_Y, bool(v))
+
+    def plot_grid_lines(self) -> bool:
+        """Whether plots draw grid lines; True by default."""
+        return self._bool(_K_GRID_LINES, DEFAULT_PLOT_GRID_LINES)
+
+    def set_plot_grid_lines(self, v: bool) -> None:
+        self._qs.setValue(_K_GRID_LINES, bool(v))
+
+    def plot_legend(self) -> bool:
+        """Whether plots show their legend; True by default."""
+        return self._bool(_K_LEGEND, DEFAULT_PLOT_LEGEND)
+
+    def set_plot_legend(self, v: bool) -> None:
+        self._qs.setValue(_K_LEGEND, bool(v))
+
+    def data_below(self) -> bool:
+        """View > Show Data Below Plot; False by default."""
+        return self._bool(_K_DATA_BELOW, DEFAULT_DATA_BELOW)
+
+    def set_data_below(self, v: bool) -> None:
+        self._qs.setValue(_K_DATA_BELOW, bool(v))
+
+    def export_dir(self) -> str:
+        """The folder of the last plot export when it still is an existing folder (an
+        absolute path); ``""`` otherwise (the export dialog then starts in Documents). One
+        ``stat`` of that folder, when an export dialog opens."""
+        value = self._read(_K_EXPORT_DIR, str)
+        try:
+            text = _export_dir_text(value)
+        except ValueError:
+            return ""
+        if not text:
+            return ""
+        try:
+            return text if os.path.isdir(text) else ""
+        except (OSError, ValueError):  # an unusable path on this platform
+            return ""
+
+    def set_export_dir(self, v: str) -> None:
+        """Store the export folder: an absolute path, or ``""`` to forget it; ``ValueError``
+        for anything else. Whether it exists is checked when it is read."""
+        self._qs.setValue(_K_EXPORT_DIR, _export_dir_text(v))
+
+    def cache_cap_bytes(self) -> int:
+        """The plot disk cache's cap in bytes: 0 (no disk cache) .. 64 GiB, 1 GiB by
+        default."""
+        return self._int(_K_CACHE_CAP, 0, CACHE_CAP_MAX_BYTES, DEFAULT_CACHE_CAP_BYTES)
+
+    def set_cache_cap_bytes(self, v: int) -> None:
+        n = _in_range(v, 0, CACHE_CAP_MAX_BYTES, "plot cache cap")
+        self._qs.setValue(_K_CACHE_CAP, n)
+
+    def series_panel(self) -> tuple[int, bool]:
+        """The plot's series panel: (width in pixels, 160..640, default 240; collapsed,
+        default False), each validated on its own."""
+        width = self._int(
+            _K_PANEL_WIDTH,
+            SERIES_PANEL_WIDTH_MIN,
+            SERIES_PANEL_WIDTH_MAX,
+            DEFAULT_SERIES_PANEL[0],
+        )
+        return width, self._bool(_K_PANEL_COLLAPSED, DEFAULT_SERIES_PANEL[1])
+
+    def set_series_panel(self, width: int, collapsed: bool) -> None:
+        """Store the series panel's width (clamped to 160..640) and collapsed state;
+        ``ValueError`` when ``width`` is not an integer."""
+        n = _clamp(
+            _integer(width, "series panel width"), SERIES_PANEL_WIDTH_MIN, SERIES_PANEL_WIDTH_MAX
+        )
+        self._qs.setValue(_K_PANEL_WIDTH, n)
+        self._qs.setValue(_K_PANEL_COLLAPSED, bool(collapsed))
+
+    def below_sizes(self) -> tuple[int, int]:
+        """Heights of the plot and of the data grid under it (Show Data Below Plot): two
+        plausible positive ints, (600, 300) by default."""
+        sizes = _widths(self._list(_K_BELOW_SIZES), 2)
+        if sizes is None:
+            return DEFAULT_BELOW_SIZES
+        return sizes[0], sizes[1]
+
+    def set_below_sizes(self, plot: int, grid: int) -> None:
+        """Store the two heights, each clamped to 1..:data:`BELOW_SIZE_MAX` (a collapsed pane
+        is kept as 1 px); ``ValueError`` when either is not an integer."""
+        heights = [
+            _clamp(_integer(plot, "plot height"), 1, BELOW_SIZE_MAX),
+            _clamp(_integer(grid, "grid height"), 1, BELOW_SIZE_MAX),
+        ]
+        self._qs.setValue(_K_BELOW_SIZES, heights)
 
     def sync(self) -> None:
         """Write pending changes to disk now (also done by Qt on its own schedule)."""

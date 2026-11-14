@@ -20,21 +20,25 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   ``tinyh5/core/``, where h5py objects live, no ``.read`` at all (called or referenced) unless
   its receiver is known to be harmless: an attribute id (bound from ``h5a.open(...)`` or a
   parameter named ``aid``), an open file (``open(...)``, ``io.open``, ``io.BytesIO``,
-  ``io.FileIO``, ``os.fdopen``), the Slicer (``Slicer(...)`` or a parameter named ``slicer``)
-  or ``self`` / ``cls``. A name counts only if every binding of it in the module is of one of
-  these kinds; a name bound from another name inherits that name's bindings, and a name also
-  bound by a loop, an unpacking, an import or any other call is not harmless. Helpers such as
+  ``io.FileIO``, ``os.fdopen``), the ``os`` module itself (``os.read``: the positioned-read
+  fallback of the plot cache files, Milestone 4 rule 31), the Slicer (``Slicer(...)`` or a
+  parameter named ``slicer``) or ``self`` / ``cls``. A name counts only if every binding of it
+  in the module is of one of these kinds; a name bound from another name inherits that name's
+  bindings, and a name also bound by a loop, an unpacking, any other import or any other call
+  is not harmless (``import os`` / ``import os as x`` bind the ``os`` module). Helpers such as
   ``h5o.open`` or ``nodeinfo._open_typed`` return DatasetIDs under any name.
 
 * **R5** Under ``tinyh5/ui/``: no import of ``tinyh5.core.filehandle``, ``tinyh5.core.slicer``,
-  ``tinyh5.core.blockcache``, ``tinyh5.core.selection`` or ``tinyh5.core.cost``, and no import
+  ``tinyh5.core.blockcache``, ``tinyh5.core.selection``, ``tinyh5.core.cost`` or
+  ``tinyh5.core.pyramidfile`` (the plot cache files, read only off the UI thread), and no import
   (or attribute reference through an imported core module) of the core functions and classes
   that touch HDF5: ``inspect_node``, ``child_names``, ``child_links``, ``child_entries``,
   ``count_children``, ``list_attrs``, ``read_attr``, ``locate_child``,
   ``count_allocated_chunks``, ``open_file``, ``LocalH5File``, ``FileHandle``, ``resolve_refs``,
-  ``locate_addresses``. The UI may import core records and formatters (``nodeinfo`` dataclasses
-  and enums, ``refs.RefCell``, ``errors``, ``util``, ``budget``, ``dtypes``, ``filters``,
-  ``scrollmap``): every HDF5 call runs on the I/O thread or in the worker.
+  ``locate_addresses``, ``fill_runs``. The UI may import core records and formatters
+  (``nodeinfo`` dataclasses and enums, ``refs.RefCell``, ``errors``, ``util``, ``budget``,
+  ``dtypes``, ``filters``, ``scrollmap``, and the pure plot modules ``decimate`` and ``stats``):
+  every HDF5 call runs on the I/O thread or in the worker.
 * **R6** The Qt-free services modules (:data:`QT_FREE_SERVICES`) import no Qt module (R2's
   list): they run on the I/O thread and in the spawned worker, which must not load Qt.
 * **R7** No call to an attribute named ``processEvents`` anywhere under ``tinyh5/``
@@ -52,12 +56,32 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
 * **R12** Under ``tinyh5/ui/`` no ``QStaticText`` (imported or referenced), and under
   ``tinyh5/ui/grid/`` no subclass of ``QStyledItemDelegate``: the grid paints text with
   ``QPainter.drawText(QPointF, str)``, which measured faster than either.
+* **R13** (Milestone 4, rule 26) ``pyqtgraph`` and any ``pyqtgraph.*`` are imported only by the
+  (pg) modules ``tinyh5/ui/plot/{axes,items,viewbox,view,export}.py``, and inside functions by
+  ``tinyh5/ui/plot/runtime.py`` (which imports it on its helper thread); ``pyqtgraph.exporters``
+  is never imported or referenced, not even by a (pg) module. No other module imports one of
+  the five (pg) modules, except ``tinyh5/ui/plot/panel.py`` inside a function (after
+  ``PlotRuntime.ready``); the (pg) modules may import each other, and any module under
+  ``tinyh5/ui/plot/`` may import them under ``if TYPE_CHECKING:`` (such imports never run). A
+  UI-thread import that waits on the helper thread's import lock would freeze the window.
+* **R14** (Milestone 4) The pure plot modules ``tinyh5/core/{decimate,stats,pyramidfile}.py``
+  import only the standard library, ``numpy``, ``tinyh5.core.errors``, ``tinyh5.core.util`` and
+  each other, and never memory-map: no ``mmap`` import, no ``numpy.memmap`` /
+  ``open_memmap`` and no ``mmap_mode=`` argument (cache files are read with positioned reads:
+  touching 208 MB through ``np.memmap`` raised RSS from 32 to 242 MB).
+* **R15** (Milestone 4, rule 27) Under ``tinyh5/ui/plot/`` no reference (a name, an attribute,
+  an imported name or a constant ``getattr``) to ``PlotDataItem``, ``ScatterPlotItem``,
+  ``DateAxisItem``, ``showGrid``, ``setDownsampling``, ``setClipToView`` or ``autoRange``, and
+  no ``name=`` keyword in a call that builds a view box or plot item (a callee whose name ends
+  in ``ViewBox``, ``PlotItem`` or ``PlotWidget``, or ``addPlot`` / ``addViewBox``): named views
+  join class-level registries.
 
 Imports are resolved through aliases (``import h5py as h``, ``from h5py import h5d as d``),
 relative imports are resolved against the module's package, ``importlib.import_module`` /
-``__import__`` with constant names count as imports, and ``getattr(obj, "name")`` with a
-constant name counts as ``obj.name``. Imports under ``if TYPE_CHECKING:`` count too: the
-layering is about dependencies, not only about what runs.
+``__import__`` with constant names count as imports (inside functions too), and
+``getattr(obj, "name")`` with a constant name counts as ``obj.name``. Imports under
+``if TYPE_CHECKING:`` count too: the layering is about dependencies, not only about what runs
+(R13's ``TYPE_CHECKING`` allowance under ``tinyh5/ui/plot/`` is the one exception).
 
 Files outside ``tinyh5/`` (tests, scripts) are not subject to these rules: they may import h5py,
 and the runtime guard (``tests/guard.py``) covers their reads.
@@ -70,6 +94,7 @@ from __future__ import annotations
 
 import ast
 import io
+import sys
 import tokenize
 import tomllib
 from collections.abc import Iterable, Iterator
@@ -100,6 +125,7 @@ UI_FORBIDDEN_CORE_MODULES: Final = frozenset(
         "tinyh5.core.blockcache",
         "tinyh5.core.selection",
         "tinyh5.core.cost",
+        "tinyh5.core.pyramidfile",
     }
 )
 #: Core names that touch HDF5, which the UI must not import from ``tinyh5.core.*`` (R5).
@@ -119,6 +145,7 @@ UI_FORBIDDEN_CORE_NAMES: Final = frozenset(
         "FileHandle",
         "resolve_refs",
         "locate_addresses",
+        "fill_runs",
     }
 )
 #: Services modules that must stay Qt-free (R6): they run on the I/O thread or in the worker.
@@ -151,6 +178,12 @@ QT_FREE_SERVICES: Final = frozenset(
         "cells",
         "grid_types",
         "grid_jobs",
+        # Milestone 4 (contract 2.2, QF): the plot's Qt-free services
+        "plot_types",
+        "plot_axes",
+        "plot_scan",
+        "plot_jobs",
+        "plot_cache",
     )
 )
 #: Signal factories R10 looks at (the last component of the called name).
@@ -163,6 +196,58 @@ STATIC_TEXT: Final = "QStaticText"
 #: The grid package, where no item delegate subclass may paint cells (R12).
 GRID_PREFIX: Final = "tinyh5/ui/grid/"
 DELEGATE_BASE: Final = "QStyledItemDelegate"
+
+#: The plot package (R13, R15).
+PLOT_PREFIX: Final = "tinyh5/ui/plot/"
+#: The (pg) modules: the only ones that import pyqtgraph at module level (R13).
+PG_MODULES: Final = frozenset(
+    f"tinyh5.ui.plot.{name}" for name in ("axes", "items", "viewbox", "view", "export")
+)
+PG_RELPATHS: Final = frozenset(f"{PLOT_PREFIX}{name.rpartition('.')[2]}.py" for name in PG_MODULES)
+#: Imports pyqtgraph inside functions only, on its helper thread (R13).
+PG_RUNTIME_RELPATH: Final = "tinyh5/ui/plot/runtime.py"
+#: Imports the (pg) view inside a function, after the runtime is ready (R13).
+PG_PANEL_RELPATH: Final = "tinyh5/ui/plot/panel.py"
+PYQTGRAPH: Final = "pyqtgraph"
+#: Never imported or referenced (R13): its exporters leave cyclic garbage (5,959 objects) and
+#: a 50,000-point scatter took 160 s and 652 MB through SVGExporter [PL24][PL28].
+PG_EXPORTERS: Final = "pyqtgraph.exporters"
+#: The pure plot modules (R14) and what they may import besides the standard library and numpy.
+PURE_RELPATHS: Final = frozenset(
+    f"tinyh5/core/{name}.py" for name in ("decimate", "stats", "pyramidfile")
+)
+PURE_ALLOWED: Final = frozenset(
+    {
+        "numpy",
+        "tinyh5.core.errors",
+        "tinyh5.core.util",
+        "tinyh5.core.decimate",
+        "tinyh5.core.stats",
+        "tinyh5.core.pyramidfile",
+    }
+)
+#: Packages a pure module imports anyway with any of its submodules (their ``__init__``).
+PURE_PACKAGES: Final = frozenset({"tinyh5", "tinyh5.core"})
+#: Memory mapping, which the pure plot modules never use (R14).
+MMAP_MODULE: Final = "mmap"
+MEMMAP_NAMES: Final = frozenset({"memmap", "open_memmap"})
+MMAP_KEYWORD: Final = "mmap_mode"
+#: pyqtgraph API the plot never uses (R15, rule 27).
+PG_FORBIDDEN_NAMES: Final = frozenset(
+    {
+        "PlotDataItem",
+        "ScatterPlotItem",
+        "DateAxisItem",
+        "showGrid",
+        "setDownsampling",
+        "setClipToView",
+        "autoRange",
+    }
+)
+#: Callees that build a view box or a plot item, where ``name=`` is refused (R15).
+NAMED_VIEW_SUFFIXES: Final = ("ViewBox", "PlotItem", "PlotWidget")
+NAMED_VIEW_METHODS: Final = frozenset({"addPlot", "addViewBox"})
+_TYPE_CHECKING: Final = "TYPE_CHECKING"
 
 #: Packages each layer must not import (R3).
 FORBIDDEN_LAYERS: Final[dict[str, tuple[str, ...]]] = {
@@ -188,9 +273,13 @@ _ATTRIBUTE_ID: Final = "attribute id"
 _FILE: Final = "file"
 _SLICER: Final = "slicer"
 _SELF: Final = "self"
+_OS: Final = "os module"
 _OTHER: Final = "other"
-#: Receivers whose ``.read`` reads no dataset values (R4 under tinyh5/core/).
-HARMLESS_READ_KINDS: Final = frozenset({_ATTRIBUTE_ID, _FILE, _SLICER, _SELF})
+#: Receivers whose ``.read`` reads no dataset values (R4 under tinyh5/core/): ``os.read`` and
+#: ``os.pread`` read file descriptors (the plot cache files, Milestone 4 [CP2]).
+HARMLESS_READ_KINDS: Final = frozenset({_ATTRIBUTE_ID, _FILE, _SLICER, _SELF, _OS})
+#: The module whose ``import`` binds the ``os`` kind (R4).
+OS_MODULE: Final = "os"
 #: Calls that return an open file (R4).
 FILE_OPENERS: Final = frozenset(
     {"open", "builtins.open", "io.open", "io.BytesIO", "io.FileIO", "os.fdopen"}
@@ -303,7 +392,8 @@ def _other_bindings(node: ast.AST, known: set[int]) -> Iterator[str]:
     elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
         yield node.name
     elif isinstance(node, ast.alias):
-        yield node.asname or node.name.partition(".")[0]
+        if id(node) not in known:
+            yield node.asname or node.name.partition(".")[0]
     elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
         if node.name is not None:
             yield node.name
@@ -350,6 +440,9 @@ class _Checker:
         self.checks_signals = relpath.startswith(SIGNAL_PREFIXES)
         self.is_slicer = relpath == SLICER_RELPATH
         self.in_grid = relpath.startswith(GRID_PREFIX)
+        self.in_plot = relpath.startswith(PLOT_PREFIX)
+        self.is_pg_module = relpath in PG_RELPATHS
+        self.is_pure = relpath in PURE_RELPATHS
         self.layer: str | None = None
         self.forbidden_layers: tuple[str, ...] = ()
         for layer, forbidden in FORBIDDEN_LAYERS.items():
@@ -362,12 +455,16 @@ class _Checker:
         # R4 under tinyh5/core/: what each name is bound to, directly or through other names.
         self.bound_kinds: dict[str, set[str]] = {}
         self.bound_from: dict[str, set[str]] = {}
+        # R13: nodes inside a function body, and nodes under ``if TYPE_CHECKING:``.
+        self.in_function: set[int] = set()
+        self.type_checking: set[int] = set()
 
     # -- collection ------------------------------------------------------------------------
 
     def _collect(self) -> None:
         """Import aliases, call targets, names bound to dataset ids and what every name is bound
         to (whole module)."""
+        os_imports: set[int] = set()  # ``import os`` / ``import os as x``: the os module (R4)
         for node in ast.walk(self.tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -376,6 +473,12 @@ class _Checker:
                     else:
                         top = alias.name.partition(".")[0]
                         self.aliases[top] = top
+                    binds_os = alias.name == OS_MODULE or (
+                        alias.asname is None and alias.name.startswith(OS_MODULE + ".")
+                    )
+                    if binds_os:
+                        os_imports.add(id(alias))
+                        self._bind_kind(alias.asname or OS_MODULE, _OS)
             elif isinstance(node, ast.ImportFrom):
                 base = _resolve_relative(self.package, node.level, node.module)
                 if base is None:
@@ -417,8 +520,41 @@ class _Checker:
         # Every other binding (loop and comprehension targets, unpacking, augmented assignment,
         # imports, except clauses, definitions, match captures) may hold anything.
         for node in ast.walk(self.tree):
-            for name in _other_bindings(node, bound):
+            for name in _other_bindings(node, bound | os_imports):
                 self._bind_kind(name, _OTHER)
+        self._mark_contexts()
+
+    def _is_type_checking(self, test: ast.expr) -> bool:
+        """``TYPE_CHECKING`` or ``typing.TYPE_CHECKING`` (any module's, through aliases)."""
+        name = self._qualified(test)
+        return name is not None and name.rpartition(".")[2] == _TYPE_CHECKING
+
+    def _mark_contexts(self) -> None:
+        """Record the nodes inside a function or lambda body and those in the body of an
+        ``if TYPE_CHECKING:`` (R13). Iterative: deeply nested sources must not recurse."""
+        stack: list[tuple[ast.AST, bool, bool]] = [(self.tree, False, False)]
+        while stack:
+            node, in_function, type_checking = stack.pop()
+            if in_function:
+                self.in_function.add(id(node))
+            if type_checking:
+                self.type_checking.add(id(node))
+            for field_name, value in ast.iter_fields(node):
+                children = value if isinstance(value, list) else [value]
+                child_function = in_function or (
+                    field_name == "body"
+                    and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda))
+                )
+                child_checking = type_checking or (
+                    field_name == "body"
+                    and isinstance(node, ast.If)
+                    and self._is_type_checking(node.test)
+                )
+                stack.extend(
+                    (child, child_function, child_checking)
+                    for child in children
+                    if isinstance(child, ast.AST)
+                )
 
     def _bind_kind(self, name: str, kind: str) -> None:
         self.bound_kinds.setdefault(name, set()).add(kind)
@@ -551,6 +687,133 @@ class _Checker:
             if fast and not self.is_slicer:
                 message = f"h5py's fast read path ({fast[0]}) outside {SLICER_RELPATH}: `{text}`"
                 self._add(node, "R4", message)
+            self._check_pyqtgraph_import(node, target, text)
+            if self.is_pure:
+                self._check_pure_import(node, target, text)
+            if self.in_plot and parts[-1] in PG_FORBIDDEN_NAMES and len(parts) >= 2:
+                self._add_forbidden_pg(node, parts[-1], text)
+
+    # -- pyqtgraph (R13) ------------------------------------------------------------------
+
+    def _check_pyqtgraph_import(self, node: ast.AST, target: str, text: str) -> None:
+        """R13: who may import pyqtgraph and the five (pg) modules, and where."""
+        if _under(target, PYQTGRAPH):
+            if _under(target, PG_EXPORTERS):
+                self._add_exporters(node, text)
+            elif not (
+                self.is_pg_module
+                or (self.relpath == PG_RUNTIME_RELPATH and id(node) in self.in_function)
+            ):
+                self._add(
+                    node,
+                    "R13",
+                    f"pyqtgraph may be imported only by the (pg) modules {PLOT_PREFIX}"
+                    f"{{axes,items,viewbox,view,export}}.py, and inside functions by "
+                    f"{PG_RUNTIME_RELPATH}: `{text}`",
+                )
+            return
+        pg_module = next((m for m in sorted(PG_MODULES) if _under(target, m)), None)
+        if pg_module is None or self.is_pg_module:
+            return
+        if self.in_plot and id(node) in self.type_checking:
+            return  # never runs
+        if self.relpath == PG_PANEL_RELPATH and id(node) in self.in_function:
+            return  # the panel builds its view after PlotRuntime.ready
+        self._add(
+            node,
+            "R13",
+            f"{pg_module} imports pyqtgraph: only the (pg) modules import it, "
+            f"{PG_PANEL_RELPATH} inside a function, and modules under {PLOT_PREFIX} under "
+            f"TYPE_CHECKING: `{text}`",
+        )
+
+    def _add_exporters(self, node: ast.AST, text: str) -> None:
+        self._add(
+            node,
+            "R13",
+            f"{PG_EXPORTERS} is never used (exporters leave cyclic garbage; a 50,000-point "
+            f"scatter took 160 s and 652 MB): export through QWidget.render and QSvgGenerator: "
+            f"`{text}`",
+        )
+
+    # -- the pure plot modules (R14) ------------------------------------------------------
+
+    def _check_pure_import(self, node: ast.AST, target: str, text: str) -> None:
+        """R14: a pure plot module imports the standard library, numpy, ``tinyh5.core.errors``,
+        ``tinyh5.core.util`` and the other pure modules only, and never memory-maps."""
+        top = target.partition(".")[0]
+        if top == MMAP_MODULE or (
+            _under(target, "numpy") and target.rpartition(".")[2] in MEMMAP_NAMES
+        ):
+            self._add_mmap(node, text)
+            return
+        if top in sys.stdlib_module_names or target in PURE_PACKAGES:
+            return
+        if any(_under(target, allowed) for allowed in PURE_ALLOWED):
+            return
+        self._add(
+            node,
+            "R14",
+            f"{self.relpath} is a pure plot module: it imports only the standard library, numpy, "
+            f"tinyh5.core.errors, tinyh5.core.util and the other pure modules: `{text}`",
+        )
+
+    def _add_mmap(self, node: ast.AST, text: str) -> None:
+        self._add(
+            node,
+            "R14",
+            f"no memory mapping in {self.relpath}: read cache files with positioned reads "
+            f"(os.pread), np.memmap counts the pages it touches into RSS: `{text}`",
+        )
+
+    def _check_pure_node(self, node: ast.AST) -> None:
+        """R14 on references: ``np.memmap`` / ``open_memmap`` and a ``mmap_mode=`` argument."""
+        if isinstance(node, ast.Attribute) and node.attr in MEMMAP_NAMES:
+            qualified = self._qualified(node)
+            if qualified is not None and _under(qualified, "numpy"):
+                self._add_mmap(node, _snippet(node))
+        elif isinstance(node, ast.Call) and _keyword(node, MMAP_KEYWORD) is not None:
+            self._add_mmap(node, _snippet(node))
+
+    # -- pyqtgraph usage (R15) ------------------------------------------------------------
+
+    def _add_forbidden_pg(self, node: ast.AST, name: str, text: str) -> None:
+        self._add(
+            node,
+            "R15",
+            f"{name} is not used in the plot (rule 27: PlotCurveItem and FastScatter draw, the "
+            f"custom GridLines draws the grid, ranges are set explicitly): `{text}`",
+        )
+
+    def _check_plot_node(self, node: ast.AST) -> None:
+        """R15 on names, attributes, constant ``getattr`` and view-building calls."""
+        if isinstance(node, ast.Name) and node.id in PG_FORBIDDEN_NAMES:
+            self._add_forbidden_pg(node, node.id, node.id)
+        elif isinstance(node, ast.Attribute) and node.attr in PG_FORBIDDEN_NAMES:
+            self._add_forbidden_pg(node, node.attr, _snippet(node))
+        elif isinstance(node, ast.Call):
+            name = (
+                _const_str(node.args[1])
+                if isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                else None
+            )
+            if name in PG_FORBIDDEN_NAMES:
+                self._add_forbidden_pg(node, str(name), _snippet(node))
+            callee = self._called_attr(node) or (
+                node.func.id if isinstance(node.func, ast.Name) else None
+            )
+            named = callee is not None and (
+                callee.endswith(NAMED_VIEW_SUFFIXES) or callee in NAMED_VIEW_METHODS
+            )
+            if named and _keyword(node, "name") is not None:
+                self._add(
+                    node,
+                    "R15",
+                    f"no name= for a view box or plot item (named views join class-level "
+                    f"registries): `{_snippet(node)}`",
+                )
 
     # -- UI and core (R5) -------------------------------------------------------------------
 
@@ -732,6 +995,16 @@ class _Checker:
         if name is not None:
             self._check_r11_r12_attribute(call, call.args[0], name)
 
+    def _check_exporters_getattr(self, call: ast.Call) -> None:
+        """``getattr(pg, "exporters")`` counts as ``pg.exporters`` (R13)."""
+        if not (isinstance(call.func, ast.Name) and call.func.id == "getattr"):
+            return
+        if len(call.args) < 2 or _const_str(call.args[1]) != "exporters":
+            return
+        owner = self._qualified(call.args[0])
+        if owner is not None and owner == PYQTGRAPH:
+            self._add_exporters(call, _snippet(call))
+
     # -- driver ----------------------------------------------------------------------------
 
     def run(self) -> list[Violation]:
@@ -751,6 +1024,14 @@ class _Checker:
                 self._check_grid_class(node)
             if isinstance(node, ast.Attribute):
                 self._check_r11_r12_attribute(node, node.value, node.attr)
+                if node.attr == "exporters" and self._qualified(node) == PG_EXPORTERS:
+                    self._add_exporters(node, _snippet(node))
+            if isinstance(node, ast.Call):
+                self._check_exporters_getattr(node)
+            if self.is_pure:
+                self._check_pure_node(node)
+            if self.in_plot:
+                self._check_plot_node(node)
             if self.is_slicer:
                 continue
             if isinstance(node, ast.Attribute):

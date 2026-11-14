@@ -1,28 +1,50 @@
 """Worker messages (contract 4.5) pickle as they cross the pipe, and ``FakeWorker`` (the
-WorkerPort fake used by the service tests) answers every job like the child does."""
+WorkerPort fake used by the service tests) answers every job like the child does. Milestone 4
+(contract 4.2.6, 8.1.2): the step jobs ``SCAN`` and ``M4_RANGE``, ``WRequest.spec``,
+``WProgress``, and the fake's ``spec``, ``on_progress`` and ``pid``."""
 
 from __future__ import annotations
 
 import array
+import dataclasses
 import os
 import pickle
 import shutil
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
+import numpy as np
 import pytest
 from pytestqt.qtbot import QtBot
 
 from tests.conftest import FixtureStore
-from tests.fakes.worker import WORKER_UNAVAILABLE, FakeWorker
+from tests.fakes.worker import (
+    FAKE_PID_FIRST,
+    STEP_CANCELLED,
+    WORKER_RESTARTED,
+    WORKER_UNAVAILABLE,
+    FakeWorker,
+    StepHandler,
+    StepJob,
+)
 from tests.services.plain import assert_plain
 from tinyh5.core.budget import MemoryBudget
+from tinyh5.core.errors import FileChangedError
 from tinyh5.core.filehandle import FileKey
 from tinyh5.services.errorinfo import plain_error
 from tinyh5.services.requests import Priority
 from tinyh5.services.types import Kind
-from tinyh5.services.worker_protocol import CONTROL_OPS, JOB_OPS, WLog, WOp, WReply, WRequest
+from tinyh5.services.worker_protocol import (
+    CONTROL_OPS,
+    JOB_OPS,
+    STEP_OPS,
+    WLog,
+    WOp,
+    WProgress,
+    WReply,
+    WRequest,
+)
 
 MiB = 1 << 20
 
@@ -37,6 +59,10 @@ def _state(worker: FakeWorker) -> str:
     return worker.state  # a call, so the type checker does not narrow the property
 
 
+def _pid(worker: FakeWorker) -> int | None:
+    return worker.pid  # a call, so the type checker does not narrow the property
+
+
 def _roundtrip(value: object) -> object:
     return pickle.loads(pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL))  # noqa: S301
 
@@ -44,7 +70,7 @@ def _roundtrip(value: object) -> object:
 def test_wop_values() -> None:
     assert {op.value for op in WOp} == {
         "count", "page", "locate", "badges", "storage_size", "read_attr", "attr_previews",
-        "conventions", "locate_addrs", "read_cell",
+        "conventions", "locate_addrs", "read_cell", "scan", "m4_range",
         "close_file", "set_budget", "cancel", "ping", "shutdown",
     }  # fmt: skip
     assert WOp.ATTR_PREVIEWS in JOB_OPS
@@ -207,6 +233,102 @@ def test_m3_requests_and_replies_pickle() -> None:
             reply.rid, reply.ok, reply.value, reply.error,
         )  # fmt: skip
         assert_plain(reply)
+
+
+# ------------------------------------------------------------------ Milestone 4 (4.2.6)
+@dataclasses.dataclass(frozen=True, slots=True)
+class ToySpec:
+    """Stands for a ``plot_types.ScanSpec``/``RangeSpec`` (a frozen, plain record)."""
+
+    path: str
+    refs: tuple[str, ...]
+    n: int
+    cache_key: dict[str, object] | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+class ToyPartial:
+    """Stands for a ``plot_types.ScanPartial`` (arrays owned by the payload)."""
+
+    scan_id: int
+    rows_done: int
+    vmin: np.ndarray[Any, np.dtype[np.float64]]
+    rows: np.ndarray[Any, np.dtype[np.int64]]
+
+
+def test_step_ops_are_jobs() -> None:
+    """``STEP_OPS`` ⊂ ``JOB_OPS``: a step job still gets exactly one reply."""
+    assert {WOp.SCAN, WOp.M4_RANGE} == STEP_OPS
+    assert STEP_OPS < JOB_OPS
+    assert not STEP_OPS & CONTROL_OPS
+    assert WOp("scan") is WOp.SCAN
+    assert WOp("m4_range") is WOp.M4_RANGE
+    assert WOp.SCAN.value == "scan"
+
+
+def test_spec_defaults_to_none_and_keeps_old_requests_valid() -> None:
+    request = WRequest(1, WOp.COUNT, "/x.h5", (1, 2, 3, 4), group="/wide")
+    assert request.spec is None
+    assert request == WRequest(1, WOp.COUNT, "/x.h5", (1, 2, 3, 4), group="/wide", spec=None)
+    assert hash(request) == hash(_roundtrip(request))
+    assert [f.name for f in dataclasses.fields(WRequest)][-1] == "spec"  # positional order kept
+
+
+def test_step_requests_with_a_spec_pickle() -> None:
+    """``WRequest(spec=...)`` crosses the pipe with its spec equal and plain (64-bit ints,
+    unicode, a nested cache key)."""
+    scan = ToySpec(
+        "/données/series_1e9",
+        ("value", "id", "温度"),
+        2**63 - 1,
+        {"path": "/data/données é.h5", "size": 2**40 + 3, "mtime_ns": 1_700_000_000_123_456_789},
+    )
+    view = ToySpec("/table", ("value",), 262_144)
+    requests = [
+        WRequest(
+            1,
+            WOp.SCAN,
+            "/data/données é 数据.h5",
+            (10, 20, 30, 40),
+            group="/données/series_1e9",
+            spec=scan,
+            priority=int(Priority.METADATA),
+        ),
+        WRequest(2, WOp.M4_RANGE, "/x.h5", (1, 2, 3, 4), spec=view, priority=0),
+    ]
+    for request in requests:
+        clone = _roundtrip(request)
+        assert isinstance(clone, WRequest)
+        assert clone == request
+        assert clone.op is request.op
+        assert clone.op in STEP_OPS
+        assert clone.spec == request.spec
+        assert type(clone.spec) is ToySpec
+        assert_plain(request, max_items=None)
+
+
+def test_progress_messages_pickle() -> None:
+    partial = ToyPartial(
+        7,
+        2**40 + 1,
+        np.array([np.nan, -np.inf, 1e308, -0.0]),
+        np.array([0, 2**62, 999_999_999, 26_843_545_599], dtype=np.int64),
+    )
+    progress = WProgress(rid=12, value=partial, worker_used=37 * MiB + 5, files_open=1)
+    data = pickle.dumps(progress, protocol=pickle.HIGHEST_PROTOCOL)
+    clone = pickle.loads(data)  # noqa: S301
+    assert isinstance(clone, WProgress)
+    assert (clone.rid, clone.worker_used, clone.files_open) == (12, 37 * MiB + 5, 1)
+    value = clone.value
+    assert isinstance(value, ToyPartial)
+    assert (value.scan_id, value.rows_done) == (7, 2**40 + 1)
+    assert np.array_equal(value.vmin, partial.vmin, equal_nan=True)
+    assert np.array_equal(value.rows, partial.rows)
+    assert value.rows.dtype == np.int64
+    assert_plain(progress, max_items=None)
+    assert WProgress(1, None, 0, 0) != WProgress(1, None, 0, 0)  # eq=False: arrays inside
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        progress.rid = 13  # type: ignore[misc]
 
 
 def test_log_records_pickle() -> None:
@@ -491,3 +613,488 @@ def test_fake_worker_immediate_and_deferred(qtbot: QtBot, wide: Path) -> None:
     qtbot.waitUntil(lambda: bool(got2.items), timeout=10_000)
     assert got2.last.value == 20_004
     deferred.close()
+
+
+# ------------------------------------------------------------------ FakeWorker, Milestone 4
+@pytestmark_gui
+def test_fake_worker_is_a_worker_port_with_spec_progress_and_pid(worker: FakeWorker) -> None:
+    from tinyh5.services.ports import WorkerPort
+
+    port: WorkerPort = worker  # the type checker verifies the protocol (spec, on_progress, pid)
+    assert port.pid == FAKE_PID_FIRST
+    assert port.available
+
+
+@pytestmark_gui
+def test_fake_worker_passes_the_spec_into_the_request(worker: FakeWorker, wide: Path) -> None:
+    spec = ToySpec("/wide", ("c0",), 20_004, {"size": 2**40})
+    got = Replies()
+    seen: list[WProgress] = []
+    rid = worker.submit(
+        WOp.SCAN,
+        file_path=str(wide),
+        file_key=_key(wide),
+        group="/wide",
+        spec=spec,
+        priority=Priority.METADATA,
+        on_reply=got,
+        on_progress=seen.append,
+    )
+    request = worker.requests[-1]
+    assert (request.rid, request.op, request.priority) == (rid, WOp.SCAN, int(Priority.METADATA))
+    assert request.spec is spec  # as given, never copied or converted
+    assert worker.pending() == [request]
+    assert worker._pending[rid].on_progress == seen.append
+    count = worker.submit(WOp.COUNT, file_path=str(wide), file_key=_key(wide), on_reply=got)
+    assert worker.requests[-1].spec is None  # the default for every other job
+    worker.cancel(rid)
+    assert worker.cancelled == [rid]
+    assert worker.run_pending() == 1
+    assert [r.rid for r in got.items] == [count]  # the cancelled scan never answers
+    assert seen == []
+
+
+@pytestmark_gui
+def test_fake_worker_drops_on_progress_with_the_request(worker: FakeWorker, wide: Path) -> None:
+    got = Replies()
+    progress: list[WProgress] = []
+    key = _key(wide)
+    answered = worker.submit(
+        WOp.COUNT, file_path=str(wide), file_key=key, group="/wide", on_reply=got,
+        on_progress=progress.append,
+    )  # fmt: skip
+    held = worker.submit(
+        WOp.COUNT, file_path=str(wide), file_key=key, group="/wide", on_reply=got,
+        on_progress=progress.append,
+    )  # fmt: skip
+    pending = {rid: worker._pending[rid] for rid in (answered, held)}
+    assert all(p.on_progress is not None for p in pending.values())
+    worker.hold(WOp.COUNT, match=lambda r: r.rid == held)
+    assert worker.run_pending() == 2
+    assert [r.rid for r in got.items] == [answered]
+    assert pending[answered].on_progress is None  # nothing is delivered after the reply
+    assert pending[held].on_progress is not None  # still outstanding (held)
+    worker.cancel(held)
+    assert pending[held].on_progress is None
+    assert worker.release_held() == 0
+    failing = worker.submit(
+        WOp.COUNT, file_path=str(wide), file_key=key, group="/wide", on_reply=got,
+        on_progress=progress.append,
+    )  # fmt: skip
+    entry = worker._pending[failing]
+    worker.crash()
+    assert got.last.rid == failing
+    assert got.last.error is not None
+    assert got.last.error.kind == "WorkerCrashed"
+    assert entry.on_progress is None
+    assert progress == []
+
+
+@pytestmark_gui
+def test_fake_worker_pid_follows_its_processes(
+    qtbot: QtBot, worker: FakeWorker, wide: Path
+) -> None:
+    """``pid`` names the process a request submitted now runs in: a new one after each crash,
+    kill or restart, ``None`` while the worker is unavailable (as ``WorkerClient.pid``)."""
+    got = Replies()
+    key = _key(wide)
+    first = _pid(worker)
+    assert first == FAKE_PID_FIRST
+    assert first > 4_194_304  # never a real process id
+    worker.run_pending()
+    assert _pid(worker) == first  # jobs do not change the process
+    worker.crash(respawn=True)
+    assert _pid(worker) == first + 1
+    worker.crash_on(WOp.COUNT)
+    worker.submit(WOp.COUNT, file_path=str(wide), file_key=key, group="/wide", on_reply=got)
+    worker.run_pending()
+    assert got.last.error is not None
+    assert got.last.error.kind == "WorkerCrashed"
+    assert _pid(worker) == first + 2
+    worker.kill(respawn=False)
+    assert _state(worker) == "restarting"
+    assert _pid(worker) == first + 3  # the request submitted now runs in the next process
+    worker.respawn()
+    assert _pid(worker) == first + 3
+    worker.restart()
+    assert _pid(worker) == first + 4
+    worker.state = "unavailable"
+    assert _pid(worker) is None
+    worker.crash()  # nothing runs: no new process
+    worker.kill()
+    assert _pid(worker) is None
+    worker.restart()
+    assert _pid(worker) == first + 5
+    worker.state = "stopped"
+    assert _pid(worker) is None
+
+
+# ------------------------------------------------------------ FakeWorker step jobs (4.2.6, 3.7)
+closed_rids: list[int] = []
+SHARED_PARTIAL = ToyPartial(0, 0, np.zeros(1), np.zeros(1, dtype=np.int64))
+
+
+def toy_steps(steps: int, *, quiet: Sequence[int] = (), shared: bool = False) -> StepHandler:
+    """A toy step handler (no ``plot_scan``): ``steps`` steps, each ``check()``-ed and yielding
+    a ``ToyPartial`` (``None`` for the steps in ``quiet``; the module's one object with
+    ``shared``); returns ``("done", rid)``; its ``finally`` records the rid in ``closed_rids``."""
+
+    def handler(request: WRequest, job: StepJob) -> Generator[object, None, object]:
+        try:
+            for k in range(steps):
+                job.check()
+                if k in quiet:
+                    yield None
+                elif shared:
+                    yield SHARED_PARTIAL
+                else:
+                    yield ToyPartial(request.rid, k + 1, np.array([k * 0.5]), np.arange(k + 1))
+            return ("done", request.rid)
+        finally:
+            closed_rids.append(request.rid)
+
+    return handler
+
+
+def _scan(worker: FakeWorker, path: Path, got: Replies, *, op: WOp = WOp.SCAN,
+          priority: Priority = Priority.METADATA, progress: list[WProgress] | None = None,
+          key: tuple[int, int, int, int] = (0, 0, 0, 0)) -> int:  # fmt: skip
+    return worker.submit(
+        op,
+        file_path=str(path),
+        file_key=key,
+        spec=ToySpec(str(path), ("value",), 10),
+        priority=priority,
+        on_reply=got,
+        on_progress=None if progress is None else progress.append,
+    )
+
+
+@pytestmark_gui
+def test_fake_worker_step_job_progress_then_reply(worker: FakeWorker, wide: Path) -> None:
+    """Each step's yielded value arrives as ``WProgress`` (a pickled copy; ``None``: no
+    progress); the generator's return value is the one reply; nothing follows it."""
+    closed_rids.clear()
+    worker.set_step_job(WOp.SCAN, toy_steps(4, quiet=(2,)))
+    got = Replies()
+    progress: list[WProgress] = []
+    rid = _scan(worker, wide, got, progress=progress)
+    for expected in (1, 2, 2, 3):
+        assert worker.run_pending(max_jobs=1) == 1
+        assert len(progress) == expected
+        assert got.items == []
+    assert worker.steps_done(rid) == 4
+    assert worker.run_pending() == 1  # the step that returns
+    assert [r.rid for r in got.items] == [rid]
+    reply = got.last
+    assert reply.ok
+    assert reply.value == ("done", rid)
+    assert reply.elapsed_ms > 0.0
+    assert worker.steps_run == [rid] * 5
+    assert closed_rids == [rid]
+    assert [p.rid for p in progress] == [rid] * 3
+    first = progress[0]
+    assert isinstance(first, WProgress)
+    assert (first.worker_used, first.files_open) == (worker.budget.used(), 0)
+    value = first.value
+    assert isinstance(value, ToyPartial)
+    assert (value.scan_id, value.rows_done) == (rid, 1)
+    assert worker.progress == progress
+    # values cross as pickled copies (pickle_steps), as over the real pipe
+    closed_rids.clear()
+    worker.set_step_job(WOp.SCAN, toy_steps(1, shared=True))
+    _scan(worker, wide, got, progress=progress)
+    worker.run_pending()
+    assert progress[-1].value is not SHARED_PARTIAL
+    worker.pickle_steps = False
+    _scan(worker, wide, got, progress=progress)
+    worker.run_pending()
+    assert progress[-1].value is SHARED_PARTIAL
+
+
+@pytestmark_gui
+def test_fake_worker_step_jobs_interleave_with_other_jobs(worker: FakeWorker, wide: Path) -> None:
+    """Round-robin by a fresh seq per step (3.7): two scans at METADATA alternate, a COUNT
+    queued behind them answers before they end, a VISIBLE M4_RANGE runs before the next scan
+    step."""
+    worker.set_step_job(WOp.SCAN, toy_steps(3))
+    worker.set_step_job(WOp.M4_RANGE, toy_steps(2))
+    got = Replies()
+    a = _scan(worker, wide, got)
+    b = _scan(worker, wide, got)
+    count = worker.submit(WOp.COUNT, file_path=str(wide), file_key=_key(wide), group="/wide",
+                          priority=Priority.METADATA, on_reply=got)  # fmt: skip
+    worker.run_pending(max_jobs=2)  # a's first step, b's first step
+    assert worker.steps_run == [a, b]
+    worker.run_pending(max_jobs=1)  # the count, queued before the re-queued scans
+    assert [r.rid for r in got.items] == [count]
+    m4 = _scan(worker, wide, got, op=WOp.M4_RANGE, priority=Priority.VISIBLE)
+    assert worker.pending()[0].rid == m4
+    worker.run_pending(max_jobs=3)  # the range's two steps and its reply first
+    assert worker.steps_run[2:] == [m4, m4, m4]
+    assert [r.rid for r in got.items] == [count, m4]
+    worker.run_pending()
+    assert worker.steps_run[5:] == [a, b, a, b, a, b]
+    assert [r.rid for r in got.items] == [count, m4, a, b]
+
+
+@pytestmark_gui
+def test_fake_worker_cancel_between_and_during_steps(worker: FakeWorker, wide: Path) -> None:
+    closed_rids.clear()
+    worker.set_step_job(WOp.SCAN, toy_steps(5))
+    got = Replies()
+    progress: list[WProgress] = []
+    between = _scan(worker, wide, got, progress=progress)
+    worker.run_pending(max_jobs=1)
+    worker.cancel(between)  # between steps: the generator is closed at once
+    assert closed_rids == [between]
+    assert worker.run_pending() == 0
+    assert got.items == []
+    assert len(progress) == 1
+
+    # from the progress callback: the job is still outstanding there, as with the client
+    def cancel_on_progress(p: WProgress) -> None:
+        progress.append(p)
+        worker.cancel(p.rid)
+
+    rid = worker.submit(WOp.SCAN, file_path=str(wide), file_key=(0, 0, 0, 0),
+                        on_reply=got, on_progress=cancel_on_progress)  # fmt: skip
+    assert worker.run_pending() == 1
+    assert closed_rids == [between, rid]
+
+    # from inside a step: its next check() raises Cancelled and nothing is answered
+    def self_cancel(request: WRequest, job: StepJob) -> Generator[object, None, object]:
+        try:
+            yield None
+            worker.cancel(request.rid)
+            job.check()
+            yield None
+            return "never"
+        finally:
+            closed_rids.append(request.rid)
+
+    worker.set_step_job(WOp.SCAN, self_cancel)
+    inside = _scan(worker, wide, got)
+    worker.run_pending()
+    assert closed_rids[-1] == inside
+    assert got.items == []
+    # a queued step job cancelled before it starts never calls its handler
+    started: list[int] = []
+
+    def never(request: WRequest, job: StepJob) -> Generator[object, None, object]:
+        started.append(request.rid)
+        yield None
+        return None
+
+    worker.set_step_job(WOp.SCAN, never)
+    queued = _scan(worker, wide, got)
+    worker.cancel(queued)
+    assert worker.run_pending() == 0
+    assert started == []
+    assert worker.cancelled == [between, rid, inside, queued]
+
+
+@pytestmark_gui
+def test_fake_worker_crash_mid_scan(qtbot: QtBot, worker: FakeWorker, wide: Path) -> None:
+    """``crash_on(SCAN, after_steps=2)``: two partials arrive, then the scan and every other
+    outstanding request fail with WorkerCrashed; the worker respawns as a new process."""
+    closed_rids.clear()
+    worker.set_step_job(WOp.SCAN, toy_steps(5))
+    states: list[object] = []
+    worker.stateChanged.connect(states.append)
+    got = Replies()
+    progress: list[WProgress] = []
+    worker.crash_on(WOp.SCAN, after_steps=2)
+    scan = _scan(worker, wide, got, progress=progress)
+    pid = _pid(worker)
+    assert worker.run_pending(max_jobs=2) == 2  # two steps, two partials
+    assert len(progress) == 2
+    count = worker.submit(WOp.COUNT, file_path=str(wide), file_key=_key(wide), group="/wide",
+                          priority=Priority.METADATA, on_reply=got)  # fmt: skip
+    worker.run_pending()  # the third step crashes the worker: both requests fail
+    assert [(r.rid, r.error.kind if r.error else None) for r in got.items] == [
+        (scan, "WorkerCrashed"),
+        (count, "WorkerCrashed"),
+    ]
+    assert len(progress) == 2
+    assert closed_rids == [scan]
+    assert worker.crashes == 1
+    assert _pid(worker) == (pid or 0) + 1
+    assert states == ["restarting", "ready"]
+
+
+@pytestmark_gui
+def test_fake_worker_restart_and_kill_answer_step_jobs(worker: FakeWorker, wide: Path) -> None:
+    """When the client ends the process itself, outstanding step jobs (running, queued or with
+    a held reply) answer WORKER_RESTARTED at once and are never run again; one-shot requests
+    stay and are answered by the new process (3.7)."""
+    closed_rids.clear()
+    worker.set_step_job(WOp.SCAN, toy_steps(3))
+    got = Replies()
+    started = _scan(worker, wide, got)
+    worker.run_pending(max_jobs=1)
+    held_steps = worker.step_jobs[WOp.SCAN]
+    worker.set_step_job(WOp.SCAN, toy_steps(1))
+    worker.hold(WOp.SCAN)
+    held = _scan(worker, wide, got, priority=Priority.VISIBLE)
+    worker.run_pending(max_jobs=2)  # its one step and its (held) reply
+    assert worker.held()[0].rid == held
+    worker.set_step_job(WOp.SCAN, held_steps)
+    queued = _scan(worker, wide, got)
+    count = worker.submit(WOp.COUNT, file_path=str(wide), file_key=_key(wide), group="/wide",
+                          priority=Priority.METADATA, on_reply=got)  # fmt: skip
+    pid = _pid(worker)
+    worker.restart()
+    assert [(r.rid, r.error) for r in got.items] == [
+        (started, WORKER_RESTARTED), (held, WORKER_RESTARTED), (queued, WORKER_RESTARTED),
+    ]  # fmt: skip
+    assert closed_rids == [held, started]  # the started generator closed; the queued one never ran
+    assert worker.held() == []
+    assert _pid(worker) == (pid or 0) + 1
+    assert [r.rid for r in worker.pending()] == [count]
+    worker.run_pending()
+    assert got.last.rid == count
+    assert got.last.value == 20_004
+    # kill(): the same for step jobs; restarting, then ready
+    states: list[object] = []
+    worker.stateChanged.connect(states.append)
+    killed = _scan(worker, wide, got)
+    worker.run_pending(max_jobs=1)
+    worker.kill()
+    assert got.last.rid == killed
+    assert got.last.error == WORKER_RESTARTED
+    assert states == ["restarting", "ready"]
+    assert worker.kills == 1
+    assert worker.run_pending() == 0
+
+
+@pytestmark_gui
+def test_fake_worker_step_failures(worker: FakeWorker, wide: Path, tmp_path: Path) -> None:
+    closed_rids.clear()
+    worker.set_step_job(WOp.SCAN, toy_steps(4))
+    got = Replies()
+    progress: list[WProgress] = []
+    worker.fail(WOp.SCAN, FileChangedError(str(wide)), after_steps=1)
+    failed = _scan(worker, wide, got, progress=progress)
+    worker.run_pending()
+    assert len(progress) == 1
+    assert got.last.rid == failed
+    assert got.last.error is not None
+    assert got.last.error.kind == "FileChangedError"
+    assert closed_rids == [failed]
+
+    def raises(request: WRequest, job: StepJob) -> Generator[object, None, object]:
+        yield None
+        raise FileChangedError(request.file_path)
+
+    worker.set_step_job(WOp.SCAN, raises)
+    _scan(worker, wide, got)
+    worker.run_pending()
+    assert got.last.error is not None
+    assert got.last.error.kind == "FileChangedError"
+    assert got.last.elapsed_ms >= 0.0
+
+    def not_a_generator(request: WRequest, job: StepJob) -> Generator[object, None, object]:
+        return cast("Generator[object, None, object]", iter(()))
+
+    worker.set_step_job(WOp.SCAN, not_a_generator)
+    _scan(worker, wide, got)
+    worker.run_pending()
+    assert got.last.error is not None
+    assert "not a generator" in got.last.error.technical
+
+    # the handler's file is checked against the request's key, as the child does
+    def opens(request: WRequest, job: StepJob) -> Generator[object, None, object]:
+        job.handle()
+        yield None
+        return job.rid
+
+    worker.set_step_job(WOp.SCAN, opens)
+    copy = tmp_path / "copy.h5"
+    shutil.copyfile(wide, copy)
+    size, mtime_ns, inode, dev = _key(copy)
+    _scan(worker, copy, got, key=(size + 1, mtime_ns, inode, dev))
+    worker.run_pending()
+    assert got.last.error is not None
+    assert got.last.error.kind == "FileChangedError"
+    worker.close_file(str(copy))
+    # a step op without a handler, and a handler for a one-shot op
+    bare = FakeWorker(MemoryBudget(256 * MiB))
+    bare.submit(WOp.M4_RANGE, file_path=str(wide), file_key=(0, 0, 0, 0), on_reply=got)
+    bare.run_pending()
+    assert got.last.error is not None
+    assert "unsupported operation" in got.last.error.technical
+    with pytest.raises(ValueError, match="not a step operation"):
+        bare.set_step_job(WOp.COUNT, toy_steps(1))
+    bare.close()
+
+
+@pytestmark_gui
+def test_fake_worker_holds_a_step_reply(worker: FakeWorker, wide: Path) -> None:
+    worker.set_step_job(WOp.SCAN, toy_steps(2))
+    got = Replies()
+    progress: list[WProgress] = []
+    worker.hold(WOp.SCAN, times=2)
+    first = _scan(worker, wide, got, progress=progress)
+    second = _scan(worker, wide, got, progress=progress)
+    worker.run_pending()
+    assert len(progress) == 4  # progress is never held
+    assert got.items == []
+    assert [r.rid for r in worker.held()] == [first, second]
+    worker.cancel(second)  # a stale reply cancelled meanwhile never arrives
+    assert worker.release_held() == 1
+    assert [r.rid for r in got.items] == [first]
+
+
+@pytestmark_gui
+def test_fake_worker_close_file_ends_live_step_jobs(worker: FakeWorker, wide: Path) -> None:
+    closed_rids.clear()
+    worker.set_step_job(WOp.SCAN, toy_steps(3))
+    got = Replies()
+    live = _scan(worker, wide, got)
+    worker.run_pending(max_jobs=1)
+    waiting = _scan(worker, wide, got)  # not started: it opens the file again later
+    worker.close_file(str(wide))
+    assert [(r.rid, r.error) for r in got.items] == [(live, STEP_CANCELLED)]
+    assert closed_rids == [live]
+    assert worker.requests[-1].op is WOp.CLOSE_FILE
+    worker.run_pending()
+    assert got.last.rid == waiting
+    assert got.last.ok
+
+
+@pytestmark_gui
+def test_fake_worker_step_jobs_in_immediate_and_deferred_modes(qtbot: QtBot, wide: Path) -> None:
+    immediate = FakeWorker(mode="immediate", step_jobs={WOp.SCAN: toy_steps(3)})
+    got = Replies()
+    progress: list[WProgress] = []
+    rid = _scan(immediate, wide, got, progress=progress)
+    assert [r.rid for r in got.items] == [rid]  # the whole job ran inside submit
+    assert len(progress) == 3
+    immediate.close()
+    deferred = FakeWorker(mode="deferred", step_jobs={WOp.SCAN: toy_steps(3)})
+    got2 = Replies()
+    progress2: list[WProgress] = []
+    rid2 = _scan(deferred, wide, got2, progress=progress2)
+    assert progress2 == []
+    qtbot.waitUntil(lambda: bool(got2.items), timeout=10_000)
+    assert got2.last.rid == rid2
+    assert len(progress2) == 3
+    deferred.close()
+
+
+@pytestmark_gui
+def test_fake_worker_unavailable_fails_step_jobs(worker: FakeWorker, wide: Path) -> None:
+    closed_rids.clear()
+    worker.set_step_job(WOp.SCAN, toy_steps(3))
+    got = Replies()
+    live = _scan(worker, wide, got)
+    worker.run_pending(max_jobs=1)
+    worker.state = "unavailable"
+    assert [(r.rid, r.error) for r in got.items] == [(live, WORKER_UNAVAILABLE)]
+    assert closed_rids == [live]
+    later = _scan(worker, wide, got)
+    worker.run_pending()
+    assert got.last.rid == later
+    assert got.last.error == WORKER_UNAVAILABLE
+    assert worker.pid is None

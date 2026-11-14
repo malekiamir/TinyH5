@@ -1,5 +1,6 @@
-"""huge_sparse.h5 (``/sparse``, the big chunks and the 10**10 x 10**6 ``/grid_1e10x1e6``) and
-huge_contig.h5, generated at the ci profile into temporary directories."""
+"""huge_sparse.h5 (``/sparse``, the big chunks, the 10**10 x 10**6 ``/grid_1e10x1e6`` and the
+10**9-point ``/series_1e9``) and huge_contig.h5, generated at the ci profile into temporary
+directories."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ from typing import Any
 import h5py
 import numpy as np
 import pytest
-from fixturegen import huge
+from fixturegen import cli, huge
 from fixturegen.common import PROFILES, FixtureContext, GeneratorFn
 
 from tests.guard import allow_direct_reads
@@ -266,6 +267,208 @@ def test_grid_values_follow_the_formula(sparse: Generated) -> None:
     assert last == 10**16 - 1 == (GRID_SHAPE[0] - 1) * 10**6 + GRID_SHAPE[1] - 1
     assert middle == (GRID_SHAPE[0] // 2) * 10**6 + GRID_SHAPE[1] // 2  # in the middle chunk
     np.testing.assert_array_equal(fill, np.full((3, 10), -1, dtype=np.int64))
+
+
+SERIES_ROWS = 10**9
+SERIES_CHUNK = 1 << 19  # 4 MiB of float64
+SERIES_WRITTEN = [0, 1, 2, 3, 270, 424, 953, 954, 955, 956, 1190, 1466, 1568, 1904, 1906, 1907]
+ZSTD_ID = 32015
+#: plot_jobs.IO_SCAN_MAX_BYTES (Milestone 4 contract 4.2.4): columns that decode more than this
+#: are scanned in the worker. /series_1e9 must stay above it (contract 8.1.4).
+IO_SCAN_MAX_BYTES = 48 * MiB
+
+
+def _series_expected(r0: int, r1: int) -> np.ndarray[Any, Any]:
+    """The closed form of contract 8.1.4, written independently of the generator: the saw
+    ``(i % 65,536) - 32,768``, 1e6 where ``i % 1,000,003 == 7``, -1e6 where
+    ``i % 999,983 == 11`` (they first coincide at 599,991,799,977, beyond the column)."""
+    i = np.arange(r0, r1, dtype=np.int64)
+    saw = (i % 65_536 - 32_768).astype(np.float64)
+    return np.where(i % 999_983 == 11, -1e6, np.where(i % 1_000_003 == 7, 1e6, saw))
+
+
+def _series_value(i: int) -> float:
+    """One value of the closed form in Python ints."""
+    if i % 999_983 == 11:
+        return -1e6
+    if i % 1_000_003 == 7:
+        return 1e6
+    return float(i % 65_536 - 32_768)
+
+
+def test_series_manifest_record(sparse: Generated) -> None:
+    """Contract 8.1.4: the record test_robustness and the Milestone 4 tests read."""
+    _, info = sparse
+    record = info["series_1e9"]
+    assert record == {
+        "path": "/series_1e9",
+        "shape": [SERIES_ROWS],
+        "chunks": [SERIES_CHUNK],
+        "chunk_grid": [1908],
+        "dtype": "float64",
+        "fillvalue": "nan",
+        "filters": [2, ZSTD_ID],
+        "zstd_level": 3,
+        "logical_bytes": 8 * 10**9,
+        "chunk_bytes": 4_194_304,
+        "written_chunks": SERIES_WRITTEN,
+        "unwritten_chunk": 4,
+        "formula": huge.SERIES_FORMULA,
+    }
+    # Strict JSON: no NaN token anywhere in the record (common.py writes the manifest with
+    # json.dumps, which would otherwise write the non-standard NaN).
+    json.dumps(info, allow_nan=False)
+    # Every huge_sparse record carries chunk_bytes and shape (tests/test_robustness.py).
+    assert all({"chunk_bytes", "shape", "path"} <= set(r) for r in info.values())
+    # 16 written chunks decode 64 MiB: more than the I/O thread scans, so a plot of it takes the
+    # worker path (flow D).
+    assert len(SERIES_WRITTEN) * record["chunk_bytes"] == 64 * MiB > IO_SCAN_MAX_BYTES
+    assert -(-SERIES_ROWS // SERIES_CHUNK) == 1908
+    assert SERIES_ROWS - 1907 * SERIES_CHUNK == 182_784  # the partial last chunk
+
+
+def test_series_shape_type_and_storage(sparse: Generated) -> None:
+    path, _ = sparse
+    with h5py.File(path, "r") as f:
+        dset = f["/series_1e9"]
+        assert tuple(int(s) for s in dset.shape) == (SERIES_ROWS,)
+        assert dset.maxshape == (SERIES_ROWS,)
+        assert dset.dtype == np.dtype("<f8")
+        assert dset.chunks == (SERIES_CHUNK,)
+        dcpl = dset.id.get_create_plist()
+        assert [int(dcpl.get_filter(i)[0]) for i in range(int(dcpl.get_nfilters()))] == [
+            2,
+            ZSTD_ID,
+        ]
+        assert dcpl.get_filter(1)[2] == (3,)  # Zstd level 3
+        fill = np.zeros((), dtype="<f8")
+        dcpl.get_fill_value(fill)
+        assert np.isnan(fill)
+        assert int(dcpl.get_alloc_time()) == h5py.h5d.ALLOC_TIME_INCR
+        assert int(dcpl.get_layout()) == h5py.h5d.CHUNKED
+        # The saw compresses about 100x or more: 16 chunks of 4 MiB stay far below 1 MiB.
+        assert 0 < int(dset.id.get_storage_size()) < MiB
+
+
+def test_series_written_chunks_match_info(sparse: Generated) -> None:
+    path, info = sparse
+    written = info["series_1e9"]["written_chunks"]
+    assert written == SERIES_WRITTEN == list(huge.SERIES_WRITTEN)
+    assert written[:4] == [0, 1, 2, 3]
+    assert written[-1] == 1907  # the partial last chunk
+    unwritten = info["series_1e9"]["unwritten_chunk"]
+    assert unwritten not in written
+    with h5py.File(path, "r") as f:
+        dsid = f["/series_1e9"].id
+        assert int(dsid.get_num_chunks()) == 16
+        stored = {int(dsid.get_chunk_info(i).chunk_offset[0]) for i in range(16)}
+        assert stored == {c * SERIES_CHUNK for c in written}
+        for c in written:
+            chunk = dsid.get_chunk_info_by_coord((c * SERIES_CHUNK,))
+            assert chunk.byte_offset is not None
+            assert int(chunk.size) > 0
+            assert int(chunk.filter_mask) == 0
+        for c in (unwritten, 5, 952, 957, 1905):
+            assert dsid.get_chunk_info_by_coord((c * SERIES_CHUNK,)).byte_offset is None
+
+
+def test_series_values_follow_the_formula(sparse: Generated) -> None:
+    """Every written chunk read whole, against the closed form; unwritten rows read NaN."""
+    path, info = sparse
+    record = info["series_1e9"]
+    lows: list[float] = []
+    highs: list[float] = []
+    with h5py.File(path, "r") as f, allow_direct_reads():
+        dset = f["/series_1e9"]
+        for c in record["written_chunks"]:
+            r0, r1 = c * SERIES_CHUNK, min((c + 1) * SERIES_CHUNK, SERIES_ROWS)
+            got = np.asarray(dset[r0:r1])
+            np.testing.assert_array_equal(got, _series_expected(r0, r1))
+            assert huge.series_chunk_bounds(c) == (r0, r1)
+            lows.append(float(got.min()))
+            highs.append(float(got.max()))
+        # A window across a written/unwritten boundary: three saw values, then three NaN.
+        edge = 4 * SERIES_CHUNK
+        window = np.asarray(dset[edge - 3 : edge + 3])
+        head = [float(dset[i]) for i in (0, 7, 11, 1_000_010, SERIES_ROWS - 1)]
+        middle = float(dset[SERIES_ROWS // 2])  # chunk 953 is written
+    np.testing.assert_array_equal(window[:3], _series_expected(edge - 3, edge))
+    assert np.isnan(window[3:]).all()
+    assert head == [
+        _series_value(0),
+        1e6,  # 7 % 1,000,003 == 7
+        -1e6,  # 11 % 999,983 == 11
+        1e6,  # 1,000,010 % 1,000,003 == 7
+        _series_value(SERIES_ROWS - 1),
+    ]
+    assert head[0] == -32_768.0
+    assert middle == _series_value(SERIES_ROWS // 2)
+    # The spikes reach the extremes the closed-form M4 of /series_1e9 relies on [TS24].
+    assert min(lows) == -1e6
+    assert max(highs) == 1e6
+
+
+def test_series_values_helper_matches_the_closed_form() -> None:
+    for r0, r1 in (
+        (0, 70_000),
+        (999_983 * 3 + 5, 999_983 * 3 + 20),
+        (SERIES_ROWS - 100, SERIES_ROWS),
+    ):
+        np.testing.assert_array_equal(huge.series_values(r0, r1), _series_expected(r0, r1))
+    rows = [7, 11, 1_000_010, 999_994, 32_768, 65_535, 65_536]
+    assert [float(huge.series_values(i, i + 1)[0]) for i in rows] == [
+        _series_value(i) for i in rows
+    ]
+    assert huge.series_chunk_bounds(1907) == (1907 * SERIES_CHUNK, SERIES_ROWS)
+    assert huge.series_chunk_bounds(0) == (0, SERIES_CHUNK)
+
+
+def _layout(path: Path) -> dict[str, tuple[int, list[tuple[int, ...]]]]:
+    """Every dataset's object header address and its chunks' (offset, byte offset, size)."""
+    out: dict[str, tuple[int, list[tuple[int, ...]]]] = {}
+    with h5py.File(path, "r") as f:
+        for name in f:
+            dsid = f[name].id
+            chunks = [dsid.get_chunk_info(i) for i in range(int(dsid.get_num_chunks()))]
+            out[name] = (
+                int(h5py.h5o.get_info(dsid).addr),
+                [(*map(int, c.chunk_offset), int(c.byte_offset), int(c.size)) for c in chunks],
+            )
+    return out
+
+
+def test_series_is_appended_after_every_earlier_object(
+    sparse: Generated, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract 8.1.4: adding /series_1e9 moves no earlier object or chunk. The file generated
+    without it (the Milestone 3 layout) and the real one hold the other four datasets at the same
+    addresses with the same chunks, and /series_1e9 starts where that file ended [TS21]."""
+    monkeypatch.setattr(huge, "_write_series", lambda _: None)
+    monkeypatch.setattr(huge, "_verify_series", lambda _: None)
+    before_path, _ = _generate(huge.generate_sparse, tmp_path)
+    before = _layout(before_path)
+    after = _layout(sparse[0])
+    assert sorted(before) == ["bigchunk_128m", "bigchunk_2g", "grid_1e10x1e6", "sparse"]
+    assert set(after) == {*before, "series_1e9"}
+    for name, layout in before.items():
+        assert after[name] == layout, name
+    end = before_path.stat().st_size
+    series_addr, series_chunks = after["series_1e9"]
+    assert series_addr >= end
+    assert len(series_chunks) == 16
+    assert all(byte_offset > series_addr for _, byte_offset, _ in series_chunks)
+    # Everything the four datasets hold ends before the old end of file.
+    assert max(o + s for _, chunks in before.values() for *_, o, s in chunks) <= end
+
+
+def test_sparse_file_stays_below_its_size_estimate(sparse: Generated) -> None:
+    """Contract 8.1.4: the size estimate of the disk-space check is unchanged and still covers
+    huge_sparse.h5 with /series_1e9 (13,649,013 B measured against 18,350,080 B)."""
+    path, _ = sparse
+    estimate = cli.estimate_bytes("huge_sparse", PROFILES["ci"])
+    assert estimate == 18_350_080
+    assert path.stat().st_size < estimate
+    assert path.stat().st_size < 64 * MiB
 
 
 EXPECTED_CONTIG: dict[str, tuple[tuple[int, ...], np.dtype[Any], float, int]] = {

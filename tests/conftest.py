@@ -24,6 +24,9 @@
 * Logged errors fail tests: every UI callback and Qt override catches and logs its exceptions,
   so a test fails at teardown when a ``tinyh5.*`` logger recorded anything at ``ERROR`` or above
   during it, unless the test is marked ``@pytest.mark.allow_logged_errors``.
+* Seeded property tests run :func:`property_trials` trials per case: ``TINYH5_PROPERTY_TRIALS``
+  (a positive integer), 100 by default (Milestone 4 rule 36). ``pytest_configure`` refuses any
+  other value with a usage error, so a typo never silently runs the default.
 """
 
 from __future__ import annotations
@@ -64,6 +67,29 @@ REEXEC_GUARD_ENV = "TINYH5_NO_REEXEC"
 #: ``"module:function"`` the background worker imports and calls when it starts.
 CHILD_HOOK_ENV = "TINYH5_CHILD_HOOK"
 CHILD_HOOK = "tests.guard:install"
+#: Trials per seeded property-test case (Milestone 4 rule 36): about 10 s for the core suite
+#: at 100 trials, 27-31 s at 300 [TS1].
+PROPERTY_TRIALS_ENV = "TINYH5_PROPERTY_TRIALS"
+PROPERTY_TRIALS_DEFAULT = 100
+
+
+def property_trials() -> int:
+    """Trials each seeded property-test case runs: ``TINYH5_PROPERTY_TRIALS`` when it is set
+    (a positive integer, surrounding blanks ignored), else :data:`PROPERTY_TRIALS_DEFAULT`.
+
+    Raises :class:`ValueError` for any other value (``pytest_configure`` turns that into a usage
+    error before collection). Tests call it, never read the variable themselves."""
+    text = os.environ.get(PROPERTY_TRIALS_ENV, "").strip()
+    if not text:
+        return PROPERTY_TRIALS_DEFAULT
+    trials = int(text) if text.isascii() and text.isdigit() else 0
+    if trials < 1:
+        raise ValueError(
+            f"{PROPERTY_TRIALS_ENV} must be a positive integer (trials per property-test case), "
+            f"not {text!r}"
+        )
+    return trials
+
 
 #: Values the session replaced in ``os.environ`` (``None``: unset), restored at its end.
 _saved_environ: dict[str, str | None] = {}
@@ -86,6 +112,10 @@ def _restore_environ(saved: dict[str, str | None]) -> None:
 def pytest_configure(config: pytest.Config) -> None:
     if sys.platform == "darwin" and os.environ.get(MALLOC_ENV) != "0":
         raise pytest.UsageError(MALLOC_USAGE)
+    try:
+        property_trials()
+    except ValueError as exc:
+        raise pytest.UsageError(str(exc)) from None
     _set_environ(REEXEC_GUARD_ENV, "1", _saved_environ)
 
 

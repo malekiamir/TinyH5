@@ -1669,3 +1669,35 @@ def test_unicode_paths(tmp_path: Path, ctx: IoContext) -> None:
     text, _, _ = run_copy(ctx, copy_request(opened, (CellRange(0, 1, 0, 2),)))
     assert text.text == "0.0\t1.0"
     text.release()
+
+
+# ---------------------------------------------------------------------------------- M4
+def test_describe_columns_is_the_first_half_of_the_open(
+    fixtures: FixtureStore, ctx: IoContext
+) -> None:
+    """``describe_columns`` (M4 4.2.7) gives exactly what ``job_grid_open`` reports of the
+    dataset (no behaviour change): NodeInfo, column specs, scales, attributes and pending
+    conventions; a group is refused as before."""
+    zoo = fixtures.path("zoo", "zoo.h5")
+    open_file(ctx, zoo)
+    handle = ctx.handle(1)
+    for path in ("/dtypes/compound_nested", "/dtypes/time_cf", "/netcdf/temperature"):
+        described = gj.describe_columns(ctx, handle, path, token())
+        assert isinstance(described, gj.DatasetColumns)
+        assert_plain(described, max_items=None)
+        opened = grid_open(ctx, path)
+        assert described.info is opened.info
+        assert described.columns == opened.columns
+        assert described.scales == opened.scales
+        assert described.attrs == opened.attrs
+        assert described.root_attrs == opened.root_attrs
+        assert described.pending == opened.pending
+    with pytest.raises(ObjectNotFoundError):
+        gj.describe_columns(ctx, handle, "/dtypes", token())
+    other = IoContext(MemoryBudget(64 * MiB))
+    try:
+        open_file(other, zoo)
+        with pytest.raises(TinyH5Error):  # a handle this context does not hold
+            gj.describe_columns(ctx, other.handle(1), "/dtypes/float64", token())
+    finally:
+        other.close_all()

@@ -16,6 +16,14 @@ each) with the command and environment of :func:`~tests.system.session_main.sess
 * The worker's pid unchanged, no ``WorkerCrashed`` (no state after the first ``ready``), a clean
   shutdown, the budget never ``over_limit``, no ``ERROR`` from a ``tinyh5`` logger in the child,
   every dataset shown and every jump ended in "filled" or the designed error state.
+* The plot steps (M4 contract 8.6, :func:`check_plot`): each ends in phase "ready" with no
+  budget refusal in this process (any account) and no ``PlotService.failed``; the three
+  ``/table`` fields plotted complete from the I/O thread's scan ("262,144 rows"); the zoom 20x
+  (span ratio 19.5) drawn exactly; the histogram of ``value`` exact with 100 bins summing to
+  262,144; ``/series_1e9`` complete from a worker scan and exact after its zoom; after the switch
+  to ``/contig_200g`` the worker's step jobs gone within 3 s with its pid unchanged. The wave-3b
+  gate measured Σ peaks − Σ baselines = 0.597-0.621 × budget with these steps (M3's three alone:
+  0.276-0.283 ×).
 * With ``TINYH5_EXPECT_MEMORY_CAP`` set (the CI ``memory-cap`` job runs pytest inside a
   ``systemd-run --scope -p MemoryMax=768M -p MemorySwapMax=0`` scope), the cgroup's
   ``memory.max`` equals it and ``memory.events`` reports no OOM kill.
@@ -45,8 +53,15 @@ from tests.conftest import FixtureStore
 from tests.system.session_main import (
     BUDGET_MIB,
     DATASETS,
+    HIST_BINS,
+    HIST_COUNT,
+    HIST_FIELD,
     JUMPS,
+    LEAVE_TO,
+    LEAVE_WAIT_S,
     LIMIT_FACTOR,
+    PLOT_COLUMNS,
+    PLOT_STEPS,
     SEED,
     session_argv,
     session_env,
@@ -207,6 +222,7 @@ def check_session(result: dict[str, Any], *, jumps: int) -> None:
     if w["ticks"] >= MIN_TICKS:
         assert w["max_gap_ms"] <= scenario_max_gap_ms(), text
         assert w["p99_corrected_ms"] <= scenario_p99_ms(), text
+    check_plot(result)
     # a hard cap (CI memory-cap): the scope is capped as expected and nothing was OOM-killed
     cap = os.environ.get(EXPECT_CAP_ENV, "").strip()
     if cap:
@@ -215,6 +231,52 @@ def check_session(result: dict[str, Any], *, jumps: int) -> None:
         assert cgroup.get("events", {}).get("oom_kill", 0) == 0, cgroup
         parent = result["runner"].get("parent_cgroup") or {}
         assert parent.get("events", {}).get("oom_kill", 0) == 0, parent
+
+
+def check_plot(result: dict[str, Any]) -> None:
+    """The plot steps' rule (8.6) on one session's JSON: every plot step ran, ended ready and
+    met no budget refusal and no plot failure; each step's own outcome as listed in the module
+    docstring."""
+    names = [name for name in result["steps"] if name in PLOT_STEPS]
+    assert names == list(PLOT_STEPS), result["steps"]
+    steps = {step["step"]: step for step in result["plot"]}
+    assert list(steps)[: len(PLOT_STEPS)] == list(PLOT_STEPS), list(steps)
+    for name, step in steps.items():
+        brief = {k: v for k, v in step.items() if k not in ("ui_footprint", "worker_footprint")}
+        assert step["refusals"] == {}, (name, brief)
+        assert step["failures"] == [], (name, brief)
+        assert step.get("phase", "ready") == "ready", (name, brief)
+        assert step["worker_pid"] == result["worker_pid_start"], (name, brief)
+    plot3, zoom, hist, series = (steps[name] for name in PLOT_STEPS)
+    # 1. three compressed fields in one dataset scan, complete
+    assert plot3["selection_count"] == len(PLOT_COLUMNS), plot3
+    assert plot3["ys"] == list(PLOT_COLUMNS), plot3
+    assert plot3["approximate"] is False, plot3
+    assert plot3["status"] == f"{HIST_COUNT:,} rows", plot3
+    assert plot3["flow"] in ("io_scan", "worker_scan", "cached"), plot3
+    # 2. 0.743^10 = 1/19.6 of the span, every series drawn exactly
+    assert 19.0 <= zoom["span_ratio"] <= 20.0, zoom
+    assert zoom["exact"] == [True] * len(PLOT_COLUMNS), zoom
+    assert "every value drawn" in zoom["status"], zoom
+    # 3. the histogram of `value`: the exact snapshot, 100 bins, every row
+    assert hist["chart"] == "histogram", hist
+    assert (hist["bins_chosen"], hist["bins"]) == (HIST_BINS, HIST_BINS), hist
+    assert hist["count_sum"] == HIST_COUNT, hist
+    assert hist["status"] == f"{HIST_COUNT:,} values in {HIST_BINS:,} bins · 0 NaN skipped", (
+        HIST_FIELD,
+        hist,
+    )
+    # 4. /series_1e9: a worker scan, complete, exact after the zoom; leaving ends its jobs
+    assert series["flow"] == "worker_scan", series
+    assert series["approximate"] is False, series
+    assert series["status"] == "1,000,000,000 rows", series
+    assert series["files_open_max"] >= 1, series  # its progress messages arrived
+    assert series["zoom"]["exact"] == [True], series
+    assert 19.0 <= series["zoom"]["span_ratio"] <= 20.0, series
+    assert series["leave_flow"] == "constant", (LEAVE_TO, series)
+    assert series["worker_steps_after_leave"] == 0, series
+    assert series["leave_s"] <= LEAVE_WAIT_S, series
+    assert series["pid_unchanged"] is True, series
 
 
 def save_artifact(result_path: Path, *, malloc: bool) -> Path | None:

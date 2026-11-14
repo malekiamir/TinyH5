@@ -1,8 +1,9 @@
 """The scripted memory session (contract 8.6), run in a fresh interpreter.
 
 ``python -m tests.system.session_main --out FILE --fixtures DIR --work DIR [--jumps 500]
-[--seed 101] [--budget-mib 256]`` with the repository as the working directory (so ``tests``
-imports, also in the spawned worker for its ``TINYH5_CHILD_HOOK``). The parent
+[--seed 101] [--budget-mib 256] [--plot-column FILE:PATH]`` with the repository as the
+working directory (so ``tests`` imports, also in the spawned worker for its
+``TINYH5_CHILD_HOOK``). The parent
 (``tests/system/test_memory_session.py``, and ``test_session_command.py`` with 3 jumps) builds
 that command and its environment with :func:`session_argv` and :func:`session_env` and asserts
 on the JSON written to ``--out``.
@@ -16,15 +17,33 @@ thread.
 * **Baseline**, per process (UI, worker): the window shown, the worker ready, a 300 ms warm-up
   with both fonts painted, ``gc.collect()`` + ``gc.freeze()``, before any file opens; on Linux
   the peak counters start again there (``clear_refs``, :mod:`tests.system.peakmem`).
-* **Steps** (:data:`STEPS`, an extensible list: Milestones 4 and 5 append theirs): show the six
+* **Steps** (:data:`STEPS`, an extensible list: Milestone 5 appends its own): show the six
   datasets of G3 once; :data:`JUMPS` random jumps (seeded, random row **and** column) round-robin
   over them, each after a switch to its dataset through the tree, each waiting for "viewport
   filled" or the designed error state; then the last row and last column of each dataset.
+* **Plot steps** (M4 contract 8.6, :data:`PLOT_STEPS`), at a 1200 × 800 window (the window is
+  resized when they start: at the session's own size on the 800 px offscreen screen the plot
+  area is 96 px wide, which caps a histogram at 50 bins; the M3 steps before keep their size):
+  "plot 3 columns full-range" (big_table ``/table``, the headers of :data:`PLOT_COLUMNS`
+  selected as Ctrl/⌘-clicks select them, ``plot.plot_selected``, wait for phase "ready" with the
+  scan complete), "zoom 20x" (10 wheel notches at the plot centre, wait until every series is
+  drawn exactly), "build a histogram" (:data:`HIST_FIELD` as the current series, Histogram,
+  100 bins, wait for the exact snapshot), "plot a 10^9-point column" (:data:`SERIES_1E9`, wait
+  for complete, zoom 20x, wait exact, then switch to :data:`LEAVE_TO`, whose plot needs no
+  worker, and wait until the worker's step jobs are gone, at most :data:`LEAVE_WAIT_S`).
+  ``--plot-column FILE:PATH`` appends "plot a column scanned in the worker" (``measure_m4``).
+  Per plot step the JSON's ``plot`` list holds the phases, waits, status text, the
+  ``plot_buffers`` peak, the worker's used bytes (the parent's mirror: max and end), the
+  worker's ``files_open`` (from its progress messages), every budget refusal in this process
+  (per account) and every ``PlotService.failed``. pyqtgraph is imported
+  (``PlotRuntime.ensure_ready()``) before the baseline: its +24 MB belong to it [TS7].
 * **Peaks**, read from the OS per process at the end while both live: macOS
   ``ri_lifetime_max_phys_footprint``, Linux ``VmHWM``, Windows ``peak_wset`` [TS3]. No sampling
   thread (a third GIL-active thread raised UI stalls [G13]).
 * An ``EventLoopWatchdog`` at 5 ms measures the steps (PROMPT 7 measures responsiveness during
-  the scripted session); its max gap and p99* go into the JSON, as do the cgroup v2 memory files
+  the scripted session); its max gap and p99* go into the JSON (with the first 20 stalls and the
+  20 longest, each named by its step; stalls list the grid's and the plot's paints), as do the
+  cgroup v2 memory files
   on Linux (``memory.max``, ``memory.peak``, ``memory.events``), the worker's pid and states,
   the budget's peaks and every ``ERROR`` record of a ``tinyh5`` logger.
 
@@ -45,7 +64,7 @@ import statistics
 import sys
 import time
 import traceback
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -53,9 +72,13 @@ from typing import Any, Final
 __all__ = [
     "BUDGET_MIB",
     "DATASETS",
+    "HIST_FIELD",
     "JUMPS",
     "LIMIT_FACTOR",
+    "PLOT_COLUMNS",
+    "PLOT_STEPS",
     "SEED",
+    "SERIES_1E9",
     "STEPS",
     "main",
     "session_argv",
@@ -93,6 +116,37 @@ REEXEC_GUARD_ENV: Final = "TINYH5_NO_REEXEC"
 #: Every variable ``runtime.malloc_env`` sets on some platform (removed for the run without it).
 MALLOC_KEYS: Final = ("MallocLargeCache", "MALLOC_MMAP_THRESHOLD_", "MALLOC_TRIM_THRESHOLD_")
 
+# ---- the plot steps (M4 contract 8.6)
+#: The table the first three plot steps use, and the fields whose headers step 1 selects (in
+#: file order: ``ts`` is the table's last field).
+PLOT_TABLE: Final = ("big_table.h5", "/table")
+PLOT_COLUMNS: Final = ("id", "value", "ts")
+#: The histogram of step 3: this field of the same table, 100 bins, every row finite.
+HIST_FIELD: Final = "value"
+HIST_BINS: Final = 100
+HIST_COUNT: Final = 262_144
+#: Step 4's column (a worker scan at every profile: 16 written 4 MiB chunks decode 64 MiB).
+SERIES_1E9: Final = ("huge_sparse.h5", "/series_1e9")
+#: The dataset step 4 switches to: its plot is arithmetic (flow B), so it starts no worker job.
+LEAVE_TO: Final = ("huge_contig.h5", "/contig_200g")
+#: "zoom 20x": 0.743^10 = 1/19.6 [TS9], one notch every 15 ms.
+ZOOM_NOTCHES: Final = 10
+ZOOM_NOTCH_MS: Final = 15
+#: After step 4 switches away, the worker's step jobs are gone within this time.
+LEAVE_WAIT_S: Final = 3.0
+#: The window of the plot steps (the offscreen screen is 800 px wide; a larger window is not
+#: clamped, as the grid's G7 window shows).
+PLOT_WINDOW: Final = (1200, 800)
+PLOT_STEPS: Final = (
+    "plot 3 columns full-range",
+    "zoom 20x",
+    "build a histogram",
+    "plot a 10^9-point column",
+)
+PLOT_COLUMN_STEP: Final = "plot a column scanned in the worker"
+#: The plot phases in which a plot has settled (its scans ended, or its designed state).
+PLOT_SETTLED: Final = ("ready", "empty", "error")
+
 type Wait = Callable[[], bool]
 
 
@@ -118,8 +172,11 @@ def session_argv(
     jumps: int = JUMPS,
     seed: int = SEED,
     budget_mib: int = BUDGET_MIB,
+    plot_column: str | None = None,
 ) -> list[str]:
-    """The child's command line (run it with the repository as the working directory)."""
+    """The child's command line (run it with the repository as the working directory);
+    ``plot_column`` (``FILE:PATH``) appends the step "plot a column scanned in the worker"."""
+    extra = [] if plot_column is None else ["--plot-column", str(plot_column)]
     return [
         sys.executable,
         "-m",
@@ -136,6 +193,7 @@ def session_argv(
         str(int(seed)),
         "--budget-mib",
         str(int(budget_mib)),
+        *extra,
     ]
 
 
@@ -179,6 +237,9 @@ class Session:
     dims: dict[str, list[int]] = field(default_factory=dict)
     samples: list[dict[str, Any]] = field(default_factory=list)
     shown: tuple[str, str] | None = None
+    #: The plot steps' recorder (:class:`PlotTrack`) and ``--plot-column``'s (file, path).
+    track: PlotTrack | None = None
+    plot_column: tuple[str, str] | None = None
 
     def count(self, name: str, what: str) -> None:
         bucket = self.outcomes.setdefault(name, {})
@@ -253,12 +314,375 @@ def step_jump_ends(s: Session) -> Iterator[Wait]:
     s.samples.append(s.mem("ends"))
 
 
-#: The session's steps in order (8.6). Milestones 4 and 5 append theirs ("plot 3 columns
-#: full-range", "zoom 20x", "build a histogram", "export 1 GB to CSV").
+# =============================================================================================
+# the plot steps (M4 contract 8.6)
+# =============================================================================================
+@dataclass
+class PlotTrack:
+    """What the plot steps record, one ``dict`` per step in :attr:`steps` (UI thread; the
+    budget hooks also run on the I/O thread, where they only count).
+
+    :meth:`install` wraps this process's budget instance (``try_reserve``, through which
+    ``reserve`` goes, and ``_grow_lease``, through which a lease grows): while a step is active
+    a refused reservation or growth is counted per account, and every account's largest use is
+    kept (the worker's mirror included, which grows with ``force``). The worker's ``submit`` is
+    wrapped so that each step job's progress messages give the worker's ``files_open``."""
+
+    budget: Any
+    services: Any
+    steps: list[dict[str, Any]] = field(default_factory=list)
+    active: dict[str, Any] | None = None
+    t0: float = 0.0
+    _phases: list[str] = field(default_factory=list)
+
+    def install(self) -> None:
+        budget = self.budget
+        try_reserve = budget.try_reserve
+        grow_lease = budget._grow_lease
+
+        def counted_reserve(
+            account: str, nbytes: int, *, borrow: bool = False, force: bool = False
+        ) -> bool:
+            ok = bool(try_reserve(account, nbytes, borrow=borrow, force=force))
+            self._note(account, ok)
+            return ok
+
+        def counted_grow(lease: Any, nbytes: int, *, borrow: bool, force: bool) -> bool:
+            ok = bool(grow_lease(lease, nbytes, borrow=borrow, force=force))
+            self._note(lease.account, ok)
+            return ok
+
+        budget.try_reserve = counted_reserve
+        budget._grow_lease = counted_grow
+        worker = self.services.worker
+        submit = worker.submit
+
+        def submit_spy(op: Any, **kwargs: Any) -> int:
+            on_progress = kwargs.get("on_progress")
+            if on_progress is not None:
+
+                def progress(message: Any, inner: Any = on_progress) -> None:
+                    step = self.active
+                    if step is not None:
+                        n = int(getattr(message, "files_open", 0))
+                        step["files_open_max"] = max(step["files_open_max"], n)
+                    inner(message)
+
+                kwargs["on_progress"] = progress
+            return int(submit(op, **kwargs))
+
+        worker.submit = submit_spy
+        plot = self.services.plot
+        plot.failed.connect(self._on_failed)
+
+    def _note(self, account: str, ok: bool) -> None:
+        step = self.active
+        if step is None:
+            return
+        if not ok:
+            refusals = step["refusals"]
+            refusals[account] = refusals.get(account, 0) + 1
+            return
+        used = int(self.budget.used(account))
+        peaks = step["used_max"]
+        if used > peaks.get(account, 0):
+            peaks[account] = used
+
+    def _on_failed(self, failure: Any) -> None:
+        step = self.active
+        if step is not None:
+            error = getattr(failure, "error", None)
+            step["failures"].append(
+                f"{getattr(failure, 'op', '?')}: {getattr(error, 'kind', '?')}: "
+                f"{getattr(error, 'user_message', failure)}"[:300]
+            )
+
+    def on_phase(self, phase: object) -> None:
+        self._phases.append(str(phase))
+
+    def start(self, name: str) -> dict[str, Any]:
+        from tinyh5.core.budget import WORKER
+
+        self._phases = []
+        self.t0 = time.perf_counter()
+        self.active = {
+            "step": name,
+            "refusals": {},
+            "failures": [],
+            "used_max": {},
+            "files_open_max": 0,
+            "worker_used_start": int(self.budget.used(WORKER)),
+        }
+        return self.active
+
+    def phases(self) -> list[str]:
+        """The plot phases since :meth:`start` (or the last call), then cleared."""
+        out, self._phases = self._phases, []
+        return out
+
+    def stop(self, s: Session) -> None:
+        from tinyh5.core.budget import PLOT_BUFFERS, WORKER
+
+        step = self.active
+        if step is None:
+            return
+        self.active = None
+        mem = s.mem(str(step["step"]))
+        s.samples.append(mem)
+        budget = self.budget
+        step.update(
+            wall_s=round(time.perf_counter() - self.t0, 3),
+            plot_buffers_max=step["used_max"].get(PLOT_BUFFERS, 0),
+            plot_buffers_end=int(budget.used(PLOT_BUFFERS)),
+            worker_used_max=max(step["used_max"].get(WORKER, 0), step["worker_used_start"]),
+            worker_used_end=int(budget.used(WORKER)),
+            ui_footprint=mem.get("ui"),
+            worker_footprint=mem.get("worker"),
+            worker_pid=getattr(self.services.worker, "pid", None),
+        )
+        self.steps.append(step)
+
+
+def _plot_tracked(
+    name: str, body: Callable[[Session, dict[str, Any]], Iterator[Wait]]
+) -> Callable[[Session], Iterator[Wait]]:
+    """A plot step: ``body(s, record)`` between :meth:`PlotTrack.start` and ``stop``."""
+
+    def run(s: Session) -> Iterator[Wait]:
+        track = s.track
+        assert track is not None, "the plot steps need the session's PlotTrack"
+        record = track.start(name)
+        try:
+            yield from body(s, record)
+        finally:
+            track.stop(s)
+
+    run.__name__ = run.__qualname__ = f"plot step {name}"
+    return run
+
+
+def _elapsed(ms: float) -> Wait:
+    t0 = time.perf_counter()
+    return lambda: (time.perf_counter() - t0) * 1e3 >= ms
+
+
+def _plot_settled(s: Session, fid: int, path: str, record: dict[str, Any]) -> Iterator[Wait]:
+    """Wait until the Plot tab shows ``path``'s plot settled: phase "ready" with its scans
+    complete (not approximate) and the view built, or a designed state; the panel has applied
+    it (its view and labels follow one event-loop pass after a phase change)."""
+    w = s.window
+    panel = w.plot_panel()
+    c = panel.controller
+    t0 = time.perf_counter()
+    yield lambda: w.center().page() == "plot" and panel.current() == (fid, path)
+    yield lambda: c.phase in PLOT_SETTLED and not panel.sync_pending()
+    yield lambda: c.phase != "ready" or (not c.approximate and panel.view is not None)
+    assert s.track is not None
+    record["phases"] = s.track.phases()
+    record["phase"] = str(c.phase)
+    record["status"] = c.status_text()
+    record["approximate"] = bool(c.approximate)
+    opened = c.opened
+    record["flow"] = None if opened is None else str(opened.flow)
+    record["settled_s"] = round(time.perf_counter() - t0, 3)
+
+
+def _plot_centre(view: Any) -> Any:
+    """The viewport position of the plot area's centre."""
+    from PySide6.QtCore import QPointF
+
+    rect = view.getPlotItem().getViewBox().sceneBoundingRect()
+    return QPointF(view.viewportTransform().map(rect.center()))
+
+
+def _zoom_20x(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """10 wheel notches at the plot centre, then wait until every visible series is drawn
+    exactly (the I/O thread's raw M4 or the worker's ``M4_RANGE``)."""
+    from tests.ui import plotdriver
+
+    panel = s.window.plot_panel()
+    view, c = panel.view, panel.controller
+    (x0, x1), _y = c.ranges[:2]
+    centre = _plot_centre(view)
+    t0 = time.perf_counter()
+    for _ in range(ZOOM_NOTCHES):
+        plotdriver.send_wheel(view, centre)
+        yield _elapsed(ZOOM_NOTCH_MS)
+    series = len(c.styles)
+    yield lambda: c.phase == "ready" and all(c.drawn_exact(i) for i in range(series))
+    (z0, z1), _y = c.ranges[:2]
+    record["span_ratio"] = round((x1 - x0) / max(z1 - z0, 1e-300), 2)
+    record["exact_s"] = round(time.perf_counter() - t0, 3)
+    record["exact"] = [bool(c.drawn_exact(i)) for i in range(series)]
+    record["status"] = c.status_text()
+
+
+def _plot_three(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """big_table ``/table``: the headers of ``id``, ``value`` and ``ts`` selected as
+    Ctrl/⌘-clicks select them (the grid view's header press: the first click selects its
+    column, each Ctrl-click adds a whole-column range and moves the current cell), then
+    ``plot.plot_selected``."""
+    from tinyh5.services.gridgeom import CellRange
+
+    w = s.window
+    w.resize(*PLOT_WINDOW)
+    yield lambda: w.width() == PLOT_WINDOW[0] and w.height() == PLOT_WINDOW[1]
+    yield from s.show(PLOT_TABLE)
+    fid = s.file_ids[PLOT_TABLE[0]]
+    gc = s.controller
+    columns = gc.columns
+    visual: list[int] = []
+    for name in PLOT_COLUMNS:
+        logical = next(i for i, col in enumerate(columns) if col.member_path == (name,))
+        at = gc.layout.visual(logical)
+        assert at is not None, f"{name} is hidden"
+        visual.append(int(at))
+    sel = gc.selection
+    rows = int(gc.rows.count)
+    r = sel.current[0]
+    sel.select_cols(visual[0], visual[0])
+    sel.anchor = sel.current = (r, visual[0])
+    for at in visual[1:]:
+        sel.ranges = [*sel.ranges, CellRange(0, rows, at, at + 1)]
+        sel.anchor = sel.current = (r, at)
+    action = w.registry.action("plot.plot_selected")
+    yield action.isEnabled
+    record["selection_count"] = int(gc.plot_selection(8).count)
+    action.trigger()
+    yield from _plot_settled(s, fid, PLOT_TABLE[1], record)
+    c = w.plot_panel().controller
+    spec = c.spec
+    record["ys"] = [] if spec is None else [".".join(y.member) for y in spec.ys]
+    record["x"] = None if spec is None or spec.x is None else str(spec.x.path)
+
+
+def _zoom_table(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    yield from _zoom_20x(s, record)
+
+
+def _histogram(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """The table's ``value`` as the current series (the series list's current row), chart
+    Histogram (its radio action), 100 bins (the Bins box); wait for the exact snapshot."""
+    w = s.window
+    panel = w.plot_panel()
+    c = panel.controller
+    spec = c.spec
+    assert spec is not None
+    series = next(i for i, y in enumerate(spec.ys) if y.member == (HIST_FIELD,))
+    panel.series_panel.currentSeriesChanged.emit(series)
+    yield lambda: c.spec is not None and c.spec.current == series
+    action = w.registry.action("plot.type_histogram")
+    yield action.isEnabled
+    t0 = time.perf_counter()
+    action.trigger()
+    panel.series_panel.binsEdited.emit(HIST_BINS)
+
+    def exact() -> bool:
+        hist = c.histogram()
+        return (
+            c.phase == "ready"
+            and c.chart == "histogram"
+            and not c.approximate
+            and hist is not None
+            and c.status_text().endswith("NaN skipped")
+        )
+
+    yield exact
+    yield lambda: not panel.sync_pending()
+    hist = c.histogram()
+    assert hist is not None
+    assert s.track is not None
+    record["phases"] = s.track.phases()
+    record["phase"] = str(c.phase)
+    record["chart"] = str(c.chart)
+    record["bins_chosen"] = int(c.bins)
+    record["bins"] = int(hist[1].shape[0])
+    record["count_sum"] = int(hist[1].sum())
+    record["exact_s"] = round(time.perf_counter() - t0, 3)
+    record["status"] = c.status_text()
+    record["plot_size_px"] = list(panel.view.plot_size_px()) if panel.view is not None else None
+
+
+def _show_on_plot_tab(s: Session, key: tuple[str, str]) -> Iterator[Wait]:
+    """Select ``key``'s dataset in the tree with the Plot tab shown (the tab stays the
+    center's choice from one dataset to the next)."""
+    w = s.window
+    fid = s.file_ids[key[0]]
+    w.navigation().go(fid, key[1])
+    action = w.registry.action("view.center_plot")
+    yield action.isEnabled
+    if w.center().page() != "plot":
+        action.trigger()
+
+
+def _leave_scans(s: Session, record: dict[str, Any], *, pid: int | None) -> Iterator[Wait]:
+    """Switch to :data:`LEAVE_TO` (its plot is arithmetic) and wait until the worker's step
+    jobs are gone (at most :data:`LEAVE_WAIT_S`), recording how long it took."""
+    from tinyh5.core.budget import WORKER
+
+    w = s.window
+    worker = s.services.worker
+    budget = s.services.budget
+    t1 = time.perf_counter()
+    w.navigation().go(s.file_ids[LEAVE_TO[0]], LEAVE_TO[1])
+    yield (
+        lambda: (
+            w.plot_panel().current() == (s.file_ids[LEAVE_TO[0]], LEAVE_TO[1])
+            and (not getattr(worker, "_steps", ()) or time.perf_counter() - t1 > LEAVE_WAIT_S)
+        )
+    )
+    record["leave_s"] = round(time.perf_counter() - t1, 3)
+    record["worker_steps_after_leave"] = len(getattr(worker, "_steps", ()))
+    record["worker_used_after_leave"] = int(budget.used(WORKER))
+    record["pid_unchanged"] = getattr(worker, "pid", None) == pid
+    panel = w.plot_panel()
+    c = panel.controller
+    yield lambda: c.phase in PLOT_SETTLED and not panel.sync_pending()
+    record["leave_flow"] = None if c.opened is None else str(c.opened.flow)
+    record["leave_phase"] = str(c.phase)
+
+
+def _series_1e9(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """``/series_1e9`` on the Plot tab: complete (a worker scan; the worker closes big_table.h5
+    before it plans, 3.7), zoom 20x and wait exact, then switch away (:func:`_leave_scans`)."""
+    fid = s.file_ids[SERIES_1E9[0]]
+    pid = getattr(s.services.worker, "pid", None)
+    t0 = time.perf_counter()
+    yield from _show_on_plot_tab(s, SERIES_1E9)
+    yield from _plot_settled(s, fid, SERIES_1E9[1], record)
+    record["complete_s"] = round(time.perf_counter() - t0, 3)
+    zoom: dict[str, Any] = {}
+    yield from _zoom_20x(s, zoom)
+    record["zoom"] = zoom
+    yield from _leave_scans(s, record, pid=pid)
+
+
+def _plot_column(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """``--plot-column``: that dataset on the Plot tab until its scan completes."""
+    key = s.plot_column
+    assert key is not None
+    t0 = time.perf_counter()
+    record["dataset"] = f"{key[0]}:{key[1]}"
+    yield from _show_on_plot_tab(s, key)
+    yield from _plot_settled(s, s.file_ids[key[0]], key[1], record)
+    record["complete_s"] = round(time.perf_counter() - t0, 3)
+
+
+def plot_column_step() -> tuple[str, Callable[[Session], Iterator[Wait]]]:
+    """``--plot-column``'s step, appended after :data:`STEPS` (``measure_m4``; not in CI)."""
+    return (PLOT_COLUMN_STEP, _plot_tracked(PLOT_COLUMN_STEP, _plot_column))
+
+
+#: The session's steps in order (8.6): Milestone 3's three, then Milestone 4's plot steps.
+#: Milestone 5 appends "export 1 GB to CSV".
 STEPS: list[tuple[str, Callable[[Session], Iterator[Wait]]]] = [
     ("show the six datasets", step_show_datasets),
     ("jumps", step_jumps),
     ("jump to the end of each dataset", step_jump_ends),
+    (PLOT_STEPS[0], _plot_tracked(PLOT_STEPS[0], _plot_three)),
+    (PLOT_STEPS[1], _plot_tracked(PLOT_STEPS[1], _zoom_table)),
+    (PLOT_STEPS[2], _plot_tracked(PLOT_STEPS[2], _histogram)),
+    (PLOT_STEPS[3], _plot_tracked(PLOT_STEPS[3], _series_1e9)),
 ]
 
 
@@ -289,6 +713,15 @@ def _stats(values: list[float]) -> dict[str, float]:
     }
 
 
+def _gaps_by_step(stalls: Iterable[Any], step_of: Callable[[int], str]) -> dict[str, float]:
+    """The longest stall of each step (steps without a stall are left out)."""
+    out: dict[str, float] = {}
+    for stall in stalls:
+        name = step_of(int(stall.at_ns))
+        out[name] = max(out.get(name, 0.0), round(float(stall.duration_ms), 1))
+    return out
+
+
 def _ru_maxrss() -> int | None:
     """This process's ``ru_maxrss`` (bytes on macOS, KiB on Linux; None on Windows)."""
     try:
@@ -315,7 +748,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--jumps", type=int, default=JUMPS)
     parser.add_argument("--seed", type=int, default=SEED)
     parser.add_argument("--budget-mib", type=int, default=BUDGET_MIB)
+    parser.add_argument(
+        "--plot-column",
+        default=None,
+        help="FILE:PATH: append the step 'plot a column scanned in the worker' (measure_m4)",
+    )
     args = parser.parse_args(argv)
+    column_file: Path | None = None
+    column_key: tuple[str, str] | None = None
+    if args.plot_column:
+        file_text, sep, dataset = str(args.plot_column).rpartition(":")
+        if not sep or not file_text or not dataset.startswith("/"):
+            parser.error("--plot-column takes FILE:PATH, e.g. data.h5:/group/column")
+        column_file = Path(file_text).resolve()
+        column_key = (column_file.name, dataset)
+    steps = [*STEPS, plot_column_step()] if column_key is not None else list(STEPS)
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
     out = Path(args.out)
     fixtures = Path(args.fixtures)
@@ -355,19 +802,29 @@ def main(argv: list[str] | None = None) -> int:
         max_used[0] = max(max_used[0], int(getattr(snap, "used", 0)))
 
     budget.add_listener(on_budget)
-    services = build_services(budget, AppPaths(work / "config", work / "log", work / "cache"))
+    settings = Settings(work / "settings.ini")
+    # the plot's disk cache is in the work folder (work/cache/pyramids, 13 L-4)
+    services = build_services(
+        budget, AppPaths(work / "config", work / "log", work / "cache"), settings=settings
+    )
     icons = IconSet()
     theme = ThemeManager(app, icons, preference="light")
-    settings = Settings(work / "settings.ini")
     window = MainWindow(services, theme, icons, settings, data_font())
     hand_grid_settings(window, settings)
     window.restore_layout()
+    # pyqtgraph is imported and configured before the baseline (its +24 MB belong to it [TS7])
+    window.plot_runtime().ensure_ready()
     window.show()
     window.activateWindow()
     panel = window.grid_panel()
     controller = panel.controller
     dog = EventLoopWatchdog(WATCHDOG_MS, stall_ms=STALL_MS, io=services.io)
     dog.add_ui_trace(controller.paint_trace.entries)
+    plot_panel = window.plot_panel()
+    dog.add_ui_trace(plot_panel.paint_trace.entries)
+    track = PlotTrack(budget, services)
+    track.install()
+    plot_panel.controller.phaseChanged.connect(track.on_phase)
     worker_states: list[str] = []
     services.browse.workerStateChanged.connect(lambda state: worker_states.append(str(state)))
     fatal: dict[str, int] = {}
@@ -389,7 +846,8 @@ def main(argv: list[str] | None = None) -> int:
         "jumps": args.jumps,
         "seed": args.seed,
         "datasets": [f"{f}:{p}" for f, p in datasets],
-        "steps": [name for name, _ in STEPS],
+        "steps": [name for name, _ in steps],
+        "plot_column": args.plot_column,
         "env": {k: os.environ.get(k) for k in (*MALLOC_KEYS, CHILD_HOOK_ENV)},
         "errors": [],
     }
@@ -430,11 +888,14 @@ def main(argv: list[str] | None = None) -> int:
         result["baseline"] = mem("baseline")
         # 2. open the three files through the open controller (as a drop does)
         names = sorted({f for f, _ in datasets})
+        paths = [str(fixtures / f) for f in names]
+        if column_file is not None and column_file.name not in names:
+            paths.append(str(column_file))
         model = window.model()
-        window.opener().open_paths([str(fixtures / f) for f in names])
+        window.opener().open_paths(paths)
         yield (
             lambda: (
-                len(model.files()) >= len(names)
+                len(model.files()) >= len(paths)
                 and all(
                     model.file_kind(fid) in (Kind.FILE, Kind.FILE_ERROR) for fid, _ in model.files()
                 )
@@ -454,15 +915,25 @@ def main(argv: list[str] | None = None) -> int:
             random.Random(args.seed),
             args.jumps,
             mem,
+            track=track,
+            plot_column=column_key,
         )
-        # 3. the steps, under the watchdog
+        # 3. the steps, under the watchdog (each stall is named by the step it fell in)
         dog.start()
         t_steps = time.perf_counter()
-        for _name, step in STEPS:
+        marks: list[tuple[int, str]] = []
+        for name, step in steps:
+            marks.append((time.perf_counter_ns(), name))
             yield from step(session)
         result["steps_wall_s"] = round(time.perf_counter() - t_steps, 2)
         dog.stop()
         rep = dog.report()
+
+        def step_of(at_ns: int) -> str:
+            named = [name for t, name in marks if t <= at_ns]
+            return named[-1] if named else "before the steps"
+
+        longest = sorted(rep.stalls, key=lambda st: -st.duration_ms)[:20]
         result["watchdog"] = {
             "interval_ms": rep.interval_ms,
             "ticks": rep.ticks,
@@ -473,6 +944,10 @@ def main(argv: list[str] | None = None) -> int:
             "max_gap_ms": round(rep.max_gap_ms, 2),
             "stall_count": dog.stall_count,
             "stalls": [[round(s.duration_ms, 1), list(s.tasks)[:8]] for s in rep.stalls[:20]],
+            "stalls_longest": [
+                [round(s.duration_ms, 1), step_of(s.at_ns), list(s.tasks)[:8]] for s in longest
+            ],
+            "max_gap_by_step": _gaps_by_step(rep.stalls, step_of),
         }
         result["latency_ms"] = {k: _stats(v) for k, v in session.latency.items()}
         result["open_latency_ms"] = {k: _stats(v) for k, v in session.open_latency.items()}
@@ -480,6 +955,7 @@ def main(argv: list[str] | None = None) -> int:
         result["dims"] = session.dims
         result["samples"] = session.samples
         result["fatal"] = fatal
+        result["plot"] = track.steps
         # 4. the peaks, while both processes live
         result["end"] = mem("end")
         result["worker_pid_end"] = getattr(services.worker, "pid", None)
@@ -522,8 +998,9 @@ def main(argv: list[str] | None = None) -> int:
                 result["errors"].append(
                     f"a step waited more than {STEP_TIMEOUT_S:.0f} s: phase {controller.phase}, "
                     f"shown {panel.current()}, page {window.center().page()}, in flight "
-                    f"{len(controller.in_flight)}, last I/O jobs "
-                    f"{[t.label for t in services.io.trace()[-8:]]}"
+                    f"{len(controller.in_flight)}; plot {plot_panel.current()} phase "
+                    f"{plot_panel.controller.phase} status {plot_panel.controller.status_text()!r}"
+                    f"; last I/O jobs {[t.label for t in services.io.trace()[-8:]]}"
                 )
                 finish()
         except StopIteration:

@@ -1,0 +1,1026 @@
+"""The plot's disk cache (contract 3.9, 4.2.5, 8.1.2 ``test_plot_cache.py``).
+
+``CacheKey`` names are content-addressed and stable; ``PlotCache`` looks up with an mtime touch,
+decides with the cap, the per-file quarter and the free-space floor, commits with
+``os.replace``, deletes older versions of a column, evicts least recently used files to the cap,
+reports its size, clears, and cleans up temporaries by age and by pid. Every method except
+``temp_path`` tolerates vanished files, failed removals, failed renames and read-only folders
+without raising. Three spawned processes racing on one folder leave only valid files (the port
+of ``$M4/probe-scan/cachedir.py`` [SC20]).
+"""
+
+from __future__ import annotations
+
+import ast
+import contextlib
+import dataclasses
+import errno
+import json
+import logging
+import os
+import pickle
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+import traceback
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Final, NamedTuple
+
+import numpy as np
+import pytest
+from numpy.typing import NDArray
+
+from tinyh5.core import decimate as d
+from tinyh5.core import pyramidfile as pf
+from tinyh5.core.stats import Moments
+from tinyh5.core.util import GiB, KiB, MiB
+from tinyh5.services import plot_cache as pc
+from tinyh5.services.plot_cache import CacheKey, PlotCache
+
+pytestmark = pytest.mark.filterwarnings("error")
+
+REPO_ROOT: Final = Path(__file__).resolve().parents[2]
+MODULE_FILE: Final = Path(pc.__file__)
+LOGGER: Final = "tinyh5.services.plot_cache"
+ENTRY_RE: Final = re.compile(r"[0-9a-f]{16}-[0-9a-f]{24}\.pyr")
+TEMP_RE: Final = re.compile(r"([0-9a-f]{16}-[0-9a-f]{24}\.pyr)\.tmp\.([0-9]+)\.([0-9a-f]{8})")
+BASE: Final = CacheKey(
+    path="/data/run.h5",
+    size=123_456,
+    mtime_ns=1_700_000_000_123_456_789,
+    dataset="/table",
+    column="value|axis=0|index=0|part=value",
+    dtype="float64",
+    shape=(262_144,),
+)
+#: ``BASE.name()``, computed independently with ``hashlib`` over strict JSON of the contract's
+#: fields (3.9): a change of the naming scheme orphans every user's cache, so it is pinned.
+BASE_NAME: Final = "342d96720ef07e3c-dfbcc91c68a099bc6bc9b529.pyr"
+PAGE: Final = 64 * KiB
+NOW: Final = time.time()
+
+
+class FakeUsage(NamedTuple):
+    """``shutil.disk_usage``'s result."""
+
+    total: int
+    used: int
+    free: int
+
+
+# ------------------------------------------------------------------------------ helpers
+def _key(**changes: Any) -> CacheKey:
+    return dataclasses.replace(BASE, **changes)
+
+
+def _column_key(column: int, version: int = 0) -> CacheKey:
+    """Columns differ in their prefix; versions of one column share it."""
+    return _key(column=f"c{column}|axis=0|index=0|part=value", mtime_ns=10**18 + version)
+
+
+def _set_mtime(path: Path, mtime: float) -> None:
+    os.utime(path, (mtime, mtime))
+
+
+def _entry(cache: PlotCache, key: CacheKey, nbytes: int = PAGE, *, mtime: float) -> Path:
+    """A committed-looking file (the cache never parses files)."""
+    cache.root.mkdir(parents=True, exist_ok=True)
+    path = cache.root / key.name()
+    path.write_bytes(b"\x01" * nbytes)
+    _set_mtime(path, mtime)
+    return path
+
+
+def _temp(cache: PlotCache, key: CacheKey, pid: int, nbytes: int = PAGE, *, age_s: float) -> Path:
+    path = cache.temp_path(key, pid)
+    path.write_bytes(b"\x02" * nbytes)
+    _set_mtime(path, time.time() - age_s)
+    return path
+
+
+def _names(root: Path) -> set[str]:
+    return {p.name for p in root.iterdir()} if root.exists() else set()
+
+
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage() for r in caplog.records if r.name == LOGGER and r.levelno >= logging.WARNING
+    ]
+
+
+def _real_file(cache: PlotCache, key: CacheKey, values: NDArray[Any]) -> Path:
+    """A real cache file written as the worker does: temp_path, PyramidWriter, finish, commit."""
+    n = len(values)
+    writer = pf.PyramidWriter(
+        str(cache.temp_path(key, os.getpid())),
+        n,
+        values.dtype,
+        range(1, d.top_level(n) + 1),
+        key.as_json(),
+    )
+    committed = False
+    try:
+        builder = d.PyramidBuilder(n, values.dtype)
+        builder.feed(d.to_real(values))
+        builder.finish()
+        for delta in builder.take_deltas():
+            writer.write(delta)
+        moments = Moments()
+        moments.update(values)
+        writer.finish(moments.result(rows=n, exact=True), {"sorted": None, "first_break_row": None})
+        assert cache.can_store(writer.nbytes)
+        final = cache.commit(Path(writer.path), key)
+        assert final is not None
+        committed = True
+        return final
+    finally:
+        if not committed:
+            writer.abort()
+
+
+@pytest.fixture
+def cache(tmp_path: Path) -> PlotCache:
+    return PlotCache(tmp_path / "cache" / pc.CACHE_SUBDIR, 1 * GiB, min_free=0)
+
+
+@pytest.fixture
+def no_permissions() -> None:
+    if sys.platform == "win32":
+        pytest.skip("Windows ignores folder permission bits")
+    if os.geteuid() == 0:
+        pytest.skip("root ignores folder permission bits")
+
+
+# ------------------------------------------------------------------------------ constants and keys
+def test_constants_are_the_contracts() -> None:
+    assert pc.CACHE_SUBDIR == "pyramids"
+    assert (pc.CACHE_CAP_DEFAULT, pc.CACHE_MIN_FREE_BYTES) == (1 << 30, 2 << 30)
+    assert pc.CACHE_MIN_SCAN_S == 1.0
+    assert pc.TEMP_MAX_AGE_S == 3_600.0
+    assert pc.TEMP_LIVE_S == 60.0
+    assert set(pc.__all__) >= {
+        "CACHE_SUBDIR", "CACHE_CAP_DEFAULT", "CACHE_MIN_FREE_BYTES", "CACHE_MIN_SCAN_S",
+        "TEMP_MAX_AGE_S", "TEMP_LIVE_S", "CacheKey", "PlotCache",
+    }  # fmt: skip
+
+
+def test_the_name_is_content_addressed_and_pinned() -> None:
+    name = BASE.name()
+    assert name == BASE_NAME
+    assert ENTRY_RE.fullmatch(name)
+    assert BASE.prefix() == name[:16]
+    assert _key().name() == name  # deterministic
+
+
+def test_the_name_changes_with_size_and_mtime_and_keeps_the_prefix() -> None:
+    """Size and mtime are the file's version (``FileKey``): a changed file is a new name with
+    the same 16-character prefix, so the commit of the new version deletes the old one."""
+    names = {BASE.name()}
+    for change in (
+        {"size": BASE.size + 1},
+        {"mtime_ns": BASE.mtime_ns + 1},
+        {"dtype": "float32"},
+        {"shape": (262_145,)},
+        {"shape": (262_144, 1)},
+    ):
+        other = _key(**change)
+        assert other.prefix() == BASE.prefix(), change
+        assert other.name() not in names, change
+        names.add(other.name())
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"path": "/data/run2.h5"},
+        {"dataset": "/table2"},
+        {"column": "value|axis=0|index=0|part=abs"},
+        {"column": "id|axis=0|index=0|part=value"},
+        {"column": "value|axis=1|index=0,0|part=value"},
+    ],
+)
+def test_another_column_has_another_prefix(change: dict[str, Any]) -> None:
+    other = _key(**change)
+    assert other.prefix() != BASE.prefix()
+    assert other.name() != BASE.name()
+
+
+def test_the_format_version_is_part_of_the_name(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A new file format invalidates every entry (the old files are then evicted as LRU)."""
+    before = BASE.name()
+    monkeypatch.setattr(pc, "FORMAT_VERSION", pf.FORMAT_VERSION + 1)
+    after = BASE.name()
+    assert after != before
+    assert after[:16] == before[:16]
+
+
+def test_keys_are_normalised_and_round_trip_through_json_and_pickle() -> None:
+    key = CacheKey(
+        path="/data/./sub/../run.h5",
+        size=np.int64(123_456),  # type: ignore[arg-type]  # NumPy ints are accepted
+        mtime_ns=np.uint64(1_700_000_000_123_456_789),  # type: ignore[arg-type]
+        dataset="/table",
+        column="value|axis=0|index=0|part=value",
+        dtype="<f8",
+        shape=(np.int64(262_144),),  # type: ignore[arg-type]
+    )
+    assert key == BASE
+    assert hash(key) == hash(BASE)
+    assert key.path == "/data/run.h5"
+    assert key.dtype == "<f8"
+    assert type(key.size) is int
+    assert type(key.mtime_ns) is int
+    assert all(type(s) is int for s in key.shape)
+    doc = key.as_json()
+    assert doc == {
+        "path": "/data/run.h5",
+        "size": 123_456,
+        "mtime_ns": 1_700_000_000_123_456_789,
+        "dataset": "/table",
+        "column": "value|axis=0|index=0|part=value",
+        "dtype": "<f8",
+        "shape": [262_144],
+    }
+    text = json.dumps(doc, allow_nan=False)  # strict JSON: the cache header stores it
+    assert CacheKey.from_json(json.loads(text)) == key
+    assert pickle.loads(pickle.dumps(key)) == key  # noqa: S301 (our own bytes)
+    assert CacheKey.from_json({**doc, "shape": (262_144,)}) == key
+    assert _key(dtype="uint8").dtype == "|u1"
+    assert _key(dtype="uint64").dtype == "<u8"
+
+
+def test_odd_text_round_trips(tmp_path: Path) -> None:
+    """A lone surrogate (an undecodable file name), non-ASCII and a 5,044-character dataset
+    path name a file, survive JSON and the cache header."""
+    key = _key(path="/data/\udcff-mesures-été.h5", dataset="/deep" + "/ü" * 2_519)
+    assert ENTRY_RE.fullmatch(key.name())
+    assert CacheKey.from_json(json.loads(json.dumps(key.as_json()))) == key
+    cache = PlotCache(tmp_path, 64 * MiB, min_free=0)
+    final = _real_file(cache, key, np.arange(5_000.0))
+    with pf.PyramidReader(str(final)) as reader:
+        assert CacheKey.from_json(reader.header.key) == key
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"path": "relative/run.h5"}, "absolute"),
+        ({"path": b"/data/run.h5"}, "string"),
+        ({"size": -1}, "at least 0"),
+        ({"size": True}, "integer"),
+        ({"size": 1.0}, "integer"),
+        ({"mtime_ns": 1.5}, "integer"),
+        ({"dataset": None}, "string"),
+        ({"column": 3}, "string"),
+        ({"dtype": "no such dtype"}, "dtype"),
+        ({"dtype": np.float64}, "string"),
+        ({"dtype": "bool"}, "aggregation dtype"),
+        ({"dtype": "<M8[ns]"}, "aggregation dtype"),
+        ({"dtype": "c16"}, "aggregation dtype"),
+        ({"dtype": "|V8"}, "aggregation dtype"),
+        ({"shape": "10"}, "shape"),
+        ({"shape": 10}, "shape"),
+        ({"shape": (10, -1)}, "at least 0"),
+        ({"shape": (10.0,)}, "integer"),
+    ],
+)
+def test_bad_key_fields_are_refused(change: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _key(**change)
+
+
+@pytest.mark.parametrize(
+    ("doc", "message"),
+    [
+        ({}, "lacks path, size, mtime_ns"),
+        ({"path": "/x.h5"}, "lacks size"),
+        ([("path", "/x.h5")], "mapping"),
+        ({**BASE.as_json(), "shape": "262144"}, "shape"),
+        ({**BASE.as_json(), "size": "123456"}, "size must be an integer"),
+        ({**BASE.as_json(), "mtime_ns": None}, "mtime_ns must be an integer"),
+        ({**BASE.as_json(), "dtype": "|O"}, "dtype"),
+    ],
+)
+def test_from_json_refuses_damaged_keys(doc: Any, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        CacheKey.from_json(doc)
+
+
+# ------------------------------------------------------------------------------ construction
+def test_construction_touches_nothing_on_disk(tmp_path: Path) -> None:
+    root = tmp_path / "a" / "b" / pc.CACHE_SUBDIR
+    cache = PlotCache(root)
+    assert cache.root == root
+    assert cache.cap == pc.CACHE_CAP_DEFAULT
+    assert cache.min_free == pc.CACHE_MIN_FREE_BYTES
+    assert cache.per_file_max() == pc.CACHE_CAP_DEFAULT // 4
+    assert not (tmp_path / "a").exists()
+    assert PlotCache(str(root), 0).per_file_max() == 0  # type: ignore[arg-type]  # str accepted
+    with pytest.raises(ValueError, match="cap"):
+        PlotCache(root, -1)
+    with pytest.raises(ValueError, match="min_free"):
+        PlotCache(root, 10, min_free=-1)
+
+
+# ------------------------------------------------------------------------------ lookup
+def test_lookup_touches_the_mtime_of_a_hit(cache: PlotCache) -> None:
+    path = _entry(cache, BASE, mtime=1_000_000.0)
+    before = time.time()
+    assert cache.lookup(BASE) == path
+    assert path.stat().st_mtime >= before - 2.0
+    assert path.read_bytes() == b"\x01" * PAGE  # a touch, not a write
+
+
+def test_lookup_misses_without_creating_anything(cache: PlotCache) -> None:
+    assert cache.lookup(BASE) is None
+    assert not cache.root.exists()
+    _temp(cache, BASE, 4242, age_s=0)
+    assert cache.lookup(BASE) is None  # a temporary of the key is not a hit
+    (cache.root / _key(size=7).name()).mkdir()
+    assert cache.lookup(_key(size=7)) is None  # a folder of the key's name is not a hit
+    assert cache.lookup(_key(size=8)) is None
+
+
+def test_lookup_on_a_volume_where_the_touch_fails(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A read-only volume: an existing file is still a hit (logged), a missing one a miss."""
+    path = _entry(cache, BASE, mtime=1_000_000.0)
+
+    def read_only(*args: Any, **kwargs: Any) -> None:
+        raise OSError(errno.EROFS, "Read-only file system")
+
+    monkeypatch.setattr(os, "utime", read_only)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.lookup(BASE) == path
+        assert cache.lookup(_key(size=1)) is None
+    assert len(_warnings(caplog)) == 1
+    assert path.stat().st_mtime == 1_000_000.0
+
+
+def test_lru_by_mtime_keeps_every_touched_entry(cache: PlotCache) -> None:
+    """[SC20]: 40 entries, 10 looked up, evicted to 10 entries: the 10 touched ones stay."""
+    keys = [_column_key(c) for c in range(40)]
+    for i, key in enumerate(keys):
+        _entry(cache, key, mtime=1_000_000.0 + i)
+    touched = random.Random(5).sample(keys, 10)
+    for key in touched:
+        assert cache.lookup(key) is not None
+    cache.cap = 10 * PAGE
+    assert cache.evict() == 30 * PAGE
+    assert _names(cache.root) == {key.name() for key in touched}
+
+
+# ------------------------------------------------------------------------------ temporaries
+def test_temp_path_creates_the_folder_and_names_a_fresh_temporary(cache: PlotCache) -> None:
+    first = cache.temp_path(BASE, 4242)
+    second = cache.temp_path(BASE, 4242)
+    assert cache.root.is_dir()
+    assert first.parent == second.parent == cache.root
+    assert first != second
+    for path in (first, second):
+        match = TEMP_RE.fullmatch(path.name)
+        assert match is not None
+        assert match.group(1) == BASE.name()
+        assert match.group(2) == "4242"
+        assert not path.exists()  # the writer creates it
+    assert cache.temp_path(BASE, np.int64(7)).name.split(".")[3] == "7"  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="pid"):
+        cache.temp_path(BASE, -1)
+
+
+def test_temp_path_raises_when_the_folder_cannot_be_created(tmp_path: Path) -> None:
+    blocker = tmp_path / "file"
+    blocker.write_bytes(b"x")
+    cache = PlotCache(blocker / pc.CACHE_SUBDIR)
+    with pytest.raises((NotADirectoryError, FileExistsError, FileNotFoundError)):
+        cache.temp_path(BASE, 1)
+
+
+def test_cleanup_temps_by_pid_and_by_age(cache: PlotCache) -> None:
+    mine_new = _temp(cache, BASE, 111, PAGE, age_s=1)
+    mine_old = _temp(cache, _column_key(1), 111, 2 * PAGE, age_s=7_200)
+    other_new = _temp(cache, BASE, 222, 3 * PAGE, age_s=5)
+    other_old = _temp(cache, _column_key(2), 222, 4 * PAGE, age_s=pc.TEMP_MAX_AGE_S + 60)
+    entry = _entry(cache, _column_key(3), mtime=1_000.0)  # committed files are never temporaries
+    foreign = cache.root / "notes.tmp.222.deadbeef"
+    foreign.write_bytes(b"not ours")
+    _set_mtime(foreign, 1_000.0)
+
+    assert cache.cleanup_temps(pid=111) == 3 * PAGE  # every temporary of a crashed worker
+    assert not mine_new.exists()
+    assert not mine_old.exists()
+    assert cache.cleanup_temps(pid=333) == 0
+    assert cache.cleanup_temps() == 4 * PAGE  # older than an hour
+    assert not other_old.exists()
+    assert other_new.exists()
+    assert cache.cleanup_temps(max_age_s=60.0) == 0
+    assert cache.cleanup_temps(max_age_s=1.0) == 3 * PAGE
+    assert _names(cache.root) == {entry.name, foreign.name}
+    with pytest.raises(ValueError, match="pid"):
+        cache.cleanup_temps(pid=-5)
+
+
+# ------------------------------------------------------------------------------ can_store
+def test_can_store_honours_the_cap_the_quarter_and_the_free_space_floor(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[Path] = []
+    free = [3 * GiB]
+
+    def disk_usage(path: Any) -> FakeUsage:
+        if not Path(path).exists():
+            raise FileNotFoundError(errno.ENOENT, "No such file or directory", str(path))
+        asked.append(Path(path))
+        return FakeUsage(100 * GiB, 100 * GiB - free[0], free[0])
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    big = PlotCache(cache.root, 8 * GiB, min_free=2 * GiB)
+    assert big.per_file_max() == 2 * GiB
+    assert big.can_store(1 * GiB)  # 3 GiB free - 1 GiB = the 2 GiB floor
+    assert not big.can_store(1 * GiB + 1)
+    assert big.can_store(0)
+    assert not big.can_store(-1)
+    free[0] = 2 * GiB - 1
+    assert not big.can_store(0)  # already under the floor
+
+    free[0] = 100 * GiB
+    quarter = PlotCache(cache.root, 4 * MiB, min_free=2 * GiB)
+    assert quarter.can_store(1 * MiB)
+    assert not quarter.can_store(1 * MiB + 1)
+    off = PlotCache(cache.root, 0, min_free=0)
+    calls = len(asked)
+    assert not off.can_store(0)  # cap 0: no disk cache, the volume is not even asked
+    assert len(asked) == calls
+    assert asked[0] == cache.root.parent.parent  # the nearest existing folder
+    with pytest.raises(ValueError, match="nbytes"):
+        big.can_store(1.5)  # type: ignore[arg-type]
+
+
+def test_can_store_is_false_when_the_free_space_is_unknown(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def broken(path: Any) -> FakeUsage:
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(shutil, "disk_usage", broken)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert not cache.can_store(10)
+    assert len(_warnings(caplog)) == 1
+
+
+def test_can_store_uses_the_real_volume(cache: PlotCache) -> None:
+    free = shutil.disk_usage(cache.root.parent.parent).free
+    assert PlotCache(cache.root, 4 * GiB, min_free=0).can_store(1 * MiB) == (free >= MiB)
+    assert not PlotCache(cache.root, 4 * GiB, min_free=free + GiB).can_store(0)
+
+
+# ------------------------------------------------------------------------------ commit
+def test_commit_renames_deletes_older_versions_and_evicts_to_the_cap(
+    cache: PlotCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    old_version = _entry(cache, _column_key(0, version=1), mtime=NOW - 50)
+    oldest = _entry(cache, _column_key(1), mtime=NOW - 400)
+    older = _entry(cache, _column_key(2), mtime=NOW - 300)
+    newer = _entry(cache, _column_key(3), mtime=NOW - 100)
+    foreign = [cache.root / "readme.txt", cache.root / "x.pyr", cache.root / f"{BASE_NAME}.bak"]
+    for path in foreign:
+        path.write_bytes(b"not a cache file")
+        _set_mtime(path, 1.0)
+    other_temp = _temp(cache, _column_key(4), 999, PAGE, age_s=500)  # another writer's
+    key = _column_key(0, version=2)
+    tmp = _temp(cache, key, os.getpid(), PAGE, age_s=10_000)  # the oldest mtime of all
+    cache.cap = 3 * PAGE + PAGE // 2
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        final = cache.commit(tmp, key)
+    assert final == cache.root / key.name()
+    assert final.read_bytes() == b"\x02" * PAGE
+    assert not tmp.exists()
+    assert not old_version.exists()  # same prefix: an older version of the column
+    assert not oldest.exists()  # evicted: the least recently used
+    assert older.exists()
+    assert newer.exists()
+    assert other_temp.exists()  # temporaries are never evicted
+    assert all(path.exists() for path in foreign)  # files the cache does not own stay
+    assert cache.size() == (4 * PAGE, 4)
+    assert _warnings(caplog) == []
+
+
+def test_commit_keeps_the_new_file_even_alone_over_the_cap(cache: PlotCache) -> None:
+    others = [_entry(cache, _column_key(c), mtime=NOW - 10 * c) for c in range(1, 4)]
+    tmp = _temp(cache, BASE, os.getpid(), 2 * PAGE, age_s=0)
+    cache.cap = PAGE
+    final = cache.commit(tmp, BASE)
+    assert final is not None
+    assert final.exists()
+    assert not any(path.exists() for path in others)
+
+
+def test_commit_of_a_vanished_temporary_is_a_logged_miss(
+    cache: PlotCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Another instance's ``clear`` removed the temporary (3.9)."""
+    tmp = _temp(cache, BASE, os.getpid(), age_s=0)
+    tmp.unlink()
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.commit(tmp, BASE) is None
+    assert len(_warnings(caplog)) == 1
+    assert _names(cache.root) == set()
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert PlotCache(cache.root.parent / "gone").commit(tmp, BASE) is None
+
+
+def test_permission_error_on_replace_is_tolerated(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Windows: the target is open in another instance. The existing file of the same key has
+    the same content, so it is kept and the temporary removed; without one, a logged miss."""
+    existing = _entry(cache, BASE, 3 * PAGE, mtime=NOW - 30)
+    tmp = _temp(cache, BASE, os.getpid(), PAGE, age_s=0)
+    other_version = _entry(cache, _key(size=1), mtime=NOW - 60)
+
+    def denied(src: Any, dst: Any) -> None:
+        raise PermissionError(errno.EACCES, "Access is denied", str(dst))
+
+    monkeypatch.setattr(os, "replace", denied)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.commit(tmp, BASE) == existing
+    assert existing.read_bytes() == b"\x01" * (3 * PAGE)
+    assert not tmp.exists()
+    assert not other_version.exists()
+    assert len(_warnings(caplog)) == 1
+
+    caplog.clear()
+    key = _column_key(9)
+    tmp = _temp(cache, key, os.getpid(), PAGE, age_s=0)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.commit(tmp, key) is None
+    assert not tmp.exists()
+    assert not (cache.root / key.name()).exists()
+    assert len(_warnings(caplog)) == 1
+
+
+def test_any_other_rename_error_is_a_logged_miss(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    tmp = _temp(cache, BASE, os.getpid(), age_s=0)
+
+    def cross_device(src: Any, dst: Any) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "replace", cross_device)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.commit(tmp, BASE) is None
+    assert not tmp.exists()
+    assert len(_warnings(caplog)) == 1
+
+
+# ------------------------------------------------------------------------------ evict, size, clear
+def test_evict_deletes_the_least_recently_used_files_and_reports_the_bytes(
+    cache: PlotCache,
+) -> None:
+    entries = [_entry(cache, _column_key(c), (c + 1) * PAGE, mtime=NOW - 100 + c) for c in range(5)]
+    temp = _temp(cache, BASE, 77, 8 * PAGE, age_s=0)
+    assert cache.size() == (23 * PAGE, 6)
+    cache.cap = 10 * PAGE
+    assert cache.evict() == 6 * PAGE  # the three oldest: 1 + 2 + 3 pages
+    assert [p.exists() for p in entries] == [False, False, False, True, True]
+    assert cache.evict() == 0
+    cache.cap = 0
+    assert cache.evict() == 9 * PAGE  # a cap of 0 removes every committed file
+    assert _names(cache.root) == {temp.name}
+
+
+def test_evict_ties_are_broken_by_name(cache: PlotCache) -> None:
+    keys = sorted((_column_key(c) for c in range(4)), key=CacheKey.name)
+    for key in keys:
+        _entry(cache, key, mtime=1_000_000.0)
+    cache.cap = 2 * PAGE
+    assert cache.evict() == 2 * PAGE
+    assert _names(cache.root) == {keys[2].name(), keys[3].name()}
+
+
+def test_size_counts_entries_and_temporaries_only(cache: PlotCache) -> None:
+    assert cache.size() == (0, 0)  # no folder yet
+    _entry(cache, BASE, 3 * PAGE, mtime=NOW)
+    _temp(cache, _column_key(1), 5, 2 * PAGE, age_s=0)
+    (cache.root / "other.bin").write_bytes(b"x" * PAGE)
+    (cache.root / f"{_column_key(2).name()}").mkdir()  # a folder named like an entry
+    if sys.platform != "win32":
+        (cache.root / _column_key(3).name()).symlink_to(cache.root / BASE.name())
+    assert cache.size() == (5 * PAGE, 2)
+
+
+def test_clear_keeps_live_temporaries(cache: PlotCache) -> None:
+    """``clear`` frees committed files and stale temporaries; a temporary modified within
+    ``TEMP_LIVE_S`` belongs to a live writer (a scan in another instance) and stays."""
+    entries = [_entry(cache, _column_key(c), PAGE, mtime=NOW - c) for c in range(3)]
+    live = _temp(cache, _column_key(5), 1, 2 * PAGE, age_s=pc.TEMP_LIVE_S - 20)
+    stale = _temp(cache, _column_key(6), 1, 4 * PAGE, age_s=pc.TEMP_LIVE_S + 20)
+    foreign = cache.root / "keep.me"
+    foreign.write_bytes(b"x")
+    assert cache.clear() == 3 * PAGE + 4 * PAGE
+    assert not any(path.exists() for path in entries)
+    assert not stale.exists()
+    assert live.exists()
+    assert foreign.exists()
+    assert cache.size() == (2 * PAGE, 1)
+    assert cache.clear() == 0
+    assert PlotCache(cache.root.parent / "missing").clear() == 0
+
+
+# ------------------------------------------------------------------------------ vanishing files
+def test_files_that_vanish_during_a_listing_are_skipped(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Another instance deletes a file between the folder listing and its ``stat``."""
+    keep = _entry(cache, BASE, 2 * PAGE, mtime=NOW)
+    victim = _entry(cache, _column_key(1), 3 * PAGE, mtime=NOW)
+    real_scandir = os.scandir
+
+    def scandir(path: Any) -> contextlib.nullcontext[Iterator[os.DirEntry[str]]]:
+        with real_scandir(path) as it:
+            listed = list(it)
+        with contextlib.suppress(FileNotFoundError):
+            victim.unlink()
+        return contextlib.nullcontext(iter(listed))
+
+    monkeypatch.setattr(os, "scandir", scandir)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.size() == (2 * PAGE, 1)
+        assert cache.clear() == 2 * PAGE
+    assert not keep.exists()
+    assert _warnings(caplog) == []
+
+
+def test_files_another_instance_removes_first_are_not_counted_as_freed(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    entries = [_entry(cache, _column_key(c), PAGE, mtime=NOW - 10 + c) for c in range(4)]
+    real_unlink = os.unlink
+
+    def raced(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == entries[0]:
+            real_unlink(path)  # the other instance wins
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", raced)
+    cache.cap = 2 * PAGE
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.evict() == PAGE  # entries[0] is gone but not freed by this call
+    assert [p.exists() for p in entries] == [False, False, True, True]
+    assert _warnings(caplog) == []
+
+
+def test_a_file_that_cannot_be_deleted_is_skipped(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Windows: a file open in another instance cannot be deleted. Eviction skips it (logged)
+    and deletes the next one instead, so the other files still fit the cap."""
+    entries = [_entry(cache, _column_key(c), PAGE, mtime=NOW - 10 + c) for c in range(4)]
+    real_unlink = os.unlink
+
+    def busy(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == entries[0]:
+            raise PermissionError(errno.EACCES, "The file is in use", str(path))
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", busy)
+    cache.cap = 2 * PAGE
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.evict() == 2 * PAGE
+        assert cache.clear() == PAGE
+    assert [p.exists() for p in entries] == [True, False, False, False]
+    assert len(_warnings(caplog)) == 2
+
+
+def test_an_unreadable_folder_is_an_empty_cache(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _entry(cache, BASE, mtime=NOW)
+
+    def denied(path: Any) -> Any:
+        raise PermissionError(errno.EACCES, "Permission denied", str(path))
+
+    monkeypatch.setattr(os, "scandir", denied)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.size() == (0, 0)
+        assert cache.evict() == 0
+        assert cache.clear() == 0
+        assert cache.cleanup_temps(pid=1) == 0
+    assert len(_warnings(caplog)) == 4
+
+
+def test_a_root_that_is_a_file_is_an_empty_cache(tmp_path: Path) -> None:
+    root = tmp_path / "pyramids"
+    root.write_bytes(b"x")
+    cache = PlotCache(root, PAGE, min_free=0)
+    assert cache.lookup(BASE) is None
+    assert cache.size() == (0, 0)
+    assert cache.evict() == cache.clear() == cache.cleanup_temps() == 0
+
+
+# ------------------------------------------------------------------------------ read-only folders
+@pytest.mark.usefixtures("no_permissions")
+def test_a_read_only_root_never_raises_but_temp_path(
+    cache: PlotCache, caplog: pytest.LogCaptureFixture
+) -> None:
+    entry = _entry(cache, BASE, 2 * PAGE, mtime=1_000_000.0)
+    stale = _temp(cache, _column_key(1), 31, PAGE, age_s=2 * pc.TEMP_MAX_AGE_S)
+    key = _column_key(2)
+    tmp = _temp(cache, key, os.getpid(), PAGE, age_s=0)
+    cache.root.chmod(0o555)
+    try:
+        with caplog.at_level(logging.WARNING, logger=LOGGER):
+            assert cache.lookup(BASE) == entry  # the file itself stays writable
+            assert cache.lookup(key) is None
+            path = cache.temp_path(_column_key(3), os.getpid())  # the folder exists
+            with pytest.raises(PermissionError):  # the writer cannot create it: it aborts
+                pf.PyramidWriter(str(path), 64, np.dtype(np.float64), [1], key.as_json())
+            assert isinstance(cache.can_store(PAGE), bool)
+            assert cache.commit(tmp, key) is None
+            assert cache.size() == (4 * PAGE, 3)
+            cache.cap = 0
+            assert cache.evict() == 0
+            assert cache.clear() == 0
+            assert cache.cleanup_temps() == 0
+            assert cache.cleanup_temps(pid=31) == 0
+        assert entry.exists()
+        assert stale.exists()
+        assert tmp.exists()
+        assert _warnings(caplog)  # every failed rename and removal is logged
+    finally:
+        cache.root.chmod(0o755)
+
+
+@pytest.mark.usefixtures("no_permissions")
+def test_a_missing_root_under_a_read_only_folder(tmp_path: Path) -> None:
+    parent = tmp_path / "locked"
+    parent.mkdir()
+    parent.chmod(0o555)
+    cache = PlotCache(parent / pc.CACHE_SUBDIR, 4 * MiB, min_free=0)
+    try:
+        with pytest.raises(PermissionError):
+            cache.temp_path(BASE, 1)  # the only method that raises: the caller aborts
+        assert cache.lookup(BASE) is None
+        assert isinstance(cache.can_store(PAGE), bool)
+        assert cache.commit(tmp_path / "nothing", BASE) is None
+        assert cache.size() == (0, 0)
+        assert cache.evict() == cache.clear() == cache.cleanup_temps(pid=1) == 0
+    finally:
+        parent.chmod(0o755)
+
+
+# ------------------------------------------------------------------------------ with real files
+def test_a_written_file_is_committed_found_and_read_back(tmp_path: Path) -> None:
+    """The worker's sequence (temp_path, PyramidWriter, finish, can_store, commit), then the
+    I/O thread's (lookup, PyramidReader); a new version of the column replaces the old one."""
+    cache = PlotCache(tmp_path / pc.CACHE_SUBDIR, 64 * MiB, min_free=0)
+    values = np.cumsum(np.random.default_rng(3).standard_normal(300_000))
+    final = _real_file(cache, BASE, values)
+    assert final == cache.root / BASE_NAME
+    assert cache.lookup(BASE) == final
+    with pf.PyramidReader(str(final)) as reader:
+        assert CacheKey.from_json(reader.header.key) == BASE
+        assert reader.header.n == len(values)
+        top = reader.read_level(3, 0, 2)
+        assert top.vmin.min() == values.min()
+        assert top.vmax.max() == values.max()
+    assert cache.size() == (final.stat().st_size, 1)
+
+    newer = _key(mtime_ns=BASE.mtime_ns + 10**9)
+    assert cache.lookup(newer) is None
+    replaced = _real_file(cache, newer, values[::-1].copy())
+    assert _names(cache.root) == {replaced.name}
+    assert cache.lookup(BASE) is None
+
+
+def test_the_module_never_signals_a_process() -> None:
+    """Liveness is judged by mtime only: ``os.kill(pid, 0)`` terminates the process on Windows
+    (3.9), so the module names no ``kill`` and imports no ``signal``."""
+    tree = ast.parse(MODULE_FILE.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            assert node.attr not in {"kill", "killpg", "pidfd_send_signal"}, ast.unparse(node)
+        if isinstance(node, ast.Name):
+            assert node.id not in {"kill", "killpg"}
+        if isinstance(node, ast.Import):
+            assert all(alias.name.partition(".")[0] != "signal" for alias in node.names)
+        if isinstance(node, ast.ImportFrom):
+            assert (node.module or "").partition(".")[0] != "signal"
+            assert all(alias.name not in {"kill", "killpg"} for alias in node.names)
+
+
+# ------------------------------------------------------------------------------ processes racing
+RACE_ROWS: Final = 1 << 18  # f8 rows: levels 1 and 2, a 172 KiB file
+RACE_COLUMNS: Final = 8
+RACE_VERSIONS: Final = 4  # 32 keys
+RACE_CAP: Final = 20 * PAGE  # 1.25 MiB [SC20]: about 7 files fit, so commits evict
+RACE_OPS: Final = 300
+RACE_SEEDS: Final = (1, 2, 3)
+RACE_COUNTS: Final = (
+    "errors", "invalid", "warnings", "writes", "commits", "failed_commits", "refused",
+    "reads", "misses", "vanished", "other_ops",
+)  # fmt: skip
+RACE_CHILD: Final = (
+    "import json, sys\n"
+    "from tests.services.test_plot_cache import race\n"
+    "print(json.dumps(race(sys.argv[1], int(sys.argv[2]))))\n"
+)
+
+
+def race_key(k: int) -> CacheKey:
+    """Key ``k`` of 32: 8 columns (8 prefixes) of 4 versions each (size and mtime)."""
+    column, version = divmod(k, RACE_VERSIONS)
+    return CacheKey(
+        path=f"/data/race{column}.h5",
+        size=10_000 + version,
+        mtime_ns=1_700_000_000_000_000_000 + version,
+        dataset="/series",
+        column="|axis=0|index=0|part=value",
+        dtype="<f8",
+        shape=(RACE_ROWS,),
+    )
+
+
+def race_values(k: int) -> NDArray[np.float64]:
+    column, version = divmod(k, RACE_VERSIONS)
+    return np.arange(RACE_ROWS, dtype=np.float64) * (column + 1) + version * 1e7
+
+
+def race_problem(reader: pf.PyramidReader, k: int) -> str | None:
+    """Why the open file of key ``k`` is not exactly what a writer of ``k`` wrote, or None."""
+    if dict(reader.header.key) != race_key(k).as_json():
+        return f"key {reader.header.key!r} in the file of key {k}"
+    if reader.header.n != RACE_ROWS or [e.level for e in reader.header.levels] != [1, 2]:
+        return "rows or levels"
+    column, version = divmod(k, RACE_VERSIONS)
+    for level in (1, 2):
+        count = d.level_count(RACE_ROWS, level)
+        got = reader.read_level(level, 0, count)
+        start = np.arange(count, dtype=np.int64) * d.level_bucket(level)
+        stop = np.minimum(start + d.level_bucket(level), RACE_ROWS)
+        low = start * (column + 1) + version * 1e7
+        high = (stop - 1) * (column + 1) + version * 1e7
+        same = (
+            np.array_equal(got.vmin, low)
+            and np.array_equal(got.vmax, high)
+            and np.array_equal(got.first, low)
+            and np.array_equal(got.last, high)
+            and not got.imin_off.any()
+            and np.array_equal(got.imax_off, stop - start - 1)
+            and not got.nbad.any()
+        )
+        if not same:
+            return f"level {level} records"
+    return None
+
+
+class _Warnings(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.records: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record.getMessage())
+
+
+def _race_write(cache: PlotCache, k: int, rng: random.Random, counts: dict[str, int]) -> None:
+    key = race_key(k)
+    values = race_values(k)
+    tmp = cache.temp_path(key, os.getpid())
+    writer = pf.PyramidWriter(str(tmp), RACE_ROWS, values.dtype, (1, 2), key.as_json())
+    committed = False
+    try:
+        builder = d.PyramidBuilder(RACE_ROWS, values.dtype)
+        cut = rng.randrange(1, RACE_ROWS)
+        for a, b in ((0, cut), (cut, RACE_ROWS)):
+            builder.feed(values[a:b])
+            if b == RACE_ROWS:
+                builder.finish()
+            for delta in builder.take_deltas():
+                writer.write(delta)
+            writer.touch()
+        moments = Moments()
+        moments.update(values)
+        stats = moments.result(rows=RACE_ROWS, exact=True)
+        writer.finish(stats, {"sorted": "increasing", "first_break_row": None})
+        counts["writes"] += 1
+        if not cache.can_store(writer.nbytes):
+            counts["refused"] += 1
+            return
+        committed = cache.commit(Path(writer.path), key) is not None
+        counts["commits" if committed else "failed_commits"] += 1
+    finally:
+        if not committed:
+            writer.abort()
+
+
+def _race_read(cache: PlotCache, k: int, counts: dict[str, int]) -> None:
+    path = cache.lookup(race_key(k))
+    if path is None:
+        counts["misses"] += 1
+        return
+    try:
+        reader = pf.PyramidReader(str(path))
+    except FileNotFoundError:  # evicted by another process after the lookup: a miss
+        counts["vanished"] += 1
+        return
+    except pf.CacheFileError as exc:
+        counts["invalid"] += 1
+        sys.stderr.write(f"invalid file {path}: {exc.detail}\n")
+        return
+    with reader:
+        problem = race_problem(reader, k)
+    if problem is not None:
+        counts["invalid"] += 1
+        sys.stderr.write(f"wrong content in {path}: {problem}\n")
+    counts["reads"] += 1
+
+
+def race(root: str, seed: int, ops: int = RACE_OPS) -> dict[str, int]:
+    """One racing process (run in a spawned child): ``ops`` random operations on the 32 keys,
+    about 45 % writes (write, finish, commit), 45 % lookups that read and check the file, and
+    sizes, evictions, age cleanups and clears; every unexpected exception is an error."""
+    rng = random.Random(seed)
+    cache = PlotCache(Path(root), RACE_CAP, min_free=0)
+    handler = _Warnings()
+    logging.getLogger("tinyh5").addHandler(handler)
+    counts = dict.fromkeys(RACE_COUNTS, 0)
+    for _ in range(ops):
+        k = rng.randrange(RACE_COLUMNS * RACE_VERSIONS)
+        choice = rng.random()
+        try:
+            if choice < 0.45:
+                _race_write(cache, k, rng, counts)
+            elif choice < 0.90:
+                _race_read(cache, k, counts)
+            else:
+                counts["other_ops"] += 1
+                if choice < 0.94:
+                    cache.size()
+                elif choice < 0.97:
+                    cache.evict()
+                elif choice < 0.985:
+                    cache.cleanup_temps()
+                else:
+                    cache.clear()
+        except Exception:
+            counts["errors"] += 1
+            traceback.print_exc()
+    counts["warnings"] = len(handler.records)
+    for message in handler.records:
+        sys.stderr.write(f"warning: {message}\n")
+    return counts
+
+
+def test_three_processes_racing_on_32_keys_leave_only_valid_files(tmp_path: Path) -> None:
+    """[SC20] 3 spawned processes x 300 random operations on 32 keys with a 1.25 MiB cap:
+    0 errors, 0 invalid files, 0 temporaries left, and the cache within its cap."""
+    root = tmp_path / pc.CACHE_SUBDIR
+    root.mkdir()
+    started = time.perf_counter()
+    children = [
+        subprocess.Popen(
+            [sys.executable, "-c", RACE_CHILD, str(root), str(seed)],
+            cwd=REPO_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONUTF8": "1"},
+        )
+        for seed in RACE_SEEDS
+    ]
+    results: list[dict[str, int]] = []
+    for child in children:
+        out, err = child.communicate(timeout=180)
+        assert child.returncode == 0, err
+        assert err == "", err
+        results.append(json.loads(out.strip().splitlines()[-1]))
+    elapsed = time.perf_counter() - started
+    for seed, counts in zip(RACE_SEEDS, results, strict=True):
+        assert counts["errors"] == 0, (seed, counts)
+        assert counts["invalid"] == 0, (seed, counts)
+        assert counts["warnings"] == 0, (seed, counts)
+        assert counts["failed_commits"] == counts["refused"] == 0, (seed, counts)
+        assert counts["commits"] == counts["writes"] > 0, (seed, counts)
+    assert sum(counts["reads"] for counts in results) > 0, results
+
+    names = _names(root)
+    assert not [name for name in names if ".tmp." in name]  # 0 temporaries left
+    assert all(ENTRY_RE.fullmatch(name) for name in names), names
+    by_name = {race_key(k).name(): k for k in range(RACE_COLUMNS * RACE_VERSIONS)}
+    total = 0
+    for name in names:
+        with pf.PyramidReader(str(root / name)) as reader:
+            assert race_problem(reader, by_name[name]) is None
+        total += (root / name).stat().st_size
+    prefixes = [name[:16] for name in names]
+    assert len(prefixes) == len(set(prefixes))  # at most one version of a column
+    assert total <= RACE_CAP
+    assert PlotCache(root, RACE_CAP, min_free=0).size() == (total, len(names))
+    sys.stdout.write(f"\nrace: {elapsed:.2f} s, {len(names)} files left, {results}\n")

@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from tests import conftest
 from tests.architecture import (
     QT_FREE_SERVICES,
     QT_MODULES,
@@ -237,18 +238,25 @@ QT_IMPORTS = [
 ]
 
 
+def _pyqtgraph_rules(source: str) -> list[str]:
+    """R13 confines pyqtgraph to the (pg) plot modules, so a pyqtgraph import anywhere else also
+    breaks R13 (Milestone 4)."""
+    return ["R13"] if "pyqtgraph" in source else []
+
+
 @pytest.mark.parametrize("relpath", [CORE, CORE_INIT, CORE_NESTED, SLICER])
 @pytest.mark.parametrize("source", QT_IMPORTS)
 def test_r2_qt_in_core_is_refused(relpath: str, source: str) -> None:
     violations = found(relpath, source)
-    assert [v.rule for v in violations] == ["R2"], violations
-    assert "Qt module" in violations[0].message
+    assert sorted(v.rule for v in violations) == sorted(["R2", *_pyqtgraph_rules(source)])
+    (r2,) = [v for v in violations if v.rule == "R2"]
+    assert "Qt module" in r2.message
 
 
 @pytest.mark.parametrize("relpath", [UI, SERVICES, TOP])
 @pytest.mark.parametrize("source", QT_IMPORTS)
 def test_r2_qt_outside_core_is_allowed(relpath: str, source: str) -> None:
-    assert rules(relpath, source) == []
+    assert rules(relpath, source) == _pyqtgraph_rules(source)
 
 
 @pytest.mark.parametrize(
@@ -506,6 +514,14 @@ CORE_HARMLESS_READS = [
         "    def run(self, handle, request):\n        return self._slicer.read(handle, request)"
     ),
     "class Wrapper:\n    def __init__(self, reader):\n        self.read = reader",
+    # Milestone 4 [CP2]: os.read / os.pread on a descriptor (the plot cache files, rule 31).
+    "import os\nos.read(fd, 4096)",
+    "import os\ndata = os.pread(fd, n, offset)",
+    "import os as _os\nchunk = _os.read(fd, n)",
+    "import os.path\nos.read(fd, 8)",
+    "import os\nreader = os.read\nreader(fd, 8)",
+    "import os\ngetattr(os, 'read')(fd, 8)",
+    "import os\n\ndef f(fd):\n    os.lseek(fd, 0, os.SEEK_SET)\n    return os.read(fd, 16)",
 ]
 
 
@@ -608,6 +624,15 @@ UI_TO_HDF5 = [
     "import tinyh5.core.refs\nfound = tinyh5.core.refs.locate_addresses(h, addrs)",
     "from tinyh5.core import refs as r\ncall = r.locate_addresses",
     "if TYPE_CHECKING:\n    from tinyh5.core.refs import resolve_refs",
+    # Milestone 4 (contract 8.1.3): the cache file format and the fill-run planner
+    "from tinyh5.core.pyramidfile import PyramidReader",
+    "from tinyh5.core import pyramidfile",
+    "import tinyh5.core.pyramidfile as pf",
+    "from ..core.pyramidfile import CacheFileError",
+    "from tinyh5.core.slicer import FillRuns",
+    "from tinyh5.core.slicer import fill_runs",
+    "from tinyh5.core import decimate\ndecimate.fill_runs(h, '/x')",
+    "if TYPE_CHECKING:\n    from tinyh5.core.pyramidfile import PyramidHeader",
 ]
 
 
@@ -660,6 +685,12 @@ def test_r5_nested_ui_modules_are_checked(source: str) -> None:
         "from tinyh5.core.scrollmap import Axis, Wheel, drag_to, key_step",
         "from tinyh5.services.gridgeom import ColumnLayout, Selection64, TileGeometry",
         "from tinyh5.services.goto import parse_goto",
+        # Milestone 4: the pure plot modules stay importable by the UI (contract 8.1.3, R5)
+        "from tinyh5.core.decimate import PixelGrid, LinePoints, serve, line_points",
+        "from tinyh5.core.stats import ColumnStats, FixedHistogram, BIN_CHOICES",
+        "from tinyh5.core import decimate, stats",
+        "from ..core.decimate import LevelBuffer",
+        "self.slicer_like.fill_runs(h, path)",  # an attribute of another object, not core's
     ],
 )
 def test_r5_allowed_ui_imports(source: str) -> None:
@@ -710,7 +741,7 @@ QT_FREE_EXAMPLES = sorted(QT_FREE_SERVICES)
     ],
 )
 def test_r6_qt_in_qt_free_services_is_refused(relpath: str, source: str) -> None:
-    assert rules(relpath, source) == ["R6"]
+    assert sorted(rules(relpath, source)) == sorted(["R6", *_pyqtgraph_rules(source)])
 
 
 def test_r6_lists_the_documented_modules() -> None:
@@ -721,10 +752,33 @@ def test_r6_lists_the_documented_modules() -> None:
         "sample", "codegen", "describe", "navigation", "latency",
         # Milestone 3 (contract 8.1.3): the grid's Qt-free services
         "gridgeom", "goto", "timefmt", "colspec", "cells", "grid_types", "grid_jobs",
+        # Milestone 4 (contract 8.1.3, R6): the plot's Qt-free services
+        "plot_types", "plot_axes", "plot_scan", "plot_jobs", "plot_cache",
     }  # fmt: skip
     # tasks.py imports PySide6 (TaskRegistry is a QObject), so it is not Qt-free.
     assert "tinyh5/services/tasks.py" not in QT_FREE_SERVICES
     assert "tinyh5/services/grid_service.py" not in QT_FREE_SERVICES
+    # PlotService is a QObject (contract 2.2): Qt, like GridService.
+    assert "tinyh5/services/plot_service.py" not in QT_FREE_SERVICES
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        "tinyh5/services/plot_types.py",
+        "tinyh5/services/plot_axes.py",
+        "tinyh5/services/plot_scan.py",
+        "tinyh5/services/plot_jobs.py",
+        "tinyh5/services/plot_cache.py",
+    ],
+)
+def test_r6_the_plot_services_stay_qt_free(relpath: str) -> None:
+    """Milestone 4: they run on the I/O thread and in the worker, which must not load Qt."""
+    assert rules(relpath, "from PySide6.QtCore import QObject\n") == ["R6"]
+    assert rules(relpath, "if TYPE_CHECKING:\n    from PySide6.QtGui import QColor\n") == ["R6"]
+    clean = "from tinyh5.core.decimate import PixelGrid\nfrom tinyh5.services.cells import fmt\n"
+    assert rules(relpath, clean) == []
+    assert rules("tinyh5/services/plot_service.py", "from PySide6.QtCore import QObject\n") == []
 
 
 @pytest.mark.parametrize(
@@ -1051,6 +1105,405 @@ def test_r12_messages_name_the_construct() -> None:
     assert delegate.message.endswith("`class Cells(QStyledItemDelegate)`")
 
 
+# -- R4 in core: the os module's reads (Milestone 4) --------------------------------------------
+
+PYRAMIDFILE = "tinyh5/core/pyramidfile.py"
+
+
+def test_r4_os_reads_in_pyramidfile_are_allowed_beside_a_refused_dataset_read() -> None:
+    """Contract 8.1.3: ``os.read(fd, n)`` in ``core/pyramidfile.py`` passes; ``dsid.read(...)``
+    beside it does not [CP2]."""
+    assert rules(PYRAMIDFILE, "import os\n\ndef head(fd):\n    return os.read(fd, 4096)\n") == []
+    source = "import os\nhead = os.read(fd, 8)\nvalues = dsid.read(mspace, fspace, buf)\n"
+    (v,) = found(PYRAMIDFILE, source)
+    assert (v.line, v.rule) == (3, "R4")
+    assert "dsid" in v.message
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # ``os`` rebound to something else: anything may hide behind it.
+        "import os\nos = _open_typed(fid, b'/x', kind)\nos.read(mspace, fspace, buf)",
+        "import os\nfor os in handles:\n    os.read(buf)",
+        # not the os module
+        "from tinyh5 import os\nos.read(fd, 8)",
+        "from os import path as os\nos.read(fd, 8)",
+        "def f(os):\n    return os.read(fd, 8)",
+        "import os.path as os\nos.read(fd, 8)",
+    ],
+)
+def test_r4_only_the_os_module_itself_is_a_harmless_reader(source: str) -> None:
+    assert "R4" in rules(PYRAMIDFILE, source)
+
+
+# -- R13: pyqtgraph stays in the (pg) plot modules ----------------------------------------------
+
+PLOT = "tinyh5/ui/plot/"
+RUNTIME = PLOT + "runtime.py"
+PANEL = PLOT + "panel.py"
+CONTROLLER = PLOT + "controller.py"
+PG_FILES = [PLOT + f"{name}.py" for name in ("axes", "items", "viewbox", "view", "export")]
+VIEW_IMPORTS = [
+    "from tinyh5.ui.plot.view import PlotView",
+    "from .view import PlotView",
+    "from . import view",
+    "import tinyh5.ui.plot.view",
+    "from tinyh5.ui.plot import items, model",
+    "from .axes import RowAxis",
+    "import importlib\nimportlib.import_module('tinyh5.ui.plot.export')",
+]
+PG_IMPORTS = [
+    "import pyqtgraph as pg",
+    "import pyqtgraph",
+    "from pyqtgraph import PlotCurveItem",
+    "from pyqtgraph.Qt import QtCore",
+    "import importlib\nimportlib.import_module('pyqtgraph')",
+    "__import__('pyqtgraph')",
+]
+EXPORTERS = [
+    "import pyqtgraph.exporters",
+    "from pyqtgraph import exporters",
+    "from pyqtgraph.exporters import ImageExporter",
+    "import pyqtgraph as pg\npg.exporters.SVGExporter(item)",
+    "import pyqtgraph as pg\nfactory = getattr(pg, 'exporters')",
+    "import importlib\nimportlib.import_module('pyqtgraph.exporters')",
+    "def export(item):\n    import pyqtgraph.exporters as ex\n    return ex.ImageExporter(item)",
+]
+
+
+def _in_function(source: str) -> str:
+    return "def load():\n" + textwrap.indent(source, "    ") + "\n    return None\n"
+
+
+def _type_checking(source: str) -> str:
+    return "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n" + textwrap.indent(source, "    ")
+
+
+@pytest.mark.parametrize("relpath", PG_FILES)
+@pytest.mark.parametrize("source", PG_IMPORTS)
+def test_r13_the_pg_modules_import_pyqtgraph(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == []
+    assert rules(relpath, _in_function(source)) == []
+
+
+@pytest.mark.parametrize("relpath", PG_FILES)
+@pytest.mark.parametrize("source", VIEW_IMPORTS)
+def test_r13_the_pg_modules_import_each_other(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == []
+
+
+@pytest.mark.parametrize("source", PG_IMPORTS)
+def test_r13_the_runtime_imports_pyqtgraph_inside_functions_only(source: str) -> None:
+    """Positive: a function-level import in runtime.py (the helper thread's); negative: the same
+    import at module level, in a class body, under TYPE_CHECKING or in a module-level try."""
+    assert rules(RUNTIME, _in_function(source)) == []
+    method = "class PlotRuntime:\n    def ensure_ready(self):\n" + textwrap.indent(source, " " * 8)
+    assert rules(RUNTIME, method) == []
+    nested = "def outer():\n    def inner():\n" + textwrap.indent(source, " " * 8)
+    assert rules(RUNTIME, nested) == []
+    assert rules(RUNTIME, source) == ["R13"]
+    assert rules(RUNTIME, "class PlotRuntime:\n" + textwrap.indent(source, "    ")) == ["R13"]
+    assert rules(RUNTIME, _type_checking(source)) == ["R13"]
+    guarded = "try:\n" + textwrap.indent(source, "    ") + "\nexcept ImportError:\n    pass\n"
+    assert rules(RUNTIME, guarded) == ["R13"]
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        "tinyh5/services/grid_service.py",
+        "tinyh5/services/plot_service.py",
+        "tinyh5/app.py",
+        "tinyh5/ui/main_window.py",
+        "tinyh5/ui/center/stack.py",
+        UI,
+        PANEL,
+        CONTROLLER,
+        PLOT + "model.py",
+        PLOT + "theme.py",
+        PLOT + "__init__.py",
+    ],
+)
+@pytest.mark.parametrize("source", PG_IMPORTS)
+def test_r13_other_modules_never_import_pyqtgraph(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == ["R13"]
+    assert rules(relpath, _in_function(source)) == ["R13"]  # function-level imports count [CP1]
+    assert rules(relpath, _type_checking(source)) == ["R13"]
+
+
+@pytest.mark.parametrize("source", VIEW_IMPORTS)
+def test_r13_the_panel_imports_the_view_inside_a_function_only(source: str) -> None:
+    """Positive: a TYPE_CHECKING import of view.py in panel.py, and the import inside a function
+    (after PlotRuntime.ready); negative: a module-level import."""
+    assert rules(PANEL, _type_checking(source)) == []
+    assert rules(PANEL, _in_function(source)) == []
+    assert rules(PANEL, source) == ["R13"]
+
+
+@pytest.mark.parametrize(
+    "relpath", [CONTROLLER, PLOT + "state.py", PLOT + "picker.py", PLOT + "model.py", RUNTIME]
+)
+@pytest.mark.parametrize("source", VIEW_IMPORTS)
+def test_r13_other_plot_modules_import_the_pg_modules_for_types_only(
+    relpath: str, source: str
+) -> None:
+    """Negative: a runtime import of view.py in controller.py, also inside a function; positive:
+    the same import under TYPE_CHECKING."""
+    assert rules(relpath, source) == ["R13"]
+    assert rules(relpath, _in_function(source)) == ["R13"]
+    assert rules(relpath, _type_checking(source)) == []
+    assert rules(relpath, "import typing\nif typing.TYPE_CHECKING:\n    from . import view\n") == []
+
+
+@pytest.mark.parametrize(
+    "relpath", ["tinyh5/ui/center/stack.py", "tinyh5/ui/main_window.py", "tinyh5/app.py", SERVICES]
+)
+def test_r13_the_type_checking_allowance_is_for_the_plot_package_only(relpath: str) -> None:
+    assert "R13" in rules(relpath, _type_checking(VIEW_IMPORTS[0]))
+
+
+def test_r13_type_checking_else_branches_run() -> None:
+    source = (
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n"
+        "    from .view import PlotView\n"
+    )
+    assert rules(CONTROLLER, source) == ["R13"]
+    assert rules(CONTROLLER, "if not TYPE_CHECKING:\n    from .view import PlotView\n") == ["R13"]
+
+
+@pytest.mark.parametrize("relpath", [*PG_FILES, RUNTIME, PANEL, CONTROLLER, UI])
+@pytest.mark.parametrize("source", EXPORTERS)
+def test_r13_pyqtgraph_exporters_are_never_used(relpath: str, source: str) -> None:
+    """Negative: export.py importing pyqtgraph.exporters, and every other module, at any level
+    [PL28]."""
+    violations = found(relpath, source)
+    assert any(v.rule == "R13" and "pyqtgraph.exporters" in v.message for v in violations)
+    assert {v.rule for v in violations} == {"R13"}
+
+
+def test_r13_messages_name_the_allowed_places() -> None:
+    (pg,) = found("tinyh5/app.py", "import pyqtgraph as pg\n")
+    assert pg.message == (
+        "pyqtgraph may be imported only by the (pg) modules tinyh5/ui/plot/"
+        "{axes,items,viewbox,view,export}.py, and inside functions by tinyh5/ui/plot/runtime.py: "
+        "`import pyqtgraph as pg`"
+    )
+    (view,) = found(CONTROLLER, "from .view import PlotView\n")
+    assert view.message.startswith("tinyh5.ui.plot.view imports pyqtgraph:")
+    assert "tinyh5/ui/plot/panel.py inside a function" in view.message
+    (ex,) = found(PLOT + "export.py", "import pyqtgraph.exporters\n")
+    assert ex.message.startswith("pyqtgraph.exporters is never used")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from tinyh5.ui.plot.model import PlotPoint, SeriesStyle",
+        "from .theme import PlotTheme",
+        "from tinyh5.ui.plot import model, state",
+        "from tinyh5.ui.plotting import view",  # another package
+        "import pyqtgraphx",
+        "name = 'pyqtgraph'",
+    ],
+)
+def test_r13_clean_plot_sources(source: str) -> None:
+    for relpath in (CONTROLLER, PANEL, UI, "tinyh5/ui/main_window.py"):
+        assert rules(relpath, source) == []
+
+
+# -- R14: the pure plot modules -------------------------------------------------------------
+
+PURE_FILES = ["tinyh5/core/decimate.py", "tinyh5/core/stats.py", PYRAMIDFILE]
+
+
+@pytest.mark.parametrize("relpath", PURE_FILES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from __future__ import annotations",
+        "import math\nimport os\nimport struct\nfrom dataclasses import dataclass",
+        "from collections.abc import Callable, Sequence\nfrom enum import StrEnum\nimport hashlib",
+        "import numpy as np\nfrom numpy.typing import NDArray",
+        "from tinyh5.core.errors import TinyH5Error",
+        "from tinyh5.core.util import MiB, GiB",
+        "from .errors import TinyH5Error\nfrom .util import KiB",
+        "from . import util",
+        "from tinyh5.core import errors, util",
+        "from tinyh5.core import decimate, stats",
+        "from .decimate import PyramidLevel\nfrom .stats import ColumnStats",
+        "import tinyh5.core.util",
+        "import os\nos.pread(fd, n, offset)",
+        "if TYPE_CHECKING:\n    from collections.abc import Mapping",
+        "values = np.fromfile(path)",
+    ],
+)
+def test_r14_allowed_imports(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == []
+
+
+@pytest.mark.parametrize("relpath", PURE_FILES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import h5py",
+        "import hdf5plugin",
+        "from tinyh5.core.slicer import FillRuns",
+        "from .slicer import FillRuns",
+        "from tinyh5.core import nodeinfo",
+        "from tinyh5.core.budget import MemoryBudget",
+        "from . import filehandle",
+        "import pandas",
+        "if TYPE_CHECKING:\n    from tinyh5.core.slicer import FillRuns",
+        "def lazy():\n    import scipy",
+        "import importlib\nimportlib.import_module('tinyh5.core.blockcache')",
+    ],
+)
+def test_r14_other_imports_are_refused(relpath: str, source: str) -> None:
+    violations = found(relpath, source)
+    assert [v.rule for v in violations] == ["R14"], violations
+    assert "pure plot module" in violations[0].message
+
+
+@pytest.mark.parametrize("relpath", PURE_FILES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import mmap",
+        "from mmap import mmap, ACCESS_READ",
+        "import importlib\nimportlib.import_module('mmap')",
+        "import numpy as np\nlevels = np.memmap(path, dtype='<f8', mode='r')",
+        "import numpy\nnumpy.memmap(path)",
+        "from numpy import memmap",
+        "from numpy.lib.format import open_memmap",
+        "import numpy as np\nnp.lib.format.open_memmap(path)",
+        "import numpy as np\narr = np.load(path, mmap_mode='r')",
+    ],
+)
+def test_r14_memory_mapping_is_refused(relpath: str, source: str) -> None:
+    """No mmap [SC19]: positioned reads keep RSS flat."""
+    violations = found(relpath, source)
+    assert violations
+    assert {v.rule for v in violations} == {"R14"}
+    assert all("memory mapping" in v.message for v in violations)
+
+
+@pytest.mark.parametrize(
+    "relpath", [SLICER, CORE, "tinyh5/core/blockcache.py", UI, SERVICES, "tinyh5/core/decimatex.py"]
+)
+def test_r14_applies_to_the_pure_plot_modules_only(relpath: str) -> None:
+    source = "import mmap\nfrom tinyh5.core.budget import MemoryBudget\n"
+    assert "R14" not in rules(relpath, source)
+
+
+def test_r14_and_r3_together() -> None:
+    source = "from tinyh5.services import plot_types\n"
+    assert sorted(rules("tinyh5/core/stats.py", source)) == ["R14", "R3"]
+
+
+# -- R15: pyqtgraph API the plot does not use -----------------------------------------------
+
+PLOT_FILES = [PLOT + "view.py", PLOT + "items.py", PLOT + "viewbox.py", CONTROLLER, PANEL]
+
+
+@pytest.mark.parametrize("relpath", PLOT_FILES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "item = pg.PlotDataItem(x, y)",
+        "item = pg.ScatterPlotItem(size=4)",
+        "axis = pg.DateAxisItem(orientation='bottom')",
+        "axis = DateAxisItem(orientation='bottom')",
+        "self.plot_item.showGrid(x=True, y=True)",
+        "curve.setDownsampling(auto=True)",
+        "self.getPlotItem().setClipToView(True)",
+        "self.vb.autoRange()",
+        "reset = self.vb.autoRange",
+        "getattr(vb, 'autoRange')()",
+        "self.autoRange = None",
+        "box = pg.ViewBox(name='left')",
+        "box = TinyViewBox(enableMenu=False, name='right')",
+        "item = pg.PlotItem(name='main')",
+        "widget = pg.PlotWidget(name='plot', enableMenu=False)",
+        "layout.addPlot(name='p')",
+        "layout.addViewBox(name='v')",
+    ],
+)
+def test_r15_forbidden_pyqtgraph_api_in_the_plot(relpath: str, source: str) -> None:
+    violations = found(relpath, source)
+    assert [v.rule for v in violations] == ["R15"], violations
+
+
+@pytest.mark.parametrize("relpath", PG_FILES)
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from pyqtgraph import ScatterPlotItem",
+        "from pyqtgraph import DateAxisItem as Dates",
+        "from pyqtgraph.graphicsItems.PlotDataItem import PlotDataItem",
+    ],
+)
+def test_r15_forbidden_imports_in_the_pg_modules(relpath: str, source: str) -> None:
+    assert rules(relpath, source) == ["R15"]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "vb.enableAutoRange(False)",
+        "vb.disableAutoRange()",
+        "box = pg.ViewBox(enableMenu=False)",
+        "curve = pg.PlotCurveItem(x=x, y=y, name='series 1')",
+        "legend.addItem(sample, name='series 1')",
+        "self.setRange(xRange=x, yRange=y, padding=0)",
+        "label = 'PlotDataItem, ScatterPlotItem and autoRange are never used'",
+        "def note():\n    '''showGrid and setDownsampling stay unused.'''",
+        "self.setObjectName('plotView')",
+        "self.grid = GridLines(theme)",
+    ],
+)
+def test_r15_allowed_plot_sources(source: str) -> None:
+    for relpath in PLOT_FILES:
+        assert rules(relpath, source) == []
+
+
+@pytest.mark.parametrize(
+    "relpath", [UI, "tinyh5/ui/grid/view.py", SERVICES, CORE, "tinyh5/ui/plotx.py"]
+)
+def test_r15_applies_under_the_plot_package_only(relpath: str) -> None:
+    source = "self.vb.autoRange()\nbox = ViewBox(name='x')\nitem = ScatterPlotItem()\n"
+    assert "R15" not in rules(relpath, source)
+
+
+def test_m4_rules_on_a_synthetic_plot_package(tmp_path: Path) -> None:
+    """R4, R13, R14 and R15 through check_tree (relative imports resolved per file)."""
+    files = {
+        "tinyh5/__init__.py": "",
+        "tinyh5/core/decimate.py": "import numpy as np\nfrom .util import MiB\n",
+        "tinyh5/core/stats.py": "import mmap\nfrom .decimate import FACTOR\n",
+        "tinyh5/core/pyramidfile.py": "import os\n\ndef head(fd):\n    return os.read(fd, 8)\n",
+        "tinyh5/ui/plot/__init__.py": "",
+        "tinyh5/ui/plot/runtime.py": "def load():\n    import pyqtgraph as pg\n    return pg\n",
+        "tinyh5/ui/plot/view.py": "import pyqtgraph as pg\nfrom .items import SeriesCurve\n",
+        "tinyh5/ui/plot/items.py": "import pyqtgraph as pg\nx = pg.ScatterPlotItem()\n",
+        "tinyh5/ui/plot/panel.py": (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from .view import PlotView\n"
+            "\ndef build():\n    from .view import PlotView\n    return PlotView\n"
+        ),
+        "tinyh5/ui/plot/controller.py": "from .view import PlotView\n",
+        "tinyh5/ui/plot/export.py": "from pyqtgraph import exporters\n",
+    }
+    for relpath, content in files.items():
+        _write(tmp_path, relpath, content)
+    summary = [(v.path, v.line, v.rule) for v in check_tree(tmp_path)]
+    assert summary == [
+        ("tinyh5/core/stats.py", 1, "R14"),
+        ("tinyh5/ui/plot/controller.py", 1, "R13"),
+        ("tinyh5/ui/plot/export.py", 1, "R13"),
+        ("tinyh5/ui/plot/items.py", 2, "R15"),
+    ]
+
+
 # -- run time: importing the Qt-free services modules loads no Qt -------------------------------
 
 _IMPORT_QT_FREE_SCRIPT = """
@@ -1175,6 +1628,48 @@ def test_real_tree_has_no_violations() -> None:
 
 
 # -- project settings ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "trials"), [(None, 100), ("", 100), ("  ", 100), ("300", 300), (" 7 ", 7), ("1", 1)]
+)
+def test_property_trials_reads_its_environment_variable(
+    monkeypatch: pytest.MonkeyPatch, value: str | None, trials: int
+) -> None:
+    """Milestone 4 rule 36: seeded property tests run ``TINYH5_PROPERTY_TRIALS`` trials per case
+    (default 100), read in one helper."""
+    if value is None:
+        monkeypatch.delenv(conftest.PROPERTY_TRIALS_ENV, raising=False)
+    else:
+        monkeypatch.setenv(conftest.PROPERTY_TRIALS_ENV, value)
+    assert conftest.property_trials() == trials
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "abc", "1e3", "2.5", "+3", "١٢"])
+def test_property_trials_refuses_other_values(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setenv(conftest.PROPERTY_TRIALS_ENV, value)
+    with pytest.raises(ValueError, match="TINYH5_PROPERTY_TRIALS must be a positive integer"):
+        conftest.property_trials()
+
+
+def test_a_bad_property_trials_value_stops_the_session() -> None:
+    """``pytest_configure`` turns a bad value into a usage error (exit code 4) before any test
+    runs, so a typo never silently runs the default."""
+    env = {**os.environ, conftest.PROPERTY_TRIALS_ENV: "many"}
+    env.pop("PYTEST_ADDOPTS", None)
+    command = [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "--co", "-q"]
+    proc = subprocess.run(
+        [*command, "tests/test_guard.py"],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    output = proc.stdout + proc.stderr
+    assert proc.returncode == 4, output
+    assert "TINYH5_PROPERTY_TRIALS must be a positive integer" in output
 
 
 def test_dependencies_are_pinned() -> None:

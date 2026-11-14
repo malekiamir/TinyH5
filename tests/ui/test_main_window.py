@@ -21,12 +21,14 @@ import numpy as np
 import pytest
 import shiboken6
 from PySide6.QtCore import QPoint, Qt, QTimer, QUrl
-from PySide6.QtGui import QContextMenuEvent, QGuiApplication, QPalette, QTextCursor
+from PySide6.QtGui import QAction, QContextMenuEvent, QGuiApplication, QPalette, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import (
     QApplication,
     QDockWidget,
+    QFileDialog,
     QMenu,
+    QMessageBox,
     QSplitter,
     QToolButton,
     QWidget,
@@ -35,7 +37,7 @@ from pytestqt.qtbot import QtBot
 
 from tests.guard import allow_direct_reads
 from tests.timing import ui_limit
-from tests.ui.conftest import GridWindow
+from tests.ui.conftest import GridWindow, PlotWindow
 from tinyh5.core.budget import DECODED_STRINGS, READ_SCRATCH
 from tinyh5.core.filehandle import NOTICE_SWMR
 from tinyh5.core.util import library_versions
@@ -43,6 +45,7 @@ from tinyh5.services.cells import NumberFormat
 from tinyh5.services.cli import CliArgs, OpenRequest
 from tinyh5.services.goto import GotoTarget
 from tinyh5.services.gridgeom import CellRange
+from tinyh5.services.plot_types import ColumnRef
 from tinyh5.services.types import FileStateEvent, Kind
 from tinyh5.services.worker_client import WorkerClient
 from tinyh5.ui import main_window as main_window_module
@@ -56,6 +59,7 @@ from tinyh5.ui.main_window import (
     TREE_MIN_WIDTH,
     MainWindow,
 )
+from tinyh5.ui.plot.model import PlotPoint
 from tinyh5.ui.statusbar import WORKER_NOTICE, MainStatusBar
 from tinyh5.ui.theme.tokens import DARK, LIGHT
 from tinyh5.ui.tree.panel import TreePanel
@@ -1481,7 +1485,7 @@ def test_dataset_rows_have_data_and_summary_tabs(grid_window: GridWindow) -> Non
     panel = gw.show(zoo, "/dtypes/int32")
     assert tabs.isVisible()
     assert tabs.tab() == "data"
-    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Data", "Summary"]
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Data", "Plot", "Summary"]
     assert tabs.geometry().bottom() < w.center().geometry().top()
     assert panel.grid.isVisible()
     assert w.inspector().current() == (zoo, "/dtypes/int32")
@@ -1535,7 +1539,7 @@ def test_the_tab_choice_is_persisted_and_the_summary_inspects_only_when_shown(
     assert inspects == []
     assert opens == ["/dtypes/int32"]
     tabs = w.center_tabs()
-    tabs.setCurrentIndex(1)  # a click or an arrow key on the bar: tabChosen("summary")
+    tabs.setCurrentIndex(2)  # a click or an arrow key on the bar: tabChosen("summary")
     qtbot.waitUntil(lambda: w.summary().info() is not None, timeout=WAIT_MS)
     assert w.center().page() == "summary"
     assert inspects == [(zoo, "/dtypes/int32")]
@@ -2058,3 +2062,618 @@ def test_a_deleted_window_leaves_no_live_qobject_to_the_cyclic_gc(
         gc.garbage.clear()
         gc.collect()
     assert live == []
+
+
+# ---------------------------------------------------------------------------------------------
+# the plot (M4 4.5.5, 8.2 "test_main_window.py")
+# ---------------------------------------------------------------------------------------------
+VALUE = ColumnRef("/table", ("value",))
+IDENT = ColumnRef("/table", ("id",))
+KIND = ColumnRef("/table", ("kind",))
+
+
+def big_table_id(pw: PlotWindow) -> int:
+    return pw.open("big_table.h5")
+
+
+def open_menu(qtbot: QtBot, widget: QWidget, point: QPoint) -> QMenu:
+    """Right-click ``widget`` at ``point``: the context menu that opens."""
+    QTest.mousePress(widget, Qt.MouseButton.RightButton, Qt.KeyboardModifier(0), point)
+    QTest.mouseRelease(widget, Qt.MouseButton.RightButton, Qt.KeyboardModifier(0), point)
+    qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu), timeout=10_000)
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, QMenu)
+    return menu
+
+
+def menu_entries(menu: QMenu) -> dict[str, QAction]:
+    return {a.objectName(): a for a in menu.actions() if not a.isSeparator()}
+
+
+def choose(qtbot: QtBot, menu: QMenu, action_id: str) -> None:
+    """Choose ``action_id`` in ``menu`` as a click does: the menu hides, then the action
+    triggers."""
+    action = menu_entries(menu)[action_id]
+    assert action.isEnabled(), action_id
+    menu.hide()
+    action.trigger()
+    if shiboken6.isValid(menu):
+        menu.close()
+
+
+def index_point(grid: Any, row: int) -> QPoint:
+    """A point on the row number of ``row`` (index coordinates)."""
+    rect = grid.cell_rect(row, grid.controller.selection.current[1])
+    assert rect is not None, f"row {row} is not visible"
+    viewport = grid.cells.viewport()
+    point = grid.index.mapFromGlobal(viewport.mapToGlobal(QPoint(0, rect.center().y())))
+    return QPoint(grid.index.width() // 2, point.y())
+
+
+def test_the_plot_tab_plots_the_dataset_and_keeps_it_across_tabs(
+    plot_window: PlotWindow, settings: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.5.1, 4.5.5, 7 #1, #3 [UX1]: Data | Plot | Summary; the Plot tab shows the dataset's
+    default plot (5.2: the first float field of a compound), is remembered in
+    ``center/dataset_tab``, keeps the grid and the plot open while the tabs of one dataset
+    switch (no new open or plot), and leaving the dataset closes the plot."""
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    plots = w.services.plot
+    opens: list[Any] = []
+    real_open = plots.open
+
+    def record(request: Any) -> None:
+        opens.append(request)
+        real_open(request)
+
+    monkeypatch.setattr(plots, "open", record)
+    bt = big_table_id(pw)
+    pw.show(bt, "/table")
+    tabs = w.center_tabs()
+    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Data", "Plot", "Summary"]
+    tabs.setCurrentIndex(1)  # a click or an arrow key on the bar: tabChosen("plot")
+    panel = pw.wait_plotted(bt, "/table")
+    assert w.center().page() == "plot"
+    assert settings.dataset_tab() == "plot"
+    assert pw.plot.phase == "ready"
+    assert pw.plot.spec.ys == (VALUE,)
+    assert panel.status_text() == "262,144 rows"
+    assert pw.view is not None
+    assert pw.view.isVisible()
+    assert len(opens) == 1
+    grid = w.grid_panel()
+    trigger(w, "view.center_data")
+    assert w.center().page() == "data"
+    assert grid.current() == (bt, "/table")
+    assert panel.current() == (bt, "/table")  # kept, hidden (its scans too, 7 #3)
+    trigger(w, "view.center_plot")
+    assert w.center().page() == "plot"
+    assert len(opens) == 1  # no new open
+    assert grid.current() == (bt, "/table")  # the grid stays open behind the Plot tab
+    zoo = pw.open("zoo.h5")  # selecting another file's row: the plot of /table closes
+    qtbot.waitUntil(lambda: panel.current() is None, timeout=WAIT_MS)
+    pw.go(zoo, "/dtypes/float64")  # the next dataset opens on the Plot tab
+    pw.wait_plotted(zoo, "/dtypes/float64")
+    assert tabs.tab() == "plot"
+    assert grid.current() is None
+    pw.go(zoo, "/dtypes")
+    qtbot.waitUntil(lambda: w.center().page() == "summary", timeout=WAIT_MS)
+    assert panel.current() is None
+    assert tabs.isHidden()
+
+
+def test_plot_plot_selected_plot_row_and_use_as_x_from_the_grid_menus(
+    plot_window: PlotWindow,
+) -> None:
+    """4.5.4, 4.5.5, 7 #2 [UX5][UX6]: the header menu's Plot plots the clicked column; Plot
+    Selected plots the selected plottable columns in file order and says how many text
+    columns it left out, or refuses more than 8 with the notice; the index menu's Plot Row
+    plots one row of a matrix along its columns; Use Column as X Axis while the Plot tab is
+    not shown says so, and the next plot is against that column."""
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    bt = big_table_id(pw)
+    grid = pw.show(bt, "/table").grid
+    c = grid.controller
+    menu = open_menu(qtbot, grid.header, header_point(grid, 0))
+    assert menu.objectName() == "gridContextMenu"
+    entries = menu_entries(menu)
+    assert list(entries)[:3] == ["plot.plot", "plot.plot_selected", "plot.use_as_x"]
+    assert c.selection.current[1] == 0
+    choose(qtbot, menu, "plot.plot")
+    pw.wait_plotted(bt, "/table")
+    assert pw.plot.spec.ys == (IDENT,)
+    assert pw.plot.spec.x is None
+    # Plot Selected of every column: the five plottable fields, two text fields left out
+    trigger(w, "view.center_data")
+    c.select_all()
+    wait_enabled(qtbot, w, "plot.plot_selected")
+    trigger(w, "plot.plot_selected")
+    pw.wait_plotted(bt, "/table")
+    names = [ref.member[0] for ref in pw.plot.spec.ys]
+    assert names == ["id", "value", "flag", "kind", "ts"]
+    assert w.status().notice_text() == (
+        "2 selected columns hold text or other values that cannot be plotted; they were left out."
+    )
+    # Use Column as X Axis from the header menu, the Plot tab not shown: the notice
+    trigger(w, "view.center_data")
+    menu = open_menu(qtbot, grid.header, header_point(grid, 3))
+    choose(qtbot, menu, "plot.use_as_x")
+    wait_notice(qtbot, w, "'kind' is the X axis of this dataset's plots.")
+    assert w.center().page() == "data"
+    menu = open_menu(qtbot, grid.header, header_point(grid, 1))
+    choose(qtbot, menu, "plot.plot")
+    pw.wait_plotted(bt, "/table")
+    spec = pw.plot.spec
+    assert (spec.ys, spec.x) == ((VALUE,), KIND)
+    # a matrix: more than 8 columns selected, then Plot Row from the index menu
+    zoo = pw.open("zoo.h5")
+    pw.go(zoo, "/layouts/contiguous")  # on the Plot tab, chosen last
+    trigger(w, "view.center_data")
+    matrix = pw.wait_shown(zoo, "/layouts/contiguous")
+    matrix.controller.select_all()
+    wait_enabled(qtbot, w, "plot.plot_selected")
+    trigger(w, "plot.plot_selected")
+    wait_notice(qtbot, w, "Plot at most 8 series at once (100 columns are selected).")
+    assert w.center().page() == "data"
+    matrix.controller.goto(GotoTarget(3, 7))
+    menu = open_menu(qtbot, matrix.grid.index, index_point(matrix.grid, 3))
+    assert "plot.plot_row" in menu_entries(menu)
+    choose(qtbot, menu, "plot.plot_row")
+    pw.wait_plotted(zoo, "/layouts/contiguous")
+    assert pw.plot.spec.ys == (ColumnRef("/layouts/contiguous", (), 1, (3, 0)),)
+    assert pw.plot.opened.n == 100
+    # a cell's menu: Plot of that column, along the rows
+    trigger(w, "view.center_data")
+    rect = matrix.grid.cell_rect(2, 5)
+    assert rect is not None
+    menu = open_menu(qtbot, matrix.grid.cells.viewport(), rect.center())
+    ids = list(menu_entries(menu))
+    assert ids[ids.index("data.show_value") + 1 :][:2] == ["plot.plot", "plot.plot_selected"]
+    choose(qtbot, menu, "plot.plot")
+    pw.wait_plotted(zoo, "/layouts/contiguous")
+    assert pw.plot.spec.ys == (ColumnRef("/layouts/contiguous", (), 0, (0, 5)),)
+
+
+def test_use_as_x_replots_the_shown_plot_and_add_dataset_opens_its_dialog(
+    plot_window: PlotWindow,
+) -> None:
+    """Use Column as X Axis while the Plot tab shows the dataset (the grid below it) re-plots
+    at once; Plot > Add Dataset… opens the non-modal dialog of the shown plot (4.6)."""
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    bt = big_table_id(pw)
+    pw.show_plot(bt, "/table")
+    trigger(w, "view.data_below")
+    grid = w.grid_panel()
+    qtbot.waitUntil(lambda: grid.isVisible() and grid.controller.phase == "ready", timeout=WAIT_MS)
+    assert pw.plot_panel.grid_host().isAncestorOf(grid)
+    grid.controller.goto(GotoTarget(0, 0))
+    wait_enabled(qtbot, w, "plot.use_as_x")
+    notice = w.status().notice_text()
+    trigger(w, "plot.use_as_x")
+    qtbot.waitUntil(lambda: pw.plot.spec.x == IDENT, timeout=WAIT_MS)
+    assert w.status().notice_text() == notice  # re-plotted: no notice
+    pw.wait_plotted(bt, "/table")
+    wait_enabled(qtbot, w, "plot.add_dataset")
+    trigger(w, "plot.add_dataset")
+    dialog = pw.plot_panel.findChild(QWidget, "plotAddDataset")
+    assert dialog is not None
+    qtbot.waitUntil(dialog.isVisible, timeout=10_000)
+    assert dialog.windowTitle() == "Add Dataset"
+    assert not dialog.isModal() or dialog.windowModality() != Qt.WindowModality.ApplicationModal
+    dialog.close()
+
+
+COMPOUND = "/dtypes/compound_simple"
+
+
+def point_pos(pw: PlotWindow, row: int, series: int = 0) -> Any:
+    """The viewport position of the drawn point of ``row`` (the plot shows every row)."""
+    from tests.ui import plotdriver
+
+    def drawn_exact() -> bool:
+        d = pw.plot.drawn(series)
+        return d is not None and pw.plot.drawn_exact(series) and bool((d.rows == row).any())
+
+    pw.qtbot.waitUntil(drawn_exact, timeout=WAIT_MS)  # the view at screen resolution
+    drawn = pw.plot.drawn(series)
+    k = int(np.flatnonzero(drawn.rows == row)[0])
+    return plotdriver.viewport_pos(pw.view, float(drawn.x[k]), float(drawn.y[k]))
+
+
+def double_click_interval(qtbot: QtBot) -> None:
+    """Let the double-click interval pass (a negative check: nothing more may arrive)."""
+    qtbot.wait(QGuiApplication.styleHints().mouseDoubleClickInterval() + 150)
+
+
+def test_the_linked_cursor_moves_the_grid_hidden_below_and_after_show_row_in_data(
+    plot_window: PlotWindow,
+) -> None:
+    """4.5.5, 6.3, 7 #23 [UX7][UX8]: a clicked point's row (and its compound field) becomes the
+    grid's current cell once the double-click interval passed: at once on the hidden grid of
+    the plotted dataset, and on the grid below the plot; a double-click resets the view and
+    leaves the grid's row as it was; with the grid closed the point waits, and Show Row in
+    Data brings the Data tab at its row. The grid's current row is the plot's row marker."""
+    from tests.ui import plotdriver
+
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    zoo = pw.open("zoo.h5")
+    grid = pw.show(zoo, COMPOUND)  # the grid opens on the Data tab
+    gc = grid.controller
+    trigger(w, "view.center_plot")
+    pw.wait_plotted(zoo, COMPOUND)
+    assert pw.plot.spec.ys == (ColumnRef(COMPOUND, ("x",)),)  # 5.2: the first float field
+    view = pw.view
+    marker = view._row_marker
+    with plotdriver.plot_events():
+        plotdriver.send_click(view, point_pos(pw, 4))
+    selected = pw.plot.selected
+    assert isinstance(selected, PlotPoint)
+    assert selected.row == 4  # at once: the readout
+    assert gc.selection.current == (0, 0)  # the grid waits for the double-click interval
+    qtbot.waitUntil(lambda: gc.selection.current == (4, 1), timeout=WAIT_MS)
+    assert w.center().page() == "plot"  # the grid moved hidden
+    qtbot.waitUntil(lambda: marker.isVisible() and marker.value() == 4.0, timeout=WAIT_MS)
+    # a double-click elsewhere resets the view; the grid's row and the selection stay
+    pw.plot.zoom(4.0)
+    zoomed = pw.plot.ranges[0]
+    with plotdriver.plot_events():
+        plotdriver.send_double_click(view, point_pos(pw, 2))
+    double_click_interval(qtbot)
+    assert gc.selection.current == (4, 1)
+    assert pw.plot.selected is not None
+    assert pw.plot.selected.row == 4
+    assert pw.plot.ranges[0] != zoomed
+    # the grid below the plot: the click moves the visible grid
+    trigger(w, "view.data_below")
+    qtbot.waitUntil(lambda: grid.isVisible() and pw.plot_panel.data_below_shown(), timeout=WAIT_MS)
+    with plotdriver.plot_events():
+        plotdriver.send_click(view, point_pos(pw, 2))
+    qtbot.waitUntil(lambda: gc.selection.current == (2, 1), timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: marker.value() == 2.0, timeout=WAIT_MS)
+    gc.goto(GotoTarget(5, None))  # the grid's current row is the plot's row marker
+    qtbot.waitUntil(lambda: marker.value() == 5.0, timeout=WAIT_MS)
+    trigger(w, "view.data_below")
+    qtbot.waitUntil(lambda: not grid.isVisible(), timeout=WAIT_MS)
+    # another dataset on the Plot tab: its grid is closed; the point waits for the Data tab
+    pw.go(zoo, "/dtypes/uint8")
+    pw.wait_plotted(zoo, "/dtypes/uint8")
+    assert grid.current() is None
+    assert not marker.isVisible()
+    with plotdriver.plot_events():
+        plotdriver.send_click(pw.view, point_pos(pw, 3))
+    double_click_interval(qtbot)
+    assert grid.current() is None
+    wait_enabled(qtbot, w, "plot.show_in_data")
+    trigger(w, "plot.show_in_data")
+    assert w.center().page() == "data"
+    assert w.center_tabs().tab() == "data"
+    qtbot.waitUntil(
+        lambda: grid.current() == (zoo, "/dtypes/uint8") and gc.phase == "ready",
+        timeout=WAIT_MS,
+    )
+    qtbot.waitUntil(lambda: gc.selection.current[0] == 3, timeout=WAIT_MS)
+
+
+def test_the_grid_below_the_plot_answers_copy_go_to_row_and_plot_selected(
+    plot_window: PlotWindow, settings: Any
+) -> None:
+    """4.5.5, 7 #4 [UX8]: Show Data Below Plot moves the live grid under the plot without a
+    reopen and is persisted; there Copy, Go to Row and Plot Selected act on it as on the Data
+    tab; turning it off moves the grid back."""
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    bt = big_table_id(pw)
+    pw.show(bt, "/table")
+    grid = w.grid_panel()
+    gc = grid.controller
+    opened = gc.opened_payload
+    pw.go(bt, "/table")
+    trigger(w, "view.center_plot")
+    pw.wait_plotted(bt, "/table")
+    assert not grid.isVisible()
+    trigger(w, "view.data_below")
+    assert w.registry.action("view.data_below").isChecked()
+    assert settings.data_below() is True
+    qtbot.waitUntil(lambda: grid.isVisible() and pw.plot_panel.data_below_shown(), timeout=WAIT_MS)
+    assert gc.opened_payload is opened  # moved, not reopened
+    assert w.center().page() == "plot"
+    gc.goto(GotoTarget(2, 0))
+    cells = grid.grid.cells
+    focus_on(qtbot, cells)
+    with allow_direct_reads(), h5py.File(gw_fixture(pw, "big_table.h5"), "r") as f:
+        ident = int(f["/table"]["id"][2])
+    with qtbot.waitSignal(gc.copyFinished, timeout=WAIT_MS):
+        trigger(w, "edit.copy")
+    assert clipboard_text() == str(ident)
+    wait_enabled(qtbot, w, "data.goto_row")
+    trigger(w, "data.goto_row")
+    qtbot.waitUntil(grid.gobar.field.hasFocus, timeout=10_000)
+    qtbot.keyClick(grid.gobar.field, Qt.Key.Key_Escape)
+    gc.selection.click(0, 0)
+    gc.selection.shift_click(9, 1)
+    wait_enabled(qtbot, w, "plot.plot_selected")
+    trigger(w, "plot.plot_selected")
+    qtbot.waitUntil(lambda: pw.plot.spec.ys == (IDENT, VALUE), timeout=WAIT_MS)
+    assert pw.plot.spec.rows == (0, 10)  # some rows selected: the plot zooms X to them
+    trigger(w, "view.data_below")
+    qtbot.waitUntil(lambda: not grid.isVisible(), timeout=WAIT_MS)
+    assert settings.data_below() is False
+    assert w.center().data_page.isAncestorOf(grid)
+    trigger(w, "view.center_data")
+    assert grid.isVisible()
+    assert gc.opened_payload is opened
+
+
+def gw_fixture(pw: PlotWindow, name: str) -> Path:
+    return pw.fixture_path(name)
+
+
+def test_copy_focus_context_menu_and_the_panels_buttons_on_the_plot_tab(
+    plot_window: PlotWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.5.5, 7 #20: Focus Center focuses the plot; Copy with the plot focused copies the
+    selected point's stored values ``row\\tx\\ty``, from the tree the path (M2); the plot's
+    context menu holds registry actions only and acts on the plot; the panel's Restart
+    Background Worker and Show Data reach the window."""
+    from tests.ui import plotdriver
+
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    zoo = pw.open("zoo.h5")
+    pw.show_plot(zoo, "/dtypes/uint8")
+    view = pw.view
+    focus_on(qtbot, w.tree_view())
+    trigger(w, "view.focus_center")
+    qtbot.waitUntil(view.hasFocus, timeout=10_000)
+    with plotdriver.plot_events():
+        plotdriver.send_click(view, point_pos(pw, 3))
+    qtbot.waitUntil(
+        lambda: (point := pw.plot.selected) is not None and point.yv is not None,
+        timeout=WAIT_MS,
+    )  # the stored values of the row arrived
+    focus_on(qtbot, view)
+    wait_enabled(qtbot, w, "edit.copy")
+    trigger(w, "edit.copy")
+    assert clipboard_text() == pw.plot.copy_text()
+    assert clipboard_text().split("\t") == ["3", "3", "254"]
+    focus_on(qtbot, w.tree_view())
+    trigger(w, "edit.copy")
+    assert clipboard_text() == "/dtypes/uint8"
+    # the context menu (right-click, Menu, Shift+F10 on the plot)
+    focus_on(qtbot, view)
+    x_range = pw.plot.ranges[0]
+    pw.plot_panel.contextMenuRequested.emit(view.mapToGlobal(QPoint(40, 40)))
+    qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu), timeout=10_000)
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, QMenu)
+    assert menu.objectName() == "plotContextMenu"
+    entries = menu_entries(menu)
+    assert list(entries) == [
+        "plot.reset_zoom",
+        "plot.zoom_in",
+        "plot.zoom_out",
+        "plot.show_in_data",
+        "edit.copy",
+        "plot.log_x",
+        "plot.log_y",
+        "plot.grid_lines",
+        "plot.legend",
+        "plot.add_dataset",
+        "plot.export_png",
+        "plot.export_svg",
+        "plot.export_csv",
+    ]
+    assert all(entries[i] is w.registry.action(i) for i in entries)
+    choose(qtbot, menu, "plot.zoom_in")
+    assert pw.plot.ranges[0] != x_range
+    # the panel's buttons
+    restarts: list[bool] = []
+    monkeypatch.setattr(w.services.browse, "restart_worker", lambda: restarts.append(True))
+    pw.plot_panel.restartWorkerRequested.emit()
+    assert restarts == [True]
+    pw.plot_panel.showDataRequested.emit()
+    assert w.center().page() == "data"
+    assert w.center_tabs().tab() == "data"
+
+
+def test_clear_plot_cache_asks_first_with_a_non_modal_box(
+    plot_window: PlotWindow, app_paths: Any
+) -> None:
+    """4.6, 7 #17: Plot > Clear Plot Cache… asks the cache's size off the UI thread, then
+    shows the question with ``open()``; Cancel keeps the files, Clear Cache deletes them and
+    says how much was freed; the action is disabled until a scan writes a file again."""
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    root = app_paths.cache_dir / "pyramids"
+    root.mkdir(parents=True, exist_ok=True)
+    entry = root / f"{'0' * 16}-{'0' * 24}.pyr"
+    entry.write_bytes(b"\0" * (3 * 1024 * 1024))
+
+    def ask() -> QMessageBox:
+        trigger(w, "plot.clear_cache")
+        qtbot.waitUntil(
+            lambda: (
+                (b := w.findChild(QMessageBox, "clearPlotCacheDialog")) is not None
+                and b.isVisible()
+            ),
+            timeout=WAIT_MS,
+        )
+        box = w.findChild(QMessageBox, "clearPlotCacheDialog")
+        assert isinstance(box, QMessageBox)
+        return box
+
+    box = ask()
+    assert box.text() == "Clear the plot cache?"
+    if sys.platform != "darwin":  # a macOS message box has no title (Qt ignores it there)
+        assert box.windowTitle() == "Clear the plot cache?"
+    assert box.informativeText() == (
+        "The cache holds 3.0 MB of plot overviews. Plots of large datasets are built again when "
+        "shown."
+    )
+    assert box.windowModality() != Qt.WindowModality.ApplicationModal
+    texts = [b.text().replace("&", "") for b in box.buttons()]
+    assert "Clear Cache" in texts
+    box.button(QMessageBox.StandardButton.Cancel).click()
+    qtbot.waitUntil(
+        lambda: w.findChild(QMessageBox, "clearPlotCacheDialog") is None, timeout=10_000
+    )
+    assert entry.exists()
+    box = ask()
+    clear = next(b for b in box.buttons() if b.text().replace("&", "") == "Clear Cache")
+    clear.click()
+    wait_notice(qtbot, w, "Plot cache cleared (3.0 MB freed).")
+    assert not entry.exists()
+    wait_enabled(qtbot, w, "plot.clear_cache", False)
+
+
+def test_release_releases_the_plot_panel(
+    plot_window: PlotWindow, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3.11, 4.5.5: ``MainWindow.release()`` calls ``PlotPanel.release()`` before the services
+    shut down: the plot's ``plot_buffers`` leases are back and its saved states dropped; the
+    plot's paint trace leaves the watchdog and the overlay."""
+    from tinyh5.core.budget import PLOT_BUFFERS
+
+    pw = plot_window
+    w = pw.window
+    bt = big_table_id(pw)
+    pw.show_plot(bt, "/table")
+    trigger(w, "view.data_below")
+    budget = w.services.budget
+    assert budget.used(PLOT_BUFFERS) > 0
+    panel = pw.plot_panel
+    calls: list[bool] = []
+    real = panel.release
+
+    def release() -> None:
+        calls.append(True)
+        real()
+
+    monkeypatch.setattr(panel, "release", release)
+    sources = list(w.watchdog()._ui_traces)
+    assert len(sources) == 2  # the grid's and the plot's paint traces
+    w.release()
+    assert calls == [True]
+    assert panel.current() is None
+    assert budget.used(PLOT_BUFFERS) == 0
+    assert w.watchdog()._ui_traces == []
+    assert w.center().data_page.isAncestorOf(w.grid_panel())  # the grid went home first
+    w.release()  # idempotent
+    assert calls == [True]
+
+
+def test_the_plot_runtime_starts_after_the_first_show(
+    qtbot: QtBot, make_main_window: Callable[..., MainWindow], ci_fixture_path: Any
+) -> None:
+    """4.4.1, 7 #18: pyqtgraph is imported on ``tinyh5-pgimport`` after the window's first show
+    (not at construction); the Plot tab shows its loading state until the runtime is ready,
+    then the plot."""
+    w = make_main_window(plot_ready=False, show=False)
+    runtime = w.plot_runtime()
+    assert not runtime.is_ready
+    assert runtime.parent() is w
+    w.show()
+    qtbot.waitExposed(w)
+    qtbot.waitUntil(lambda: runtime.is_ready, timeout=WAIT_MS)
+    zoo = open_file(qtbot, w, ci_fixture_path("zoo.h5"))
+    go(qtbot, w, zoo, "/dtypes/uint8")
+    trigger(w, "view.center_plot")
+    panel = w.plot_panel()
+    qtbot.waitUntil(
+        lambda: panel.controller.phase == "ready" and panel.view is not None, timeout=WAIT_MS
+    )
+    assert panel.state.state() == "content"
+    view = panel.view
+    assert view is not None
+    assert view.accessibleName() == "Plot of uint8"
+
+
+def test_plot_from_the_keyboard_alone(plot_window: PlotWindow) -> None:
+    """PROMPT 4.5 / WCAG 2.1.1 (6.1, 6.2): plot a column with the Plot shortcut from the
+    grid's cells, reach the plot with Focus Center, zoom with its key, select a point with
+    ⌘/Ctrl+Right, Show Row in Data with Return (the grid's row follows), back to the plot and
+    open the PNG export dialog with its shortcut; no mouse."""
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    zoo = pw.open("zoo.h5")
+    grid = pw.show(zoo, COMPOUND)
+    gc = grid.controller
+    cells = grid.grid.cells
+    focus_on(qtbot, cells)
+    registry = w.registry
+
+    def press(target: QWidget, action_id: str) -> None:
+        action = registry.action(action_id)
+        qtbot.waitUntil(action.isEnabled, timeout=WAIT_MS)
+        sequence = action.shortcut()
+        assert not sequence.isEmpty(), action_id
+        QTest.keySequence(target, sequence)
+
+    qtbot.keyClick(cells, Qt.Key.Key_Right)
+    qtbot.keyClick(cells, Qt.Key.Key_Right)
+    assert gc.selection.current == (0, 2)  # the field "y"
+    press(cells, "plot.plot")
+    pw.wait_plotted(zoo, COMPOUND)
+    assert pw.plot.spec.ys == (ColumnRef(COMPOUND, ("y",)),)
+    view = pw.view
+    press(w.tree_view(), "view.focus_center")
+    qtbot.waitUntil(view.hasFocus, timeout=10_000)
+    x_range = pw.plot.ranges[0]
+    qtbot.keyClick(view, Qt.Key.Key_Plus)
+    qtbot.waitUntil(lambda: pw.plot.ranges[0] != x_range, timeout=WAIT_MS)
+    qtbot.keyClick(view, Qt.Key.Key_R)  # reset
+    point_pos(pw, 0)  # the exact view is drawn
+    qtbot.keyClick(view, Qt.Key.Key_Right, Qt.KeyboardModifier.ControlModifier)
+    qtbot.keyClick(view, Qt.Key.Key_Right, Qt.KeyboardModifier.ControlModifier)
+    selected = pw.plot.selected
+    assert isinstance(selected, PlotPoint)
+    row = selected.row
+    qtbot.keyClick(view, Qt.Key.Key_Return)
+    assert w.center().page() == "data"
+    qtbot.waitUntil(lambda: gc.selection.current == (row, 2), timeout=WAIT_MS)
+    qtbot.waitUntil(cells.hasFocus, timeout=10_000)  # the keyboard user lands on the grid
+    press(cells, "view.center_plot")
+    assert w.center().page() == "plot"
+    press(w.tree_view(), "view.focus_center")
+    qtbot.waitUntil(view.hasFocus, timeout=10_000)
+    press(view, "plot.export_png")
+    qtbot.waitUntil(
+        lambda: isinstance(QApplication.activeModalWidget(), QFileDialog), timeout=WAIT_MS
+    )
+    dialog = QApplication.activeModalWidget()
+    assert isinstance(dialog, QFileDialog)
+    assert dialog.windowTitle() == "Export Plot as PNG"
+    dialog.reject()
+
+
+def test_leaving_a_plotted_dataset_and_closing_while_its_overview_scans(
+    plot_window: PlotWindow,
+) -> None:
+    """7 #3, 3.11: leaving a dataset while its overview is built in the worker closes its plot
+    (requests and scans cancelled, leases released); coming back plots it again; releasing the
+    window while a scan runs leaves nothing held (the ``services`` fixture checks the clean
+    shutdown and that every ``plot_buffers`` lease is back)."""
+    from tinyh5.core.budget import PLOT_BUFFERS
+
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    budget = w.services.budget
+    sparse = pw.open("huge_sparse.h5")
+    busy = ("coarse", "scanning", "ready")
+    pw.show_plot(sparse, "/series_1e9", phases=busy)
+    assert pw.plot.opened.n == 10**9
+    assert pw.plot.opened.flow in ("worker_scan", "cached")
+    pw.go(sparse, "/")
+    qtbot.waitUntil(lambda: w.center().page() == "summary", timeout=WAIT_MS)
+    assert pw.plot_panel.current() is None
+    assert pw.plot.phase == "idle"
+    assert budget.used(PLOT_BUFFERS) == 0
+    pw.go(sparse, "/series_1e9")  # the Plot tab, chosen last
+    pw.wait_plotted(sparse, "/series_1e9", phases=busy)
+    assert budget.used(PLOT_BUFFERS) > 0
+    w.release()
+    assert budget.used(PLOT_BUFFERS) == 0

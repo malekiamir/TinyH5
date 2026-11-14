@@ -9,7 +9,12 @@ Milestone 3 (8.2): the data grid's parts, slice bar, go bar and value card are n
 4.5.1, 4.5.3) and pass the same checks on the Data tab; Tab follows 6.2's focus order (tree →
 tab bar → dimension pickers → each slider's controls → grid → go bar → Inspector) both ways
 with no trap; every column command works from the keyboard alone; Space on an enum cell opens
-its popover with the raw value."""
+its popover with the raw value.
+
+Milestone 4 (8.2): the Plot tab's parts are named and show their focus (the plot, its series
+panel, the grid below the plot), also on a histogram and a complex series; Tab follows 6.2's
+focus order (tree → tab bar → plot → series panel → banners → the grid below → Inspector) both
+ways with no trap."""
 
 from __future__ import annotations
 
@@ -23,7 +28,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractButton, QApplication, QToolButton, QWidget
 from pytestqt.qtbot import QtBot
 
-from tests.ui.conftest import GridWindow
+from tests.ui.conftest import GridWindow, PlotWindow
 from tests.ui.test_main_window import WAIT_MS, activate, go, open_file
 from tinyh5.services.gridgeom import MIN_COLUMN_PX
 from tinyh5.services.settings import Settings
@@ -507,3 +512,136 @@ def test_space_on_an_enum_cell_opens_its_value(grid_window: GridWindow) -> None:
     assert popup.accessibleName() == "Cell value"
     qtbot.keyClick(popup, Qt.Key.Key_Escape)
     qtbot.waitUntil(lambda: not popup.isVisible(), timeout=WAIT_MS)
+
+
+# ---------------------------------------------------------------------------------------------
+# the plot (M4 8.2)
+# ---------------------------------------------------------------------------------------------
+#: The series panel's stops of a line plot of one real series (the chart radios are one stop:
+#: Tab enters a radio group at its checked button).
+SERIES_PANEL_LINE = [
+    "X axis",
+    "Filter Y series",
+    "Y series",
+    "Add Dataset…",
+    "Line",
+    "Log X axis",
+    "Log Y axis",
+    "Grid lines",
+    "Legend",
+]
+
+
+def plot_settled(qtbot: QtBot, window: MainWindow) -> None:
+    qtbot.waitUntil(lambda: window.inspector().info() is not None, timeout=WAIT_MS)
+    qtbot.waitUntil(
+        lambda: window.inspector().attributes_page.state() != "loading", timeout=WAIT_MS
+    )
+
+
+def chain_names(start: QWidget) -> list[str]:
+    """The spoken names of the visible Tab stops after ``start`` in its window's focus chain,
+    in chain order, once round."""
+    names: list[str] = []
+    widget = start.nextInFocusChain()
+    while widget is not None and widget is not start:
+        if widget.focusPolicy() & Qt.FocusPolicy.TabFocus and widget.isVisible():
+            names.append(spoken(widget))
+        widget = widget.nextInFocusChain()
+    return names
+
+
+def test_plot_parts_are_named_and_show_focus(plot_window: PlotWindow) -> None:
+    """4.4, 4.6 [UX R11][PL31]: the plot, its series panel, status and chip carry their
+    accessible names, the readout none (its text is read); every focusable widget of the
+    window is named and shows its focus on the Plot tab, with the grid below it, on a
+    histogram (the Bins box) and on a complex series (the Complex part radios)."""
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    bt = pw.open("big_table.h5")
+    panel = pw.show_plot(bt, "/table")
+    view = pw.view
+    assert view.accessibleName() == "Plot of table"
+    description = view.accessibleDescription()
+    assert description.startswith("Line chart of value against Row; 262,144 rows")
+    assert panel.status.accessibleName() == "Plot status"
+    assert panel.readout.accessibleName() == ""
+    assert panel.chip.accessibleName() == "Approximate plot"
+    plot_settled(qtbot, w)
+    assert check_window(qtbot, w) == []
+    w.registry.action("view.data_below").trigger()
+    qtbot.waitUntil(
+        lambda: w.grid_panel().isVisible() and w.grid_panel().controller.phase == "ready",
+        timeout=WAIT_MS,
+    )
+    assert check_window(qtbot, w) == []
+    w.registry.action("plot.type_histogram").trigger()
+    pw.wait_plotted(bt, "/table")
+    assert pw.plot.chart == "histogram"
+    bins = [x for x in w.findChildren(QWidget) if x.accessibleName() == "Bins"]
+    assert bins
+    assert bins[0].isVisible()
+    assert check_window(qtbot, w) == []
+    w.registry.action("view.data_below").trigger()
+    zoo = pw.open("zoo.h5")
+    pw.show_plot(zoo, "/dtypes/complex128")
+    parts = [x for x in w.findChildren(QWidget) if x.accessibleName() == "Complex part"]
+    assert parts
+    assert parts[0].isVisible()
+    plot_settled(qtbot, w)
+    assert check_window(qtbot, w) == []
+
+
+def test_plot_focus_order(plot_window: PlotWindow) -> None:
+    """6.2: tree → tab bar → the plot → the series panel → (banners) → the grid below the plot
+    when shown → Inspector, and Shift+Tab back the same way; Tab leaves the plot (no keyboard
+    trap, WCAG 2.1.2); a late banner joins after the series panel; the Data tab keeps M3's
+    order."""
+    pw = plot_window
+    w, qtbot = pw.window, pw.qtbot
+    bt = pw.open("big_table.h5")
+    pw.show_plot(bt, "/table")
+    tree, inspector = w.tree_view(), w.inspector()
+    qtbot.waitUntil(lambda: not w.plot_panel().sync_pending(), timeout=WAIT_MS)
+    expected = ["Dataset views", "Plot of table", *SERIES_PANEL_LINE]
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[:-1] == expected
+    backward = tab_walk(qtbot, inspector.attributes_view, tree, back=True)
+    assert [n for n in backward if n in expected] == expected[::-1]
+    assert backward[-1] == "Object tree"
+    w.registry.action("view.data_below").trigger()
+    grid = w.grid_panel()
+    qtbot.waitUntil(lambda: grid.isVisible() and grid.controller.phase == "ready", timeout=WAIT_MS)
+    qtbot.waitUntil(grid.grid.cells.isVisible, timeout=WAIT_MS)
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[:-1] == [*expected, "Data: /table"]
+    backward = tab_walk(qtbot, inspector.attributes_view, tree, back=True)
+    assert [n for n in backward if n in [*expected, "Data: /table"]] == [
+        "Data: /table",
+        *expected[::-1],
+    ]
+    # a late banner (a notice of the plot) joins after the series panel, before the grid
+    panel = w.plot_panel()
+    panel.controller.noticeRaised.emit(
+        (
+            "read_failure",
+            "Some values could not be read; the plot leaves gaps there.",
+            (("retry", "Retry"),),
+        )
+    )
+    qtbot.waitUntil(lambda: panel.late_banner("read_failure") is not None, timeout=WAIT_MS)
+    qtbot.waitUntil(panel.late_strip.isVisible, timeout=WAIT_MS)
+
+    # the window puts the new banner in place one event-loop pass later
+    def banner_in_place() -> bool:
+        names = chain_names(w.center_tabs())
+        return "Retry" in names and names.index("Retry") < names.index("Data: /table")
+
+    qtbot.waitUntil(banner_in_place, timeout=WAIT_MS)
+    forward = tab_walk(qtbot, tree, inspector)
+    data = forward.index("Data: /table")
+    assert forward.index("Legend") < forward.index("Retry") < data
+    trigger_data = w.registry.action("view.center_data")
+    trigger_data.trigger()
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward == ["Dataset views", "Data: /table", "Inspector contents"]

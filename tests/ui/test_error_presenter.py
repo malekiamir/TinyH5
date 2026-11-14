@@ -1,6 +1,8 @@
 """ErrorPresenter: the table of contract 7.5 row by row, the [raise_budget] amount, the
 "no Settings in M2" rewrite (4.11, [C10]) and the ErrorState it feeds (8.2); M3's "data"
-context and its three raise bands (M3 contract 4.5.5, lead note 13 L-1)."""
+context and its three raise bands (M3 contract 4.5.5, lead note 13 L-1); M4's "plot" context
+(M4 contract 4.5.4, 4.6 "Error" [UX17]) with its title, raise bands and "Plot with a temporary
+{size} raise"."""
 
 from __future__ import annotations
 
@@ -62,7 +64,7 @@ from tinyh5.ui.errors import (
     without_settings,
 )
 
-CONTEXTS = ("file", "object", "attr", "page", "data")
+CONTEXTS = ("file", "object", "attr", "page", "data", "plot")
 
 
 def _info(exc: BaseException, **kwargs: str) -> ErrorInfo:
@@ -627,3 +629,109 @@ def test_memory_ceiling_is_looked_up_at_each_call(monkeypatch: pytest.MonkeyPatc
     p = ErrorPresenter.present(error, context="data", raise_room=0)
     assert p.hint is not None
     assert p.hint.endswith("this computer has 6.0 GB.")
+
+
+# ------------------------------------------------------------------ plot context (M4 4.5.4)
+def _present_plot(error: ErrorInfo, ceiling: int, monkeypatch: pytest.MonkeyPatch) -> Presentation:
+    """What the plot panel shows on a computer with ``ceiling`` bytes of memory."""
+    monkeypatch.setattr(sysmem, "memory_ceiling_bytes", lambda: ceiling)
+    return ErrorPresenter.present(
+        error,
+        context="plot",
+        raise_room=raise_room(BUDGET_512, memory_ceiling_bytes()),
+        raise_warn_room=raise_warn_room(BUDGET_512, memory_ceiling_bytes()),
+    )
+
+
+def test_raise_label_names_the_verb() -> None:
+    assert raise_label(80 * MiB) == f"Read with a temporary {fmt_bytes(80 * MiB)} raise"
+    assert raise_label(80 * MiB, "Read") == raise_label(80 * MiB)
+    assert raise_label(int(3.5 * GiB), verb="Plot") == "Plot with a temporary 3.5 GB raise"
+
+
+def test_plot_context_has_its_generic_title() -> None:
+    p = _present(_info(ReadTooExpensiveError(10 * GiB, GiB)), "plot")
+    assert p.title == "Cannot plot these values"
+    assert _ids(p) == [RETRY]
+    # filter, file-changed and file-gone keep the M2/M3 titles and actions (4.6 "Error")
+    assert _present(_info(FilterUnavailableError(32767, "mystery")), "plot").title == (
+        "Filter not available"
+    )
+    changed = _present(_info(FileChangedError("/d/zoo.h5"), file_path="/d/zoo.h5"), "plot")
+    assert changed.title == "'zoo.h5' changed on disk"
+    assert changed.actions == ((REFRESH, "Refresh File"), (CLOSE, "Close File"))
+    gone = _present(_info(FileGoneError("/d/zoo.h5"), file_path="/d/zoo.h5"), "plot")
+    assert gone.title == "'zoo.h5' is no longer there"
+    assert gone.actions == ((CLOSE, "Close File"),)
+    unsupported = _info(UnsupportedDtypeError("float128", "no NumPy equivalent"))
+    assert _present(unsupported, "plot").title == "Values cannot be displayed"
+    assert _ids(_present(_worker_unavailable(), "plot")) == [RESTART_WORKER]
+    assert _ids(_present(_worker_crashed(), "plot")) == [RETRY]
+
+
+def test_plot_band_1_offers_a_plot_raise(ci_fixture_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """4.6 "Error": ``/bigchunk_2g`` at 512 MiB on an 8 GiB computer: title "Chunk too large
+    for memory budget", its message, and the action "Plot with a temporary 3.5 GB raise"."""
+    error = _bigchunk_2g_refusal(ci_fixture_path)
+    p = _present_plot(error, 8 * GiB, monkeypatch)
+    assert p.title == "Chunk too large for memory budget"
+    assert p.message == "Chunk too large for memory budget (2.0 GB chunk, 512 MB budget)"
+    assert p.actions == ((RAISE_BUDGET, "Plot with a temporary 3.5 GB raise"),)
+    assert p.copy_text == error.full_text()
+    # the data context keeps "Read" for the same refusal
+    data = _present_data(error, 8 * GiB, monkeypatch)
+    assert data.actions == ((RAISE_BUDGET, "Read with a temporary 3.5 GB raise"),)
+    assert (data.title, data.message, data.hint) == (p.title, p.message, p.hint)
+
+
+def test_plot_band_2_warns_and_band_3_explains(
+    ci_fixture_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    error = _bigchunk_2g_refusal(ci_fixture_path)
+    warned = _present_plot(error, 5 * GiB, monkeypatch)
+    assert warned.actions == ((RAISE_BUDGET, "Plot with a temporary 3.5 GB raise"),)
+    assert warned.message == (
+        "Chunk too large for memory budget (2.0 GB chunk, 512 MB budget). This raise uses most "
+        "of this computer's memory (5.0 GB); other apps may slow down until you stop it."
+    )
+    assert warned.copy_text.startswith(warned.message)
+    refused = _present_plot(error, 4 * GiB, monkeypatch)
+    assert refused.hint == "Reading one chunk needs 4.0 GB; this computer has 4.0 GB."
+    assert refused.actions == ((COPY_DETAILS, "Copy Details"),)
+    at_room = ErrorPresenter.present(
+        _chunk_error(int(1.5 * GiB)), context="plot", raise_room=int(1.5 * GiB)
+    )
+    assert _ids(at_room) == [RAISE_BUDGET]  # the band edges are inclusive, as for "data"
+    above = ErrorPresenter.present(
+        _chunk_error(int(1.5 * GiB)), context="plot", raise_room=int(1.5 * GiB) - 1
+    )
+    assert _ids(above) == [COPY_DETAILS]
+
+
+def test_budget_refusal_in_plot_context_offers_a_plot_raise() -> None:
+    error = _budget_refusal(80 * MiB, 10 * MiB)
+    p = _present(error, "plot")
+    assert p.title == "Not enough memory budget"
+    assert p.actions == ((RAISE_BUDGET, raise_label(70 * MiB, verb="Plot")),)
+    assert p.actions[0][1] == f"Plot with a temporary {fmt_bytes(70 * MiB)} raise"
+    assert p.hint == "Close files you are not using, or read it once with a temporary budget raise."
+    without_amount = plain_error("BudgetExceededError", "x")
+    assert _ids(_present(without_amount, "plot")) == [RETRY]
+    chunk = _present(_chunk_error(None), "plot")
+    assert _ids(chunk) == [COPY_DETAILS]
+
+
+def test_earlier_contexts_keep_read(tmp_path: Path, ci_fixture_path) -> None:
+    """``raise_label`` keeps "Read" for the M2/M3 contexts; only "plot" says "Plot"; no
+    presented field of the plot context mentions Settings."""
+    chunk = _chunk_error(int(1.5 * GiB))
+    for context in ("file", "object", "attr", "page", "data"):
+        labels = [label for _, label in _present(chunk, context).actions]
+        assert not any(label.startswith("Plot") for label in labels), context
+    assert _present(chunk, "object").actions == (
+        (RAISE_BUDGET, f"Read with a temporary {fmt_bytes(int(1.5 * GiB))} raise"),
+    )
+    for error in every_error(tmp_path, ci_fixture_path):
+        p = _present(error, "plot")
+        assert not any("Settings" in text for text in _all_text(p)), (error.kind, p)
+        assert not any(label.startswith("Read with") for _, label in p.actions), error.kind

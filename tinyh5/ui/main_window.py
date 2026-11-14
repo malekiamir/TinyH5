@@ -37,10 +37,26 @@ reference cell navigates to its target and, once that dataset is shown, selects 
 bounding box there (a pending grid target, dropped by any other selection). The Data menu's
 actions act on the shown grid; number formats and the pinned index are written to the
 settings and handed to the grid and the menus together.
+
+The plot (Milestone 4 contract 4.5.5): the tab bar reads Data | Plot | Summary and the stack's
+fifth page is the ``PlotPanel``. pyqtgraph is imported by the window's ``PlotRuntime`` on its
+helper thread, started from a 0 ms timer after the first show. Plot, Plot Selected and Plot
+Row build a ``PlotSpec`` from the grid (its current column when it has focus, else the
+dataset's plot or defaults; the selected plottable columns; the current row of a matrix),
+against the column chosen with Use Column as X Axis, else the row dimension's scale. Show Data
+Below Plot moves the live grid under the plot, where it counts as shown: Copy, Go to Row, the
+column commands and Plot Selected act on it. The linked cursor: a picked point's row becomes
+the grid's current cell at once when the grid holds the plotted dataset, else it waits for the
+next Data show (Show Row in Data); the grid's current row is the plot's row marker. Copy with
+the plot focused copies the selected point's stored values; Focus Center on the Plot tab
+focuses the plot. Clear Plot Cache… asks first (a message box shown with ``open()``). The Plot
+tab's Tab order is tree → tab bar → plot → series panel → banners → the grid below →
+Inspector.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import ntpath
@@ -66,6 +82,7 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtGui import (
+    QAction,
     QCloseEvent,
     QColor,
     QDesktopServices,
@@ -84,6 +101,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QPlainTextEdit,
     QScrollArea,
     QSlider,
@@ -97,17 +115,21 @@ from PySide6.QtWidgets import (
 )
 
 from tinyh5.core.budget import MemoryBudget
+from tinyh5.core.decimate import Selector
 from tinyh5.core.nodeinfo import NodeInfo, normalize_path
-from tinyh5.core.util import library_versions
+from tinyh5.core.util import fmt_bytes, library_versions
 from tinyh5.services.browse import BrowseService
 from tinyh5.services.budget_bridge import BudgetBridge
 from tinyh5.services.cells import NumberFormat
 from tinyh5.services.cli import CliArgs
+from tinyh5.services.colspec import ColumnSpec
 from tinyh5.services.describe import display_text
 from tinyh5.services.errorinfo import ErrorInfo
 from tinyh5.services.grid_service import GridService
 from tinyh5.services.io_service import IoService
 from tinyh5.services.paths import AppPaths
+from tinyh5.services.plot_axes import plottable, x_capable
+from tinyh5.services.plot_types import MAX_SERIES, CacheInfo, ColumnRef, PlotFailed, PlotUpdate
 from tinyh5.services.ports import WorkerPort, WorkerState
 from tinyh5.services.recent import RecentEntry, RecentFiles
 from tinyh5.services.sample import SampleFile
@@ -126,11 +148,18 @@ from tinyh5.services.worker_client import WorkerClient
 from tinyh5.ui.about import AboutDialog
 from tinyh5.ui.actions import (
     DATA_FORMAT_IDS,
+    PLOT_COMPLEX_IDS,
+    PLOT_TYPE_IDS,
     ActionContext,
     ActionRegistry,
     GridArea,
+    chart_for_radio,
+    cycled_chart,
     cycled_number_format,
+    cycled_part,
     number_format_for,
+    part_for_radio,
+    stepped_bins,
 )
 from tinyh5.ui.breadcrumb import BreadcrumbBar
 from tinyh5.ui.center.stack import CenterStack, empty_selection_state
@@ -145,6 +174,10 @@ from tinyh5.ui.inspector.overview import TokenLabel, elide_middle
 from tinyh5.ui.inspector.panel import InspectorPanel
 from tinyh5.ui.navigation import NavigationController
 from tinyh5.ui.open_flows import AppEventFilter, OpenController
+from tinyh5.ui.plot.controller import PlotController, PlotSpec
+from tinyh5.ui.plot.model import PlotBin, PlotPoint
+from tinyh5.ui.plot.panel import PlotPanel
+from tinyh5.ui.plot.runtime import PlotRuntime
 from tinyh5.ui.statusbar import WORKER_NOTICE, MainStatusBar
 from tinyh5.ui.theme.icons import IconSet
 from tinyh5.ui.theme.manager import Preference, ThemeManager
@@ -165,6 +198,7 @@ from tinyh5.ui.widgets.banner import Banner
 
 if TYPE_CHECKING:
     from tinyh5.services.gridgeom import GridSelection
+    from tinyh5.services.plot_service import PlotService
 
 __all__ = [
     "DEFAULT_HEIGHT",
@@ -216,13 +250,43 @@ _INSPECTOR_VIEW: Final = ("inspector", 0)
 _CODE_COPIED: Final = "Copied the h5py code."
 _CODE_NOT_READY: Final = "The code appears once the object's details have loaded."
 
+#: Plot > Zoom In / Zoom Out: 1.25× about the centre, as the plot's + and - keys (6.1, 6.2).
+_PLOT_ZOOM_STEP: Final = 1.25
+#: Exact texts of M4 4.5.5 and 4.6.
+_TOO_MANY_SERIES: Final = "Plot at most {limit} series at once ({n:,} columns are selected)."
+_SKIPPED_COLUMNS: Final = (
+    "{k:,} selected columns hold text or other values that cannot be plotted; they were left out."
+)
+_X_ELSEWHERE: Final = "'{x}' is the X axis of this dataset's plots."
+_CLEAR_CACHE_TITLE: Final = "Clear the plot cache?"
+_CLEAR_CACHE_TEXT: Final = (
+    "The cache holds {size} of plot overviews. Plots of large datasets are built again when shown."
+)
+_CLEAR_CACHE_BUTTON: Final = "Clear Cache"
+_CACHE_CLEARED: Final = "Plot cache cleared ({size} freed)."
+#: The status notice's button after an export (4.6), per platform.
+_SHOW_EXPORT: Final = {"darwin": "Show in Finder", "win32": "Show in Explorer"}
+_SHOW_EXPORT_OTHER: Final = "Show in File Manager"
+#: Plot phases with something drawn (``PlotController.phase``; ``ActionContext.plot_ready``).
+_PLOT_ACTIVE: Final = frozenset({"coarse", "scanning", "ready"})
+#: The Plot page's minimum size: no larger than the grid's (128 x 187 px), so the default layout
+#: (280 | stretch | 320) of M2 keeps its side panes on an 800 px screen and the window still
+#: fits 760 x 560 [S15].
+_PLOT_PAGE_MIN_SIZE: Final = (120, 180)
+#: A bound on the window's focus chain walked when the Plot tab's Tab order is set (a ring).
+_FOCUS_CHAIN_MAX: Final = 100_000
+
 type FileState = Literal["ok", "changed", "gone", "unreachable"]
 #: A followed reference cell's target: ``(file_id, path, region bounding box | None)``.
 type _GridTarget = tuple[int, str, tuple[tuple[int, int], ...] | None]
+#: A plotted point's grid target (``PlotPanel.pointPicked``): ``(file_id, path, index, logical
+#: column | None)`` of the plotted dataset (M4 4.5.5).
+type _PointTarget = tuple[int, str, tuple[int, ...], int | None]
 
 
 class _GridFields(TypedDict, total=False):
-    """The Milestone 3 fields of ``ActionContext`` (4.7) the window computes from the grid."""
+    """The Milestone 3 and 4 fields of ``ActionContext`` (M3 4.7, M4 4.5.4) the window computes
+    from the grid."""
 
     dataset_selected: bool
     grid_shown: bool
@@ -235,6 +299,27 @@ class _GridFields(TypedDict, total=False):
     grid_columns_hidden: int
     grid_time_column: bool
     grid_value: bool
+    grid_column_plottable: bool
+    grid_column_x: bool
+    grid_plot_columns: int
+    grid_matrix: bool
+
+
+class _PlotFields(TypedDict, total=False):
+    """The Milestone 4 plot fields of ``ActionContext`` (4.5.4) the window computes."""
+
+    plot_shown: bool
+    plot_focus: bool
+    plot_ready: bool
+    plot_kind: str
+    plot_series: int
+    plot_complex: bool
+    plot_point: bool
+    plot_bin: bool
+    plot_line_ok: bool
+    plot_scatter_ok: bool
+    plot_exportable: bool
+    plot_cache_known: bool
 
 
 # ---------------------------------------------------------------------------------------------
@@ -257,18 +342,27 @@ class AppServices:
     paths: AppPaths
     #: The data grid's service (M3 4.3), stopped before the browse service.
     grid: GridService
+    #: The plot service (M4 4.3), stopped first.
+    plot: PlotService
     _done: bool = field(default=False, init=False, repr=False)
     _clean: bool = field(default=True, init=False, repr=False)
 
     def shutdown(self, timeout: float = 1.0) -> bool:
-        """Stop the grid service (it cancels its requests and copies and releases what it
-        holds, M3 3.9), the browse service (it cancels the worker's requests, then closes the
-        I/O service, whose thread closes every handle), the worker process, the stat probe and
-        the budget bridge. True when the I/O thread ended within ``timeout``. Idempotent."""
+        """Stop the plot service (it cancels its requests, scans and exports, finishes its
+        tasks and releases what it holds, M4 3.11), the grid service (it cancels its requests
+        and copies and releases what it holds, M3 3.9), the browse service (it cancels the
+        worker's requests, then closes the I/O service, whose thread closes every handle), the
+        worker process, the stat probe and the budget bridge. A service that fails to stop is
+        logged and the others still stop. True when the I/O thread ended within ``timeout``.
+        Idempotent."""
         if self._done:
             return self._clean
         self._done = True
         clean = False
+        try:
+            self.plot.shutdown()
+        except Exception:
+            log.exception("stopping the plot service failed")
         try:
             self.grid.shutdown()
         except Exception:
@@ -451,6 +545,13 @@ def _selected_text(widget: QWidget | None) -> str | None:
     return None
 
 
+def _same_dataset(a: tuple[int, str] | None, b: tuple[int, str] | None) -> bool:
+    """Whether two ``(file_id, path)`` name one dataset (paths compared normalised)."""
+    if a is None or b is None:
+        return False
+    return a[0] == b[0] and normalize_path(a[1]) == normalize_path(b[1])
+
+
 def _first_focusable(root: QWidget) -> QWidget | None:
     """The first widget inside ``root`` (or ``root`` itself) that Tab would reach."""
     candidates = [root, *root.findChildren(QWidget)]
@@ -532,10 +633,26 @@ class MainWindow(QMainWindow):
         )
         #: The Data tab's page: one dataset's values (M3 4.5.4).
         self._grid_panel = GridPanel(services.grid, browse, budget, settings, theme, data_font)
-        self._center = CenterStack(
-            self._welcome, self._summary, empty_selection_state(icons), data=self._grid_panel
+        #: pyqtgraph for this window, imported on ``tinyh5-pgimport`` after the first show
+        #: (M4 4.4.1; a Qt child of the window, rule 25).
+        self._plot_runtime = PlotRuntime(self)
+        #: The Plot tab's page: one dataset's plot (M4 4.4.11).
+        self._plot_panel = PlotPanel(
+            services.plot, browse, budget, settings, theme, icons, self._plot_runtime
         )
-        #: Data | Summary, above the stack for dataset rows only (M3 4.5.5, 7 #1).
+        # The stack is as large as its largest page's minimum: the plot and its series panel
+        # (264 x 533 px) would take room from the tree and the Inspector at their default
+        # widths on small screens and keep the window from 760 x 560 (M2 [S15]); below this
+        # the page clips, as the grid's cells do.
+        self._plot_panel.setMinimumSize(_PLOT_PAGE_MIN_SIZE[0], _PLOT_PAGE_MIN_SIZE[1])
+        self._center = CenterStack(
+            self._welcome,
+            self._summary,
+            empty_selection_state(icons),
+            data=self._grid_panel,
+            plot=self._plot_panel,
+        )
+        #: Data | Plot | Summary, above the stack for dataset rows only (M3 4.5.5, M4 4.5.1).
         self._center_tabs = CenterTabs()
         self._center_tabs.hide()
         self._center_area = QWidget()
@@ -648,6 +765,11 @@ class MainWindow(QMainWindow):
         self._paint_entries = self._grid_panel.controller.paint_trace.entries
         self._watchdog.add_ui_trace(self._paint_entries)
         self._overlay.set_paint_trace(self._paint_entries)
+        #: The plot's paint trace (the panel's, which exists before its view): stalls read
+        #: "UI plot … ms", and the overlay shows the plot's paint times (M4 4.5.6).
+        self._plot_entries = self._plot_panel.paint_trace.entries
+        self._watchdog.add_ui_trace(self._plot_entries)
+        self._overlay.set_plot_trace(self._plot_entries)
         if watchdog_enabled:
             self._watchdog.start()
 
@@ -694,6 +816,38 @@ class MainWindow(QMainWindow):
         self._actions_timer.setSingleShot(True)
         self._actions_timer.setInterval(0)
         self._actions_timer.timeout.connect(self._update_actions)
+        # ---- the plot (M4 4.5.5) ----
+        #: A plotted point's grid target kept for the next Data show of its dataset (the grid
+        #: held another dataset or none when the point was picked); dropped by any other
+        #: selection.
+        self._pending_point: _PointTarget | None = None
+        #: Use Column as X Axis: the X of each dataset's plots (session only, dropped with its
+        #: file), for the specs the window builds from the grid (Plot, Plot Selected).
+        self._x_choice: dict[tuple[int, str], ColumnRef] = {}
+        #: The plot runtime's start is scheduled (once, after the first show).
+        self._runtime_scheduled = False
+        #: Clear Plot Cache…: the cache request in flight ("size" before the question, "clear"
+        #: after it) and the question box.
+        self._cache_step: Literal["size", "clear"] | None = None
+        self._cache_box: QMessageBox | None = None
+        #: The cache may hold files (``ActionContext.plot_cache_known``): False after a clear
+        #: until a scan commits a file.
+        self._cache_known = True
+        #: The file of the export that just finished: the next plot notice offers to show it.
+        self._exported: str | None = None
+        self._last_export: str | None = None
+        self._show_export = QAction(_SHOW_EXPORT.get(platform, _SHOW_EXPORT_OTHER), self)
+        self._show_export.setObjectName("plot.show_export")
+        self._show_export.triggered.connect(self._reveal_export)
+        #: A context menu of the plot (or of the grid) is open: Copy and Plot act on what it
+        #: was opened on even when the focus is elsewhere (cleared one pass after it hides).
+        self._plot_menu_open = False
+        self._grid_menu_open = False
+        #: Puts the Plot tab's Tab order right one pass after its widgets change (6.2).
+        self._tab_order_timer = QTimer(self)
+        self._tab_order_timer.setSingleShot(True)
+        self._tab_order_timer.setInterval(0)
+        self._tab_order_timer.timeout.connect(self._sync_tab_order)
 
         self._wire()
         self._events.set_target_window(self)
@@ -703,6 +857,9 @@ class MainWindow(QMainWindow):
         self._registry.set_index_pinned(settings.pin_index())
         self._registry.action("view.sidebar").setChecked(True)
         self._registry.action("view.inspector").setChecked(True)
+        data_below = settings.data_below()
+        self._registry.action("view.data_below").setChecked(data_below)
+        self._center.set_data_below(data_below)
         self._welcome.set_shortcut_hint(
             self._registry.action("file.open")
             .shortcut()
@@ -771,6 +928,7 @@ class MainWindow(QMainWindow):
             settings.set_panel_visible(name, self._pane_visible(index))
         header = self._view.horizontalHeader()
         settings.set_tree_column_widths([header.sectionSize(i) for i in range(header.count())])
+        self._save_plot_layout()
         settings.set_recent(self._services.recent.paths())
         settings.set_theme(self._theme.preference())
         settings.sync()
@@ -806,8 +964,16 @@ class MainWindow(QMainWindow):
         """The Data tab's page (the center stack's ``"data"`` page)."""
         return self._grid_panel
 
+    def plot_panel(self) -> PlotPanel:
+        """The Plot tab's page (the center stack's ``"plot"`` page)."""
+        return self._plot_panel
+
+    def plot_runtime(self) -> PlotRuntime:
+        """The window's pyqtgraph runtime (tests make it ready with ``ensure_ready()``)."""
+        return self._plot_runtime
+
     def center_tabs(self) -> CenterTabs:
-        """The Data | Summary tab bar (visible for dataset rows only)."""
+        """The Data | Plot | Summary tab bar (visible for dataset rows only)."""
         return self._center_tabs
 
     def welcome(self) -> WelcomePage:
@@ -876,15 +1042,30 @@ class MainWindow(QMainWindow):
         try:
             self._watchdog.stop()
             self._watchdog.remove_ui_trace(self._paint_entries)
+            self._watchdog.remove_ui_trace(self._plot_entries)
             self._overlay.set_active(False)
             self._overlay.set_paint_trace(None)
+            self._overlay.set_plot_trace(None)
             self._open.close()
             self._nav.close()
             if self._own_events:
                 self._events.uninstall()
             self._pending_grid = None
+            self._pending_point = None
+            self._x_choice.clear()
+            self._cache_step = None
+            box = self._cache_box
+            self._cache_box = None
+            if box is not None and shiboken6.isValid(box):
+                box.close()
             self._inspector.release_memory()
             self._summary.release_memory()
+            # The grid goes back to the data page first: under the plot it is a child of the
+            # plot's grid host (M4 4.5.2).
+            self._center.set_data_below(False)
+            # The plot's level buffers, views and leases, its saved states and column specs;
+            # its requests, scans and a CSV export in progress are cancelled (M4 3.11).
+            self._plot_panel.release()
             # The grid's stored tiles, text cache, GridOpened reservation, saved view states
             # and popover value; its requests and a copy in progress are cancelled (3.9).
             self._grid_panel.release()
@@ -950,6 +1131,7 @@ class MainWindow(QMainWindow):
         self._splitter.splitterMoved.connect(self._on_splitter_moved)
         self._theme.changed.connect(self._on_theme)
         self._wire_grid()
+        self._wire_plot()
         app = QApplication.instance()
         if isinstance(app, QApplication):
             app.focusChanged.connect(self._on_focus_changed)
@@ -1024,9 +1206,38 @@ class MainWindow(QMainWindow):
             "data.time_as_number": self._toggle_time_as_number,
             "data.cycle_float": lambda: self._cycle_number_format("float"),
             "data.cycle_int": lambda: self._cycle_number_format("int"),
+            # Milestone 4 (4.5.5, 6.1): the Plot menu and View's Show Plot, Show Data Below Plot
+            "view.center_plot": lambda: self._choose_tab("plot"),
+            "view.data_below": self._toggle_data_below,
+            "plot.plot": self._plot_column,
+            "plot.plot_selected": self._plot_selected,
+            "plot.plot_row": self._plot_row,
+            "plot.use_as_x": self._use_as_x,
+            "plot.show_in_data": self._show_selected_in_data,
+            "plot.reset_zoom": lambda: self._plot_command(lambda c: c.reset_ranges()),
+            "plot.zoom_in": lambda: self._plot_command(lambda c: c.zoom(_PLOT_ZOOM_STEP)),
+            "plot.zoom_out": lambda: self._plot_command(lambda c: c.zoom(1.0 / _PLOT_ZOOM_STEP)),
+            "plot.log_x": lambda: self._plot_toggle("log_x", "plot.log_x"),
+            "plot.log_y": lambda: self._plot_toggle("log_y", "plot.log_y"),
+            "plot.grid_lines": lambda: self._plot_toggle("grid", "plot.grid_lines"),
+            "plot.legend": lambda: self._plot_toggle("legend", "plot.legend"),
+            "plot.right_axis": self._toggle_right_axis,
+            "plot.cycle_type": self._cycle_chart,
+            "plot.cycle_complex": self._cycle_part,
+            "plot.more_bins": lambda: self._step_bins(1),
+            "plot.fewer_bins": lambda: self._step_bins(-1),
+            "plot.export_png": lambda: self._export_plot("png"),
+            "plot.export_svg": lambda: self._export_plot("svg"),
+            "plot.export_csv": lambda: self._export_plot("csv"),
+            "plot.add_dataset": self._add_dataset,
+            "plot.clear_cache": self._clear_plot_cache,
         }
         for action_id in DATA_FORMAT_IDS:
             handlers[action_id] = functools.partial(self._set_number_format_radio, action_id)
+        for action_id in PLOT_TYPE_IDS:
+            handlers[action_id] = functools.partial(self._set_chart_radio, action_id)
+        for action_id in PLOT_COMPLEX_IDS:
+            handlers[action_id] = functools.partial(self._set_part_radio, action_id)
         for action_id, handler in handlers.items():
             self._registry.action(action_id).triggered.connect(self._guard(action_id, handler))
 
@@ -1054,6 +1265,36 @@ class MainWindow(QMainWindow):
         ):
             signal.connect(self._update_actions_soon)
         self._center_tabs.tabChosen.connect(self._on_tab_chosen)
+        # The plot's row marker follows the grid's current row (M4 4.5.5, 7 #5).
+        c.currentChanged.connect(self._sync_row_marker)
+        c.phaseChanged.connect(self._sync_row_marker)
+
+    def _wire_plot(self) -> None:
+        """The plot panel's signals and the plot service's cache answers (M4 4.5.5). The
+        panel connected its own slots first."""
+        panel = self._plot_panel
+        panel.pointPicked.connect(self._on_point_picked)
+        panel.showInDataRequested.connect(self._on_show_in_data)
+        panel.noticeRequested.connect(self._on_plot_notice)
+        panel.exportFinished.connect(self._on_exported)
+        panel.showDataRequested.connect(self._on_show_data)
+        panel.restartWorkerRequested.connect(self._on_restart_requested)
+        panel.contextMenuRequested.connect(self._on_plot_context_menu)
+        panel.showSummaryRequested.connect(self._on_show_sources)
+        panel.referenceActivated.connect(self._on_grid_reference)
+        c = panel.controller
+        # What the Plot menu's enablement reads (ActionContext's plot fields), coalesced.
+        for signal in (c.phaseChanged, c.chartChanged, c.selectionChanged, c.pointsChanged):
+            signal.connect(self._update_actions_soon)
+        c.phaseChanged.connect(self._sync_row_marker)
+        # the view is built and banners come and go with these: the Tab order follows (6.2)
+        for signal in (c.phaseChanged, c.chartChanged, c.noticeRaised):
+            signal.connect(self._sync_tab_order_soon)
+        self._plot_runtime.ready.connect(self._sync_tab_order_soon)
+        plots = self._services.plot
+        plots.cacheInfo.connect(self._on_cache_info)
+        plots.failed.connect(self._on_plot_failed)
+        plots.updated.connect(self._on_plot_updated)
 
     def _guard(self, action_id: str, handler: Callable[..., None]) -> Callable[[bool], None]:
         """A ``triggered`` slot that never lets an exception escape into Qt (3.7)."""
@@ -1075,6 +1316,13 @@ class MainWindow(QMainWindow):
         pending = self._pending_target
         if pending is not None and (ref is None or (ref.file_id, ref.path) != pending):
             self._pending_target = None  # the user moved on: the old link's file stays shut
+        point = self._pending_point
+        if point is not None and (
+            ref is None
+            or ref.kind != Kind.DATASET
+            or not _same_dataset((ref.file_id, ref.path), (point[0], point[1]))
+        ):
+            self._pending_point = None  # a plotted point's target is dropped by another selection
         self._show_selection(ref, grid_target=self._take_grid_target(ref))
         self._update_actions()
 
@@ -1177,19 +1425,26 @@ class MainWindow(QMainWindow):
 
     # ================================================================== data grid
     def _show_dataset(self, file_id: int, path: str, target: _GridTarget | None) -> None:
-        """A dataset row: the Data | Summary tab bar and the chosen tab (``center/dataset_tab``;
-        a followed reference shows its target's data with the region selected)."""
+        """A dataset row: the Data | Plot | Summary tab bar and the chosen tab
+        (``center/dataset_tab``; a followed reference shows its target's data with the region
+        selected; a plotted point's pending target is applied when the grid shows it)."""
         tab = self._settings.dataset_tab()
         bbox = None
+        column = None
         if target is not None:
             bbox = target[2]
             if tab != "data":  # the reference was followed from the data: show its target's
                 tab = "data"
                 self._settings.set_dataset_tab(tab)
+        else:
+            bbox, column = self._take_point_target((file_id, path), tab)
         self._set_dataset((file_id, path))
         self._center_tabs.set_tab(tab)
-        self._center.show_dataset(file_id, path, tab, pending_bbox=bbox)
+        self._center.show_dataset(file_id, path, tab, pending_bbox=bbox, pending_column=column)
         self._sync_inspector_grid()
+        self._sync_row_marker()
+        if tab == "plot":
+            self._sync_tab_order_soon()
 
     def _set_dataset(self, dataset: tuple[int, str] | None) -> None:
         """The dataset row whose tabs are shown; ``None`` hides the tab bar (any other row)."""
@@ -1198,15 +1453,25 @@ class MainWindow(QMainWindow):
         if self._center_tabs.isHidden() == visible:
             self._center_tabs.setVisible(visible)
 
+    def _data_tab_shown(self) -> bool:
+        """The Data tab itself shows the selected dataset's grid."""
+        return self._center.page() == "data" and _same_dataset(
+            self._grid_panel.current(), self._dataset
+        )
+
     def _data_shown(self) -> bool:
-        """The Data tab shows the selected dataset."""
-        dataset = self._dataset
-        current = self._grid_panel.current()
+        """The selected dataset's grid is shown: on the Data tab, or under the plot with Show
+        Data Below Plot (M4 4.5.5: Copy, Go to Row, the column commands and Plot Selected act
+        on the grid below the plot as on the Data tab)."""
+        if not _same_dataset(self._grid_panel.current(), self._dataset):
+            return False
+        page = self._center.page()
+        if page == "data":
+            return True
         return (
-            dataset is not None
-            and current is not None
-            and self._center.page() == "data"
-            and (current[0], normalize_path(current[1])) == (dataset[0], normalize_path(dataset[1]))
+            page == "plot"
+            and _same_dataset(self._plot_panel.current(), self._dataset)
+            and self._plot_panel.data_below_shown()
         )
 
     def _grid_focused(self) -> bool:
@@ -1219,13 +1484,18 @@ class MainWindow(QMainWindow):
 
     @guarded
     def _on_tab_chosen(self, tab: object) -> None:
-        """A tab of the Data | Summary bar was picked (click or arrow keys): show it and
+        """A tab of the Data | Plot | Summary bar was picked (click or arrow keys): show it and
         remember it for the next dataset (``center/dataset_tab``)."""
-        if tab in ("data", "summary"):
-            self._show_tab(tab)
+        if tab == "data":
+            self._show_tab("data")
+        elif tab == "plot":
+            self._show_tab("plot")
+        elif tab == "summary":
+            self._show_tab("summary")
 
     def _choose_tab(self, tab: DatasetTab) -> None:
-        """View > Show Data / Show Summary (and the VDS banner's Show Sources)."""
+        """View > Show Data / Show Plot / Show Summary (and the VDS banner's Show Sources,
+        Show Row in Data, the plot's Show Data)."""
         if self._dataset is None:
             return
         self._center_tabs.set_tab(tab)
@@ -1235,8 +1505,14 @@ class MainWindow(QMainWindow):
         self._settings.set_dataset_tab(tab)
         dataset = self._dataset
         if dataset is not None:
-            self._center.show_dataset(dataset[0], dataset[1], tab)
+            bbox, column = self._take_point_target(dataset, tab)
+            self._center.show_dataset(
+                dataset[0], dataset[1], tab, pending_bbox=bbox, pending_column=column
+            )
         self._sync_inspector_grid()
+        self._sync_row_marker()
+        if tab == "plot":
+            self._sync_tab_order_soon()
         self._update_actions()
 
     @guarded
@@ -1245,19 +1521,19 @@ class MainWindow(QMainWindow):
 
     def _sync_inspector_grid(self) -> None:
         """The Inspector's code view reads the grid selection while the Data tab shows the
-        dataset, the object's snippet otherwise [UX22]."""
+        dataset, the object's snippet otherwise (also on the Plot tab, M4 4.5.5) [UX22]."""
         dataset = self._dataset
         if dataset is None:
             return
         selection: GridSelection | None = None
-        if self._data_shown():
+        if self._data_tab_shown():
             selection = self._grid_panel.controller.grid_selection()
         self._inspector.set_grid_selection(dataset[0], dataset[1], selection)
 
     @guarded
     def _on_grid_selection(self, selection: object) -> None:
         current = self._grid_panel.current()
-        if current is not None and self._data_shown():
+        if current is not None and self._data_tab_shown():
             self._inspector.set_grid_selection(
                 current[0], current[1], cast("GridSelection | None", selection)
             )
@@ -1297,8 +1573,10 @@ class MainWindow(QMainWindow):
     def _on_grid_context_menu(self, request: object) -> None:
         """The grid made the clicked cell current; its menu acts on it (M3 4.7, 6.3)."""
         pos, _row, _logical, area = cast(tuple[QPoint, object, object, GridArea], request)
+        self._grid_menu_open = True  # Plot acts on the clicked column (M4 7 #2)
         self._update_actions()
         menu: QMenu = self._registry.grid_context_menu(area, self)
+        menu.aboutToHide.connect(self._menu_hiding)
         menu.popup(pos)
 
     def _grid_current(self) -> tuple[int, int] | None:
@@ -1322,27 +1600,33 @@ class MainWindow(QMainWindow):
         geometry = c.geometry
         if geometry is None:
             return out
-        out["grid_focus"] = panel.has_focus_within()
+        # a context menu of the grid acts on its clicked cell as a focused grid does
+        out["grid_focus"] = panel.has_focus_within() or self._grid_menu_open
         if geometry.kind == "scalar":  # the value card: Copy and Show Full Value
             out["grid_cells"] = 1
             out["grid_value"] = c.scalar_tile() is not None
             return out
         lay = c.layout
         spec = c.spec
+        matrix = geometry.kind == "matrix" and spec is not None and spec.col_dim is not None
         out["grid_shown"] = True
         out["grid_cells"] = c.selection.copy_cells()
         out["grid_sliders"] = panel.slicebar is not None
         out["grid_playing"] = panel.playing
-        out["grid_swappable"] = (
-            geometry.kind == "matrix" and spec is not None and spec.col_dim is not None
-        )
+        out["grid_swappable"] = matrix
         out["grid_columns_visible"] = lay.visual_count
         out["grid_columns_hidden"] = lay.hidden_count
+        out["grid_matrix"] = matrix
+        out["grid_plot_columns"] = c.plot_selection(MAX_SERIES).count
         current = self._grid_current()
         if current is not None:
             row, logical = current
             out["grid_time_column"] = c.is_time_column(logical)
             out["grid_value"] = c.cell_flags(row, logical) is not None
+            column = self._grid_column_spec(logical)
+            if column is not None:
+                out["grid_column_plottable"] = plottable(column) is None
+                out["grid_column_x"] = x_capable(column)
         return out
 
     @guarded
@@ -1552,6 +1836,10 @@ class MainWindow(QMainWindow):
             self._remove_banner(ev.file_id, kind)
         if self._pending_target is not None and self._pending_target[0] == ev.file_id:
             self._pending_target = None
+        if self._pending_point is not None and self._pending_point[0] == ev.file_id:
+            self._pending_point = None
+        for key in [k for k in self._x_choice if k[0] == ev.file_id]:
+            del self._x_choice[key]
         if self._selected_file_at_removal == ev.file_id:  # the closed file held the selection
             self._selected_file_at_removal = None
             if not self._after_close_pending:  # next pass: Close All closes every file first
@@ -1829,8 +2117,37 @@ class MainWindow(QMainWindow):
             on = current is not None and current[1] in self._grid_panel.controller.times_as_numbers
             if times.isChecked() != on:
                 times.setChecked(on)
+            self._sync_plot_checks(ctx)
         except Exception:
             log.exception("updating the actions failed")
+
+    def _sync_plot_checks(self, ctx: ActionContext) -> None:
+        """The checked states of the plot's toggles (M4 6.1): the log axes and the right axis
+        of the shown plot, the global grid lines and legend, Show Data Below Plot, and the
+        Complex Part radio of the plotted part."""
+        c = self._plot_panel.controller
+        settings = self._settings
+        checks: dict[str, bool] = {
+            "view.data_below": self._center.data_below(),
+            "plot.grid_lines": settings.plot_grid_lines(),
+            "plot.legend": settings.plot_legend(),
+        }
+        if ctx.plot_ready:
+            histogram = ctx.plot_kind == "histogram"
+            checks["plot.log_x"] = c.log_x and not histogram
+            checks["plot.log_y"] = settings.hist_log_y() if histogram else c.log_y
+            styles, spec = c.styles, c.spec
+            right = False
+            if spec is not None and 0 <= spec.current < len(styles):
+                right = styles[spec.current].right
+            checks["plot.right_axis"] = right
+            if ctx.plot_complex and spec is not None:
+                part = spec.part if spec.part != Selector.VALUE else Selector.ABS
+                self._registry.set_plot_part(part)
+        for action_id, on in checks.items():
+            action = self._registry.action(action_id)
+            if action.isChecked() != on:
+                action.setChecked(on)
 
     def _action_context(self) -> ActionContext:
         ref = self._view.current_ref()
@@ -1857,7 +2174,43 @@ class MainWindow(QMainWindow):
             row_state=row_state,
             expanded=row_state in (RowState.EXPANDED, RowState.LOADING),
             **self._grid_context(),
+            **self._plot_context(),
         )
+
+    def _plot_context(self) -> _PlotFields:
+        """The ``ActionContext`` plot fields (M4 4.5.4)."""
+        out: _PlotFields = {"plot_cache_known": self._cache_known}
+        if not self._plot_shown():
+            return out
+        panel = self._plot_panel
+        c = panel.controller
+        spec, selected = c.spec, c.selected
+        out["plot_shown"] = True
+        out["plot_focus"] = panel.has_focus_within() or self._plot_menu_open
+        out["plot_series"] = len(spec.ys) if spec is not None else 0
+        out["plot_point"] = isinstance(selected, PlotPoint)
+        out["plot_bin"] = isinstance(selected, PlotBin)
+        if c.phase not in _PLOT_ACTIVE or panel.view is None:
+            return out
+        chart = c.chart
+        opened = c.opened
+        out["plot_ready"] = True
+        out["plot_kind"] = chart
+        out["plot_complex"] = opened is not None and any(
+            info.reason is None and info.column.kind == "complex" for info in opened.ys
+        )
+        out["plot_line_ok"] = c.line_allowed()
+        out["plot_scatter_ok"] = c.scatter_allowed()
+        if chart == "histogram":
+            exportable = c.histogram() is not None
+        elif chart == "density":
+            exportable = c.density() is not None
+        else:
+            exportable = any(
+                c.drawn(i) is not None or c.scatter(i) is not None for i in range(len(c.styles))
+            )
+        out["plot_exportable"] = exportable
+        return out
 
     # ================================================================== recent files
     def _refresh_recent(self) -> None:
@@ -1970,15 +2323,20 @@ class MainWindow(QMainWindow):
             clipboard.setText(text)
 
     def _copy(self) -> None:
-        """``edit.copy`` routes by focus (M3 4.7, 7 #27): a focused widget's text selection;
-        else, with the grid (or a scalar's value card) focused, the grid's selection as TSV
-        (built off the UI thread; the value card's text at once); else the row's path."""
+        """``edit.copy`` routes by focus (M3 4.7, 7 #27; M4 4.5.5, 7 #20): a focused widget's
+        text selection; else, with the grid (or a scalar's value card) focused, also below the
+        plot, the grid's selection as TSV (built off the UI thread; the value card's text at
+        once); else, with the plot focused (or its context menu open), the selected point's
+        stored values ``row\\tx\\ty`` (a bar's or bin's ``lo\\thi\\tcount``); else the row's
+        path."""
         text = _selected_text(QApplication.focusWidget())
         if text is not None:
             self._clipboard(text)
             return
         if self._grid_focused():
             self._grid_panel.copy(headers=False)
+            return
+        if self._plot_focused() and self._plot_panel.copy_readout() is not None:
             return
         self._copy_path()
 
@@ -2024,8 +2382,9 @@ class MainWindow(QMainWindow):
 
     def _copy_code(self) -> None:
         """``edit.copy_code``: on the Data tab the snippet that reads the grid's selection in
-        grid orientation (M3 4.7); else the Inspector's snippet (M2)."""
-        if self._data_shown():
+        grid orientation (M3 4.7); else, the Plot tab included (M4 4.5.5), the Inspector's
+        snippet of the object (M2)."""
+        if self._data_tab_shown():
             snippet = self._grid_panel.copy_code()
             if snippet is None:  # the grid has not opened yet
                 self._status.show_notice(_CODE_NOT_READY)
@@ -2107,6 +2466,509 @@ class MainWindow(QMainWindow):
 
     def _set_number_format_radio(self, action_id: str) -> None:
         self._apply_number_format(number_format_for(action_id, self._settings.number_format()))
+
+    # ================================================================== the plot (M4 4.5.5)
+    @guarded
+    def _start_plot_runtime(self) -> None:
+        if not self._released:
+            self._plot_runtime.start()
+
+    def _plot_shown(self) -> bool:
+        """The Plot tab shows the selected dataset's plot."""
+        return self._center.page() == "plot" and _same_dataset(
+            self._plot_panel.current(), self._dataset
+        )
+
+    def _plot_focused(self) -> bool:
+        """The keyboard focus is on a part of the shown plot (not the grid below it), or the
+        plot's context menu is open."""
+        return self._plot_shown() and (self._plot_panel.has_focus_within() or self._plot_menu_open)
+
+    def _plot_ready(self) -> bool:
+        """The shown plot draws something (phase coarse, scanning or ready)."""
+        return self._plot_shown() and self._plot_panel.controller.phase in _PLOT_ACTIVE
+
+    @guarded
+    def _menu_hiding(self) -> None:
+        """A context menu hides before the action chosen in it is triggered: what it was
+        opened on is forgotten one event-loop pass later."""
+        QTimer.singleShot(0, self, self._menus_closed)
+
+    @guarded
+    def _menus_closed(self) -> None:
+        self._plot_menu_open = False
+        self._grid_menu_open = False
+        self._update_actions_soon()
+
+    # ---- what to plot, from the grid (4.5.5, 7 #2)
+    def _grid_column_spec(self, logical: int) -> ColumnSpec | None:
+        """The column spec of the shown grid's logical column: a compound's leaf, else the
+        dataset's one spec."""
+        columns = self._grid_panel.controller.columns
+        if not columns or logical < 0:
+            return None
+        if len(columns) > 1:
+            return columns[logical] if logical < len(columns) else None
+        return columns[0]
+
+    def _grid_ref(self, logical: int) -> ColumnRef | None:
+        """The series of the grid's logical column along the grid's row dimension, at the
+        grid's slice (7 #6): a compound's field, a matrix column, or a 1-D dataset."""
+        grid = self._grid_panel
+        spec, current = grid.controller.spec, grid.current()
+        column = self._grid_column_spec(logical)
+        if spec is None or current is None or column is None or spec.row_dim < 0:
+            return None
+        index = list(spec.index)
+        if not column.member_path and spec.col_dim is not None:
+            if not 0 <= logical < spec.shape[spec.col_dim]:
+                return None
+            index[spec.col_dim] = logical
+        return ColumnRef(current[1], column.member_path, spec.row_dim, tuple(index))
+
+    def _scale_x(self, dim: int) -> ColumnRef | None:
+        """The 1-D dimension scale of the grid's dimension ``dim`` as an X (5.2, 7 #7): one of
+        the dimension's length that can be an X axis; else None (the index)."""
+        grid = self._grid_panel
+        c = grid.controller
+        spec, current = c.spec, grid.current()
+        if spec is None or current is None or not 0 <= dim < len(spec.shape):
+            return None
+        scale = c.scales.get(dim)
+        if scale is None or scale.phantom or scale.column is None:
+            return None
+        if scale.length != spec.shape[dim] or not x_capable(scale.column):
+            return None
+        if normalize_path(scale.path) == normalize_path(current[1]):
+            return None
+        return ColumnRef(scale.path)
+
+    def _grid_x(self) -> ColumnRef | None:
+        """The X of plots built from the grid: the column chosen with Use Column as X Axis,
+        else the row dimension's scale, else the row index."""
+        grid = self._grid_panel
+        current, spec = grid.current(), grid.controller.spec
+        if current is None or spec is None:
+            return None
+        chosen = self._x_choice.get((current[0], normalize_path(current[1])))
+        return chosen if chosen is not None else self._scale_x(spec.row_dim)
+
+    def _column_plot(self, logical: int) -> PlotSpec | None:
+        """A Line of the grid's logical column (None when it cannot be plotted)."""
+        column = self._grid_column_spec(logical)
+        ref = self._grid_ref(logical)
+        if column is None or ref is None or plottable(column) is not None:
+            return None
+        x = self._grid_x()
+        return PlotSpec((ref,), None if x == ref else x, "line", True, Selector.VALUE)
+
+    def _show_plot(self, spec: PlotSpec | None) -> None:
+        """Show the Plot tab of the selected dataset, plotting ``spec`` (None: the plot it
+        has, its saved plot, or its defaults)."""
+        dataset = self._dataset
+        if dataset is None:
+            return
+        if spec is not None:
+            self._plot_panel.show_dataset(dataset[0], dataset[1], spec=spec)
+        self._choose_tab("plot")
+
+    def _plot_column(self) -> None:
+        """``plot.plot`` (7 #2): the grid's current column when the grid has focus (or its
+        context menu was opened on it), else the dataset's plot or defaults (5.2)."""
+        if self._dataset is None:
+            return
+        spec: PlotSpec | None = None
+        grid_acts = self._grid_panel.has_focus_within() or self._grid_menu_open
+        if self._grid_ready() and grid_acts:
+            current = self._grid_current()
+            if current is not None:
+                spec = self._column_plot(current[1])
+        self._show_plot(spec)
+
+    def _plot_selected(self) -> None:
+        """``plot.plot_selected`` (4.5.5, 7 #2): the selected plottable columns in file order;
+        a selection of some rows plots whole columns and zooms X to those rows."""
+        if not self._grid_ready():
+            return
+        selection = self._grid_panel.controller.plot_selection(MAX_SERIES)
+        if selection.columns is None:
+            self._status.show_notice(_TOO_MANY_SERIES.format(limit=MAX_SERIES, n=selection.count))
+            return
+        refs = [ref for logical in selection.columns if (ref := self._grid_ref(logical))]
+        if refs:
+            x = self._grid_x()
+            if x in refs:  # the X column is not plotted against itself
+                if len(refs) > 1:
+                    refs.remove(x)
+                else:
+                    x = None
+            self._show_plot(
+                PlotSpec(tuple(refs), x, "line", True, Selector.VALUE, rows=selection.rows)
+            )
+        if selection.skipped > 0:
+            self._status.show_notice(_SKIPPED_COLUMNS.format(k=selection.skipped))
+
+    def _plot_row(self) -> None:
+        """``plot.plot_row`` (1.3 #12, 5.2): the grid's current row of a matrix as a series
+        along the column dimension, against the column dimension's scale or index."""
+        current = self._grid_current()
+        grid = self._grid_panel
+        spec, dataset, geometry = grid.controller.spec, grid.current(), grid.controller.geometry
+        if current is None or spec is None or dataset is None or geometry is None:
+            return
+        if geometry.kind != "matrix" or spec.col_dim is None:
+            return
+        index = list(spec.index)
+        index[spec.row_dim] = current[0]
+        ref = ColumnRef(dataset[1], (), spec.col_dim, tuple(index))
+        self._show_plot(PlotSpec((ref,), self._scale_x(spec.col_dim), "line", True, Selector.VALUE))
+
+    def _use_as_x(self) -> None:
+        """``plot.use_as_x`` (4.5.5): the grid's current column becomes the X of the dataset's
+        plots: re-plotted when the Plot tab shows it, else a status notice says so."""
+        current = self._grid_current()
+        dataset = self._grid_panel.current()
+        if current is None or dataset is None:
+            return
+        column = self._grid_column_spec(current[1])
+        ref = self._grid_ref(current[1])
+        if column is None or ref is None or not x_capable(column):
+            return
+        self._x_choice[(dataset[0], normalize_path(dataset[1]))] = ref
+        shown = self._plot_shown()
+        self._plot_panel.use_as_x(dataset[0], dataset[1], ref)
+        if not shown:
+            name = ref.label(self._grid_panel.controller.columns)
+            self._status.show_notice(_X_ELSEWHERE.format(x=name))
+
+    # ---- the linked cursor (4.5.5 [UX7])
+    def _point_pending(
+        self, index: tuple[int, ...], logical: int | None
+    ) -> tuple[tuple[tuple[int, int], ...], int | None]:
+        """A plotted point's grid target for ``GridPanel.show_dataset``: the one cell's box
+        (per dimension ``[start, stop)``) and, for a compound's field (or a 1-D dataset), its
+        logical column (a matrix's column is the box's)."""
+        bbox = tuple((int(i), int(i) + 1) for i in index)
+        compound = any(spec.member_path for spec in self._plot_panel.column_specs())
+        column = logical if logical is not None and (len(index) == 1 or compound) else None
+        return bbox, column
+
+    def _grid_logical(self, index: tuple[int, ...], logical: int | None) -> int | None:
+        """The grid's logical column of a plotted point: a matrix's column is its index on
+        the grid's column dimension (also when the grid swapped its dimensions)."""
+        if logical is None:
+            return None
+        c = self._grid_panel.controller
+        spec = c.spec
+        if spec is None or spec.col_dim is None or any(col.member_path for col in c.columns):
+            return logical
+        return index[spec.col_dim] if spec.col_dim < len(index) else logical
+
+    def _take_point_target(
+        self, dataset: tuple[int, str], tab: DatasetTab
+    ) -> tuple[tuple[tuple[int, int], ...] | None, int | None]:
+        """The pending plotted point of ``dataset`` for a show of ``tab`` that brings its grid
+        (the Data tab, or the Plot tab with the grid below it), taken; else ``(None, None)``."""
+        point = self._pending_point
+        if point is None or not _same_dataset((point[0], point[1]), dataset):
+            return None, None
+        if tab == "summary" or (tab == "plot" and not self._center.data_below()):
+            return None, None
+        self._pending_point = None
+        return self._point_pending(point[2], point[3])
+
+    @guarded
+    def _on_point_picked(self, target: object) -> None:
+        """A clicked point, once the double-click interval passed: its row becomes current in
+        the grid at once when the grid holds the plotted dataset (shown, hidden or below the
+        plot); otherwise it waits for the next Data show (4.5.5)."""
+        point = cast(_PointTarget, target)
+        file_id, path, index, logical = point
+        grid = self._grid_panel
+        current = grid.current()
+        if current is None or not _same_dataset(current, (file_id, path)):
+            self._pending_point = point
+            return
+        self._pending_point = None
+        if grid.show_point(index, self._grid_logical(index, logical)):
+            return
+        bbox, column = self._point_pending(index, logical)  # still opening: applied when ready
+        grid.show_dataset(current[0], current[1], pending_bbox=bbox, pending_column=column)
+
+    @guarded
+    def _on_show_in_data(self, target: object) -> None:
+        """Show Row in Data (the action, Return on the plot): the Data tab at the point's row."""
+        point = cast(_PointTarget, target)
+        if not _same_dataset((point[0], point[1]), self._dataset):
+            return
+        keyboard = self._plot_panel.has_focus_within()
+        self._pending_point = point
+        self._choose_tab("data")
+        if keyboard:
+            self._focus_pane(_CENTER)
+
+    def _show_selected_in_data(self) -> None:
+        if self._plot_shown():
+            self._plot_panel.show_selected_in_data()
+
+    @guarded
+    def _sync_row_marker(self, *_args: object) -> None:
+        """The grid's current row as the plot's row marker (7 #5), while the grid holds the
+        plotted dataset with the plot's row dimension as its rows."""
+        panel, grid = self._plot_panel, self._grid_panel
+        plotted, spec = panel.current(), panel.controller.spec
+        c = grid.controller
+        gspec = c.spec
+        row: int | None = None
+        if (
+            plotted is not None
+            and spec is not None
+            and gspec is not None
+            and c.phase == "ready"
+            and _same_dataset(grid.current(), plotted)
+            and normalize_path(spec.ys[0].path) == normalize_path(plotted[1])
+            and spec.ys[0].axis == gspec.row_dim
+        ):
+            r = c.selection.current[0]
+            if 0 <= r < c.rows.count:
+                row = r
+        panel.set_grid_row(row)
+
+    def _toggle_data_below(self) -> None:
+        """``view.data_below``: the live grid moves under the plot (or back), persisted
+        (M4 7 #4 [UX8]); a plotted point's pending target is applied there."""
+        on = self._registry.action("view.data_below").isChecked()
+        self._settings.set_data_below(on)
+        self._center.set_data_below(on)
+        point = self._pending_point
+        if on and point is not None and self._plot_shown():
+            self._on_point_picked(point)
+        self._sync_row_marker()
+        self._sync_tab_order_soon()
+        self._update_actions()
+
+    def _sync_tab_order_soon(self, *_args: object) -> None:
+        if not self._tab_order_timer.isActive():
+            self._tab_order_timer.start()
+
+    @guarded
+    def _sync_tab_order(self) -> None:
+        """The Plot tab's Tab order (6.2): tree → center tab bar → the plot → the series panel
+        → the banners → the grid below the plot when shown → Inspector. Widgets made after
+        the window (the ``PlotView``, banners) join the window's focus chain at its end, and
+        the grid keeps its Data-page place when it moves under the plot, so the window puts
+        them after the tab bar in this order (the chain order of the others is kept)."""
+        if self._released:
+            return
+        panel = self._plot_panel
+        grid = self._grid_panel if panel.data_below_shown() else None
+        start: QWidget = self._center_tabs
+        plot_widgets: list[QWidget] = []
+        grid_widgets: list[QWidget] = []
+        widget = start.nextInFocusChain()
+        for _ in range(_FOCUS_CHAIN_MAX):
+            if widget is None or widget is start:
+                break
+            if widget.focusPolicy() & Qt.FocusPolicy.TabFocus and widget.focusProxy() is None:
+                if grid is not None and grid.isAncestorOf(widget):
+                    grid_widgets.append(widget)
+                elif panel.isAncestorOf(widget):
+                    plot_widgets.append(widget)
+            widget = widget.nextInFocusChain()
+        view = panel.view
+        if view is not None and view in plot_widgets:
+            plot_widgets.remove(view)
+            plot_widgets.insert(0, view)
+        before = start
+        for widget in (*plot_widgets, *grid_widgets):
+            QWidget.setTabOrder(before, widget)
+            before = widget
+
+    # ---- commands on the shown plot (6.1)
+    def _plot_command(self, command: Callable[[PlotController], object]) -> None:
+        if self._plot_ready():
+            command(self._plot_panel.controller)
+        self._update_actions()
+
+    def _plot_toggle(self, key: str, action_id: str) -> None:
+        """Log X, Log Y, Show Grid Lines, Show Legend: as the series panel's checkboxes do
+        (the panel applies, persists and shows them)."""
+        on = self._registry.action(action_id).isChecked()
+        if self._plot_ready():
+            self._plot_panel.series_panel.togglesEdited.emit({key: on})
+        self._update_actions()
+
+    def _toggle_right_axis(self) -> None:
+        """Show Series on Right Axis: the series list's current series (7 #9)."""
+        on = self._registry.action("plot.right_axis").isChecked()
+        if self._plot_ready():
+            c = self._plot_panel.controller
+            spec, styles = c.spec, c.styles
+            if spec is not None and 0 <= spec.current < len(styles):
+                style = styles[spec.current]
+                if style.right != on:
+                    change = (spec.current, dataclasses.replace(style, right=on))
+                    self._plot_panel.series_panel.styleEdited.emit(change)
+        self._update_actions()
+
+    def _set_chart_radio(self, action_id: str) -> None:
+        self._plot_command(lambda c: c.set_chart(chart_for_radio(action_id)))
+
+    def _cycle_chart(self) -> None:
+        self._plot_command(
+            lambda c: c.set_chart(
+                cycled_chart(c.chart, line_ok=c.line_allowed(), scatter_ok=c.scatter_allowed())
+            )
+        )
+
+    def _set_plot_part(self, part: Selector) -> None:
+        if self._plot_ready():
+            self._plot_panel.controller.set_part(part)
+            self._registry.set_plot_part(part)
+        self._update_actions()
+
+    def _set_part_radio(self, action_id: str) -> None:
+        self._set_plot_part(part_for_radio(action_id))
+
+    def _cycle_part(self) -> None:
+        spec = self._plot_panel.controller.spec
+        if spec is not None:
+            self._set_plot_part(
+                cycled_part(Selector.ABS if spec.part == Selector.VALUE else spec.part)
+            )
+
+    def _step_bins(self, step: int) -> None:
+        """More Bins / Fewer Bins: the next ``BIN_CHOICES`` entry, as the series panel's Bins
+        box does (display only, no request)."""
+        c = self._plot_panel.controller
+        if self._plot_ready() and c.chart == "histogram":
+            self._plot_panel.series_panel.binsEdited.emit(stepped_bins(c.bins, step))
+        self._update_actions()
+
+    def _export_plot(self, kind: Literal["png", "svg", "csv"]) -> None:
+        if self._plot_ready():
+            self._plot_panel.export(kind)
+
+    def _add_dataset(self) -> None:
+        if self._plot_ready():
+            self._plot_panel.open_add_dataset()
+
+    # ---- the plot panel's requests
+    @guarded
+    def _on_plot_notice(self, text: str) -> None:
+        """A status-bar notice of the plot; an export's names its file with a button that shows
+        it (4.6)."""
+        path, self._exported = self._exported, None
+        if path is None:
+            self._status.show_notice(text)
+            return
+        self._last_export = path
+        self._status.show_notice(text, action=self._show_export)
+
+    @guarded
+    def _on_exported(self, path: object) -> None:
+        self._exported = str(path)
+
+    @guarded
+    def _reveal_export(self, _checked: bool = False) -> None:
+        path = self._last_export
+        if path:
+            _open_url(QUrl.fromLocalFile(os.path.dirname(path)))
+
+    @guarded
+    def _on_show_data(self) -> None:
+        self._choose_tab("data")
+
+    @guarded
+    def _on_restart_requested(self) -> None:
+        self._restart_worker()
+
+    @guarded
+    def _on_plot_context_menu(self, pos: object) -> None:
+        """Right-click, Menu or Shift+F10 on the plot: the registry's plot menu (4.5.4)."""
+        self._plot_menu_open = True
+        self._update_actions()
+        menu: QMenu = self._registry.plot_context_menu(self)
+        menu.aboutToHide.connect(self._menu_hiding)
+        menu.popup(cast(QPoint, pos))
+
+    # ---- Clear Plot Cache… (4.6, 7 #17)
+    def _clear_plot_cache(self) -> None:
+        """Ask the cache's size (I/O thread), then the question; Clear Cache clears it."""
+        self._cache_step = "size"
+        self._services.plot.cache_info()
+
+    @guarded
+    def _on_cache_info(self, info: object) -> None:
+        if not isinstance(info, CacheInfo):
+            return
+        step, self._cache_step = self._cache_step, None
+        if step == "size":
+            self._ask_clear_cache(info)
+        elif step == "clear":
+            self._cache_known = False
+            self._status.show_notice(_CACHE_CLEARED.format(size=fmt_bytes(info.freed)))
+            self._update_actions_soon()
+
+    def _ask_clear_cache(self, info: CacheInfo) -> None:
+        """The non-modal question (``open()``, never ``exec()``)."""
+        old = self._cache_box
+        if old is not None and shiboken6.isValid(old):
+            old.close()
+        box = QMessageBox(self)
+        box.setObjectName("clearPlotCacheDialog")
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(_CLEAR_CACHE_TITLE)
+        box.setText(_CLEAR_CACHE_TITLE)
+        box.setInformativeText(_CLEAR_CACHE_TEXT.format(size=fmt_bytes(info.nbytes)))
+        clear = box.addButton(_CLEAR_CACHE_BUTTON, QMessageBox.ButtonRole.DestructiveRole)
+        cancel = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.finished.connect(functools.partial(self._on_clear_answer, box, clear))
+        self._cache_box = box
+        box.open()
+
+    @guarded
+    def _on_clear_answer(self, box: QMessageBox, clear: QWidget, _result: int = 0) -> None:
+        if self._cache_box is box:
+            self._cache_box = None
+        if self._released or not shiboken6.isValid(box) or box.clickedButton() is not clear:
+            return
+        self._cache_step = "clear"
+        self._services.plot.clear_cache()
+
+    @guarded
+    def _on_plot_failed(self, failed: object) -> None:
+        if not isinstance(failed, PlotFailed) or failed.op != "cache" or self._cache_step is None:
+            return
+        self._cache_step = None
+        self._status.show_notice(failed.error.user_message, severity="warning")
+
+    @guarded
+    def _on_plot_updated(self, update: object) -> None:
+        if self._cache_known or not isinstance(update, PlotUpdate):
+            return
+        result = update.result
+        if result is not None and result.cache_path is not None:
+            self._cache_known = True  # a scan committed a file after the clear
+            self._update_actions_soon()
+
+    def _save_plot_layout(self) -> None:
+        """The plot's layout keys (4.2.8), saved with the window's layout: the series panel's
+        width and collapsed state while the Plot tab shows, the plot and grid heights while
+        the grid is below the plot (the panel also writes them when a splitter moves)."""
+        panel, settings = self._plot_panel, self._settings
+        side = panel.side_splitter
+        sizes = side.sizes()
+        if side.isVisible() and len(sizes) == 2 and sizes[0] > 0:
+            width = sizes[1] if sizes[1] > 0 else settings.series_panel()[0]
+            settings.set_series_panel(width, sizes[1] == 0)
+        if panel.data_below_shown() and panel.below_splitter.isVisible():
+            below = panel.below_splitter.sizes()
+            if len(below) == 2 and below[0] > 0 and below[1] > 0:
+                settings.set_below_sizes(below[0], below[1])
 
     def _focus_filter(self) -> None:
         self._set_pane_visible(_SIDEBAR, True)
@@ -2325,9 +3187,14 @@ class MainWindow(QMainWindow):
             return
         root: QWidget | None = self._panes[index]
         if index == _CENTER:
+            if self._center.page() == "plot":  # the Plot tab: the plot itself (M4 4.5.5)
+                view = self._plot_panel.view
+                if view is not None and view.isVisible():
+                    view.setFocus(Qt.FocusReason.ShortcutFocusReason)
+                    return
             grid = self._grid_panel.grid
-            if self._grid_ready() and grid.isVisible():  # the Data tab: the grid's cells (4.7)
-                grid.focus_cells()
+            if self._data_tab_shown() and self._grid_ready() and grid.isVisible():
+                grid.focus_cells()  # the Data tab: the grid's cells (M3 4.7)
                 return
             root = self._center.currentWidget()
         if root is None:
@@ -2374,6 +3241,11 @@ class MainWindow(QMainWindow):
                 self._fit_frame()
         except Exception:
             log.exception("fitting the window on the screen failed")
+        if not self._runtime_scheduled:
+            # pyqtgraph is imported on its helper thread once the window has painted (M4 4.4.1,
+            # 7 #18): start-up is unchanged and the first Plot does not stall.
+            self._runtime_scheduled = True
+            QTimer.singleShot(0, self, self._start_plot_runtime)
 
     def createPopupMenu(self) -> QMenu | None:  # type: ignore[override]  # noqa: N802
         """No context menu for the menu bar and the toolbar area (Qt accepts a null menu; the

@@ -10,7 +10,17 @@ the Number Format radios and cycles, the shortcut check of ``$PROBES/revise/shor
 (OS-reserved keys, AltGr, shifted digits) with the grid's ShortcutOverride list [V7], rule 0.20
 on a real grid (no plain or navigation key is a menu shortcut; a focused grid takes the M2
 window sequences among its keys and leaves the Data menu's), and the filter field keeping
-Ctrl+Shift+Left (word selection) on Windows/Linux instead of Collapse All."""
+Ctrl+Shift+Left (word selection) on Windows/Linux instead of Collapse All.
+
+Milestone 4 (4.5.4, 6.1, 8.2 "test_actions.py"): the table gains 6.1's 23 actions with
+shortcuts and 9 exempt ones (``PLOT_RADIO_IDS`` and ``plot.clear_cache``); the menu bar reads
+File, Edit, Go, View, Data, Plot, Help, with Show Plot and Show Data Below Plot in View and the
+Plot menu's order and radio submenus; the grid's context menus gain the plot entries (Plot Row
+on a matrix's index only) and the plot's own context menu holds registry actions only; the
+enablement table of 4.5.4 over a matrix of plot contexts; the radios' values, the cycles and
+the bins steps; the shortcut check of ``$M4/revise/rv03_shortcuts.py`` folded in (0 problems:
+no collision, no OS-reserved or later-reserved sequence, no Ctrl+Alt on Windows/Linux, no
+shifted digit, no plain key, no plot or series-list key bound to a window action) [RV3]."""
 
 from __future__ import annotations
 
@@ -31,6 +41,8 @@ from pytestqt.qtbot import QtBot
 
 from tests.fakes.grid import FakeGrid
 from tinyh5.core.budget import MemoryBudget
+from tinyh5.core.decimate import Selector
+from tinyh5.core.stats import BIN_CHOICES
 from tinyh5.core.util import MiB
 from tinyh5.services.cells import SEPARATORS, NumberFormat
 from tinyh5.services.settings import FLOAT_DECIMALS_MAX
@@ -39,14 +51,23 @@ from tinyh5.ui.actions import (
     ACTION_IDS,
     DATA_FORMAT_IDS,
     GRID_COLUMN_ACTION_IDS,
+    LOG_X_HISTOGRAM_TIP,
+    PLOT_COMPLEX_IDS,
+    PLOT_RADIO_IDS,
+    PLOT_TYPE_IDS,
     RECENT_ACTION_NAME,
     SHORTCUT_EXEMPT,
     ActionContext,
     ActionRegistry,
+    chart_for_radio,
+    cycled_chart,
     cycled_number_format,
+    cycled_part,
     number_format_for,
     number_format_radio_ids,
+    part_for_radio,
     shortcut_table,
+    stepped_bins,
 )
 from tinyh5.ui.grid.controller import GridController
 from tinyh5.ui.grid.painter import GridMetrics
@@ -136,6 +157,40 @@ MAC: dict[str, tuple[str, ...]] = {
     "data.sep_space": (),
     "data.sep_apostrophe": (),
     "data.sep_thin_space": (),
+    # Milestone 4, 6.1
+    "view.center_plot": ("Ctrl+Alt+2",),
+    "view.data_below": ("Ctrl+Alt+U",),
+    "plot.plot": ("Ctrl+Alt+L",),
+    "plot.plot_selected": ("Ctrl+Alt+Shift+L",),
+    "plot.plot_row": ("Ctrl+Alt+Shift+O",),
+    "plot.use_as_x": ("Ctrl+Alt+J",),
+    "plot.show_in_data": ("Ctrl+Alt+Return",),
+    "plot.reset_zoom": ("Ctrl+0",),
+    "plot.zoom_in": ("Ctrl+=",),
+    "plot.zoom_out": ("Ctrl+-",),
+    "plot.log_x": ("Ctrl+Alt+Shift+X",),
+    "plot.log_y": ("Ctrl+Alt+Shift+Y",),
+    "plot.grid_lines": ("Ctrl+Alt+G",),
+    "plot.legend": ("Ctrl+Alt+K",),
+    "plot.right_axis": ("Ctrl+Alt+Shift+R",),
+    "plot.cycle_type": ("Ctrl+Alt+Y",),
+    "plot.cycle_complex": ("Ctrl+Alt+Shift+M",),
+    "plot.more_bins": ("Ctrl+Alt+B",),
+    "plot.fewer_bins": ("Ctrl+Alt+Shift+B",),
+    "plot.export_png": ("Ctrl+Shift+E",),
+    "plot.export_svg": ("Ctrl+Alt+Shift+E",),
+    "plot.export_csv": ("Ctrl+Alt+Shift+D",),
+    "plot.add_dataset": ("Ctrl+Alt+A",),
+    # the exempt ones: the Chart Type and Complex Part radios, Clear Plot Cache…
+    "plot.type_line": (),
+    "plot.type_scatter": (),
+    "plot.type_density": (),
+    "plot.type_histogram": (),
+    "plot.complex_magnitude": (),
+    "plot.complex_phase": (),
+    "plot.complex_real": (),
+    "plot.complex_imag": (),
+    "plot.clear_cache": (),
 }
 OTHER: dict[str, tuple[str, ...]] = {
     **MAC,
@@ -167,6 +222,26 @@ OTHER: dict[str, tuple[str, ...]] = {
     "data.time_as_number": ("Alt+Shift+N",),
     "data.cycle_float": ("Alt+Shift+E",),
     "data.cycle_int": ("Alt+Shift+X",),
+    # Milestone 4, 6.1
+    "view.center_plot": ("Alt+2",),
+    "view.data_below": ("Alt+Shift+U",),
+    "plot.plot": ("Alt+Shift+L",),
+    "plot.plot_selected": ("Alt+Shift+S",),
+    "plot.plot_row": ("Alt+Shift+O",),
+    "plot.use_as_x": ("Alt+Shift+J",),
+    "plot.show_in_data": ("Alt+Shift+Return",),
+    "plot.log_x": ("Ctrl+Shift+X",),
+    "plot.log_y": ("Ctrl+Shift+Y",),
+    "plot.grid_lines": ("Alt+Shift+G",),
+    "plot.legend": ("Alt+Shift+K",),
+    "plot.right_axis": ("Ctrl+Shift+R",),
+    "plot.cycle_type": ("Alt+Shift+Y",),
+    "plot.cycle_complex": ("Alt+Shift+M",),
+    "plot.more_bins": ("Alt+Shift+B",),
+    "plot.fewer_bins": ("Ctrl+Shift+B",),
+    "plot.export_svg": ("Alt+Shift+W",),
+    "plot.export_csv": ("Alt+Shift+D",),
+    "plot.add_dataset": ("Ctrl+Shift+A",),
 }
 #: The 21 actions M3 adds with a shortcut (6.1, without the changed edit.copy/edit.copy_code,
 #: the renamed view.focus_center and the exempt radios): what shortcuts_rev.py checked [V7].
@@ -192,6 +267,89 @@ M3_SHORTCUT_IDS = (
     "data.move_column_right",
     "data.widen_column",
     "data.narrow_column",
+)
+#: The 23 actions M4 adds with a shortcut (6.1): what rv03_shortcuts.py checked [RV3].
+M4_SHORTCUT_IDS = (
+    "view.center_plot",
+    "view.data_below",
+    "plot.plot",
+    "plot.plot_selected",
+    "plot.plot_row",
+    "plot.use_as_x",
+    "plot.show_in_data",
+    "plot.reset_zoom",
+    "plot.zoom_in",
+    "plot.zoom_out",
+    "plot.log_x",
+    "plot.log_y",
+    "plot.grid_lines",
+    "plot.legend",
+    "plot.right_axis",
+    "plot.cycle_type",
+    "plot.cycle_complex",
+    "plot.more_bins",
+    "plot.fewer_bins",
+    "plot.export_png",
+    "plot.export_svg",
+    "plot.export_csv",
+    "plot.add_dataset",
+)
+#: M4's 9 exempt ids (6.1): the radios and Clear Plot Cache….
+M4_EXEMPT = (
+    "plot.type_line",
+    "plot.type_scatter",
+    "plot.type_density",
+    "plot.type_histogram",
+    "plot.complex_magnitude",
+    "plot.complex_phase",
+    "plot.complex_real",
+    "plot.complex_imag",
+    "plot.clear_cache",
+)
+#: 6.1's menu texts of the M4 actions.
+M4_TEXTS = {
+    "view.center_plot": "Show Plot",
+    "view.data_below": "Show Data Below Plot",
+    "plot.plot": "Plot",
+    "plot.plot_selected": "Plot Selected",
+    "plot.plot_row": "Plot Row",
+    "plot.use_as_x": "Use Column as X Axis",
+    "plot.show_in_data": "Show Row in Data",
+    "plot.reset_zoom": "Reset Zoom",
+    "plot.zoom_in": "Zoom In",
+    "plot.zoom_out": "Zoom Out",
+    "plot.log_x": "Logarithmic X Axis",
+    "plot.log_y": "Logarithmic Y Axis",
+    "plot.grid_lines": "Show Grid Lines",
+    "plot.legend": "Show Legend",
+    "plot.right_axis": "Show Series on Right Axis",
+    "plot.cycle_type": "Cycle Chart Type",
+    "plot.cycle_complex": "Cycle Complex Part",
+    "plot.more_bins": "More Bins",
+    "plot.fewer_bins": "Fewer Bins",
+    "plot.export_png": "Export Plot as PNG…",
+    "plot.export_svg": "Export Plot as SVG…",
+    "plot.export_csv": "Export Plotted Data as CSV…",
+    "plot.add_dataset": "Add Dataset…",
+    "plot.type_line": "Line",
+    "plot.type_scatter": "Scatter",
+    "plot.type_density": "Density",
+    "plot.type_histogram": "Histogram",
+    "plot.complex_magnitude": "Magnitude",
+    "plot.complex_phase": "Phase",
+    "plot.complex_real": "Real Part",
+    "plot.complex_imag": "Imaginary Part",
+    "plot.clear_cache": "Clear Plot Cache…",
+}
+#: The checkable M4 actions (6.1), radios included.
+M4_CHECKABLE = (
+    "view.data_below",
+    "plot.log_x",
+    "plot.log_y",
+    "plot.grid_lines",
+    "plot.legend",
+    "plot.right_axis",
+    *M4_EXEMPT[:-1],
 )
 #: The Number Format radio ids of 6.1, in menu order.
 FORMAT_IDS = (
@@ -345,8 +503,11 @@ def test_every_action_has_a_shortcut_unless_exempt(
             assert action.shortcuts() == [], action_id
         else:
             assert action.shortcuts(), action_id
-    # M2's five, plus the Number Format radios (M3 6.1, 11.1 #11)
-    assert M2_EXEMPT | set(DATA_FORMAT_IDS) == SHORTCUT_EXEMPT
+    # M2's five, plus the Number Format radios (M3 6.1, 11.1 #11), plus M4's radios and Clear
+    # Plot Cache… (M4 6.1, 11.1 #19)
+    assert M2_EXEMPT | set(DATA_FORMAT_IDS) | set(M4_EXEMPT) == SHORTCUT_EXEMPT
+    assert set(PLOT_RADIO_IDS) | {"plot.clear_cache"} == set(M4_EXEMPT)
+    assert PLOT_RADIO_IDS == PLOT_TYPE_IDS + PLOT_COMPLEX_IDS == M4_EXEMPT[:-1]
     assert DATA_FORMAT_IDS == FORMAT_IDS
     assert len(DATA_FORMAT_IDS) == 3 + (FLOAT_DECIMALS_MAX + 1) + 3 + len(SEPARATORS) == 29
 
@@ -408,6 +569,12 @@ def test_mac_menus_show_command_symbols(registry_for: Callable[[str], ActionRegi
     assert registry.action("data.widen_column").shortcut().toString(native) == "⌥⌘]"
     assert registry.action("data.copy_headers").shortcut().toString(native) == "⌥⇧⌘C"
     assert registry.action("data.goto_row").toolTip() == "Go to Row… (⌘G)"
+    # the Plot menu (M4 6.1)
+    assert registry.action("plot.plot").shortcut().toString(native) == "⌥⌘L"
+    assert registry.action("plot.reset_zoom").shortcut().toString(native) == "⌘0"
+    assert registry.action("plot.export_png").shortcut().toString(native) == "⇧⌘E"
+    assert registry.action("plot.plot_selected").shortcut().toString(native) == "⌥⇧⌘L"
+    assert registry.action("view.center_plot").toolTip() == "Show Plot (⌥⌘2)"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -426,7 +593,7 @@ def test_menu_bar_entries_are_registry_actions(
         assert bar is host.menuBar()
     assert registry.build_menu_bar(host) is bar
     titles = [a.text().replace("&", "") for a in bar.actions()]
-    assert titles == ["File", "Edit", "Go", "View", "Data", "Help"]
+    assert titles == ["File", "Edit", "Go", "View", "Data", "Plot", "Help"]
     seen: set[str] = set()
     recent = 0
     for action in walk_menu(bar):
@@ -464,8 +631,11 @@ def test_theme_items_are_an_exclusive_radio_group(
         "data.pin_index",
         "data.time_as_number",
         *DATA_FORMAT_IDS,
+        *M4_CHECKABLE,
     ):
         assert registry.action(action_id).isCheckable(), action_id
+    unchecked = set(M4_SHORTCUT_IDS) - set(M4_CHECKABLE)
+    assert not any(registry.action(i).isCheckable() for i in unchecked)
 
 
 def test_recent_items(registry_for: Callable[[str], ActionRegistry], host: QMainWindow) -> None:
@@ -630,13 +800,57 @@ def test_row_dependent_texts(
 # ---------------------------------------------------------------------------------------------
 # enablement (4.16)
 # ---------------------------------------------------------------------------------------------
+def expected_plot_enabled(action_id: str, ctx: ActionContext) -> bool | None:
+    """M4 4.5.4's enablement table, written out again; ``None`` for an action it does not
+    name."""
+    ready = ctx.plot_ready
+    rules: dict[str, bool] = {
+        "plot.plot": ctx.dataset_selected and (not ctx.grid_focus or ctx.grid_column_plottable),
+        "plot.plot_selected": ctx.grid_shown and ctx.grid_plot_columns >= 1,
+        "plot.plot_row": ctx.grid_matrix,
+        "plot.use_as_x": ctx.grid_column_x,
+        "plot.add_dataset": ctx.plot_shown and ready and ctx.plot_series < 8,
+        "view.center_plot": ctx.dataset_selected,
+        "view.data_below": True,
+        "plot.log_x": ready and ctx.plot_kind != "histogram",
+        "plot.type_line": ready and ctx.plot_line_ok,
+        "plot.type_scatter": ready and ctx.plot_scatter_ok,
+        "plot.type_density": ready,
+        "plot.type_histogram": ready,
+        "plot.more_bins": ctx.plot_kind == "histogram",
+        "plot.fewer_bins": ctx.plot_kind == "histogram",
+        "plot.cycle_complex": ctx.plot_complex,
+        "plot.show_in_data": ctx.plot_point,
+        "plot.right_axis": ctx.plot_series >= 2 and ctx.plot_kind == "line",
+        "plot.clear_cache": ctx.plot_cache_known,
+    }
+    for action_id_ready in (
+        "plot.reset_zoom",
+        "plot.zoom_in",
+        "plot.zoom_out",
+        "plot.log_y",
+        "plot.grid_lines",
+        "plot.legend",
+        "plot.cycle_type",
+    ):
+        rules[action_id_ready] = ready
+    for export in ("plot.export_png", "plot.export_svg", "plot.export_csv"):
+        rules[export] = ready and ctx.plot_exportable
+    for radio in PLOT_COMPLEX_IDS:
+        rules[radio] = ctx.plot_complex
+    return rules.get(action_id)
+
+
 def expected_enabled(action_id: str, ctx: ActionContext) -> bool:
-    """The enablement table of M2 4.16 and M3 4.7, written out again (the test is the arbiter
-    of the implementation's table)."""
+    """The enablement table of M2 4.16, M3 4.7 and M4 4.5.4, written out again (the test is
+    the arbiter of the implementation's table)."""
     sel = ctx.selected
     kind = sel.kind if sel is not None else None
     more = kind in (Kind.MORE_BEFORE, Kind.MORE_AFTER)
     row_of_open = sel is not None and ctx.file_open and not more
+    plot = expected_plot_enabled(action_id, ctx)
+    if plot is not None:
+        return plot
     # Milestone 3 (4.7)
     if action_id in (
         "data.goto_row",
@@ -666,8 +880,13 @@ def expected_enabled(action_id: str, ctx: ActionContext) -> bool:
         return ctx.grid_columns_hidden >= 1
     if action_id == "data.time_as_number":
         return ctx.grid_time_column
-    if action_id == "edit.copy":  # M2 rule or the grid has focus
-        return ctx.text_focus or sel is not None or ctx.grid_focus
+    if action_id == "edit.copy":  # M2 rule, or the grid has focus, or the plot's selection (M4)
+        return (
+            ctx.text_focus
+            or sel is not None
+            or ctx.grid_focus
+            or (ctx.plot_focus and (ctx.plot_point or ctx.plot_bin))
+        )
     if action_id == "edit.copy_code":  # M2 rule or the Data tab shows a grid
         return row_of_open or ctx.grid_shown
     # Milestone 2 (4.16)
@@ -830,6 +1049,128 @@ def test_enablement_table_of_the_grid_fields(
     assert registry.action("data.hide_column").isEnabled()
 
 
+PLOT_FLAGS = (
+    "plot_shown",
+    "plot_focus",
+    "plot_ready",
+    "plot_complex",
+    "plot_point",
+    "plot_bin",
+    "plot_line_ok",
+    "plot_scatter_ok",
+    "plot_exportable",
+    "plot_cache_known",
+    "grid_column_plottable",
+    "grid_column_x",
+    "grid_matrix",
+    "dataset_selected",
+    "grid_shown",
+    "grid_focus",
+    "text_focus",
+)
+PLOT_KINDS = ("", "line", "scatter", "density", "histogram")
+
+
+def plot_matrix() -> Iterator[ActionContext]:
+    """M4's fields (4.5.4) over the tree selections: every flag flipped alone from the
+    defaults, every chart kind, the series counts around the limit of 8, the plottable column
+    counts, and 800 seeded random mixes (the full product is 2^17 x 5 x 5 x 4 x 3)."""
+    selections: list[RowRef | None] = [None, ref_of(Kind.DATASET)]
+    counts = {"plot_series": (0, 1, 2, 7, 8), "grid_plot_columns": (0, 1, 8, 10**6)}
+    defaults = ActionContext(None, False, None, 0, 0, 0, False, False, False, False)
+    bases: list[dict[str, Any]] = [{}]
+    bases += [{flag: not getattr(defaults, flag)} for flag in PLOT_FLAGS]
+    bases += [{"plot_kind": kind, "plot_ready": True} for kind in PLOT_KINDS]
+    bases += [{name: value} for name, values in counts.items() for value in values]
+    bases += [
+        {"plot_shown": True, "plot_ready": True, "plot_series": n} for n in counts["plot_series"]
+    ]
+    rng = random.Random(20261112)
+    for _ in range(800):
+        mix: dict[str, Any] = {flag: rng.random() < 0.5 for flag in PLOT_FLAGS}
+        mix["plot_kind"] = rng.choice(PLOT_KINDS)
+        mix.update({name: rng.choice(values) for name, values in counts.items()})
+        bases.append(mix)
+    for i, fields in enumerate(bases):
+        sel = selections[i % len(selections)]
+        yield context(selected=sel, file_open=sel is not None, files=1, **fields)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_enablement_table_of_the_plot_fields(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """M4 4.5.4's table over the plot matrix, every action checked against the full table
+    (M2, M3 and M4 rules together), and the corners spelled out."""
+    registry = registry_for(platform)
+    checked = 0
+    for ctx in plot_matrix():
+        registry.update_state(ctx)
+        for action_id, action in registry.all().items():
+            assert action.isEnabled() == expected_enabled(action_id, ctx), (action_id, ctx)
+            checked += 1
+    assert checked > 100_000
+    a = registry.action
+    # defaults: nothing shown, nothing selected
+    registry.update_state(context())
+    assert a("view.data_below").isEnabled()  # always (checkable, persisted)
+    assert a("plot.clear_cache").isEnabled()  # plot_cache_known defaults to True
+    for action_id in (*M4_SHORTCUT_IDS, *PLOT_RADIO_IDS):
+        if action_id != "view.data_below":
+            assert not a(action_id).isEnabled(), action_id
+    # Plot on the grid's column: only when that column can be plotted
+    registry.update_state(context(dataset_selected=True))
+    assert a("plot.plot").isEnabled()
+    assert a("view.center_plot").isEnabled()
+    registry.update_state(context(dataset_selected=True, grid_focus=True))
+    assert not a("plot.plot").isEnabled()
+    registry.update_state(
+        context(dataset_selected=True, grid_focus=True, grid_column_plottable=True)
+    )
+    assert a("plot.plot").isEnabled()
+    # Add Dataset… up to the 8-series limit
+    base = {"plot_shown": True, "plot_ready": True}
+    registry.update_state(context(**base, plot_series=7))
+    assert a("plot.add_dataset").isEnabled()
+    registry.update_state(context(**base, plot_series=8))
+    assert not a("plot.add_dataset").isEnabled()
+    # a histogram: Log X off with its reason, the bins on, Show Series on Right Axis off
+    registry.update_state(context(**base, plot_kind="histogram", plot_series=3))
+    assert not a("plot.log_x").isEnabled()
+    assert a("plot.log_x").toolTip() == LOG_X_HISTOGRAM_TIP
+    assert a("plot.log_x").statusTip() == LOG_X_HISTOGRAM_TIP
+    assert a("plot.more_bins").isEnabled()
+    assert a("plot.fewer_bins").isEnabled()
+    assert not a("plot.right_axis").isEnabled()
+    registry.update_state(context(**base, plot_kind="line", plot_series=2))
+    assert a("plot.log_x").isEnabled()
+    assert a("plot.log_x").toolTip().startswith("Logarithmic X Axis (")
+    assert a("plot.right_axis").isEnabled()
+    assert not a("plot.more_bins").isEnabled()
+    # X not sorted, too many points for a scatter
+    registry.update_state(context(**base, plot_line_ok=False, plot_scatter_ok=False))
+    assert not a("plot.type_line").isEnabled()
+    assert not a("plot.type_scatter").isEnabled()
+    assert a("plot.type_density").isEnabled()
+    assert a("plot.type_histogram").isEnabled()
+    # Copy of the readout: the focused plot's selected point, bar or bin
+    for flag in ("plot_point", "plot_bin"):
+        registry.update_state(context(plot_focus=True, **{flag: True}))
+        assert a("edit.copy").isEnabled(), flag
+    registry.update_state(context(plot_focus=True))
+    assert not a("edit.copy").isEnabled()
+    registry.update_state(context(plot_point=True))
+    assert not a("edit.copy").isEnabled()
+    assert a("plot.show_in_data").isEnabled()
+    # Plot Selected on the grid (also below the plot: grid_shown, 4.5.5)
+    registry.update_state(context(grid_shown=True, grid_plot_columns=1))
+    assert a("plot.plot_selected").isEnabled()
+    registry.update_state(context(grid_shown=False, grid_plot_columns=10**6))
+    assert not a("plot.plot_selected").isEnabled()
+    registry.update_state(context(plot_cache_known=False))
+    assert not a("plot.clear_cache").isEnabled()
+
+
 def test_play_slices_follows_the_context(registry_for: Callable[[str], ActionRegistry]) -> None:
     """``grid_playing`` drives Play Slices' check mark (Play unchecks itself at the last index,
     4.5.1); the others keep what the window set."""
@@ -951,11 +1292,13 @@ def test_data_menu_follows_section_6_1(
     ]
     assert menu_ids(submenu(bar, "menuGo"))[-2:] == ["-", "data.goto_row"]
     view = menu_ids(submenu(bar, "menuView"))
-    assert view[:7] == [
+    assert view[:9] == [  # M4 4.5.4: Show Plot after Show Data, Show Data Below Plot after it
         "view.sidebar",
         "view.inspector",
         "-",
         "view.center_data",
+        "view.center_plot",
+        "view.data_below",
         "view.center_summary",
         "-",
         "view.focus_tree",
@@ -979,6 +1322,9 @@ def test_grid_context_menu_entries_are_registry_actions(
             "edit.copy_code",
             "data.show_value",
             "-",
+            "plot.plot",  # M4 4.5.4
+            "plot.plot_selected",
+            "-",
             "data.hide_column",
             "data.show_columns",
             "data.move_column_left",
@@ -989,8 +1335,14 @@ def test_grid_context_menu_entries_are_registry_actions(
             "data.time_as_number",
             "data.pin_index",
         ],
-        "header": list(GRID_COLUMN_ACTION_IDS),
-        "index": ["data.select_all", "data.pin_index"],
+        "header": [
+            "plot.plot",  # M4 4.5.4
+            "plot.plot_selected",
+            "plot.use_as_x",
+            "-",
+            *GRID_COLUMN_ACTION_IDS,
+        ],
+        "index": ["data.select_all", "data.pin_index"],  # not a matrix: no Plot Row
         "corner": ["data.select_all", "data.pin_index"],
     }
     assert list(GRID_COLUMN_ACTION_IDS) == [
@@ -1015,10 +1367,199 @@ def test_grid_context_menu_entries_are_registry_actions(
                 assert action.shortcuts(), action.objectName()  # every entry has a key
         finally:
             shiboken6.delete(menu)
+    # a matrix's index menu starts with Plot Row (M4 4.5.4); the corner's is unchanged
+    registry.update_state(context(grid_matrix=True))
+    for area, want in (
+        ("index", ["plot.plot_row", "-", "data.select_all", "data.pin_index"]),
+        ("corner", ["data.select_all", "data.pin_index"]),
+    ):
+        menu = registry.grid_context_menu(area, host)  # type: ignore[arg-type]
+        try:
+            assert menu_ids(menu) == want, area
+            for action in walk_menu(menu):
+                assert registry.action(action.objectName()) is action
+                assert action.shortcuts(), action.objectName()
+        finally:
+            shiboken6.delete(menu)
+    assert registry.action("plot.plot_row").isEnabled()
     with pytest.raises(ValueError, match="grid area"):
         registry.grid_context_menu("rows", host)  # type: ignore[arg-type]
     # go.target is not how a reference cell is followed (Return or a click is, 4.4.7)
     assert all("go.target" not in want for want in expected.values())
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_plot_menu_follows_section_6_1(
+    registry_for: Callable[[str], ActionRegistry], host: QMainWindow, platform: str
+) -> None:
+    """Plot between Data and Help (4.5.4): 6.1's entries in the table's order in groups, each
+    Cycle action followed by its radio submenu, Clear Plot Cache… last; 6.1's texts; the radios
+    are exclusive groups with Line and Magnitude checked at start."""
+    registry = registry_for(platform)
+    bar = registry.build_menu_bar(host)
+    plot = submenu(bar, "menuPlot")
+    assert menu_ids(plot) == [
+        "plot.plot",
+        "plot.plot_selected",
+        "plot.plot_row",
+        "plot.use_as_x",
+        "-",
+        "plot.show_in_data",
+        "-",
+        "plot.reset_zoom",
+        "plot.zoom_in",
+        "plot.zoom_out",
+        "-",
+        "plot.log_x",
+        "plot.log_y",
+        "plot.grid_lines",
+        "plot.legend",
+        "plot.right_axis",
+        "-",
+        "plot.cycle_type",
+        "menu:menuChartType",
+        "plot.cycle_complex",
+        "menu:menuComplexPart",
+        "plot.more_bins",
+        "plot.fewer_bins",
+        "-",
+        "plot.export_png",
+        "plot.export_svg",
+        "plot.export_csv",
+        "-",
+        "plot.add_dataset",
+        "-",
+        "plot.clear_cache",
+    ]
+    assert menu_ids(submenu(plot, "menuChartType")) == list(PLOT_TYPE_IDS)
+    assert menu_ids(submenu(plot, "menuComplexPart")) == list(PLOT_COMPLEX_IDS)
+    assert [a.text().replace("&", "") for a in plot.actions() if a.menu() is not None] == [
+        "Chart Type",
+        "Complex Part",
+    ]
+    order = [a.objectName() for a in walk_menu(plot)]
+    assert set(order) == set(M4_SHORTCUT_IDS + M4_EXEMPT) - {"view.center_plot", "view.data_below"}
+    assert [i for i in ACTION_IDS if i.startswith("plot.")] == order  # ACTION_IDS: menu order
+    for action_id, text in M4_TEXTS.items():
+        assert registry.action(action_id).text() == text, action_id
+    registry.update_state(context(plot_ready=True, plot_complex=True))  # (a disabled one stays)
+    for group in (PLOT_TYPE_IDS, PLOT_COMPLEX_IDS):
+        assert [registry.action(i).isChecked() for i in group] == [True, False, False, False]
+        registry.action(group[2]).trigger()
+        assert [registry.action(i).isChecked() for i in group] == [False, False, True, False]
+        registry.action(group[2]).trigger()  # a radio stays checked when chosen again
+        assert registry.action(group[2]).isChecked()
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_plot_context_menu_holds_registry_actions_only(
+    registry_for: Callable[[str], ActionRegistry], host: QMainWindow, platform: str
+) -> None:
+    registry = registry_for(platform)
+    menu = registry.plot_context_menu(host)
+    try:
+        assert menu_ids(menu) == [
+            "plot.reset_zoom",
+            "plot.zoom_in",
+            "plot.zoom_out",
+            "-",
+            "plot.show_in_data",
+            "edit.copy",
+            "-",
+            "plot.log_x",
+            "plot.log_y",
+            "plot.grid_lines",
+            "plot.legend",
+            "-",
+            "plot.add_dataset",
+            "-",
+            "plot.export_png",
+            "plot.export_svg",
+            "plot.export_csv",
+        ]
+        assert menu.objectName() == "plotContextMenu"
+        assert menu.accessibleName() == "Plot actions"
+        assert menu.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        for action in walk_menu(menu):
+            assert registry.action(action.objectName()) is action
+            assert action.shortcuts(), action.objectName()  # every entry has a key
+    finally:
+        shiboken6.delete(menu)
+
+
+def test_plot_radios_cycles_and_bins(registry_for: Callable[[str], ActionRegistry]) -> None:
+    """The radios' values, Cycle Chart Type skipping disabled radios, Cycle Complex Part, the
+    bins steps through ``BIN_CHOICES``, and the checked radios following the plot."""
+    assert [chart_for_radio(i) for i in PLOT_TYPE_IDS] == [
+        "line",
+        "scatter",
+        "density",
+        "histogram",
+    ]
+    assert [part_for_radio(i) for i in PLOT_COMPLEX_IDS] == [
+        Selector.ABS,
+        Selector.PHASE,
+        Selector.REAL,
+        Selector.IMAG,
+    ]
+    for bad in ("plot.cycle_type", "plot.type_line ", "data.float_auto"):
+        with pytest.raises(KeyError):
+            chart_for_radio(bad)
+        with pytest.raises(KeyError):
+            part_for_radio(bad)
+    # line -> scatter -> density -> histogram -> line, skipping disabled radios (6.1)
+    seen = ["line"]
+    for _ in range(4):
+        seen.append(cycled_chart(seen[-1]))
+    assert seen == ["line", "scatter", "density", "histogram", "line"]
+    assert cycled_chart("line", scatter_ok=False) == "density"
+    assert cycled_chart("histogram", line_ok=False) == "scatter"
+    assert cycled_chart("histogram", line_ok=False, scatter_ok=False) == "density"
+    assert cycled_chart("density", line_ok=False, scatter_ok=False) == "histogram"
+    assert cycled_chart("scatter", line_ok=False, scatter_ok=False) == "density"
+    assert cycled_chart("") == "line"
+    assert cycled_chart("", line_ok=False) == "scatter"
+    parts: list[Selector] = [Selector.ABS]
+    for _ in range(4):
+        parts.append(cycled_part(parts[-1]))
+    assert parts == [Selector.ABS, Selector.PHASE, Selector.REAL, Selector.IMAG, Selector.ABS]
+    assert cycled_part(Selector.VALUE) == Selector.ABS
+    assert cycled_part("imag") == Selector.ABS
+    # bins: the next and previous BIN_CHOICES entry, held at both ends
+    assert BIN_CHOICES[0] == 10
+    assert BIN_CHOICES[-1] == 2_400
+    for i, bins in enumerate(BIN_CHOICES):
+        assert stepped_bins(bins, 1) == BIN_CHOICES[min(i + 1, len(BIN_CHOICES) - 1)]
+        assert stepped_bins(bins, -1) == BIN_CHOICES[max(i - 1, 0)]
+    assert stepped_bins(101, 1) == BIN_CHOICES[BIN_CHOICES.index(100) + 1]  # snapped first
+    assert stepped_bins(10**9, 1) == 2_400
+    assert stepped_bins(-5, -1) == 10
+    # checked radios: the chart drawn (plot_kind) and the part the window sets
+    registry = registry_for("linux")
+    a = registry.action
+    for chart, radio in zip(
+        ("scatter", "density", "histogram", "line"),
+        PLOT_TYPE_IDS[1:] + PLOT_TYPE_IDS[:1],
+        strict=True,
+    ):
+        registry.update_state(context(plot_ready=True, plot_kind=chart))
+        assert [i for i in PLOT_TYPE_IDS if a(i).isChecked()] == [radio]
+    registry.update_state(context())  # no plot: the last chart stays checked
+    assert [i for i in PLOT_TYPE_IDS if a(i).isChecked()] == ["plot.type_line"]
+    triggered: list[bool] = []
+    for radio_id in PLOT_RADIO_IDS:
+        a(radio_id).triggered.connect(triggered.append)
+    for part, radio in zip(
+        (Selector.IMAG, "phase", Selector.REAL, Selector.ABS),
+        ("plot.complex_imag", "plot.complex_phase", "plot.complex_real", "plot.complex_magnitude"),
+        strict=True,
+    ):
+        registry.set_plot_part(part)
+        assert [i for i in PLOT_COMPLEX_IDS if a(i).isChecked()] == [radio]
+    registry.set_plot_part(Selector.VALUE)  # a real series: unchanged
+    assert [i for i in PLOT_COMPLEX_IDS if a(i).isChecked()] == ["plot.complex_magnitude"]
+    registry.update_state(context(plot_ready=True, plot_kind="histogram"))
+    assert triggered == []  # neither runs a handler
 
 
 def test_number_format_radios_and_cycles(
@@ -1183,6 +1724,110 @@ def test_m3_shortcuts_pass_the_os_and_layout_checks(
     }
     assert takeovers == {portable(k): v for k, v in GRID_OVERRIDES[platform].items()}
     assert all(i not in M3_SHORTCUT_IDS for i in takeovers.values())  # M3 adds no grid key
+
+
+#: Reserved for later milestones (M5 command palette ⌘K / Ctrl+K, M5 Settings ⌘,) [RV3].
+RESERVED_LATER = ("Ctrl+K", "Ctrl+,")
+#: Keys the plot view handles itself while it has focus (6.2), and the series list's Delete and
+#: Backspace (rule 0.20, rv03_shortcuts.py's PLOT_KEYS).
+PLOT_KEYS = (
+    "R", "+", "=", "-", "Left", "Right", "Up", "Down", "Shift+Left", "Shift+Right", "Shift+Up",
+    "Shift+Down", "Home", "End", "Return", "Enter", "Escape", "Menu", "Shift+F10", "Tab",
+    "Shift+Tab", "Ctrl+Left", "Ctrl+Right", "Space", "PgUp", "PgDown", "Delete", "Backspace",
+)  # fmt: skip
+_NAV_KEYS = {
+    "Home", "End", "Up", "Down", "Left", "Right", "PgUp", "PgDown", "Tab", "Space", "Return",
+    "Enter", "Esc", "Escape",
+}  # fmt: skip
+
+
+def _shortcut_problems(registry: ActionRegistry, platform: str) -> list[str]:
+    """rv03_shortcuts.py's checks of the 23 M4 actions with shortcuts, on the live table."""
+    reserved = {portable(r) for r in RESERVED[platform]}
+    later = {portable(r) for r in RESERVED_LATER}
+    owners: dict[str, list[str]] = {}
+    for action_id, action in registry.all().items():
+        for seq in shortcuts(action):
+            owners.setdefault(seq, []).append(action_id)
+    problems: list[str] = []
+    for action_id in M4_SHORTCUT_IDS:
+        seqs = shortcuts(registry.action(action_id))
+        if not seqs:
+            problems.append(f"{action_id} has no shortcut")
+        for seq in seqs:
+            if not seq:
+                problems.append(f"{action_id} does not parse")
+            if len(owners[seq]) > 1:
+                problems.append(f"{action_id} {seq} collides with {owners[seq]}")
+            if seq in reserved:
+                problems.append(f"{action_id} {seq} is reserved by the OS")
+            if seq in later:
+                problems.append(f"{action_id} {seq} is reserved for a later milestone")
+            if platform != "darwin" and "Ctrl+Alt" in seq:
+                problems.append(f"{action_id} {seq} uses Ctrl+Alt (AltGr on Windows/Linux)")
+            key = "+" if seq.endswith("++") else seq.split("+")[-1]
+            mods = seq[: -len(key)].rstrip("+")
+            if "Shift" in mods and key.isdigit():
+                problems.append(f"{action_id} {seq} is a shifted digit (layout dependent)")
+            if not mods and (key in _NAV_KEYS or len(key) == 1):
+                problems.append(f"{action_id} {seq} is a plain key (rule 0.20)")
+            if platform == "darwin" and key in ("=", "-", "8", "\\") and mods == "Ctrl+Alt":
+                problems.append(f"{action_id} {seq} is a macOS Zoom key")
+    problems.extend(
+        f"the plot key {portable(key)} is bound to {owner}"
+        for key in PLOT_KEYS
+        for owner in owners.get(portable(key), [])
+        if not owner.startswith("tree.")  # the tree view's own widget shortcuts
+    )
+    return problems
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_m4_shortcuts_pass_the_os_and_layout_checks(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """rv03_shortcuts.py folded in [RV3]: the 23 M4 actions with shortcuts and the 9 exempt
+    ones against the live table (121 actions): 0 problems on darwin, win32 and linux; only
+    Zoom In and Zoom Out use layout-dependent punctuation (11.2); no menu sequence is a grid
+    key beyond M3's override list."""
+    registry = registry_for(platform)
+    assert len(ACTION_IDS) == 89 + len(M4_SHORTCUT_IDS) + len(M4_EXEMPT) == 121
+    assert _shortcut_problems(registry, platform) == []
+    punctuation = sorted(
+        action_id
+        for action_id in M4_SHORTCUT_IDS
+        for seq in shortcuts(registry.action(action_id))
+        if seq.split("+")[-1] in ("=", "-", "[", "]", ".", "\\") or seq.endswith("++")
+    )
+    assert punctuation == ["plot.zoom_in", "plot.zoom_out"]
+    takeovers = {
+        seq: action_id for seq, action_id in menu_sequences(registry).items() if seq in grid_keys()
+    }
+    assert takeovers == {portable(k): v for k, v in GRID_OVERRIDES[platform].items()}
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_the_shortcut_check_finds_planted_problems(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """The folded check is not vacuous: a collision, an OS-reserved and a later-reserved
+    sequence, AltGr, a shifted digit, a plain key and a bound plot key are each reported."""
+    registry = registry_for(platform)
+    planted = {
+        "plot.plot": "Ctrl+O",  # collides with file.open
+        "plot.plot_row": RESERVED[platform][0],
+        "plot.use_as_x": "Ctrl+K",
+        "plot.legend": "Ctrl+Alt+K" if platform != "darwin" else "Ctrl+Alt+=",
+        "plot.more_bins": "Ctrl+Shift+5" if platform != "darwin" else "Alt+Shift+5",
+        "plot.fewer_bins": "R",
+    }
+    for action_id, seq in planted.items():
+        registry.action(action_id).setShortcuts([QKeySequence(seq)])
+    registry.action("view.memory").setShortcuts([QKeySequence("Delete")])
+    problems = _shortcut_problems(registry, platform)
+    for action_id in planted:
+        assert any(p.startswith(action_id) for p in problems), (action_id, problems)
+    assert any("bound to view.memory" in p for p in problems), problems
 
 
 class _NoBrowse:

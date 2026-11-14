@@ -18,7 +18,13 @@ sources, ``zoo_external.h5`` and its raw file too), then walks the file under te
    131,372 and ``/grid_1e10x1e6``'s 10^6 columns) and every slider of the slice bar moved to
    its last index, and the walk waits again (the current cell must be the last one and every
    slider at its end).
-4. Close every file.
+4. Then (M4 8.7) its Plot tab (View > Show Plot): the walk waits for the first painted curve
+   (a plot frame after the chart first had something to draw: a line, scatter points, a
+   histogram or a density), the designed empty state of 4.6 or the error state; then the Data
+   tab again. It never waits for a plot's full refinement (``/grid_1e10x1e6``,
+   ``/contig_200g``, ``/series_1e9``): the plot's scans are cancelled when the walk leaves
+   the dataset.
+5. Close every file.
 
 Pass: the visited links equal a core walk's (``child_entries`` breadth first, pages of 1,000,
 hard-link cycles counted once and not entered, as the tree detects them from ancestor
@@ -29,9 +35,14 @@ addresses); the file row is FILE exactly when core opens the file; no unhandled 
 presentation (``ErrorInfo.internal`` False), the grid's included; one grid view (a
 ``GridService.open``) per DATASET row the walk selected; the grid meets exactly the designed
 refusals of ``EXPECTED_REFUSALS`` at the rig's 512 MiB (where ``/bigchunk_128m`` reads and only
-the 2 GiB chunk is refused), each shown as that dataset's error state; after closing, every
-handle is closed and ``hdf5_caches`` is back to 0. The walk's runtime per file is printed and
-attached to the JUnit XML (``robustness_walk_s``).
+the 2 GiB chunk is refused), each shown as that dataset's error state; one plot shown
+(``PlotPanel.show_dataset``) per DATASET row selected, each ending in a painted curve, an empty
+state or an error state, and the plot meets exactly the refusals of ``EXPECTED_PLOT_REFUSALS``
+(``PlotService.failed`` and the error states while the walk waits for the plot), which no longer
+depend on how many files the worker holds (it closes idle files before a scan plans, M4 3.7);
+the worker's pid is the one it started with and its PING reports no Qt module loaded; after
+closing, every handle is closed and ``hdf5_caches`` is back to 0. The walk's runtime per file
+is printed and attached to the JUnit XML (``robustness_walk_s``).
 
 The walk runs from a 1 ms ``PreciseTimer`` inside one ``qtbot.waitUntil``: each step starts as
 soon as the previous one has loaded (a 10 ms poll per row would cost over a minute for zoo.h5).
@@ -72,6 +83,7 @@ from tinyh5.core.util import MiB
 from tinyh5.services.page_cost import PAGE_SIZE
 from tinyh5.services.requests import Priority
 from tinyh5.services.types import Kind
+from tinyh5.services.worker_protocol import WOp
 from tinyh5.ui.main_window import MainWindow
 from tinyh5.ui.tree.model import FNode
 
@@ -112,6 +124,21 @@ EXPECTED_REFUSALS: Final[dict[str, frozenset[tuple[str, str, str]]]] = {
     "bad_filter.h5": frozenset({("/gz", "first", "FilterUnavailableError")}),
     "huge_sparse.h5": frozenset({("/bigchunk_2g", "first", "ChunkTooLargeError")}),
 }
+#: The designed refusals the plot steps meet at the rig's 512 MiB (worker share 76.8 MiB), per
+#: file: (dataset, error kind), from ``PlotService.failed`` and the plot's error state while the
+#: walk waits for the first painted curve (M4 8.7). Nothing else may fail.
+EXPECTED_PLOT_REFUSALS: Final[dict[str, frozenset[tuple[str, str]]]] = {
+    "bad_corrupt.h5": frozenset(
+        {("/corrupt/fl", "CorruptFileError"), ("/corrupt/gz", "CorruptFileError")}
+    ),
+    "bad_truncated.h5": frozenset(
+        {("/tail/late", "CorruptFileError"), ("/tail/partial", "CorruptFileError")}
+    ),
+    "bad_filter.h5": frozenset({("/gz", "FilterUnavailableError")}),
+    "huge_sparse.h5": frozenset({("/bigchunk_2g", "ChunkTooLargeError")}),
+}
+#: The chart phases in which a plot draws (the content page).
+PLOT_ACTIVE: Final = frozenset({"coarse", "scanning", "ready"})
 
 
 # ---------------------------------------------------------------------------------------------
@@ -194,6 +221,13 @@ class Walker(QObject):
         self.grid_outcomes: list[GridOutcome] = []
         self._grid_stage: str | None = None
         self._stage_kinds: set[str] = set()
+        #: The plot (M4 8.7): the outcome of each DATASET row's Plot tab and the error kinds
+        #: it met while the walk waited for it.
+        self.plot_outcomes: list[PlotOutcome] = []
+        self._plot_stage: str | None = None
+        self._plot_kinds: set[str] = set()
+        self._plot_data_ns: int | None = None
+        self._grid_done = False
         self._next = 0
         self._current: str | None = None
         self._attrs: list[str] | None = None
@@ -205,7 +239,13 @@ class Walker(QObject):
         self.timer.setInterval(1)
         self.timer.timeout.connect(self._tick)
         grid = rig.services.grid
-        self._signals = ((grid.tilesReady, self._on_tiles), (grid.failed, self._on_failed))
+        plot = rig.services.plot
+        self._signals = (
+            (grid.tilesReady, self._on_tiles),
+            (grid.failed, self._on_failed),
+            (plot.failed, self._on_plot_failed),
+            (rig.window.plot_panel().controller.pointsChanged, self._on_plot_points),
+        )
         for signal, slot in self._signals:
             signal.connect(slot)
 
@@ -224,6 +264,17 @@ class Walker(QObject):
     def _on_failed(self, failed: Any) -> None:
         if failed.path == self._current and failed.error.kind != "Cancelled":
             self._stage_kinds.add(failed.error.kind)
+
+    def _on_plot_points(self, _series: object) -> None:
+        # after the panel's own slot, which hands the arrays to the view: a frame that starts
+        # from now on draws them
+        controller = self.rig.window.plot_panel().controller
+        if self._plot_stage == "show" and self._plot_data_ns is None and _plot_has_data(controller):
+            self._plot_data_ns = time.perf_counter_ns()
+
+    def _on_plot_failed(self, failed: Any) -> None:
+        if self._plot_stage == "show" and failed.error.kind != "Cancelled":
+            self._plot_kinds.add(failed.error.kind)
 
     @property
     def done(self) -> bool:
@@ -332,8 +383,13 @@ class Walker(QObject):
                 return
             if not self._show_more_step():
                 return
-            if self.kinds.get(current) == Kind.DATASET and not self._grid_step(current):
-                return
+            if self.kinds.get(current) == Kind.DATASET:
+                if not self._grid_done:
+                    if not self._grid_step(current):
+                        return
+                    self._grid_done = True
+                if not self._plot_step(current):
+                    return
             self.selected += 1
             self._current = None
         if self._next >= len(self.to_select):
@@ -346,6 +402,7 @@ class Walker(QObject):
             self._fail(f"{path} is not a visible row to select")
             return
         self._current = path
+        self._grid_done = False
         self._stage_kinds = set()
         rig.view.select_flat(flat)
         self._attrs = None
@@ -437,12 +494,120 @@ class Walker(QObject):
         self._grid_stage = None
         return True
 
+    def _plot_step(self, path: str) -> bool:
+        """The Plot tab of the selected dataset (M4 8.7): View > Show Plot, wait for the first
+        painted curve, the empty state or the error state (:meth:`_plot_outcome`), then the
+        Data tab again. True when done."""
+        window = self.rig.window
+        if self._plot_stage is None:
+            action = window.registry.action("view.center_plot")
+            if not action.isEnabled():
+                self._fail(f"{path}: View > Show Plot is disabled")
+                return False
+            self._plot_stage = "show"
+            self._plot_kinds = set()
+            self._plot_data_ns = None
+            action.trigger()
+            self._wait_for(f"the plot of {path}")
+            return False
+        panel = window.plot_panel()
+        if self._plot_stage == "show":
+            outcome = self._plot_outcome(path)
+            if outcome is None:
+                self._what = f"the plot of {path} ({_plot_state(window)})"
+                self._overdue()
+                return False
+            kinds = set(self._plot_kinds)
+            c = panel.controller
+            if outcome == "error":
+                error = c.error if c.error is not None else panel._inspect_error
+                if error is not None:
+                    kinds.add(error.kind)
+            self.plot_outcomes.append(PlotOutcome(path, outcome, str(c.phase), frozenset(kinds)))
+            self._plot_stage = "back"
+            action = window.registry.action("view.center_data")
+            if not action.isEnabled():
+                self._fail(f"{path}: View > Show Data is disabled")
+                return False
+            action.trigger()
+            self._wait_for(f"the Data tab of {path} again")
+            return False
+        if not (
+            window.center().page() == "data" and window.grid_panel().current() == (self.fid, path)
+        ):
+            self._what = f"the Data tab of {path} again ({_plot_state(window)})"
+            self._overdue()
+            return False
+        self._plot_stage = None
+        return True
+
+    def _plot_outcome(self, path: str) -> str | None:
+        """``"curve"``, ``"empty"`` or ``"error"`` once the Plot tab shows ``path``'s plot
+        that way (its page applied); None while it is still loading or has drawn nothing."""
+        window = self.rig.window
+        panel = window.plot_panel()
+        c = panel.controller
+        if window.center().page() != "plot" or panel.current() != (self.fid, path):
+            return None
+        if panel.sync_pending() or panel.state.loading_pending():
+            return None
+        page = panel.state.state()
+        if page in ("empty", "error"):
+            return page
+        if page != "content" or c.phase not in PLOT_ACTIVE or panel.view is None:
+            return None
+        since = self._plot_data_ns
+        if since is None:
+            return None
+        painted = any(
+            part == "plot" and start >= since for part, start, _ms in panel.paint_trace.entries()
+        )
+        return "curve" if painted else None
+
+    def plot_refusals(self) -> set[tuple[str, str]]:
+        return {(o.path, kind) for o in self.plot_outcomes for kind in o.kinds}
+
     def _note_stage(self, path: str, stage: str, phase: str) -> None:
         self.grid_outcomes.append(GridOutcome(path, stage, phase, frozenset(self._stage_kinds)))
 
     def refusals(self) -> Counter[str]:
         """Error kinds over the viewports the walk reached (one per kind and viewport)."""
         return Counter(kind for o in self.grid_outcomes for kind in o.kinds)
+
+
+@dataclass(frozen=True)
+class PlotOutcome:
+    """One dataset's Plot tab in the walk: ``"curve"`` (a frame painted after something to
+    draw arrived), ``"empty"`` or ``"error"``, the controller's phase then and the error kinds
+    met while the walk waited."""
+
+    path: str
+    outcome: str
+    phase: str
+    kinds: frozenset[str]
+
+
+def _plot_has_data(c: Any) -> bool:
+    """The plot's chart has something to draw: a line series' points, a scatter series'
+    points, a histogram or a density."""
+    chart = c.chart
+    if chart == "histogram":
+        return c.histogram() is not None
+    if chart == "density":
+        return c.density() is not None
+    series = range(len(c.styles))
+    if chart == "scatter":
+        return any((pts := c.scatter(i)) is not None and pts[0].shape[0] > 0 for i in series)
+    return any((d := c.drawn(i)) is not None and d.x.shape[0] > 0 for i in series)
+
+
+def _plot_state(window: MainWindow) -> str:
+    panel = window.plot_panel()
+    c = panel.controller
+    return (
+        f"center {window.center().page()}; plot {panel.current()} phase {c.phase} chart "
+        f"{c.chart} page {panel.state.state()} status {c.status_text()!r}"
+    )
 
 
 @dataclass(frozen=True)
@@ -514,6 +679,18 @@ def test_walk_every_object(
         return int(real_open(view, file_id, path))
 
     service.open = spy_open  # type: ignore[method-assign]
+    plot_shows: list[str] = []
+    plot_panel = rig.window.plot_panel()
+    real_show = plot_panel.show_dataset
+
+    def spy_show(file_id: int, path: str, *, spec: Any = None) -> None:
+        if file_id == fid:
+            plot_shows.append(path)
+        real_show(file_id, path, spec=spec)
+
+    plot_panel.show_dataset = spy_show  # type: ignore[method-assign]
+    worker = rig.services.worker
+    pid = worker.pid
     t0 = time.perf_counter()
     fids = rig.open_paths(paths)
     fid = fids[target]
@@ -526,12 +703,15 @@ def test_walk_every_object(
         walker.close()
     walked_s = time.perf_counter() - t0
     refusals = walker.refusals()
+    plotted = Counter(o.outcome for o in walker.plot_outcomes)
     summary = (
         f"{file_name}: {len(walker.visited):,} links visited, {walker.selected:,} rows "
         f"selected, {walker.shown_more:,} Show more ({len(walker.attr_errors)} refused or "
         f"failed), {len(walker.datasets_selected):,} datasets shown in the grid "
         f"({len(walker.grid_outcomes):,} viewports, refusals {dict(sorted(refusals.items()))}), "
-        f"{len(rig.errors):,} errors delivered, {walked_s:.1f} s"
+        f"{len(walker.plot_outcomes):,} plots ({dict(sorted(plotted.items()))}, refusals "
+        f"{sorted(walker.plot_refusals())}), {len(rig.errors):,} errors delivered, "
+        f"{walked_s:.1f} s"
     )
     record_property("robustness_walk_s", round(walked_s, 2))
     record_property("robustness_walk", summary)
@@ -558,6 +738,24 @@ def test_walk_every_object(
     assert met == EXPECTED_REFUSALS.get(file_name, frozenset()), met
     for o in walker.grid_outcomes:  # a refusal is shown as the dataset's error state
         assert (o.phase == "error") == bool(o.kinds), o
+
+    # the plot (M4 8.7): one plot per DATASET row the walk selected, the expected designed
+    # refusals only, each shown as the plot's error state; the worker lived through the walk
+    assert plot_shows == walker.datasets_selected
+    assert [o.path for o in walker.plot_outcomes] == walker.datasets_selected
+    assert walker.plot_refusals() == EXPECTED_PLOT_REFUSALS.get(file_name, frozenset()), [
+        o for o in walker.plot_outcomes if o.kinds
+    ]
+    for plot_outcome in walker.plot_outcomes:  # a refusal is shown as the plot's error state
+        if plot_outcome.kinds:
+            assert plot_outcome.outcome == "error", plot_outcome
+    assert worker.pid == pid, (pid, worker.pid)
+    replies: list[Any] = []
+    worker.submit(WOp.PING, file_path="", file_key=(0, 0, 0, 0), on_reply=replies.append)
+    rig.qtbot.waitUntil(lambda: bool(replies), timeout=WAIT_MS)
+    assert replies[0].ok, replies[0]
+    assert replies[0].value["qt_modules"] == [], replies[0].value
+    assert replies[0].value["pid"] == pid
 
     # close everything: every handle closes, the caches go back to 0
     for open_id, _name in model.files():

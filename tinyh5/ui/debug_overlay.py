@@ -7,7 +7,9 @@ data font and refreshed at 4 Hz while shown: watchdog ticks, lateness p50 / p99 
 stall's duration and attributed task, I/O queue depth and busy task, worker state, budget
 used / total and (Milestone 3, 4.7 [TS5]) the data grid's paint times: the last paint of a grid
 part and the 95th percentile over the paints its ``PaintTrace`` keeps (tile applications and
-opens, which the trace also records, are not paints). Showing it starts the watchdog if it is
+opens, which the trace also records, are not paints); Milestone 4 (4.5.6) adds the plot's frame
+times beside them, from the plot panel's own ``PaintTrace`` (:meth:`DebugOverlay.set_plot_trace`;
+an export's render, ``"plot export"``, is not a frame). Showing it starts the watchdog if it is
 not running (the app runs the watchdog only while the overlay is shown or ``TINYH5_WATCHDOG=1``,
 4.20); hiding it stops a watchdog it started. The ``view.debug_overlay`` action calls
 :meth:`DebugOverlay.toggle`. UI thread only.
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "NOT_PAINTS",
+    "PLOT_NOT_PAINTS",
     "REFRESH_MS",
     "DebugOverlay",
     "IoStatusSource",
@@ -52,6 +55,9 @@ log = logging.getLogger(__name__)
 REFRESH_MS: Final = 250
 #: ``PaintTrace`` parts that are not paints (the controller's opens and tile applications).
 NOT_PAINTS: Final = frozenset({"open", "tiles"})
+#: Plot ``PaintTrace`` parts that are not frames on screen: an export's render into an image
+#: (``PlotView`` records frames as ``"plot"``, exports as ``"plot export"``).
+PLOT_NOT_PAINTS: Final = frozenset({"plot export"})
 
 
 class IoStatusSource(Protocol):
@@ -72,11 +78,13 @@ def _ms(value: float) -> str:
     return f"{value:,.1f}"
 
 
-def paint_summary(entries: Sequence[tuple[str, int, float]]) -> str:
-    """The overlay's grid line for ``PaintTrace`` entries ``(part, started_ns, duration_ms)``:
-    ``"last 1.2 ms (cells) · p95 3.4 ms · 512 paints"`` (nearest-rank 95th percentile over the
-    paints kept), or ``"no paints yet"``."""
-    paints = [(part, ms) for part, _ns, ms in entries if part not in NOT_PAINTS]
+def paint_summary(
+    entries: Sequence[tuple[str, int, float]], *, not_paints: frozenset[str] = NOT_PAINTS
+) -> str:
+    """The overlay's grid (or plot) line for ``PaintTrace`` entries ``(part, started_ns,
+    duration_ms)``: ``"last 1.2 ms (cells) · p95 3.4 ms · 512 paints"`` (nearest-rank 95th
+    percentile over the paints kept; parts in ``not_paints`` left out), or ``"no paints yet"``."""
+    paints = [(part, ms) for part, _ns, ms in entries if part not in not_paints]
     if not paints:
         return "no paints yet"
     last_part, last_ms = paints[-1]
@@ -100,6 +108,7 @@ class DebugOverlay(QWidget):
         worker: WorkerStateSource | None = None,
         budget: MemoryBudget | None = None,
         paint_trace: UiTraceSource | None = None,
+        plot_trace: UiTraceSource | None = None,
     ) -> None:
         super().__init__(parent)
         self._watchdog = watchdog
@@ -108,6 +117,7 @@ class DebugOverlay(QWidget):
         self._worker = worker
         self._budget = budget
         self._paint_trace = paint_trace
+        self._plot_trace = plot_trace
         self._started_watchdog = False
         self._lines: list[str] = []
         self.setObjectName("debugOverlay")
@@ -152,6 +162,13 @@ class DebugOverlay(QWidget):
         """The data grid's ``PaintTrace`` entries (``GridController.paint_trace.entries``), or
         ``None`` when no grid exists (the line then reads "not connected")."""
         self._paint_trace = source
+        if self.is_active():
+            self.refresh()
+
+    def set_plot_trace(self, source: UiTraceSource | None) -> None:
+        """The plot panel's ``PaintTrace`` entries (``PlotPanel.paint_trace.entries``, M4
+        4.5.6), or ``None`` when no plot panel exists (the line then reads "not connected")."""
+        self._plot_trace = source
         if self.is_active():
             self.refresh()
 
@@ -211,6 +228,7 @@ class DebugOverlay(QWidget):
             lines.append(f"Budget     {fmt_bytes(snap.used)} / {fmt_bytes(snap.total)}{over}")
         else:
             lines.append("Budget     not connected")
+        lines.append(f"Plot paint {self._plot_text()}")
         lines.append(f"Grid paint {self._paint_text()}")
         return lines
 
@@ -223,6 +241,17 @@ class DebugOverlay(QWidget):
         except Exception:
             log.warning("reading the grid's paint trace failed", exc_info=True)
             self._paint_trace = None
+            return "not connected"
+
+    def _plot_text(self) -> str:
+        source = self._plot_trace
+        if source is None:
+            return "not connected"
+        try:
+            return paint_summary(source(), not_paints=PLOT_NOT_PAINTS)
+        except Exception:
+            log.warning("reading the plot's paint trace failed", exc_info=True)
+            self._plot_trace = None
             return "not connected"
 
     # ------------------------------------------------------------------ Qt overrides

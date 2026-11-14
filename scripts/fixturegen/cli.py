@@ -76,8 +76,9 @@ def estimate_bytes(name: str, profile: Profile) -> int:
     """
     match name:
         case "huge_sparse":
-            # ci (12 chunks): 13,539,579 B, of which the two constant big chunks are 715,760 B
-            # and 11,451,817 B and /grid_1e10x1e6 (12 int64 chunks at every profile) 714,034 B;
+            # ci (12 chunks): 13,649,013 B, of which the two constant big chunks are 715,760 B
+            # and 11,451,817 B, /grid_1e10x1e6 (12 int64 chunks at every profile) 714,034 B and
+            # Milestone 4's /series_1e9 (16 Zstd chunks of 4 MiB at every profile) 109,434 B;
             # a written 1024 x 1024 chunk compresses to about 50-60 KB.
             return 16 * _MIB + profile.sparse_chunks * 128 * _KIB
         case "huge_contig":

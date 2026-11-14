@@ -4,9 +4,11 @@ The CI ``memory-cap`` (Linux) and ``memory`` (macOS, Windows) jobs run only the 
 tests, and the Linux and Windows jobs have not run: the repository has no remote (8.8, 11.2).
 So this test, not marked ``memory``, runs :mod:`tests.system.session_main` with exactly the
 command and environment those jobs give it (:func:`~tests.system.session_main.session_argv`,
-:func:`~tests.system.session_main.session_env`, without ``systemd-run``) on a 3-jump step list,
-and checks the session's pass rule on its JSON; ``test_memory_session.py`` runs the 500 jumps.
-macOS only: the local test suite runs here.
+:func:`~tests.system.session_main.session_env`, without ``systemd-run``) on a 3-jump step list
+followed by the plot steps of M4 8.6 (plot 3 columns full-range, zoom 20x, build a histogram,
+plot a 10^9-point column), and checks the session's pass rule, the plot checks included, on
+its JSON; ``test_memory_session.py`` runs the 500 jumps. macOS only: the local test suite runs
+here.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from typing import Final
 import pytest
 
 from tests.conftest import FixtureStore
-from tests.system.session_main import DATASETS, MODULE, SEED
+from tests.system.session_main import DATASETS, MODULE, PLOT_STEPS, SEED
 from tests.system.test_memory_session import check_session, run_session, summary
 
 pytestmark = [
@@ -45,8 +47,13 @@ def test_the_session_command_runs_end_to_end(fixtures: FixtureStore, tmp_path: P
         "show the six datasets",
         "jumps",
         "jump to the end of each dataset",
+        *PLOT_STEPS,
     ]
     assert result["datasets"] == [f"{f}:{p}" for f, p in DATASETS]
-    for key in ("baseline", "files_open", "end", "watchdog", "budget", "latency_ms"):
+    for key in ("baseline", "files_open", "end", "watchdog", "budget", "latency_ms", "plot"):
         assert key in result, key
+    assert [step["step"] for step in result["plot"]] == list(PLOT_STEPS)
+    assert result["watchdog"]["stalls_longest"] == sorted(
+        result["watchdog"]["stalls_longest"], key=lambda stall: -stall[0]
+    )
     check_session(result, jumps=SHORT_JUMPS)  # the watchdog's limits need the 500-jump window

@@ -28,6 +28,10 @@ dataset again restores offsets, current cell, selection, dimensions, slider indi
 layout and the "Show Times as Numbers" columns [UX25]. Go to Row, scrolling and slice changes
 never touch navigation history.
 
+The plot's linked cursor (M4 contract 4.5.3 [UX7]) goes through :meth:`GridPanel.show_point`
+(the grid shown, hidden behind another tab, or below the plot) or, when the grid is not ready,
+through ``show_dataset(pending_bbox=..., pending_column=...)``, applied once the dataset is open.
+
 The panel follows its file: a refresh or a change on disk (``fileRefreshed``,
 ``fileStateChanged`` "changed"/"gone") re-opens the view under a new epoch
 (``GridController.refresh``), a closed file drops its saved states.
@@ -41,6 +45,7 @@ from __future__ import annotations
 import collections
 import dataclasses
 import logging
+import operator
 import posixpath
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final, cast
@@ -318,6 +323,8 @@ class GridPanel(QWidget):
         #: every refresh the panel asks for, as the controller's own counter does).
         self._file_gens: dict[int, int] = {}
         self._pending_bbox: _BBox | None = None
+        #: the logical column a plotted point makes current once the dataset is open (M4 4.5.3)
+        self._pending_column: int | None = None
         self._fatal: ErrorInfo | None = None
         self._open_texts: set[str] = set()
         self._open_notes: tuple[str, ...] = ()
@@ -462,28 +469,65 @@ class GridPanel(QWidget):
         path: str,
         *,
         pending_bbox: tuple[tuple[int, int], ...] | None = None,
+        pending_column: int | None = None,
     ) -> None:
         """Show the dataset at ``path`` of ``file_id`` (the view it had when last shown, from
-        :attr:`states`). ``pending_bbox`` (a followed region reference: per dimension
-        ``[start, stop)``) selects that box on the row and column dimensions and moves the
-        sliders to its start once the dataset is open. Showing the dataset already shown keeps
-        its view (a pending box is still applied)."""
+        :attr:`states`). ``pending_bbox`` (a followed region reference, or a plotted point's
+        cell: per dimension ``[start, stop)``) selects that box on the row and column
+        dimensions and moves the sliders to its start once the dataset is open;
+        ``pending_column`` (a logical column: the plotted compound field, M4 4.5.3 [UX7]) then
+        becomes the current column, at the box's first row (with no box: at the current row),
+        with only that cell selected. Showing the dataset already shown keeps its view
+        (pending targets are still applied)."""
         file_id = int(file_id)
         bbox = None if pending_bbox is None else tuple((int(a), int(b)) for a, b in pending_bbox)
+        column = None if pending_column is None else operator.index(pending_column)
         if self._current == (file_id, path) and self.controller.phase != "idle":
-            if bbox is not None:
+            if bbox is not None or column is not None:
                 self._pending_bbox = bbox
+                self._pending_column = column
                 if self.controller.phase == "ready":
                     self._apply_pending()
             return
         self._leave(save=True)
         self._current = (file_id, path)
         self._pending_bbox = bbox
+        self._pending_column = column
         state = None
         if bbox is None:
             state = self.states.get(file_id, self._file_gens.get(file_id, 0), path)
         self.state.show_loading()
         self.controller.open(file_id, path, state)
+
+    def show_point(self, index: tuple[int, ...], logical: int | None) -> bool:
+        """The linked cursor (M4 4.5.3 [UX7]): with the dataset shown and ready (the grid
+        visible, hidden behind another tab, or below the plot), move the sliders to ``index``
+        (one position per dimension of the dataset), then go to the row ``index`` gives on the
+        row dimension and make ``logical`` the current column (``None`` keeps the current
+        column), its cell alone selected; True. Otherwise False: nothing changes and the caller
+        keeps a pending target (``show_dataset(pending_bbox=..., pending_column=...)``)."""
+        c = self.controller
+        spec, geometry = c.spec, c.geometry
+        if self._current is None or c.phase != "ready" or spec is None or geometry is None:
+            return False
+        point = tuple(operator.index(i) for i in index)
+        if spec.row_dim < 0 or len(point) != len(spec.shape) or c.rows.count == 0:
+            return False
+        target = spec
+        for dim in spec.sliders:
+            target = target.with_index(dim, point[dim])
+        if target != spec:
+            if self._value_cell is not None:
+                self.popup.close()  # its cell belongs to the old slice
+                self._value_cell = None
+            if self.slicebar is not None:
+                self.slicebar.set_spec(target)
+            c.set_slice(target)
+            self._update_readouts()
+        column = None if logical is None else operator.index(logical)
+        c.goto(GotoTarget(point[spec.row_dim], column))
+        self._update_position()
+        return True
 
     def clear(self) -> None:
         """Leave the dataset: its view state is saved in :attr:`states`, the controller
@@ -632,6 +676,7 @@ class GridPanel(QWidget):
         self.gobar.close_bar()
         self._current = None
         self._pending_bbox = None
+        self._pending_column = None
         self._fatal = None
         self._copy_failure = None
         self._value_cell = None
@@ -821,13 +866,22 @@ class GridPanel(QWidget):
         bar.deleteLater()
 
     def _apply_pending(self) -> None:
-        """Select a followed region's bounding box (sliders at its start), once open."""
+        """Select a followed region's bounding box (sliders at its start), then make the
+        pending column current, once open."""
         bbox, self._pending_bbox = self._pending_bbox, None
+        column, self._pending_column = self._pending_column, None
         c = self.controller
         spec, geometry = c.spec, c.geometry
-        if bbox is None or spec is None or geometry is None or c.phase != "ready":
+        if spec is None or geometry is None or c.phase != "ready":
             return
-        if spec.row_dim < 0 or len(bbox) != len(spec.shape) or c.rows.count == 0:
+        if spec.row_dim < 0 or c.rows.count == 0:
+            return
+        if bbox is None:
+            if column is not None:  # the current row, that column
+                c.goto(GotoTarget(c.selection.current[0], column))
+                self._update_position()
+            return
+        if len(bbox) != len(spec.shape):
             return
         target = spec
         for dim in spec.sliders:
@@ -854,6 +908,10 @@ class GridPanel(QWidget):
             c0, c1 = 0, lay.visual_count
         else:
             c0, c1 = 0, 1
+        if column is not None:  # a plotted point: its row, the plotted field current
+            c.goto(GotoTarget(r0, column))
+            self._update_position()
+            return
         c.goto(GotoTarget(r0, lay.logical(c0)))
         selection = c.selection
         selection.click(r1 - 1, c1 - 1)
@@ -933,7 +991,7 @@ class GridPanel(QWidget):
         self._fatal = None
         self._build_open_banners(opened)
         self._build_slicebar()
-        if self._pending_bbox is not None:
+        if self._pending_bbox is not None or self._pending_column is not None:
             self._apply_pending()
         self._update_readouts()
         self._update_position()

@@ -15,6 +15,14 @@ describe a dataset with one object (M3 contract 4.2.8 [RD6][UX2]). Its snapshots
 ``decoded_strings`` while their file is open; closing or refreshing a file drops what the Slicer
 knows about it, and :meth:`IoContext.close_all` closes the Slicer before the handles.
 
+Milestone 4 (contract 4.2.7, 3.9): with a ``cache_root`` the context owns the plot's disk cache
+(:attr:`IoContext.plot_cache`, one :class:`~tinyh5.services.plot_cache.PlotCache`; without a
+root the disk cache is off and nothing is written) and at most :data:`PYRAMID_READERS_MAX` open
+:class:`~tinyh5.core.pyramidfile.PyramidReader` s of its files (:meth:`IoContext.pyramid_reader`,
+least recently used closed first), which :meth:`IoContext.close_readers` and
+:meth:`IoContext.close_all` (before the handles) close. The first use of the cache in a session
+removes temporary files older than ``TEMP_MAX_AGE_S`` (writers that died, 3.9).
+
 The ``job_*`` functions are the units ``BrowseService`` submits to the ``IoService``, always as
 ``functools.partial(job, **plain_values)``; each runs on the I/O thread as ``job(ctx, token)``
 and returns plain records of ``services/types.py`` (the payload rule of contract 3.3).
@@ -37,8 +45,10 @@ import logging
 import os
 import sys
 import time
-from collections.abc import Callable, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Final
 
 from tinyh5.core.budget import DECODED_STRINGS, MemoryBudget
@@ -58,6 +68,7 @@ from tinyh5.core.nodeinfo import (
     list_attrs,
     read_attr,
 )
+from tinyh5.core.pyramidfile import PyramidReader
 from tinyh5.core.slicer import Slicer
 from tinyh5.core.util import KiB, MiB, ceil_div, fmt_shape, measure_graph_bytes
 from tinyh5.services.badges import BADGE_SLICE_MS, BadgeRows, compute_badges
@@ -65,6 +76,7 @@ from tinyh5.services.colspec import CONVENTION_NAMES
 from tinyh5.services.describe import PREVIEW_CHARS, format_value
 from tinyh5.services.errorinfo import error_info
 from tinyh5.services.page_cost import PAGE_SIZE
+from tinyh5.services.plot_cache import CACHE_CAP_DEFAULT, PlotCache
 from tinyh5.services.requests import CancelToken, Continue, ViewKey
 from tinyh5.services.statprobe import StatProbe
 from tinyh5.services.types import (
@@ -87,6 +99,7 @@ __all__ = [
     "EXTERNAL_NOT_CHECKED_NOTE",
     "EXTERNAL_STAT_TIMEOUT_S",
     "MDC_RAISE_STEP",
+    "PYRAMID_READERS_MAX",
     "ROOT_ATTR_VALUE_LIMIT",
     "IoContext",
     "attr_text_nbytes",
@@ -120,6 +133,8 @@ EXTERNAL_NOT_CHECKED_NOTE: Final = (
 #: Bytes of each fixed-size root attribute :meth:`IoContext.root_attrs` keeps (convention names
 #: only; M3 contract 4.2.8).
 ROOT_ATTR_VALUE_LIMIT: Final = 4 * KiB
+#: Open plot cache readers kept by :meth:`IoContext.pyramid_reader` (contract 4.2.7).
+PYRAMID_READERS_MAX: Final = 8
 #: Group hints kept per file (index type of listed groups); the oldest are forgotten first.
 _MAX_HINTS_PER_FILE: Final = 4_096
 #: Link kinds of inspected paths kept per file (see ``_OpenFile.link_kinds``).
@@ -238,6 +253,11 @@ class IoContext:
 
     ``mdc_ceiling`` and ``handle_mdc_max`` are test hooks for contract 7.1: the highest cap
     :meth:`tune_metadata` may apply and the cap each handle starts with.
+
+    ``cache_root`` is the plot's disk-cache folder (``AppPaths.cache_dir / "pyramids"``); with
+    ``None`` (the default, every test and custom factory) the disk cache is off: no cache file
+    is looked up, read or written, and ``AppPaths.default()`` is never used as a fallback
+    (M4 contract 4.2.7, 13 L-4).
     """
 
     def __init__(
@@ -247,6 +267,7 @@ class IoContext:
         stat_probe: StatProbe | None = None,
         mdc_ceiling: int = MDC_CEILING,
         handle_mdc_max: int = MDC_MAX_SIZE,
+        cache_root: Path | None = None,
     ) -> None:
         if not 0 < handle_mdc_max <= mdc_ceiling <= MDC_CEILING:
             raise ValueError(
@@ -259,6 +280,76 @@ class IoContext:
         self.handle_mdc_max = int(handle_mdc_max)
         self._files: dict[int, _OpenFile] = {}
         self._slicer: Slicer | None = None
+        self._cache_root: Path | None = None if cache_root is None else Path(cache_root)
+        self._cache_cap = CACHE_CAP_DEFAULT
+        self._plot_cache: PlotCache | None = None
+        self._cache_cleaned = False
+        #: cache path -> open reader, least recently used first
+        self._readers: OrderedDict[str, PyramidReader] = OrderedDict()
+
+    # ------------------------------------------------------------------ plot cache
+    @property
+    def cache_root(self) -> Path | None:
+        """The disk cache's folder, or ``None`` (the disk cache is off). Thread: any."""
+        return self._cache_root
+
+    @property
+    def plot_cache(self) -> PlotCache | None:
+        """The plot's disk cache (one :class:`PlotCache` with the current cap), or ``None``
+        when the context has no ``cache_root``. Its first use in a session removes temporary
+        files older than ``TEMP_MAX_AGE_S`` (3.9; failures are only logged). Thread: I/O."""
+        if self._cache_root is None:
+            return None
+        cache = self._plot_cache
+        if cache is None:
+            cache = self._plot_cache = PlotCache(self._cache_root, self._cache_cap)
+        if not self._cache_cleaned:
+            self._cache_cleaned = True
+            try:
+                cache.cleanup_temps()
+            except Exception:  # cleaning saves disk only: the plot goes on
+                log.warning("cleaning the plot cache %s failed", self._cache_root, exc_info=True)
+        return cache
+
+    def set_plot_cache_cap(self, cap: int) -> None:
+        """The disk cache's cap in bytes (0: nothing is written) for later lookups and
+        decisions. Thread: I/O."""
+        cap = int(cap)
+        if cap < 0:
+            raise ValueError(f"the plot cache cap must not be negative, not {cap}")
+        self._cache_cap = cap
+        if self._plot_cache is not None:
+            self._plot_cache.cap = cap
+
+    def pyramid_reader(self, path: str) -> PyramidReader:
+        """The open :class:`PyramidReader` of the cache file ``path``, opened on first use; at
+        most :data:`PYRAMID_READERS_MAX` stay open (the least recently used is closed first).
+        Raises what opening raises (``FileNotFoundError``, ``CacheFileError``); nothing is kept
+        then. Thread: I/O."""
+        key = os.fspath(path)
+        reader = self._readers.get(key)
+        if reader is not None and not reader.closed:
+            self._readers.move_to_end(key)
+            return reader
+        self._readers.pop(key, None)
+        reader = PyramidReader(key)
+        self._readers[key] = reader
+        while len(self._readers) > PYRAMID_READERS_MAX:
+            _, oldest = self._readers.popitem(last=False)
+            _close_reader(oldest)
+        return reader
+
+    def close_readers(self, paths: Collection[str]) -> None:
+        """Close the readers of the cache files ``paths`` (unknown ones are ignored).
+        Thread: I/O."""
+        for path in paths:
+            reader = self._readers.pop(os.fspath(path), None)
+            if reader is not None:
+                _close_reader(reader)
+
+    def reader_paths(self) -> list[str]:
+        """Cache files with an open reader, least recently used first (tests)."""
+        return list(self._readers)
 
     @property
     def slicer(self) -> Slicer:
@@ -319,8 +410,9 @@ class IoContext:
             entry.handle.close()
 
     def close_all(self) -> None:
-        """Close the Slicer, then every handle (the I/O thread's ``finally``). A later use of
-        :attr:`slicer` creates a new one."""
+        """Close the plot cache's readers, the Slicer, then every handle (the I/O thread's
+        ``finally``). A later use of :attr:`slicer` creates a new one."""
+        self.close_readers(list(self._readers))
         slicer, self._slicer = self._slicer, None
         if slicer is not None:
             try:
@@ -497,6 +589,13 @@ class IoContext:
             root=root,
             root_page=page,
         )
+
+
+def _close_reader(reader: PyramidReader) -> None:
+    try:
+        reader.close()
+    except Exception:  # closing a descriptor of a cache file must not stop the others
+        log.warning("closing the plot cache file %s failed", reader.path, exc_info=True)
 
 
 def _remember[K, V](table: dict[K, V], key: K, value: V, limit: int) -> None:

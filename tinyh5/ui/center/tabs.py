@@ -1,11 +1,12 @@
-"""The center's Data | Summary tab bar, shown above the center stack for dataset rows only
-(M3 contract 4.5.5, 7 #1 [UX1]).
+"""The center's Data | Plot | Summary tab bar, shown above the center stack for dataset rows
+only (M3 contract 4.5.5, 7 #1; M4 contract 4.5.1, 7 #1 [UX1]).
 
-:class:`CenterTabs` holds two tabs, "Data" and "Summary". ``tabChosen("data" | "summary")`` is
-emitted when the user picks a tab (a click, or the arrow keys while the bar has focus);
-:meth:`CenterTabs.set_tab` shows a tab without emitting it (the window restores the persisted
-choice, ``center/dataset_tab``, and follows the View menu's Show Data / Show Summary). The
-window hides the bar for every row that is not a dataset. UI thread only.
+:class:`CenterTabs` holds three tabs, "Data", "Plot" and "Summary", in that order (Plot is the
+middle tab, M4 7 #1). ``tabChosen("data" | "plot" | "summary")`` is emitted when the user picks a
+tab (a click, or the arrow keys while the bar has focus); :meth:`CenterTabs.set_tab` shows a tab
+without emitting it (the window restores the persisted choice, ``center/dataset_tab``, and
+follows the View menu's Show Data / Show Plot / Show Summary). The window hides the bar for
+every row that is not a dataset. UI thread only.
 """
 
 from __future__ import annotations
@@ -20,15 +21,16 @@ from tinyh5.ui.errors import guarded
 
 __all__ = ["TAB_TEXTS", "CenterTabs"]
 
-_TABS: Final[tuple[DatasetTab, ...]] = ("data", "summary")
+_TABS: Final[tuple[DatasetTab, ...]] = ("data", "plot", "summary")
 #: The visible text of each tab, in order.
-TAB_TEXTS: Final[dict[DatasetTab, str]] = {"data": "Data", "summary": "Summary"}
+TAB_TEXTS: Final[dict[DatasetTab, str]] = {"data": "Data", "plot": "Plot", "summary": "Summary"}
 
 
 class CenterTabs(QTabBar):
-    """Data | Summary (objectName "centerTabs", accessible name "Dataset views")."""
+    """Data | Plot | Summary (objectName "centerTabs", accessible name "Dataset views"); each
+    tab's tooltip reads "Show the dataset's data" / "… plot" / "… summary"."""
 
-    tabChosen = Signal(object)  # noqa: N815  Literal["data", "summary"]
+    tabChosen = Signal(object)  # noqa: N815  Literal["data", "plot", "summary"]
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)

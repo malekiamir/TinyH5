@@ -5,8 +5,8 @@ inspect and plot on a 4 GB laptop without freezing, exhausting memory or crashin
 shape the design: every read is a bounded hyperslab whose cost is estimated first; one global
 memory budget covers every byte TinyH5 holds; the UI thread never touches HDF5; files open
 read-only; features are identical on Windows, macOS and Linux; and no file, however broken,
-takes the app down. Milestones 1 (core), 2 (browse) and 3 (data grid) are built; the plots and
-scans of Milestones 4-5 are designed here, not yet code.
+takes the app down. Milestones 1 (core), 2 (browse), 3 (data grid) and 4 (plots) are built;
+Milestone 5's exports and column statistics are not yet code.
 
 ## 1. Module map
 
@@ -29,6 +29,10 @@ that reads dataset values**; unallocated contiguous data served as fill, 2-D sla
 an 8 MiB file span, one NodeInfo per dataset shared with the Inspector), `blockcache`;
 `scrollmap` (exact 64-bit scroll arithmetic in Python ints: thumb, wheel, keys); `refs`
 (`RefCell` records of object and region references, and one `H5Lvisit` walk that finds paths).
+Plots add `decimate` (M4 on int64 bucket edges that follow the device pixels; a 64× pyramid of
+first, last, extremes with their rows, non-finite counts), `stats` (streaming moments, exact
+re-binning histograms, 2-D grids, sortedness), `pyramidfile` (the cache file, positioned I/O,
+never mmap) and `Slicer.fill_runs` (rows that unwritten storage fills: counted, never read).
 
 **services** (QF modules may run in the worker). `io_service`: the I/O thread and its queue.
 `io_context` (QF): the I/O thread's open files and every I/O job. `browse`: `BrowseService`, the
@@ -44,7 +48,11 @@ the QF modules `gridgeom` (column layout, 64-bit selection, slice spec, tile key
 geometry), `goto` (Go to Row's grammar), `timefmt`, `colspec` and `cells` (one column spec per
 leaf field and every value renderer), `grid_types` (the payloads) and `grid_jobs` (the I/O
 thread's grid jobs), and `grid_service` (`GridService`, the grid's facade: I/O thread or
-worker, generations, copy tasks, the address → path cache).
+worker, generations, copy tasks, the address → path cache). Plots add the QF modules
+`plot_types` (payloads), `plot_axes` (axis kinds, overflow-safe time coordinates, readouts in
+the grid's texts), `plot_scan` (the step-wise column scanner of the I/O thread and the worker),
+`plot_jobs` (the I/O thread's plot jobs), `plot_cache` (content-addressed pyramid files under
+the cache folder, 1 GiB cap, LRU) and `plot_service` (`PlotService`, the plots' facade).
 
 **ui**. `tree/` (flat tree model, view, delegate, filter, panel), `inspector/`, `center/`
 (welcome, object summary, empty selection), `breadcrumb`, `statusbar` (memory gauge, tasks),
@@ -56,9 +64,13 @@ index, row labels, cells, two 64-bit `LogicalScrollBar`s; the cells part is a `Q
 shell that only gives focus and a screen-reader table of the visible window), `painter`,
 `controller` (one dataset view's state and requests), `tilestore`, `textcache`, `a11y`,
 `slicebar`, `gobar`, `valuecard` and `panel` (`GridPanel`: banners, states, position line).
-`center/tabs` shows Data | Summary for datasets. The UI calls `BrowseService` and
-`GridService` and receives their signals; it never sees an h5py object, a file handle or a core
-exception.
+`plot/` is the Plot tab: `runtime` imports pyqtgraph on a helper thread after the first paint;
+only `view` (`PlotView`), `axes`, `items`, `viewbox` and `export` touch pyqtgraph (rule R13);
+`controller` holds one plot's levels, previews, views, leases and its single-flight throttle;
+`state`, `picker` (the series panel) and `panel` (`PlotPanel`: states, banners, the grid below
+the plot). `center/tabs` shows Data | Plot | Summary for datasets. The UI calls
+`BrowseService`, `GridService` and `PlotService` and receives their signals; it never sees an
+h5py object, a file handle or a core exception.
 
 ## 2. Thread and process model
 
@@ -91,8 +103,14 @@ exception.
   a fourth crash in 60 s leaves it unavailable, with degraded texts and a Restart action.
   The grid adds three jobs: `LOCATE_ADDRS` (the paths of reference targets, one link walk at
   1.2-1.4 µs per link), `CONVENTIONS` (variable-length convention attributes such as CF `units`)
-  and `READ_CELL` (the full text of a cell value above 64 KiB). Milestones 4-5 add the long
-  scans. Milestone 3 adds no thread: a third GIL-active thread tripled the UI's stalls.
+  and `READ_CELL` (the full text of a cell value above 64 KiB). Milestone 3 adds no thread: a
+  third GIL-active thread tripled the UI's stalls.
+- **Plots (M4)** add no long-lived thread. The worker runs `SCAN` and `M4_RANGE` as step
+  jobs: one read window (8 MiB, or one larger chunk) per step, the cancel slot checked before
+  each read, a `WProgress` partial every 100 ms, re-queued with a fresh sequence so jobs of one
+  priority alternate; files no queued job uses are closed before a scan plans. Short helper
+  threads `tinyh5-pgimport` (the pyqtgraph import) and `tinyh5-export` (a PNG encode or file
+  write) create no QObject; no plot code touches HDF5 or a cache file on the UI thread.
 - **Allocator policy.** On macOS every gzip chunk decode otherwise leaves its decoded size in
   the process footprint for good (libmalloc's large cache), so the app re-executes itself once
   at start with `MallocLargeCache=0`, and the worker and every test process get it too; on Linux
@@ -140,6 +158,9 @@ viewport may force up to 1.5 MiB; the open dataset's column specs, the address �
 (10,000 per file) and the per-dataset view states (32) are charged there too, and a copy's TSV
 borrows while it is built. A temporary raise approved for a chunk larger than `hdf5_caches`
 holds a one-chunk cache, forced into that account, until Stop Raise or another selection.
+Plots reserve in `plot_buffers` without borrowing (levels kept per column, at most 8 MiB each;
+previews, views, the scatter image, histogram and density grids); a refusal draws a coarser
+level, stops the preview or halves the grid. Worker scans reserve in the worker's own share.
 
 **Cost estimator** (core, before every read). `peak` = output + one block (vlen estimates
 included) + decode memory (one or two chunks, or a virtual dataset's largest source chunk) +
@@ -209,3 +230,19 @@ Slider steps go through a single-flight throttle (the newest index is read once 
 is done); reference targets are located by the worker and cached per file; Copy builds its TSV
 on the I/O thread in 20 ms slices; failures of tiles appear in their cells and in a banner below
 the grid, and a whole-dataset failure as the Data tab's error state with Details and Copy.
+
+## 5. Life of a plot request
+
+1. *Open.* `PlotService.open` bumps the generation; `job_plot_open` (I/O thread) reads specs,
+   `fill_runs`, a decode estimate and the cache, and picks a flow: **cached** (levels from the
+   file), **constant** (arithmetic), **I/O scan** (≤ 48 MiB decoded), **worker scan**, or
+   **coarse only** (no worker).
+2. *Coarse preview:* the I/O thread reads whole chunks (1 MiB windows of contiguous data) in a
+   bit-reversed spread, one per continuation, for 400 ms; dotted joins, an "Approximate" chip.
+3. *Scan:* one pass per dataset builds pyramid, statistics and sortedness; deltas every 100 ms;
+   a scan of ≥ 1 s commits its levels to a cache file with `os.replace`.
+4. *Zoom and pan:* each event redraws from the levels in memory; then one `ViewRequest` in
+   flight (latest wins, no bump) gets raw M4 on the pixel grid up to 24 MiB decoded, else the
+   file's finer levels, and once settled the worker's exact M4 up to 256 MiB; a result is
+   applied only to the range and pixel grid it was made for. Histograms and densities are
+   worker scans; leaving a dataset cancels its scans.

@@ -590,6 +590,41 @@ def test_huge_reads_hit_exact_offsets(fixtures: FixtureStore, walker: Walker) ->
         # The first and the last chunk are written: value = row * 10**6 + col (exact in int64).
         np.testing.assert_array_equal(values, grid_rows[:, None] * 10**6 + grid_cols[None, :])
     assert int(walk.values[(grid["path"], "read-end")][-1, -1]) == 10**16 - 1
+    # Milestone 4's /series_1e9: 10**9 float64 rows in 4 MiB zstd chunks, the first and the
+    # (partial) last chunk written with the saw of contract 8.1.4, every other row NaN.
+    records = fixtures.info("huge_sparse")
+    assert sorted(records) == [
+        "bigchunk_128m",
+        "bigchunk_2g",
+        "grid_1e10x1e6",
+        "series_1e9",
+        "sparse",
+    ]
+    assert len(walk.objects) == 1 + len(records)  # the root and its five datasets
+    series = records["series_1e9"]
+    (rows,) = series["shape"]
+    assert rows == 10**9
+    assert series["chunk_bytes"] == 4 * MiB
+    assert series["fillvalue"] == "nan"
+    chunk_rows = series["chunks"][0]
+    assert {0, rows // chunk_rows} <= set(series["written_chunks"])
+    reads = edge_selections((rows,))
+    assert [op for op, _ in reads] == ["read-start", "read-end"]
+    for op, selection in reads:
+        assert isinstance(selection, tuple)
+        (span,) = selection
+        assert isinstance(span, slice)
+        i = np.arange(span.start, span.stop, dtype=np.int64)
+        want = (i % 65_536 - 32_768).astype(np.float64)
+        want = np.where(i % 999_983 == 11, -1e6, np.where(i % 1_000_003 == 7, 1e6, want))
+        values = walk.values[(series["path"], op)]
+        assert values.dtype == np.dtype("<f8")
+        np.testing.assert_array_equal(values, want)
+    start = walk.values[(series["path"], "read-start")]
+    assert (float(start[7]), float(start[11])) == (1e6, -1e6)  # both spikes in the first rows
+    assert float(walk.values[(series["path"], "read-end")][-1]) == float(
+        (rows - 1) % 65_536 - 32_768
+    )
 
 
 # ------------------------------------------------------------------------------ files that change

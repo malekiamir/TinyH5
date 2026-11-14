@@ -4,7 +4,8 @@ actions a panel shows (contract 4.11, 7.5).
 :meth:`ErrorPresenter.present` maps an error and the context it happened in (``"file"``: a
 failed open; ``"object"``: inspecting or summarising an object; ``"attr"``: reading an
 attribute value; ``"page"``: listing a group's links; ``"data"``: reading a dataset's values
-for the data grid, M3) to a :class:`Presentation`. Panels show it with ``ErrorState`` or a
+for the data grid, M3; ``"plot"``: reading or scanning a dataset's values for its plot, M4) to a
+:class:`Presentation`. Panels show it with ``ErrorState`` or a
 ``Banner`` and wire each action id to exactly one handler:
 
 ========================  ====================================================================
@@ -42,6 +43,11 @@ computes them with :func:`raise_room` and :func:`raise_warn_room` from the budge
   :data:`RAISE_REFUSED_HINT` ("Reading one chunk needs 4.0 GB; this computer has 4.0 GB.").
 
 The M2 contexts ignore the two limits and keep their M2 offers.
+
+The plot context (M4 contract 4.5.4 [UX17]) is the data context with its own words: the generic
+title "Cannot plot these values", and the [raise_budget] label "Plot with a temporary {size}
+raise" (:func:`raise_label` with ``verb="Plot"``); the three raise bands and
+``BudgetExceededError``'s raise offer apply to it as they do to ``"data"``.
 
 Also here: :func:`guarded`, the decorator that keeps a UI slot's exception from escaping into
 Qt (logged once per class and method, contract 3.7). Thread: UI (the presenter itself is pure).
@@ -92,7 +98,11 @@ __all__ = [
     "without_settings",
 ]
 
-type Context = Literal["file", "object", "attr", "page", "data"]
+type Context = Literal["file", "object", "attr", "page", "data", "plot"]
+
+#: Contexts that read a dataset's values: the raise bands of 13 L-1 and a raise offered for a
+#: ``BudgetExceededError`` (M3 4.5.5, M4 4.5.4).
+_VALUE_CONTEXTS: Final[frozenset[str]] = frozenset({"data", "plot"})
 
 #: A temporary raise is offered while the budget plus the raise stays within this share of the
 #: computer's memory ceiling (M3 lead note 13 L-1: "unless the read would need more than 90 %").
@@ -178,9 +188,10 @@ def budget_raise(error: ErrorInfo) -> int | None:
     return None
 
 
-def raise_label(nbytes: int) -> str:
-    """Label of the [raise_budget] action: "Read with a temporary 80 MB raise"."""
-    return f"Read with a temporary {fmt_bytes(nbytes)} raise"
+def raise_label(nbytes: int, verb: str = "Read") -> str:
+    """Label of the [raise_budget] action: "Read with a temporary 80 MB raise" (the plot
+    context passes ``verb="Plot"``: "Plot with a temporary 3.5 GB raise")."""
+    return f"{verb} with a temporary {fmt_bytes(nbytes)} raise"
 
 
 def memory_ceiling_bytes() -> int:
@@ -260,14 +271,16 @@ _GENERIC_TITLES: Final[dict[Context, str]] = {
     "attr": "Cannot read this attribute",
     "page": "Cannot list the links of this group",
     "data": "Cannot read these values",
+    "plot": "Cannot plot these values",
 }
 
 
 def _raise_bands(
     text: _Text, error: ErrorInfo, raise_room: int | None, raise_warn_room: int | None
 ) -> _Text:
-    """The data context's raise offer within this computer's memory (13 L-1): kept, kept with
-    the warning sentence, or replaced by the "this computer has" hint and Copy Details."""
+    """The data and plot contexts' raise offer within this computer's memory (13 L-1): kept,
+    kept with the warning sentence, or replaced by the "this computer has" hint and Copy
+    Details."""
     if not any(action == RAISE_BUDGET for action, _ in text.actions):
         return text
     amount = budget_raise(error)
@@ -289,6 +302,7 @@ def _raise_bands(
 
 def _text(error: ErrorInfo, context: Context) -> _Text:
     kind = error.kind
+    verb = "Plot" if context == "plot" else "Read"
     name = _file_name(error)
     actions: tuple[tuple[str, str], ...]
     message = error.user_message
@@ -333,11 +347,11 @@ def _text(error: ErrorInfo, context: Context) -> _Text:
         return _Text("Filter not available", message, hint, "warning", "warning", _COPY)
     if kind == "ChunkTooLargeError":
         amount = budget_raise(error)
-        actions = ((RAISE_BUDGET, raise_label(amount)),) if amount is not None else _COPY
+        actions = ((RAISE_BUDGET, raise_label(amount, verb)),) if amount is not None else _COPY
         return _Text("Chunk too large for memory budget", message, hint, "error", "error", actions)
     if kind == "BudgetExceededError":
-        amount = budget_raise(error) if context in ("attr", "data") else None
-        actions = ((RAISE_BUDGET, raise_label(amount)),) if amount is not None else _RETRY
+        amount = budget_raise(error) if context in ("attr", *_VALUE_CONTEXTS) else None
+        actions = ((RAISE_BUDGET, raise_label(amount, verb)),) if amount is not None else _RETRY
         return _Text("Not enough memory budget", message, hint, "error", "error", actions)
     if kind == "UnsupportedDtypeError":
         return _Text("Values cannot be displayed", message, hint, "warning", "warning", _COPY)
@@ -374,12 +388,13 @@ class ErrorPresenter:
         raise_warn_room: int | None = None,
     ) -> Presentation:
         """The presentation of ``error`` raised in ``context`` (table of contract 7.5; the
-        data context of M3 4.5.5). ``raise_room`` / ``raise_warn_room`` bound the data
-        context's temporary raise (module notes; ``None``: no such bound)."""
+        data context of M3 4.5.5; the plot context of M4 4.5.4). ``raise_room`` /
+        ``raise_warn_room`` bound the data and plot contexts' temporary raise (module notes;
+        ``None``: no such bound)."""
         if context not in _GENERIC_TITLES:
             raise ValueError(f"unknown error context {context!r}")
         text = _text(error, context)
-        if context == "data":
+        if context in _VALUE_CONTEXTS:
             banded = _raise_bands(text, error, raise_room, raise_warn_room)
             if banded.message != text.message:  # the raise warning: Copy carries it too
                 error = dataclasses.replace(error, user_message=banded.message)

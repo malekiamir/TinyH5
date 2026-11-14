@@ -20,13 +20,18 @@ Added by wave 3 (W3-A):
 * ``services``: the real ``AppServices`` of ``app.build_services``: a thread-mode ``IoService``
   (payload checks on), the real ``WorkerClient`` (its process is spawned on the first
   event-loop pass), ``BrowseService``, the data grid's ``GridService`` (``services.grid``, M3
-  4.3), stat probe, budget bridge, sample file, on a 512 MiB budget. Shut down after the test
-  (the grid service first); the shutdown must be clean, every HDF5 cache and every stored
-  tile's ``read_scratch`` lease released.
+  4.3), the plot service (``services.plot``, M4 4.3; its disk cache under the test's
+  ``app_paths.cache_dir``), stat probe, budget bridge, sample file, on a 512 MiB budget. Shut
+  down after the test (the plot service first, then the grid service); the shutdown must be
+  clean, every HDF5 cache, every stored tile's ``read_scratch`` lease and every
+  ``plot_buffers`` lease released.
 * ``make_main_window``: ``make_main_window(**kwargs)`` builds a ``MainWindow`` on ``services``,
   the ``icons_theme`` theme and the ``settings`` INI (``settings=`` another one, ``platform=``
-  another shortcut table, ``show=False``), restores its layout and shows it. Every window made
-  is released, closed and deleted after the test.
+  another shortcut table, ``show=False``), restores its layout and shows it. The window's
+  ``PlotRuntime`` is made ready synchronously before the show (``ensure_ready()``, M4 4.4.1),
+  so no ``tinyh5-pgimport`` thread runs in tests; ``plot_ready=False`` keeps the product's
+  import after the first show. Every window made is released, closed and deleted after the
+  test.
 * ``main_window``: one such window, shown.
 
 Added by wave 3b (W3-A2):
@@ -37,6 +42,13 @@ Added by wave 3b (W3-A2):
   ``show(file_id, path)`` (go, then wait until the Data tab's grid has opened and, with
   ``settle``, filled its viewport), ``settle()``, ``panel`` / ``controller`` / ``grid``.
   Dataset rows open on the Data tab (``center/dataset_tab`` is ``data`` on a fresh INI).
+
+Added by M4 wave 3b (W3-A2):
+
+* ``plot_window``: a :class:`PlotWindow`, the ``grid_window`` with the Plot tab's helpers:
+  ``show_plot(file_id, path)`` (go, then View > Show Plot, then wait until the plot settled:
+  scans ended, or its empty or error state), ``wait_plotted``, ``plot_panel`` / ``plot`` (the
+  ``PlotController``) / ``view`` (the ``PlotView``).
 """
 
 from __future__ import annotations
@@ -216,7 +228,7 @@ def app_paths(tmp_path: Path) -> AppPaths:
 def services(qapp: QApplication, app_paths: AppPaths, app_runtime: None) -> Iterator[Any]:
     """The real ``AppServices`` (thread-mode I/O, real worker); shut down cleanly after."""
     from tinyh5.app import build_services
-    from tinyh5.core.budget import HDF5_CACHES, READ_SCRATCH, MemoryBudget
+    from tinyh5.core.budget import HDF5_CACHES, PLOT_BUFFERS, READ_SCRATCH, MemoryBudget
     from tinyh5.core.util import MiB
 
     budget = MemoryBudget(SERVICES_BUDGET_MIB * MiB)
@@ -228,13 +240,15 @@ def services(qapp: QApplication, app_paths: AppPaths, app_runtime: None) -> Iter
         assert clean, "the I/O thread did not stop within 2 s"
         assert budget.used(HDF5_CACHES) == 0, "an HDF5 handle was left open"
         assert budget.used(READ_SCRATCH) == 0, "a grid tile's read lease was not released"
+        assert budget.used(PLOT_BUFFERS) == 0, "a plot's buffer lease was not released"
 
 
 @pytest.fixture
 def make_main_window(
     qtbot: Any, services: Any, settings: Settings, icons_theme: IconsTheme
 ) -> Iterator[Callable[..., Any]]:
-    """``make_main_window(*, settings=..., platform=..., show=True, **kwargs)``."""
+    """``make_main_window(*, settings=..., platform=..., show=True, plot_ready=True,
+    **kwargs)``."""
     import shiboken6
 
     from tinyh5.ui.main_window import MainWindow
@@ -242,7 +256,9 @@ def make_main_window(
 
     made: list[Any] = []
 
-    def make(*, settings: Settings = settings, show: bool = True, **kwargs: Any) -> MainWindow:
+    def make(
+        *, settings: Settings = settings, show: bool = True, plot_ready: bool = True, **kwargs: Any
+    ) -> MainWindow:
         window = MainWindow(
             services,
             icons_theme.theme,
@@ -252,6 +268,8 @@ def make_main_window(
             **kwargs,
         )
         made.append(window)
+        if plot_ready:  # pyqtgraph on this thread now: the show starts no import thread
+            window.plot_runtime().ensure_ready()
         window.restore_layout()
         if show:
             window.show()
@@ -380,3 +398,73 @@ def grid_window(
     window.activateWindow()
     qtbot.waitUntil(window.isActiveWindow, timeout=10_000)
     return GridWindow(qtbot, window, ci_fixture_path)
+
+
+# ---------------------------------------------------------------------------------------------
+# M4 wave 3b: the main window's plot
+# ---------------------------------------------------------------------------------------------
+#: The plot phases in which a plot has settled: its scans ended, or its designed state.
+PLOT_SETTLED = ("ready", "empty", "error")
+
+
+@dataclass
+class PlotWindow(GridWindow):
+    """The ``grid_window`` with helpers for the Plot tab (``plot_window``). The window's plot
+    runtime is ready (``make_main_window``), so the ``PlotView`` is built at the first plot."""
+
+    @property
+    def plot_panel(self) -> Any:
+        """The Plot tab's ``PlotPanel``."""
+        return self.window.plot_panel()
+
+    @property
+    def plot(self) -> Any:
+        """The panel's ``PlotController``."""
+        return self.plot_panel.controller
+
+    @property
+    def view(self) -> Any:
+        """The panel's ``PlotView`` (None until the first plot is shown)."""
+        return self.plot_panel.view
+
+    def wait_plotted(
+        self, file_id: int, path: str, *, phases: tuple[str, ...] = PLOT_SETTLED
+    ) -> Any:
+        """Wait until the Plot tab shows ``path``'s plot in one of ``phases`` and the panel
+        has applied it (view, series panel and labels follow one pass after a phase change);
+        returns the panel."""
+        window, panel = self.window, self.plot_panel
+        c = panel.controller
+        self.qtbot.waitUntil(
+            lambda: window.center().page() == "plot" and panel.current() == (file_id, path),
+            timeout=GRID_WAIT_MS,
+        )
+        self.qtbot.waitUntil(
+            lambda: c.phase in phases and not panel.sync_pending(), timeout=GRID_WAIT_MS
+        )
+        if c.phase in ("coarse", "scanning", "ready"):
+            self.qtbot.waitUntil(lambda: panel.view is not None, timeout=GRID_WAIT_MS)
+        return panel
+
+    def show_plot(self, file_id: int, path: str, *, phases: tuple[str, ...] = PLOT_SETTLED) -> Any:
+        """Select the dataset ``path``, choose View > Show Plot and wait as
+        :meth:`wait_plotted`."""
+        self.go(file_id, path)
+        action = self.window.registry.action("view.center_plot")
+        self.qtbot.waitUntil(action.isEnabled, timeout=GRID_WAIT_MS)
+        action.trigger()
+        return self.wait_plotted(file_id, path, phases=phases)
+
+
+@pytest.fixture
+def plot_window(
+    qtbot: Any, make_main_window: Callable[..., Any], ci_fixture_path: Callable[[str], Path]
+) -> PlotWindow:
+    """A shown, active 1200 x 800 ``MainWindow`` with the Plot tab helpers of
+    :class:`PlotWindow`."""
+    window = make_main_window()
+    window.resize(1200, 800)
+    qtbot.waitUntil(lambda: window.splitter().width() == 1200, timeout=10_000)
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow, timeout=10_000)
+    return PlotWindow(qtbot, window, ci_fixture_path)

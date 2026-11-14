@@ -15,6 +15,8 @@ refresh and close; the slice bar and its readouts.
 
 from __future__ import annotations
 
+import gc
+import statistics
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -36,7 +38,7 @@ from tests.fakes.browse import FakeBrowse
 from tests.fakes.grid import FakeGrid
 from tests.fakes.worker import FakeWorker
 from tests.guard import allow_direct_reads
-from tests.timing import limit
+from tests.timing import limit, ui_limit
 from tests.ui.conftest import IconsTheme
 from tinyh5.core.budget import DECODED_STRINGS, HDF5_CACHES, READ_SCRATCH, MemoryBudget
 from tinyh5.core.errors import BudgetExceededError
@@ -1406,3 +1408,153 @@ def test_grid_state_restores_slider_indices_and_dimensions(
     assert bar is not None
     assert bar.spec == swapped
     assert bar.rows[first].index == 1
+
+
+# =================================================================================== linked cursor
+def _timed(fn: Callable[[], object], repeats: int = 7) -> tuple[float, float]:
+    """Median and max wall ms of ``fn`` with the collector frozen (rule 44)."""
+    gc.collect()
+    gc.freeze()
+    try:
+        times = []
+        for _ in range(repeats):
+            t0 = time.perf_counter()
+            fn()
+            times.append((time.perf_counter() - t0) * 1e3)
+    finally:
+        gc.unfreeze()
+    return statistics.median(times), max(times)
+
+
+@pytest.mark.parametrize("shown", [True, False], ids=["shown", "hidden"])
+def test_show_point_goes_to_a_plotted_row(
+    make_rig: Callable[..., Rig], huge: Path, shown: bool
+) -> None:
+    """M4 4.5.3 [UX7]: ``show_point`` makes the row current (centred) and its cell alone
+    selected, shown or hidden, in at most ``ui_limit(5)`` ms (median of 7 with the collector
+    frozen, rule 44); ``logical`` None keeps the current column; rows above 2^31 stay Python
+    ints."""
+    rig = make_rig()
+    panel = rig.show(rig.file(huge), "/grid_1e10x1e6")
+    c = rig.c
+    if not shown:
+        panel.hide()
+    assert panel.show_point((9_999_999_999, 0), 999_999) is True
+    assert c.selection.current == (9_999_999_999, 999_999)
+    assert c.selection.ranges == [CellRange(9_999_999_999, 10**10, 999_999, 10**6)]
+    assert panel.show_point((4_999_999_999, 123), None) is True  # the column is kept
+    assert c.selection.current == (4_999_999_999, 999_999)
+    r0, r1 = c.rows.visible_range()
+    assert r0 < 4_999_999_999 < r1
+    assert type(c.selection.current[0]) is int
+    rows = iter(range(1_000_000_007, 10**10, 997_000_001))
+    median, worst = _timed(lambda: panel.show_point((next(rows), 0), 77))
+    assert median <= ui_limit(5), (median, worst)
+    assert c.selection.current[1] == 77
+    assert panel.position_text().startswith(f"Row {c.selection.current[0]:,} of")
+    rig.settle()
+
+
+def test_show_point_sets_the_sliders_of_an_nd_dataset(
+    make_rig: Callable[..., Rig], zoo: Path
+) -> None:
+    """N-D: the sliders move to the point's index on every other dimension, then the row of
+    the row dimension becomes current; its cells read the plotted slice."""
+    rig = make_rig()
+    panel = rig.show(rig.file(zoo), "/shapes/five_d")  # (3, 4, 5, 6, 7): rows 3, columns 4
+    spec = rig.c.spec
+    assert spec is not None
+    assert (spec.row_dim, spec.col_dim, spec.sliders) == (3, 4, (0, 1, 2))
+    assert panel.show_point((2, 3, 4, 5, 0), 6) is True
+    spec = rig.c.spec
+    assert spec is not None
+    assert spec.index == (2, 3, 4, 0, 0)
+    assert panel.slicebar is not None
+    assert {d: row.index for d, row in panel.slicebar.rows.items()} == {0: 2, 1: 3, 2: 4}
+    assert rig.c.selection.current == (5, 6)
+    rig.settle()
+    expected = plain(zoo, "/shapes/five_d", (2, 3, 4, slice(4, 6), 6))
+    assert rig.texts(6, 4, 6) == [str(int(v)) for v in expected]
+    # the same slice: no slice change, only the row
+    assert panel.show_point((2, 3, 4, 1, 0), None) is True
+    assert rig.c.selection.current == (1, 6)
+    assert rig.c.spec == spec
+    # a point whose index does not fit the dataset changes nothing
+    assert panel.show_point((1, 1), 0) is False
+    assert rig.c.selection.current == (1, 6)
+
+
+def test_show_point_makes_the_plotted_field_current(
+    make_rig: Callable[..., Rig], zoo: Path
+) -> None:
+    rig = make_rig()
+    panel = rig.show(rig.file(zoo), "/shapes/compound_2d")  # fields a, b, c (S8)
+    spec = rig.c.spec
+    assert spec is not None
+    assert panel.show_point((640, 2), 1) is True
+    spec = rig.c.spec
+    assert spec is not None
+    assert spec.index[spec.sliders[0]] == 2
+    assert rig.c.selection.current == (640, 1)
+    assert rig.c.selection.ranges == [CellRange(640, 641, 1, 2)]
+    rig.c.layout.move(1, 2)  # field b moved after c: the logical column is found
+    assert panel.show_point((10, 2), 1) is True
+    assert rig.c.selection.current == (10, 2)
+
+
+def test_show_point_before_the_dataset_is_ready_leaves_it_pending(
+    make_rig: Callable[..., Rig], zoo: Path
+) -> None:
+    """Not shown, opening, empty or a scalar: False, and nothing changes (the caller keeps
+    a pending target)."""
+    rig = make_rig()
+    panel = rig.panel
+    assert panel.show_point((3,), 0) is False  # nothing shown
+    fid = rig.file(zoo)
+    panel.show_dataset(fid, "/layouts/contiguous")
+    assert rig.c.phase == "opening"
+    assert panel.show_point((3, 4), 0) is False
+    rig.wait_open()
+    assert panel.show_point((3, 4), 0) is True
+    rig.show(fid, "/shapes/scalar_f8")
+    assert panel.show_point((), None) is False
+    rig.show(fid, "/shapes/zero_1d")
+    assert panel.show_point((0,), None) is False
+    panel.clear()
+    assert panel.show_point((0, 0), 0) is False
+
+
+def test_pending_column_makes_the_plotted_field_current_on_open(
+    make_rig: Callable[..., Rig], huge: Path, zoo: Path, fixtures: FixtureStore
+) -> None:
+    """M4 4.5.3, 4.5.5 [UX7]: a pending point (``pending_bbox`` of its one cell plus
+    ``pending_column``) opens the grid at that row with the plotted field current and only
+    that cell selected; ``pending_column`` alone keeps the restored row; a dataset already
+    shown applies it at once."""
+    rig = make_rig()
+    fid = rig.file(zoo)
+    panel = rig.show(
+        fid, "/shapes/compound_2d", pending_bbox=((700, 701), (3, 4)), pending_column=1
+    )
+    c = rig.c
+    spec = c.spec
+    assert spec is not None
+    assert spec.index[spec.sliders[0]] == 3
+    assert c.selection.current == (700, 1)
+    assert c.selection.ranges == [CellRange(700, 701, 1, 2)]
+    assert panel.position_text().startswith("Row 700 of")
+    # shown already: applied at once, no new open
+    rig.show(fid, "/shapes/compound_2d", pending_bbox=((20, 21), (3, 4)), pending_column=0)
+    assert c.selection.current == (20, 0)
+    # pending_column alone: the restored row, that column
+    hid = rig.file(huge)
+    rig.show(hid, "/sparse")
+    c.goto(GotoTarget(300, 7))
+    rig.show(fid, "/dtypes/float64")
+    rig.show(hid, "/sparse", pending_column=12)
+    assert c.selection.current == (300, 12)
+    # a 1-D compound: the field of the plotted point
+    table = rig.file(fixtures.path("big_table", "big_table.h5"))
+    rig.show(table, "/table", pending_bbox=((131_072, 131_073),), pending_column=6)
+    assert c.selection.current == (131_072, 6)
+    assert c.header(6)[0] == "ts"

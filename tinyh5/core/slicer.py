@@ -53,6 +53,13 @@ or refreshed, or when the file is found changed on disk: a new handle on the sam
 file starts again at generation 0 with the same key, and the files virtual sources, external
 raw storage and external links read may have changed in between.
 
+Plots plan their reads with :meth:`Slicer.fill_runs`: for one 1-D series of a dataset, a
+:class:`FillRuns` record of the rows that may hold data (from the written-chunk listing of step
+5, which reads share), the fill value every other row reads as, and the storage facts a scan
+plans with (layout, chunk extent, decoded bytes per chunk and per row). It reads no values:
+through :meth:`iter_blocks` the fill blocks of a 10^10-row column of unwritten chunks would take
+about 145 s, and the 2.68 × 10^10 rows of an unallocated 200 GB contiguous dataset about 5.9 s.
+
 A read that carries an approved temporary budget raise (``allow_temporary_budget``) fetches
 its dataset from the pool with that ``cache_allowance``: a filtered dataset whose chunks bypass
 the chunk cache then gets a one-chunk cache, reserved beyond the budget, so each chunk is
@@ -143,6 +150,7 @@ from typing import Any, Final, Literal
 import h5py
 import numpy as np
 from h5py import h5d, h5f, h5i, h5p, h5s, h5t
+from numpy.typing import NDArray
 
 from tinyh5.core.blockcache import ENTRY_OVERHEAD, BlockCache, BlockKey
 from tinyh5.core.budget import (
@@ -232,10 +240,12 @@ __all__ = [
     "SLAB_SPAN_MAX_BYTES",
     "VLEN_EMA_ALPHA",
     "VLEN_PROBE_ELEMENTS",
+    "FillRuns",
     "ReadPlan",
     "ReadRequest",
     "ReadResult",
     "Slicer",
+    "StorageLayout",
 ]
 
 log = logging.getLogger(__name__)
@@ -296,6 +306,10 @@ _KIND_WORDS: Final = {
     NodeKind.EXTERNAL_LINK: "external link",
     NodeKind.UNKNOWN_LINK: "user-defined link",
 }
+
+#: How a dataset stores its values, as :class:`FillRuns` reports it (virtual datasets have none).
+type StorageLayout = Literal["chunked", "contiguous", "compact"]
+_STORAGE_LAYOUTS: Final[frozenset[str]] = frozenset({"chunked", "contiguous", "compact"})
 
 type _Method = Literal["plain", "astype", "lowlevel"]
 type _Source = Literal["hit", "fill", "read"]
@@ -414,6 +428,164 @@ class ReadResult:
         tb: TracebackType | None,
     ) -> None:
         self.release()
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FillRuns:
+    """Which rows of a 1-D series of a dataset may hold data, and the storage facts that plan its
+    reads (:meth:`Slicer.fill_runs`). Rows outside ``written`` read as ``fill`` without any
+    data call.
+
+    Rows are the positions along the series' axis, ``0 .. n - 1`` (Python ints; ``written``
+    holds them as int64). ``written`` is ``(k, 2)``: sorted, merged, non-empty runs
+    ``[r0, r1)`` with gaps between them; ``(0, 2)`` when no row holds data. Chunked runs are cut
+    at chunk boundaries along the axis (the last one may end at ``n``). Plain values only, so a
+    record may be pickled or passed between threads; compared by identity. The constructor
+    checks every field (``TypeError`` / ``ValueError``) and stores ``written`` as a C-contiguous
+    int64 array. Thread: any.
+    """
+
+    n: int  #: rows along the axis
+    #: shape (k, 2): sorted, merged runs [r0, r1); (0, 2) when none
+    written: NDArray[np.int64]
+    #: What unwritten rows read as: a NumPy scalar of the native read dtype (a record for
+    #: compounds); ``None`` if undefined (also with fill time "never", for variable-length and
+    #: reference types, and when it cannot be read).
+    fill: object
+    layout: StorageLayout
+    chunk_rows: int  #: chunked: the chunk extent along the axis; else 0
+    chunk_bytes: int  #: chunked: decoded bytes of one chunk (all fields); else 0
+    row_bytes: int  #: decoded bytes of one row along the axis (all fields): one element
+    #: chunked: ``written`` comes from the chunk listing; ``False``: every chunk is treated as
+    #: written (no listing: all written, too many, or it failed). Always ``False`` otherwise.
+    listed: bool
+
+    def __post_init__(self) -> None:
+        n = _count_field("n", self.n)
+        if n > _MAX_LINEAR:
+            raise ValueError(f"FillRuns.n must fit in int64, got {n}")
+        written = _runs_array(self.written, n)
+        layout: object = self.layout
+        if not isinstance(layout, str) or layout not in _STORAGE_LAYOUTS:
+            raise ValueError(f"FillRuns.layout must be one of {sorted(_STORAGE_LAYOUTS)}")
+        chunk_rows = _count_field("chunk_rows", self.chunk_rows)
+        chunk_bytes = _count_field("chunk_bytes", self.chunk_bytes)
+        row_bytes = _count_field("row_bytes", self.row_bytes)
+        listed: object = self.listed
+        if not isinstance(listed, (bool, np.bool_)):
+            raise TypeError("FillRuns.listed must be a bool")
+        if row_bytes < 1:
+            raise ValueError("FillRuns.row_bytes must be at least 1")
+        if layout == "chunked":
+            if chunk_rows < 1:
+                raise ValueError("chunked FillRuns need chunk_rows >= 1")
+            if not listed and not _all_rows(written, n):
+                raise ValueError(
+                    "an unlisted chunked series treats every chunk as written: written must be "
+                    "[[0, n]]"
+                )
+        elif chunk_rows or chunk_bytes or listed:
+            raise ValueError(
+                f"{layout} FillRuns have no chunks: chunk_rows and chunk_bytes are 0 and listed "
+                "is False"
+            )
+        for name, value in (
+            ("n", n),
+            ("written", written),
+            ("chunk_rows", chunk_rows),
+            ("chunk_bytes", chunk_bytes),
+            ("row_bytes", row_bytes),
+            ("listed", bool(listed)),
+        ):
+            object.__setattr__(self, name, value)
+
+    @property
+    def constant(self) -> bool:
+        """No row holds data: every row reads as :attr:`fill`."""
+        return len(self.written) == 0
+
+    def written_rows(self, r0: int, r1: int) -> int:
+        """Rows of ``[r0, r1)`` (clipped to ``[0, n)``) that lie in a written run."""
+        runs = self._runs_in(r0, r1)
+        if runs is None:
+            return 0
+        lo, hi, seg = runs
+        total = int((seg[:, 1] - seg[:, 0]).sum())
+        return total - max(0, lo - int(seg[0, 0])) - max(0, int(seg[-1, 1]) - hi)
+
+    def written_chunks(self, r0: int, r1: int) -> int:
+        """Chunks of the series that hold rows of ``[r0, r1)`` (clipped to ``[0, n)``) and are
+        written (every chunk counts when not :attr:`listed`): what a read of those rows decodes.
+        0 for contiguous and compact data."""
+        if self.layout != "chunked":
+            return 0
+        runs = self._runs_in(r0, r1)
+        if runs is None:
+            return 0
+        lo, hi, seg = runs
+        rows = self.chunk_rows
+        first = np.maximum(seg[:, 0] // rows, lo // rows)
+        stop = np.minimum(-(-seg[:, 1] // rows), -(-hi // rows))
+        return int(np.maximum(stop - first, 0).sum())
+
+    def _runs_in(self, r0: int, r1: int) -> tuple[int, int, NDArray[np.int64]] | None:
+        """``(lo, hi, runs)``: the range clipped to ``[0, n]`` and the runs that overlap it;
+        ``None`` when none does."""
+        lo = min(max(operator.index(r0), 0), self.n)
+        hi = min(max(operator.index(r1), lo), self.n)
+        if hi <= lo:
+            return None
+        written = self.written
+        i0 = int(np.searchsorted(written[:, 1], lo, side="right"))
+        i1 = int(np.searchsorted(written[:, 0], hi, side="left"))
+        if i1 <= i0:
+            return None
+        return lo, hi, written[i0:i1]
+
+
+def _count_field(name: str, value: object) -> int:
+    """A non-negative int field of :class:`FillRuns` (bools refused)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"FillRuns.{name} must be an int, not {type(value).__name__}")
+    count = int(value)
+    if count < 0:
+        raise ValueError(f"FillRuns.{name} must be >= 0, got {count}")
+    return count
+
+
+def _all_rows(written: NDArray[np.int64], n: int) -> bool:
+    """``written`` is the one run ``[0, n)`` (no run at all when ``n`` is 0)."""
+    if n == 0:
+        return len(written) == 0
+    return len(written) == 1 and int(written[0, 0]) == 0 and int(written[0, 1]) == n
+
+
+def _runs_array(value: object, n: int) -> NDArray[np.int64]:
+    """``value`` as a C-contiguous int64 ``(k, 2)`` array of sorted, merged, non-empty runs
+    within ``[0, n]``; ``TypeError`` / ``ValueError`` otherwise."""
+    raw = np.asarray(value)
+    if raw.size == 0:
+        if raw.ndim == 2 and raw.shape[1] != 2:
+            raise ValueError("FillRuns.written must have shape (k, 2)")
+        return np.zeros((0, 2), dtype=np.int64)
+    if raw.dtype.kind not in "iu":
+        raise TypeError(f"FillRuns.written must hold integers, not {raw.dtype}")
+    if raw.ndim != 2 or raw.shape[1] != 2:
+        raise ValueError(f"FillRuns.written must have shape (k, 2), not {raw.shape}")
+    if raw.dtype.kind == "u" and int(raw.max()) > _MAX_LINEAR:
+        raise ValueError("FillRuns.written rows must fit in int64")
+    runs: NDArray[np.int64] = np.ascontiguousarray(raw, dtype=np.int64)
+    starts, stops = runs[:, 0], runs[:, 1]
+    if (
+        int(starts[0]) < 0
+        or int(stops[-1]) > n
+        or bool(np.any(starts >= stops))
+        or bool(np.any(starts[1:] <= stops[:-1]))
+    ):
+        raise ValueError(
+            "FillRuns.written must hold sorted, merged, non-empty runs [r0, r1) within [0, n]"
+        )
+    return runs
 
 
 @dataclass(frozen=True, slots=True)
@@ -1413,6 +1585,137 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
     return _WrittenChunks(strides, linear)
 
 
+# ----------------------------------------------------------------------- fill runs (plots)
+def _require_dataset(info: NodeInfo) -> None:
+    """Refuse what is not a dataset, as reads do (:meth:`Slicer._recipe`)."""
+    if info.kind is NodeKind.BROKEN_LINK:
+        target = info.link.text if info.link is not None else "?"
+        raise BrokenLinkError(info.path, target, info.broken_reason or "")
+    kind = info.object_kind
+    if kind is not NodeKind.DATASET:
+        raise NotADatasetError(info.path, _KIND_WORDS.get(kind, kind.value.replace("_", " ")))
+
+
+def _series_position(
+    path: str, shape: tuple[int, ...], axis: object, index: object
+) -> tuple[int, tuple[int, ...]]:
+    """The axis (made non-negative) and the full index (one entry per dimension, the axis entry
+    0, negative entries wrapped as NumPy does) of the 1-D series of a dataset of ``shape`` along
+    ``axis`` at ``index``. ``index`` has one entry per dimension (the axis entry is ignored, as
+    in a plot's column reference) or one per dimension other than ``axis``."""
+    ndim = len(shape)
+    if isinstance(axis, (bool, np.bool_)) or not isinstance(axis, (int, np.integer)):
+        raise SelectionError(f"the axis must be an int, not {type(axis).__name__}")
+    ax = int(axis)
+    if not -ndim <= ax < ndim:
+        raise SelectionError(f"axis {ax} does not exist: '{path}' has {_plural(ndim, 'dimension')}")
+    ax %= ndim
+    if not isinstance(index, (tuple, list)):
+        raise SelectionError(f"the index must be a tuple of ints, not {type(index).__name__}")
+    items = tuple(index)
+    if len(items) == ndim - 1:
+        items = (*items[:ax], 0, *items[ax:])
+    elif len(items) != ndim:
+        raise SelectionError(
+            f"the index of a series of '{path}' needs one int per dimension ({ndim}), "
+            f"got {len(items)}"
+        )
+    full: list[int] = []
+    for d, (item, size) in enumerate(zip(items, shape, strict=True)):
+        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+            raise SelectionError(
+                f"index entries must be ints, got {type(item).__name__} on axis {d}"
+            )
+        if d == ax:
+            full.append(0)
+            continue
+        i = int(item)
+        if not -size <= i < size:
+            raise SelectionError(f"index {i} is out of range for axis {d} with size {size}")
+        full.append(i % size)
+    return ax, tuple(full)
+
+
+def _fill_scalar(info: NodeInfo) -> np.generic | None:
+    """What unwritten storage of the dataset reads as, as a NumPy scalar of its native read
+    dtype (a record for compounds; object members kept), when reads see the fill value: it is
+    defined (by the writer or HDF5's default), written into reads (fill time not "never") and
+    readable, and the type is no variable-length or reference type (which has no NumPy scalar);
+    else ``None``."""
+    fill = info.fill
+    dti = info.dtype_info
+    if (
+        fill is None
+        or dti is None
+        or dti.read_dtype is None
+        or fill.status not in ("user", "default")
+        or fill.fill_time == "never"
+        or fill.value is None
+    ):
+        return None
+    source_dtype = dti.read_dtype
+    dtype = _native_dtype(source_dtype)
+    if dtype.subdtype is not None or (dtype.hasobject and dtype.names is None):
+        return None
+    try:
+        source: np.ndarray[Any, Any] = np.zeros((), dtype=source_dtype)  # objects start None
+        source[()] = fill.value
+        element = source if dtype == source_dtype else source.astype(dtype)
+        value: object = element[()]
+    except Exception:
+        log.debug("fill value of %s not usable", info.path, exc_info=True)
+        return None
+    return value if isinstance(value, np.generic) else None
+
+
+def _no_runs() -> NDArray[np.int64]:
+    runs: NDArray[np.int64] = np.zeros((0, 2), dtype=np.int64)
+    runs.flags.writeable = False
+    return runs
+
+
+def _one_run(n: int) -> NDArray[np.int64]:
+    """``[[0, n]]``, or no run when ``n`` is 0."""
+    if n == 0:
+        return _no_runs()
+    runs: NDArray[np.int64] = np.array([[0, n]], dtype=np.int64)
+    runs.flags.writeable = False
+    return runs
+
+
+def _series_runs(
+    written: _WrittenChunks,
+    chunks: tuple[int, ...],
+    shape: tuple[int, ...],
+    axis: int,
+    index: tuple[int, ...],
+) -> NDArray[np.int64]:
+    """The rows of the series along ``axis`` at ``index`` whose chunks hold data, as merged
+    runs cut at chunk boundaries (the last chunk ends at the axis length). The listing has at
+    most :data:`MAX_INDEXED_CHUNKS` entries, so this is a few vectorised passes over them."""
+    grid = tuple(ceil_div(s, c) for s, c in zip(shape, chunks, strict=True))
+    linear = written.linear
+    keep: NDArray[np.bool_] = linear < iprod(grid)  # no chunk beyond the extent wraps around
+    for d, (stride, size, extent) in enumerate(zip(written.strides, grid, chunks, strict=True)):
+        if d != axis:
+            keep &= (linear // stride) % size == index[d] // extent
+    along: NDArray[np.int64] = (linear[keep] // written.strides[axis]) % grid[axis]
+    if len(along) == 0:
+        return _no_runs()
+    breaks = np.flatnonzero(np.diff(along) != 1) + 1
+    first = along[np.concatenate(([0], breaks))]
+    last = along[np.concatenate((breaks - 1, [len(along) - 1]))]
+    rows_per_chunk, n = chunks[axis], shape[axis]
+    runs: NDArray[np.int64] = np.empty((len(first), 2), dtype=np.int64)
+    runs[:, 0] = first * rows_per_chunk
+    stops = np.full(len(last), n, dtype=np.int64)
+    inner = last + 1 < grid[axis]  # the last chunk ends at n: no product beyond it
+    stops[inner] = (last[inner] + 1) * rows_per_chunk
+    runs[:, 1] = stops
+    runs.flags.writeable = False
+    return runs
+
+
 def _same_type(a: DtypeInfo, b: DtypeInfo) -> bool:
     """Whether two descriptions are of one type. ``==`` on NumPy dtypes ignores the metadata
     h5py keeps in them (vlen and enum base types, string encodings): that is compared too."""
@@ -1928,6 +2231,107 @@ class Slicer:
         if all(_is_full(item) for item in items):
             return text + "[:]"
         return text + "[" + ", ".join(parts) + "]"
+
+    # ------------------------------------------------------------------ storage of a series
+    def fill_runs(
+        self, handle: FileHandle, path: str, *, axis: int, index: tuple[int, ...]
+    ) -> FillRuns | None:
+        """Where the 1-D series of ``path`` along ``axis`` at ``index`` may hold data, and the
+        storage facts that plan its reads (:class:`FillRuns`), from metadata only: the cached
+        snapshot (:meth:`info`) and the written chunks, listed once per file generation and
+        shared with reads (no second walk of the chunk index). It never reads values.
+
+        ``index`` gives one int per dimension (the ``axis`` entry is ignored), or one per
+        dimension other than ``axis``; negative entries count from the end. The record is:
+
+        * unallocated contiguous storage with a fill value reads see: no written run;
+        * allocated contiguous or compact data: the one run ``[0, n)``, no chunks;
+        * chunked data whose written chunks are listed: the rows of the chunks along ``axis``
+          (at ``index``'s chunk coordinates on the other dimensions) that hold data, ``listed``;
+        * chunked data with no listing (every chunk written, more than
+          :data:`MAX_INDEXED_CHUNKS` written, a grid beyond int64, or a failed listing): the one
+          run ``[0, n)``, not ``listed``, with the chunk extent and size.
+
+        ``None`` (read every row) for virtual datasets, external raw storage, SWMR files (a
+        writer may allocate storage at any time), a dataset whose layout is unknown, and unwritten
+        rows whose fill value reads do not see (fill time "never", an undefined or unreadable
+        fill value, variable-length and reference types). A series with no rows (``n`` 0) has no
+        written run.
+
+        Raises as a read does: :class:`FileGoneError` / :class:`FileChangedError` when the file
+        went away or changed, :class:`BrokenLinkError` / :class:`NotADatasetError` for anything
+        but a dataset, :class:`UnsupportedDtypeError` when its datatype cannot be read at all;
+        :class:`SelectionError` for a null or scalar dataspace (no axis), for an ``axis`` or
+        ``index`` that does not fit, and for more than 2**63 - 1 rows. Thread: any (the I/O
+        thread and the worker)."""
+        norm = normalize_path(path)
+        handle.check_alive()
+        self._check_unchanged(handle, norm)
+        # The listing is kept under the generation the snapshot belongs to, as reads key it: a
+        # refresh on another thread meanwhile leaves it with the old, unreachable generation.
+        key: _InfoKey = (handle.key, norm, handle.generation)
+        info = self.info(handle, norm)
+        _require_dataset(info)
+        if info.dtype_info is None:
+            raise UnsupportedDtypeError("unknown type", "the dataset's datatype could not be read")
+        shape = info.shape
+        if shape is None:
+            raise SelectionError(
+                f"'{info.path}' has an empty (null) dataspace: there are no values to select"
+            )
+        if not shape:
+            raise SelectionError(f"'{info.path}' holds a single value: it has no axis")
+        ax, full = _series_position(info.path, shape, axis, index)
+        n = shape[ax]
+        if n > _MAX_LINEAR:  # HDF5 sizes go to 2**64 - 2; rows are int64 everywhere (rule 12)
+            raise SelectionError(
+                f"'{info.path}' has {n:,} rows along axis {ax}, more than {_MAX_LINEAR:,}"
+            )
+        layout = info.layout
+        if layout is None or layout is Layout.VIRTUAL or info.external_files or handle.is_swmr:
+            return None
+        fill = _fill_scalar(info)
+        row_bytes = max(1, info.itemsize)
+        if layout is Layout.CHUNKED:
+            chunks = info.chunks
+            if chunks is None or len(chunks) != len(shape):
+                return None
+            chunk_rows, chunk_bytes = chunks[ax], info.chunk_bytes or 0
+            listing = None if n == 0 else self._listed_chunks(handle, info, key)
+            if listing is None:
+                return FillRuns(
+                    n, _one_run(n), fill, "chunked", chunk_rows, chunk_bytes, row_bytes, False
+                )
+            runs = _series_runs(listing, chunks, shape, ax, full)
+            if fill is None and not _all_rows(runs, n):
+                return None  # unwritten rows read as nothing defined: HDF5 must answer
+            return FillRuns(n, runs, fill, "chunked", chunk_rows, chunk_bytes, row_bytes, True)
+        name: StorageLayout = "compact" if layout is Layout.COMPACT else "contiguous"
+        if n and _unallocated_contiguous(info, swmr=False):
+            if fill is None:
+                return None
+            return FillRuns(n, _no_runs(), fill, name, 0, 0, row_bytes, False)
+        return FillRuns(n, _one_run(n), fill, name, 0, 0, row_bytes, False)
+
+    def _listed_chunks(self, handle: FileHandle, info: NodeInfo, key: _InfoKey) -> _Written:
+        """The written chunks of a chunked dataset (:func:`_list_written`), listed once per
+        file generation and kept with its snapshot (under ``key``), as :meth:`_written_chunks`
+        keeps them for reads: whichever asks first lists them for both. A dataset that cannot
+        even be opened is reported as not listed (and not kept): its reads will raise the
+        reason."""
+        known = self._infos.written(key)
+        if known is not _NOT_LISTED:
+            return known
+        try:
+            dsid = handle.dataset_for_read(info.path).id
+        except TinyH5Error:
+            raise
+        except Exception:
+            log.debug("opening %s to list its chunks failed", info.path, exc_info=True)
+            return None
+        written = _list_written(dsid, info)
+        self._infos.set_written(key, written)
+        return written
 
     # ------------------------------------------------------------------ preparation
     def _prepare(

@@ -6,7 +6,8 @@ payload rule: no h5py object, file handle or exception ever leaves this thread, 
 Every value goes through the I/O context's one :class:`~tinyh5.core.slicer.Slicer`
 (``IoContext.slicer``), whose ``BlockCache`` serves repeated reads.
 
-* :func:`job_grid_open`: the dataset's NodeInfo (the Slicer's snapshot, shared with the
+* :func:`job_grid_open`: :func:`describe_columns` (shared with the plot's ``job_plot_open``),
+  then the dataset's NodeInfo (the Slicer's snapshot, shared with the
   Inspector), its convention attributes of fixed size (variable-length ones are left to the
   worker's ``CONVENTIONS``, contract 3.5), the root's, one dimension scale per dimension, the
   column specs, and the tile geometry (contract 3.4) with the object-size estimate seeded by one
@@ -123,9 +124,11 @@ __all__ = [
     "TILE_TEXT_BYTES",
     "TOO_MANY_CHARS",
     "CopyState",
+    "DatasetColumns",
     "cell_text",
     "convention_attrs",
     "copy_refusal",
+    "describe_columns",
     "job_grid_cell",
     "job_grid_clear_caches",
     "job_grid_copy",
@@ -426,13 +429,32 @@ def _conventions_of(handle: FileHandle, info: NodeInfo) -> tuple[dict[str, objec
 
 
 # ---------------------------------------------------------------------------------- open
-def job_grid_open(
-    ctx: IoContext, token: CancelToken, *, view: ViewKey, gen: int, file_id: int, path: str
-) -> GridOpened:
-    """Everything the grid needs before its first tile (contract 4.2.7); see the module
-    docstring. A path that is not a dataset (or a link that reaches none) raises
-    :class:`ObjectNotFoundError`."""
-    handle = ctx.handle(file_id)
+@dataclass(frozen=True, slots=True, eq=False)
+class DatasetColumns:
+    """What :func:`describe_columns` finds for one dataset (plain values only): the Slicer's
+    NodeInfo, the column specs (variable-length conventions still pending), one dimension scale
+    per dimension, the fixed-size convention attributes of the dataset and its scales as
+    ``(path, name, value)``, the root's as ``(name, value)``, and the variable-length ones left
+    to the worker's ``CONVENTIONS`` as ``(path, names)``."""
+
+    info: NodeInfo
+    columns: tuple[ColumnSpec, ...]
+    scales: tuple[ScaleSpec, ...]
+    attrs: tuple[tuple[str, str, object], ...]
+    root_attrs: tuple[tuple[str, object], ...]
+    pending: tuple[tuple[str, tuple[str, ...]], ...]
+
+
+def describe_columns(
+    ctx: IoContext, handle: FileHandle, path: str, token: CancelToken
+) -> DatasetColumns:
+    """The first half of :func:`job_grid_open` (contract 4.2.7, M4 4.2.7): the dataset's
+    NodeInfo (the Slicer's snapshot, shared with the Inspector), its fixed-size convention
+    attributes (variable-length ones are left to the worker, contract 3.5), the root's, one
+    dimension scale per dimension and the column specs. ``job_plot_open`` builds its column
+    specs and scales with it, so the plot and the grid describe a column alike. A path that is
+    not a dataset (or a link that reaches none) raises :class:`ObjectNotFoundError`; a
+    ``handle`` the context does not hold raises :class:`TinyH5Error`. Thread: I/O."""
     slicer = ctx.slicer
     info = slicer.info(handle, path)
     dti = info.dtype_info
@@ -445,13 +467,43 @@ def job_grid_open(
     pending: list[tuple[str, tuple[str, ...]]] = []
     if vlen:
         pending.append((info.path, tuple(sorted(vlen))))
-    root = ctx.root_attrs(file_id)
+    root = ctx.root_attrs(_file_id_of(ctx, handle))
     token.check()
     scales = _scales(slicer, handle, info, attrs=attrs, pending=pending, token=token)
     columns = column_specs(info, fixed, root, pending=vlen)
-    spec = SliceSpec.default(info.shape or (), compound=_is_record(dti))
+    return DatasetColumns(
+        info=info,
+        columns=columns,
+        scales=tuple(scales),
+        attrs=tuple(attrs),
+        root_attrs=tuple(root.items()),
+        pending=tuple(pending),
+    )
+
+
+def _file_id_of(ctx: IoContext, handle: FileHandle) -> int:
+    """The id under which ``ctx`` holds ``handle``."""
+    for file_id in ctx.file_ids():
+        if ctx.handle(file_id) is handle:
+            return file_id
+    raise TinyH5Error(
+        "This file is no longer open.", detail="the handle is not held by the I/O thread"
+    )
+
+
+def job_grid_open(
+    ctx: IoContext, token: CancelToken, *, view: ViewKey, gen: int, file_id: int, path: str
+) -> GridOpened:
+    """Everything the grid needs before its first tile (contract 4.2.7); see the module
+    docstring. A path that is not a dataset (or a link that reaches none) raises
+    :class:`ObjectNotFoundError`."""
+    handle = ctx.handle(file_id)
+    described = describe_columns(ctx, handle, path, token)
+    info = described.info
+    spec = SliceSpec.default(info.shape or (), compound=_is_record(info.dtype_info))
     geometry = _geometry(ctx, handle, info, spec, token)
-    scale_specs = tuple(scales)
+    columns = described.columns
+    scale_specs = described.scales
     return GridOpened(
         view=view,
         gen=gen,
@@ -462,9 +514,9 @@ def job_grid_open(
         geometry=geometry,
         columns=columns,
         scales=scale_specs,
-        attrs=tuple(attrs),
-        root_attrs=tuple(root.items()),
-        pending=tuple(pending),
+        attrs=described.attrs,
+        root_attrs=described.root_attrs,
+        pending=described.pending,
         nbytes=measure_graph_bytes((columns, scale_specs)),
     )
 

@@ -1,5 +1,5 @@
-"""Responsiveness scenarios R1-R13 (M2 contract 8.3) and G1-G7 (M3 contract 8.4) on the real
-application.
+"""Responsiveness scenarios R1-R13 (M2 contract 8.3), G1-G7 (M3 contract 8.4) and P1-P6 (M4
+contract 8.4) on the real application.
 
 Every scenario runs the real window (``MainWindow`` on ``app.build_services``: the thread-mode
 I/O service with payload checks, the real worker process, the stat probe) on the offscreen
@@ -49,29 +49,63 @@ paint after every tile the viewport needs is stored (or the designed state is sh
   ``ui_limit(16.7)`` ms, max ≤ ``ui_limit(33)`` ms, at DPR 1 here and at DPR 2 in a fresh
   child (``QT_SCALE_FACTOR=2``, rule 0.18).
 
+The plot scenarios (M4 contract 8.4) drive the window's Plot tab (``Rig.plot()``, a
+:class:`PlotDriver`: ``show``, the predicates ``ready``, ``refined``, ``exact`` and ``served``,
+and a :class:`PaintClock` of the plot's frames) on a rig built with ``make_rig(plot=...)``:
+the ``PlotService`` keywords of the scenario (``partial_ms=20``, ``min_cache_s=0``), a
+:class:`PlotLog` of what the service delivers and what the controller applies, pyqtgraph
+ready, a 1200 × 800 window, 512 MiB:
+
+* **P1 first plot and refinement**: ``/series_1e9`` and ``/sparse`` column 65,686 from the
+  Data tab: the coarse preview painted within ``ui_limit(1000)`` ms of the action, the first
+  painted curve reported, a scan partial applied before the result, at most 10 progressive
+  repaints a second; ``/series_1e9`` complete and its full view exact after the worker's
+  refinement.
+* **P2 zoom and pan storm**: ``/series_1e9`` scanned with a cache file, left and selected again
+  (flow A); a wheel event every 10 ms and a drag with moves 12 ms apart: each input followed
+  within ``ui_limit(100)`` ms by the frame of a served view of its range or a later one, the
+  storm's last (raw-sized) range drawn exactly within ``ui_limit(100)`` ms, the worker's exact
+  refinement of the full range reported.
+* **P3 histogram**: big_table ``value`` and ``/sparse`` column 0: the counts sum to the finite
+  count, every ``BIN_CHOICES`` entry re-binned without a request.
+* **P4 density and scatter**: big_table ``value`` against ``id`` (a density), a 199,999-point
+  pair and three series of 66,666 rows (scatters), and a 5 s hover at 100 Hz, here and in a
+  fresh DPR-2 child (:func:`plot_child_main`).
+* **P5 crosshair and linked cursor**: ``/contig_200g`` and ``/table``: a 5 s hover at 100 Hz,
+  then a click whose row (26,843,545,599) reaches ``GridPanel.show_point`` as Python ints
+  after the double-click interval.
+* **P6 export**: the ``value`` line and a density as PNG, SVG and CSV: written on
+  ``tinyh5-export``, the density SVG merged to at most ``SVG_DENSITY_MAX_BINS`` bins.
+
 This module also holds the harness the other system tests use (``Rig``, ``make_rig``,
 ``CI_FILES``, ``core_opens``, ``GridDriver``, ``FillClock``): ``tests/ui/test_scenarios.py``
-(8.4 targets, L1, M3's cold jumps) and ``tests/ui/test_robustness_gui.py`` (8.5, M3 8.7).
+(8.4 targets, L1, M3's cold jumps) and ``tests/ui/test_robustness_gui.py`` (8.5, M3 8.7, M4
+8.7).
 """
 
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import gc
+import itertools
 import json
 import math
 import os
 import random
+import re
+import statistics
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
 
+import numpy as np
 import psutil
 import pytest
 import shiboken6
@@ -399,6 +433,9 @@ class Rig:
     errors: list[ErrorInfo] = field(default_factory=list)
     #: R8 ends the services itself (a failed join): teardown then skips the clean check.
     clean_shutdown: bool = True
+    #: The plot scenarios' recorder (``make_rig(plot=...)``), connected to the plot service
+    #: before the window's panel, so its slots run before the controller's.
+    plot_log: PlotLog | None = None
 
     # -- parts -------------------------------------------------------------------------------
     @property
@@ -434,6 +471,11 @@ class Rig:
         """The Data tab's driver (M3 scenarios)."""
         return GridDriver(self.window, self.services, self.wait)
 
+    def plot(self) -> PlotDriver:
+        """The Plot tab's driver (M4 scenarios; ``make_rig(plot=...)``)."""
+        assert self.plot_log is not None, "make_rig(plot=...) builds the plot scenarios' rig"
+        return PlotDriver(self.window, self.services, self.wait, self.plot_log)
+
     # -- errors the window was sent ----------------------------------------------------------
     def collect_errors(self) -> None:
         browse = self.browse
@@ -456,6 +498,8 @@ class Rig:
         grid = self.services.grid  # GridFailed (open, tiles, cell, copy) and tile failures
         grid.failed.connect(from_event)
         grid.tilesReady.connect(from_tiles)
+        plot = self.services.plot  # PlotFailed (open, scan, view, points, value, export, ...)
+        plot.failed.connect(from_event)
 
     def internal_errors(self) -> list[ErrorInfo]:
         return [e for e in self.errors if e.internal]
@@ -610,6 +654,10 @@ class Rig:
     # -- teardown ----------------------------------------------------------------------------
     def close(self) -> None:
         window = self.window
+        if self.plot_log is not None:
+            self.plot_log.close()
+            dispose(self.plot_log)
+            self.plot_log = None
         if shiboken6.isValid(window):
             window.release()
             window.close()
@@ -670,9 +718,16 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
     app_runtime: None,
     record_property: Callable[[str, object], None],
 ) -> Iterator[Callable[..., Rig]]:
-    """``make_rig(*, io_context=None, router=None, budget_mib=512)``: a shown window on the
-    real services (worker ready), warmed up, with error collection on."""
+    """``make_rig(*, io_context=None, router=None, budget_mib=512, plot=None)``: a shown
+    window on the real services (worker ready), warmed up, with error collection on.
+
+    ``plot`` (the M4 scenarios): the ``PlotService`` keywords for tests (``partial_ms``,
+    ``min_cache_s``, ...); the service ``build_services`` made is replaced by one built with
+    them (its disk cache is the default context's, under the test's ``app_paths``), a
+    :class:`PlotLog` is connected before the window exists, pyqtgraph is made ready before the
+    show (``PlotRuntime.ensure_ready``) and the window is 1200 × 800 (``PLOT_WINDOW``)."""
     from tinyh5.app import build_services
+    from tinyh5.services.plot_service import PlotService
 
     made: list[Rig] = []
 
@@ -681,6 +736,7 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
         io_context: Callable[[MemoryBudget, Any], IoContext] | None = None,
         router: Any = None,
         budget_mib: int = BUDGET_MIB,
+        plot: Mapping[str, float] | None = None,
     ) -> Rig:
         budget = MemoryBudget(budget_mib * MiB)
         services = build_services(
@@ -690,20 +746,53 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
             check_payloads=True,
             io_context=io_context,
             router=router,
+            settings=settings,
         )
+        log: PlotLog | None = None
+        if plot is not None:
+            options: dict[str, Any] = {key: float(value) for key, value in plot.items()}
+            built = services.plot
+            services.plot = PlotService(
+                services.io,
+                services.worker,
+                services.browse,
+                services.tasks,
+                budget,
+                settings,
+                **options,
+            )
+            built.shutdown()
+            shiboken6.delete(built)
+            log = PlotLog(services)
         window = MainWindow(
             services, icons_theme.theme, icons_theme.icons, settings, fallback_data_font()
         )
         rig = Rig(qtbot, window, services, settings, Watch(qtbot, services.io, record_property))
-        # stalls list the grid's paints too (M3 8.4 [TS5]); the window's own watchdog has them
+        rig.plot_log = log
+        # stalls list the grid's and the plot's paints too (M3 8.4 [TS5], M4 8.4 "UI plot …");
+        # the window's own watchdog has them
         rig.watch.dog.add_ui_trace(window.grid_panel().controller.paint_trace.entries)
+        rig.watch.dog.add_ui_trace(window.plot_panel().paint_trace.entries)
         made.append(rig)
         rig.collect_errors()
         window.restore_layout()
+        if log is not None:
+            log.attach(window.plot_panel().controller)
+            window.plot_runtime().ensure_ready()  # pyqtgraph on this thread now
         window.resize(*WINDOW_SIZE)
         window.show()
         qtbot.waitExposed(window)
+        if plot is not None:  # after the show: a larger window is clamped to the screen there
+            window.resize(*PLOT_WINDOW)
+            qtbot.waitUntil(lambda: window.splitter().width() == PLOT_WINDOW[0], timeout=WAIT_MS)
+            window.activateWindow()
+            qtbot.waitUntil(window.isActiveWindow, timeout=WAIT_MS)
         qtbot.waitUntil(lambda: services.worker.state == "ready", timeout=WAIT_MS)
+        if plot is not None:  # an open before the readiness PING is flow E (M4_WAVE_3b 5)
+            qtbot.waitUntil(
+                lambda: services.plot.worker_available() and bool(services.worker.pid),
+                timeout=WAIT_MS,
+            )
         warm_up(qtbot, window)
         return rig
 
@@ -2752,3 +2841,1618 @@ def g7_child_main(argv: Sequence[str]) -> int:
         result["clean_shutdown"] = bool(services.shutdown(2.0))
         Path(args.out).write_text(json.dumps(result, default=str), encoding="utf-8")
     return 0
+
+
+# =============================================================================================
+# M4: the plot (contract 8.4 P1-P6)
+# =============================================================================================
+#: The plot scenarios' window (``make_rig(plot=...)``): as the plot fixtures' and G7's.
+PLOT_WINDOW: Final = (1200, 800)
+#: 8.4/8.5 targets: strict local values, ``ui_limit`` gives 5x outside strict mode.
+COARSE_PAINTED_MS: Final = 1_000.0
+SERVED_PAINTED_MS: Final = 100.0
+#: Rule 38: a progressive repaint at most every ``UI_REPAINT_MIN_MS`` (100 ms). The controller's
+#: repaint timer is a coarse ``QTimer``, which Qt may fire up to 5 % early, so two progressive
+#: repaints are at least 95 ms apart.
+REPAINT_MIN_GAP_MS: Final = 95.0
+#: P2: a wheel event every 10 ms at the plot's centre, in blocks of 20 notches in and 20 out
+#: (0.743^20 = 1/385 [TS9]: 2.6 million rows, below ``RAW_M4_MAX_POINTS``), 11 blocks (2.2 s)
+#: so the storm ends zoomed in at the centre of ``/series_1e9``, whose written chunks there
+#: decode at most 16 MiB (raw M4 on the I/O thread, at most ``RAW_VIEW_IO_MAX_BYTES``); between
+#: the ends the views are served from the cache file's level 2 or from memory. Then 25 drag
+#: moves 12 ms apart (8.4: at least 11 ms) of 8 px each, there and back.
+P2_WHEEL_MS: Final = 10
+P2_BLOCK: Final = 20
+P2_WHEEL_EVENTS: Final = 11 * P2_BLOCK
+P2_DRAG_MS: Final = 12
+P2_DRAG_MOVES: Final = 25
+P2_DRAG_PX: Final = 8
+#: P4, P5: hover at 100 Hz for 5 s.
+HOVER_MS: Final = 10
+HOVER_S: Final = 5.0
+#: P4's generated scatter file: a column pair one point below the density threshold and three
+#: series whose drawn points (rows × series) are 199,998.
+SCATTER_PAIR_ROWS: Final = 199_999
+SCATTER_THREE_ROWS: Final = 66_666
+#: The plot phases in which a plot has settled (its scans ended, or its designed state).
+PLOT_SETTLED: Final = ("ready", "empty", "error")
+
+
+@dataclass(frozen=True)
+class UpdateRec:
+    """One ``PlotService.updated`` as the controller received it (no array kept)."""
+
+    t_ns: int
+    current: bool  #: for the controller's view and generation at arrival
+    coarse_part: bool
+    coarse_done: tuple[bool, int, int, int] | None  #: (complete, spans read, total, rows)
+    partial_rows: int | None
+    partial_pid: int | None
+    result: bool
+    cache_path: str | None
+    phase: str
+
+
+@dataclass(frozen=True)
+class ViewRec:
+    """One ``PlotService.viewReady``: its range, how it was drawn, where it came from and
+    whether the controller applied it (served, for the current range and grid, and drawn)."""
+
+    t_ns: int
+    x: tuple[float, float]
+    served: bool
+    exact: bool
+    level: int
+    decode_bytes: int
+    worker: bool
+    applied: bool
+
+
+@dataclass(frozen=True)
+class PointsRec:
+    """One ``PlotController.pointsChanged``: when, why (``"update"``: inside the handling of a
+    service update; ``"view"``/``"points"``: of a view or scatter answer; ``"other"``: a timer's
+    progress repaint, a geometry change or an input event), whether the arrays were recomputed
+    for another range, pixel grid or log axis than the emission before (``moved``: an input
+    or a geometry change, not progress) and whether a line series had a finite value then."""
+
+    t_ns: int
+    cause: str
+    moved: bool
+    curve: bool
+
+    @property
+    def progress(self) -> bool:
+        """A progressive repaint (rule 38): new data for the same view."""
+        return self.cause in ("update", "other") and not self.moved
+
+
+class PlotLog(QObject):
+    """What the plot service delivers and what the controller does with it (UI thread).
+
+    Built before the window (``make_rig(plot=...)``), so each ``_before_*`` slot runs before
+    the controller's slot for the same signal; :meth:`attach` (after the window is built)
+    connects the ``_after_*`` slots, which run after the controller's, and the controller's
+    ``pointsChanged``, which is classified by the delivery it happened in. The worker's
+    ``submit`` is wrapped so that a view answered by ``M4_RANGE`` is marked ``worker``, and the
+    plot service's ``request_hist``/``request_density`` are counted (P3: re-binning requests
+    nothing)."""
+
+    def __init__(self, services: AppServices) -> None:
+        super().__init__()  # deleted by Rig.close on the UI thread (rule 25)
+        self.services = services
+        self.controller: Any = None
+        self.updates: list[UpdateRec] = []
+        self.views: list[ViewRec] = []
+        self.points: list[PointsRec] = []
+        self.failures: list[str] = []
+        self.m4_ranges = 0
+        self.scans = 0
+        self.chart_requests = 0
+        self._cause = "other"
+        self._view_emitted = False
+        self._pending_view: tuple[int, Any, bool] | None = None
+        self._from_worker: object = None
+        self._stamp: object = None
+        plot = services.plot
+        self._signals: list[tuple[Any, Callable[..., None]]] = [
+            (plot.updated, self._before_update),
+            (plot.viewReady, self._before_view),
+            (plot.pointsReady, self._before_points),
+            (plot.failed, self._on_failed),
+        ]
+        for signal, slot in self._signals:
+            signal.connect(slot)
+        worker = services.worker
+        submit = worker.submit
+
+        def submit_spy(op: WOp, **kwargs: Any) -> int:
+            if op == WOp.M4_RANGE:
+                self.m4_ranges += 1
+                on_reply = kwargs["on_reply"]
+
+                def reply(answer: Any, inner: Callable[[Any], None] = on_reply) -> None:
+                    self._from_worker = answer.value if answer.ok else None
+                    try:
+                        inner(answer)
+                    finally:
+                        self._from_worker = None
+
+                kwargs["on_reply"] = reply
+            elif op == WOp.SCAN:
+                self.scans += 1
+            return int(submit(op, **kwargs))
+
+        worker.submit = submit_spy  # type: ignore[method-assign]
+        for name in ("request_hist", "request_density"):
+            real = getattr(plot, name)
+
+            def counted(*args: Any, _real: Callable[..., None] = real, **kwargs: Any) -> None:
+                self.chart_requests += 1
+                _real(*args, **kwargs)
+
+            setattr(plot, name, counted)
+
+    def attach(self, controller: Any) -> None:
+        """After the window's panel exists: the slots that follow the controller's."""
+        self.controller = controller
+        plot = self.services.plot
+        for signal, slot in (
+            (plot.updated, self._after),
+            (plot.viewReady, self._after_view),
+            (plot.pointsReady, self._after),
+            (controller.pointsChanged, self._on_points),
+        ):
+            signal.connect(slot)
+            self._signals.append((signal, slot))
+
+    def close(self) -> None:
+        for signal, slot in self._signals:
+            with contextlib.suppress(RuntimeError, TypeError):
+                signal.disconnect(slot)
+        self._signals.clear()
+
+    def clear(self) -> None:
+        """Forget everything recorded (a new action's records start here)."""
+        self.updates.clear()
+        self.views.clear()
+        self.points.clear()
+        self.failures.clear()
+
+    # -- slots ---------------------------------------------------------------------------------
+    def _before_update(self, update: Any) -> None:
+        c = self.controller
+        current = c is not None and update.view == c.view_key and update.gen == c.generation
+        coarse = update.coarse
+        done = None
+        if coarse is not None and hasattr(coarse, "spans_total"):
+            done = (bool(coarse.complete), coarse.spans_read, coarse.spans_total, coarse.rows_read)
+        partial = update.partial
+        result = update.result
+        self.updates.append(
+            UpdateRec(
+                time.perf_counter_ns(),
+                current,
+                coarse is not None and done is None,
+                done,
+                None if partial is None else int(partial.rows_done),
+                None if partial is None else int(partial.pid),
+                result is not None,
+                None if result is None else result.cache_path,
+                str(update.phase),
+            )
+        )
+        self._cause = "update"
+
+    def _before_view(self, result: Any) -> None:
+        self._pending_view = (time.perf_counter_ns(), result, result is self._from_worker)
+        self._view_emitted = False
+        self._cause = "view"
+
+    def _before_points(self, _result: Any) -> None:
+        self._cause = "points"
+
+    def _after(self, *_args: object) -> None:
+        self._cause = "other"
+
+    def _after_view(self, result: Any) -> None:
+        pending, self._pending_view = self._pending_view, None
+        self._cause = "other"
+        if pending is None or pending[1] is not result:
+            return
+        t_ns, _r, worker = pending
+        c = self.controller
+        applied = bool(
+            result.served
+            and self._view_emitted
+            and c is not None
+            and (result.x0, result.x1) == c.ranges[0]
+        )
+        self.views.append(
+            ViewRec(
+                t_ns,
+                (result.x0, result.x1),
+                bool(result.served),
+                bool(result.exact),
+                int(result.level),
+                int(result.decode_bytes),
+                worker,
+                applied,
+            )
+        )
+
+    def _on_points(self, series: Any) -> None:
+        c = self.controller
+        curve = False
+        for i in series:
+            drawn = c.drawn(int(i))
+            if drawn is not None and bool(np.isfinite(drawn.y).any()):
+                curve = True
+                break
+        if self._cause == "view":
+            self._view_emitted = True
+        stamp = c._stamp()  # (x range, pixel grid, log X, log Y) the arrays were made for
+        moved = stamp != self._stamp
+        self._stamp = stamp
+        self.points.append(PointsRec(time.perf_counter_ns(), self._cause, moved, curve))
+
+    def _on_failed(self, failure: Any) -> None:
+        error = getattr(failure, "error", None)
+        self.failures.append(
+            f"{getattr(failure, 'op', '?')}: {getattr(error, 'kind', '?')}: "
+            f"{getattr(error, 'user_message', failure)}"
+        )
+
+    # -- reading -------------------------------------------------------------------------------
+    def current_updates(self) -> list[UpdateRec]:
+        return [u for u in self.updates if u.current]
+
+    def applied_views(self) -> list[ViewRec]:
+        return [v for v in self.views if v.applied]
+
+
+class PaintClock(QObject):
+    """The plot's frames: every ``"plot"`` entry of the panel's ``PaintTrace`` (a 512-entry
+    ring), collected every 20 ms and on every query, as ``(start_ns, end_ns)``."""
+
+    def __init__(self, panel: Any, parent: QObject) -> None:
+        super().__init__(parent)
+        self._trace = panel.paint_trace
+        self._seen: dict[int, float] = {}
+        self._timer = QTimer(self)
+        self._timer.setInterval(20)
+        self._timer.timeout.connect(self.collect)
+        self._timer.start()
+        self.collect()
+
+    def collect(self) -> None:
+        for part, start, ms in self._trace.entries():
+            if part == "plot":
+                self._seen[start] = ms
+
+    def frames(self) -> list[tuple[int, int]]:
+        self.collect()
+        return sorted((start, start + round(ms * 1e6)) for start, ms in self._seen.items())
+
+    def first_after(self, since_ns: int) -> int | None:
+        """End of the first frame that started at or after ``since_ns``."""
+        for start, end in self.frames():
+            if start >= since_ns:
+                return end
+        return None
+
+    def frame_ms(self, since_ns: int = 0, until_ns: int | None = None) -> list[float]:
+        """Durations of the frames that started in ``[since_ns, until_ns)``."""
+        stop = math.inf if until_ns is None else until_ns
+        return [(end - start) / 1e6 for start, end in self.frames() if since_ns <= start < stop]
+
+    def close(self) -> None:
+        self._timer.stop()
+
+
+@dataclass
+class PlotDriver:
+    """The main window's Plot tab, driven from a test (``Rig.plot()``) or from P4's DPR-2
+    child; ``wait(pred, timeout_ms)`` waits on the event loop.
+
+    Predicates: :meth:`shown` (the tab shows the dataset past opening), :meth:`ready`
+    (settled in "ready", the panel synced and the view built), :meth:`refined` (ready and no
+    longer approximate: the overview complete), :meth:`exact` (every visible line series drawn
+    from raw rows for the current range), :meth:`served` (a served view for the current range
+    applied, :class:`PlotLog`). :meth:`clock` gives a :class:`PaintClock`."""
+
+    window: MainWindow
+    services: AppServices
+    wait: WaitFn
+    log: PlotLog | None = None
+
+    @property
+    def panel(self) -> Any:
+        return self.window.plot_panel()
+
+    @property
+    def controller(self) -> Any:
+        return self.panel.controller
+
+    @property
+    def view(self) -> Any:
+        return self.panel.view
+
+    def shown(self, fid: int, path: str) -> Pred:
+        window, panel = self.window, self.panel
+        c = panel.controller
+        return lambda: (
+            window.center().page() == "plot"
+            and panel.current() == (fid, path)
+            and c.phase not in ("idle", "opening")
+        )
+
+    def settled(self) -> bool:
+        c, panel = self.controller, self.panel
+        return (
+            c.phase in PLOT_SETTLED
+            and not panel.sync_pending()
+            and (c.phase != "ready" or panel.view is not None)
+        )
+
+    def ready(self) -> bool:
+        return self.controller.phase == "ready" and self.settled()
+
+    def refined(self) -> bool:
+        return self.ready() and not self.controller.approximate
+
+    def exact(self) -> bool:
+        c = self.controller
+        styles = c.styles
+        visible = [i for i, st in enumerate(styles) if st.visible]
+        return (
+            self.ready()
+            and c.chart == "line"
+            and bool(visible)
+            and all(c.drawn_exact(i) for i in visible)
+        )
+
+    def box_zoom(self, x: tuple[float, float]) -> None:
+        """What a box zoom over ``x`` (the Y range kept) does: the view box takes the range,
+        then the controller hears of it (``PlotView.rangeChanged`` → ``on_range``)."""
+        y = self.controller.ranges[1]
+        self.view.set_ranges(x, y)
+        self.controller.on_range(x, y)
+
+    def row_drawn_exactly(self, row: int, series: int = 0) -> Pred:
+        """The view is exact and draws ``row``'s point of ``series``."""
+
+        def drawn() -> bool:
+            d = self.controller.drawn(series)
+            return self.exact() and d is not None and bool((d.rows == row).any())
+
+        return drawn
+
+    def histogram_exact(self) -> bool:
+        """A histogram drawn from the scan's exact snapshot (its status counts the values)."""
+        c = self.controller
+        return (
+            c.chart == "histogram"
+            and self.ready()
+            and not c.approximate
+            and c.histogram() is not None
+            and c.status_text().endswith("NaN skipped")
+        )
+
+    def served(self) -> bool:
+        """A served view (file levels, raw or the worker's exact M4) for the current range."""
+        log = self.log
+        if log is None:
+            return False
+        x = self.controller.ranges[0]
+        return any(v.x == x for v in log.applied_views())
+
+    def action(self, action_id: str) -> int:
+        """Trigger a registry action (waiting until it is enabled) after clearing the log;
+        returns ``perf_counter_ns()`` taken just before the trigger."""
+        action = self.window.registry.action(action_id)
+        self.wait(action.isEnabled, WAIT_MS)
+        if self.log is not None:
+            self.log.clear()
+        t0 = time.perf_counter_ns()
+        action.trigger()
+        return t0
+
+    def show(self, fid: int, path: str, spec: Any = None) -> None:
+        """Select ``path`` in the tree, plot ``spec`` (None: its plot or defaults) and choose
+        View > Show Plot; wait until the plot is settled."""
+        window = self.window
+        window.navigation().go(fid, path)
+        self.wait(
+            lambda: (
+                (ref := window.tree_view().current_ref()) is not None
+                and (ref.file_id, ref.path) == (fid, path)
+            ),
+            WAIT_MS,
+        )
+        if spec is not None:
+            self.panel.show_dataset(fid, path, spec=spec)
+        if window.center().page() != "plot":
+            self.action("view.center_plot")
+        self.wait(self.shown(fid, path), WAIT_MS)
+        self.wait(self.settled, WAIT_MS)
+
+    def clock(self) -> PaintClock:
+        return PaintClock(self.panel, self.window)
+
+    def centre(self) -> QPointF:
+        """The viewport position of the plot area's centre."""
+        view = self.view
+        rect = view.getPlotItem().getViewBox().sceneBoundingRect()
+        return QPointF(view.viewportTransform().map(rect.center()))
+
+    def area(self) -> tuple[QPointF, QPointF]:
+        """The viewport positions of the plot area's top-left and bottom-right corners."""
+        view = self.view
+        rect = view.getPlotItem().getViewBox().sceneBoundingRect()
+        t = view.viewportTransform()
+        return QPointF(t.map(rect.topLeft())), QPointF(t.map(rect.bottomRight()))
+
+    def point_pos(self, row: int, series: int = 0) -> QPointF:
+        """The viewport position of the drawn point of ``row`` (it must be drawn)."""
+        from tests.ui import plotdriver
+
+        drawn = self.controller.drawn(series)
+        assert drawn is not None, "nothing drawn"
+        hits = np.flatnonzero(drawn.rows == row)
+        assert hits.size, f"row {row:,} is not drawn"
+        k = int(hits[0])
+        return plotdriver.viewport_pos(self.view, float(drawn.x[k]), float(drawn.y[k]))
+
+
+def _ms(t_ns: int | None, t0_ns: int) -> float:
+    return math.inf if t_ns is None else (t_ns - t0_ns) / 1e6
+
+
+@dataclass
+class FirstPlot:
+    """P1's timeline of one first plot, measured from the action (``t0_ns``)."""
+
+    flow: str | None
+    coarse_painted_ms: float | None  #: the first paint after CoarseDone and the spans' redraw
+    coarse_done: tuple[bool, int, int, int] | None
+    first_curve_ms: float  #: the first paint after a line series first had a finite value
+    partials_before_result: int
+    result_ms: float
+    progress_gaps_ms: list[float]  #: between progressive repaints (rule 38)
+    trail: list[str]  #: every pointsChanged: "ms after the action:cause[/moved]"
+
+    def notes(self) -> dict[str, object]:
+        gaps = self.progress_gaps_ms
+        coarse = self.coarse_painted_ms
+        repaints = f"{len(gaps) + 1}, smallest gap {min(gaps):.1f} ms" if gaps else "fewer than 2"
+        return {
+            "flow": self.flow,
+            "coarse preview painted": "n/a" if coarse is None else f"{coarse:.1f} ms",
+            "CoarseDone (complete, spans read, spans, rows)": self.coarse_done,
+            "first painted curve": f"{self.first_curve_ms:.1f} ms",
+            "partials applied before the result": self.partials_before_result,
+            "scan result (complete)": f"{self.result_ms:.1f} ms",
+            "progressive repaints during the scan": repaints,
+            "pointsChanged (ms:cause)": " ".join(self.trail),
+        }
+
+
+def curve_painted(log: PlotLog, clock: PaintClock, t0_ns: int) -> bool:
+    """A frame has ended after the first ``pointsChanged`` (at or after ``t0_ns``) whose line
+    series held a finite value: :func:`first_plot`'s "first painted curve" can be read. A short
+    I/O scan can finish (``PlotDriver.refined``) before its first finite curve is drawn, which
+    may come with the view's raw M4 answer."""
+    curve = next((p.t_ns for p in log.points if p.curve and p.t_ns >= t0_ns), None)
+    return curve is not None and clock.first_after(curve) is not None
+
+
+def first_plot(log: PlotLog, clock: PaintClock, t0_ns: int, controller: Any) -> FirstPlot:
+    """The timeline of the plot opened at ``t0_ns`` from the log and the frames."""
+    updates = log.current_updates()
+    done = next((u for u in updates if u.coarse_done is not None), None)
+    painted: float | None = None
+    if done is not None:
+        parts = [u.t_ns for u in updates if u.coarse_part and u.t_ns <= done.t_ns]
+        after = max([t0_ns, *parts])
+        redraw = next((p.t_ns for p in log.points if p.t_ns >= after), None)
+        since = max(done.t_ns, redraw if redraw is not None else done.t_ns)
+        painted = _ms(clock.first_after(since), t0_ns)
+    curve = next((p.t_ns for p in log.points if p.curve and p.t_ns >= t0_ns), None)
+    first_curve = _ms(None if curve is None else clock.first_after(curve), t0_ns)
+    result = next((u for u in updates if u.result), None)
+    t_result = result.t_ns if result is not None else None
+    partials = [u for u in updates if u.partial_rows is not None]
+    before = [u for u in partials if t_result is not None and u.t_ns < t_result]
+    progress: list[int] = []
+    if partials and t_result is not None:
+        first = partials[0].t_ns
+        progress = [p.t_ns for p in log.points if first <= p.t_ns < t_result and p.progress]
+    gaps = [(b - a) / 1e6 for a, b in itertools.pairwise(progress)]
+    trail = [
+        f"{(p.t_ns - t0_ns) / 1e6:.0f}:{p.cause}{'/moved' if p.moved else ''}"
+        for p in log.points
+        if p.t_ns >= t0_ns
+    ]
+    opened = controller.opened
+    return FirstPlot(
+        None if opened is None else str(opened.flow),
+        painted,
+        None if done is None else done.coarse_done,
+        first_curve,
+        len(before),
+        _ms(t_result, t0_ns),
+        gaps,
+        trail[:60],
+    )
+
+
+# =============================================================================================
+# P1 first plot and refinement (M4 8.4)
+# =============================================================================================
+def _check_first_plot(fp: FirstPlot, *, where: str, worker_scan: bool) -> None:
+    notes = fp.notes()
+    assert fp.first_curve_ms <= ui_limit(COARSE_PAINTED_MS), (where, notes)
+    if worker_scan:
+        assert fp.flow == "worker_scan", (where, notes)
+        assert fp.coarse_done is not None, (where, notes)
+        assert fp.coarse_painted_ms is not None, (where, notes)
+        assert fp.coarse_painted_ms <= ui_limit(COARSE_PAINTED_MS), (where, notes)
+        assert fp.partials_before_result >= 1, (where, notes)  # partial_ms=20 (8.4)
+    if fp.progress_gaps_ms:  # rule 38: at most 10 progressive repaints a second
+        assert min(fp.progress_gaps_ms) >= REPAINT_MIN_GAP_MS, (where, notes)
+
+
+def test_p1_first_plot_and_refinement(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
+    """``/series_1e9`` (flow D) and ``/sparse`` column 65,686, each plotted from the Data tab
+    (View > Show Plot; Plot with the grid's current column) with ``partial_ms=20``: the coarse
+    preview (the first frame after ``CoarseDone`` and the spans' redraw) painted within 1 s of
+    the action, the first painted curve reported, at least one scan partial applied before the
+    result, progressive repaints at most 10 a second (rule 38), and ``/series_1e9`` complete
+    with its full view exact after the worker's ``M4_RANGE`` refinement."""
+    from tinyh5.services.goto import GotoTarget
+
+    rig = make_rig(plot={"partial_ms": 20.0})
+    p = rig.plot()
+    log = rig.plot_log
+    assert log is not None
+    fid = rig.open(ci_file(fixtures, "huge_sparse.h5"))
+    g = rig.grid()
+    n = 1_000_000_000
+    g.show(fid, "/series_1e9")
+    clock = p.clock()
+    try:
+        with rig.measure("P1 first plot /series_1e9") as m:
+            t0 = p.action("view.center_plot")
+            rig.wait(p.shown(fid, "/series_1e9"))
+            rig.wait(p.refined)
+            c = p.controller
+            # the full view at screen resolution: the worker's exact M4 (64 MiB of written
+            # chunks: more than the I/O thread's 24 MiB, at most WORKER_RAW_MAX_BYTES)
+            rig.wait(lambda: p.exact() and c.ranges[0][1] - c.ranges[0][0] >= n - 2)
+            rig.wait(lambda: curve_painted(log, clock, t0))
+            fp = first_plot(log, clock, t0, c)
+            exact_views = [v for v in log.applied_views() if v.exact and v.worker]
+            m.notes.update(fp.notes())
+            m.notes["status"] = c.status_text()
+            m.notes["full view exact (the worker's M4_RANGE)"] = (
+                f"{_ms(exact_views[-1].t_ns if exact_views else None, t0):.1f} ms after the "
+                f"action ({log.m4_ranges} M4_RANGE submitted)"
+            )
+        rig.check(m)
+        rig.watch.record("p1_series_1e9", json.dumps(m.notes, default=str))
+        _check_first_plot(fp, where="/series_1e9", worker_scan=True)
+        assert c.status_text() == f"{n:,} rows", m.notes
+        assert exact_views, [dataclasses.astuple(v) for v in log.views]
+        assert all(u.partial_pid == rig.services.worker.pid for u in log.updates if u.partial_pid)
+        # /sparse column 65,686: the grid's current column, then Plot (7 #2)
+        p.action("view.center_data")
+        g.window.navigation().go(fid, "/sparse")
+        rig.wait(g.shown(fid, "/sparse"))
+        g.controller.goto(GotoTarget(0, 65_686))
+        g.settle()
+        g.grid.cells.setFocus()
+        rig.wait(g.panel.has_focus_within)
+        with rig.measure("P1 first plot /sparse column 65,686") as m:
+            t0 = p.action("plot.plot")
+            rig.wait(p.shown(fid, "/sparse"))
+            rig.wait(p.refined)
+            c = p.controller
+            rig.wait(lambda: curve_painted(log, clock, t0))
+            fp = first_plot(log, clock, t0, c)
+            m.notes.update(fp.notes())
+            m.notes["status"] = c.status_text()
+            m.notes["series"] = repr(c.spec.ys if c.spec is not None else None)
+        rig.check(m)
+        rig.watch.record("p1_sparse_65686", json.dumps(m.notes, default=str))
+        spec = c.spec
+        assert spec is not None
+        assert [y.index for y in spec.ys] == [(0, 65_686)], spec
+        _check_first_plot(fp, where="/sparse 65,686", worker_scan=fp.flow == "worker_scan")
+        assert c.status_text() == "1,049,076 rows", m.notes
+    finally:
+        clock.close()
+    assert log.failures == []
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# P2 zoom and pan storm (M4 8.4)
+# =============================================================================================
+class RangeLog(QObject):
+    """The X ranges a storm's input events left: :meth:`send` notes the time an input is sent,
+    and every ``PlotView.rangeChanged`` it causes (a user zoom or pan; the controller's
+    ``on_range`` has run then) records the range for that time (the last one counts). Inputs
+    that change nothing leave no record."""
+
+    def __init__(self, view: Any, parent: QObject) -> None:
+        super().__init__(parent)
+        self.t_input = 0
+        self.inputs = 0
+        self._ranges: dict[int, tuple[float, float]] = {}
+        self._closed = False
+        self._signal = view.rangeChanged
+        self._signal.connect(self._on_range)
+
+    def send(self, deliver: Callable[[], object]) -> None:
+        self.t_input = time.perf_counter_ns()
+        self.inputs += 1
+        deliver()
+
+    def _on_range(self, rng: Any) -> None:
+        (x0, x1), _y = rng
+        self._ranges[self.t_input] = (float(x0), float(x1))
+
+    @property
+    def events(self) -> list[tuple[int, tuple[float, float]]]:
+        return sorted(self._ranges.items())
+
+    def close(self) -> None:
+        """Stop recording (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(RuntimeError, TypeError):
+            self._signal.disconnect(self._on_range)
+
+
+def served_latencies(
+    events: Sequence[tuple[int, tuple[float, float]]], views: Sequence[ViewRec], clock: PaintClock
+) -> list[float]:
+    """Per input event: ms from the event to the end of the first frame after a served view
+    (file levels, raw or the worker's exact M4) for its range or a later event's range was
+    applied (``inf`` when none was)."""
+    index: dict[tuple[float, float], int] = {}
+    for k, (_t, x) in enumerate(events):
+        index[x] = k
+    applied = [(v.t_ns, index[v.x]) for v in views if v.applied and v.x in index]
+    out: list[float] = []
+    for k, (t, _x) in enumerate(events):
+        hit = next((ta for ta, j in applied if ta >= t and j >= k), None)
+        end = None if hit is None else clock.first_after(hit)
+        out.append(_ms(end, t))
+    return out
+
+
+def exact_painted(
+    since_ns: int, x: tuple[float, float], views: Sequence[ViewRec], clock: PaintClock
+) -> bool:
+    """A frame has ended after an exact view of range ``x`` applied at or after ``since_ns``:
+    the frames :func:`served_latencies` and :func:`settled_after` look for exist (the frame
+    follows the controller's ``pointsChanged`` one event-loop pass later)."""
+    return any(
+        v.applied and v.exact and v.x == x and v.t_ns >= since_ns and clock.first_after(v.t_ns)
+        for v in views
+    )
+
+
+def settled_after(
+    t_last: int, x: tuple[float, float], views: Sequence[ViewRec], clock: PaintClock
+) -> tuple[float, ViewRec | None]:
+    """ms from the last event to the end of the first frame after the first applied served
+    view of its range, and that view."""
+    hit = next((v for v in views if v.applied and v.x == x and v.t_ns >= t_last), None)
+    if hit is None:
+        return math.inf, None
+    return _ms(clock.first_after(hit.t_ns), t_last), hit
+
+
+def _regimes(views: Sequence[ViewRec]) -> dict[str, int]:
+    out = {"file levels": 0, "raw (I/O thread)": 0, "worker exact": 0, "not served": 0}
+    for v in views:
+        if not v.served:
+            out["not served"] += 1
+        elif v.exact and v.worker:
+            out["worker exact"] += 1
+        elif v.exact:
+            out["raw (I/O thread)"] += 1
+        else:
+            out["file levels"] += 1
+    return out
+
+
+def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
+    """``/series_1e9`` scanned with ``min_cache_s=0`` (a cache file), left and selected again
+    (flow A, levels from the file); then a wheel event every 10 ms (210 events) and a drag of
+    25 moves 12 ms apart: every input event is followed within 100 ms by the frame of a served
+    view (file levels or exact) of its range or a later one; the storm and the drag end on a
+    range of at most ``RAW_VIEW_IO_MAX_BYTES``, which is drawn exactly within 100 ms of the
+    last event; a reset to the full range is served from the file at once and refined by the
+    worker's exact ``M4_RANGE`` (reported separately)."""
+    from tests.ui import plotdriver
+    from tinyh5.services.plot_jobs import RAW_VIEW_IO_MAX_BYTES
+
+    rig = make_rig(plot={"min_cache_s": 0.0})
+    p = rig.plot()
+    log = rig.plot_log
+    assert log is not None
+    fid = rig.open(ci_file(fixtures, "huge_sparse.h5"))
+    p.show(fid, "/series_1e9")
+    rig.wait(p.refined)
+    scanned = [u for u in log.current_updates() if u.result]
+    assert scanned, log.updates[-3:]
+    committed = scanned[-1].cache_path
+    assert committed is not None, scanned[-1]  # min_cache_s=0: the scan wrote its file
+    cache = Path(committed)
+    assert cache.is_file()
+    # leave the dataset and select it again: flow A, the levels from the cache file
+    rig.window.navigation().go(fid, "/")
+    rig.wait(lambda: p.panel.current() is None or p.panel.current() != (fid, "/series_1e9"))
+    log.clear()
+    p.show(fid, "/series_1e9")
+    rig.wait(p.refined)
+    c = p.controller
+    opened = c.opened
+    assert opened is not None
+    assert opened.flow == "cached", opened.flow
+    rig.wait(p.served)  # the full view from the file's finer levels
+    view = p.view
+    clock = p.clock()
+    wheel = RangeLog(view, rig.window)
+    drag: RangeLog | None = None
+    try:
+        log.clear()
+        with rig.measure("P2 zoom and pan storm /series_1e9") as m:
+
+            def notch(i: int) -> None:
+                delta = 120 if (i // P2_BLOCK) % 2 == 0 else -120
+                at = p.centre()  # the axes may have moved the plot area
+                wheel.send(lambda: plotdriver.send_wheel(view, at, delta))
+
+            ticker = Ticker(P2_WHEEL_MS, P2_WHEEL_EVENTS, notch)
+            try:
+                ticker.start()
+                ticker.wait(rig.qtbot)
+            finally:
+                dispose(ticker)
+            wheel.close()  # the range changes of its events only
+            t_last, x_last = wheel.events[-1]
+            rig.wait(
+                lambda: (
+                    p.exact()
+                    and c.ranges[0] == x_last
+                    and exact_painted(t_last, x_last, log.views, clock)
+                )
+            )
+            wheel_settled, wheel_view = settled_after(t_last, x_last, log.views, clock)
+            wheel_lat = served_latencies(wheel.events, log.views, clock)
+            wheel_regimes = _regimes(log.views)
+            wheel_m4 = log.m4_ranges
+            # the drag: press, 25 moves of 8 px to the right and back, release
+            log.clear()
+            moves = [P2_DRAG_PX * (k if k <= 13 else 26 - k) for k in range(1, P2_DRAG_MOVES + 1)]
+            centre = p.centre()
+            drag = drag_log = RangeLog(view, rig.window)
+            with plotdriver.plot_events():  # every move delivered (8.4: >= 11 ms apart)
+
+                def step(i: int) -> None:
+                    if i == 0:
+                        _plot_mouse(view, "press", centre)
+                        return
+                    if i <= len(moves):
+                        pos = QPointF(centre.x() + moves[i - 1], centre.y())
+                        drag_log.send(lambda: _plot_mouse(view, "move", pos))
+                        return
+                    _plot_mouse(view, "release", QPointF(centre.x() + moves[-1], centre.y()))
+
+                ticker = Ticker(P2_DRAG_MS, len(moves) + 2, step)
+                try:
+                    ticker.start()
+                    ticker.wait(rig.qtbot)
+                finally:
+                    dispose(ticker)
+            drag_log.close()
+            t_drag, x_drag = drag_log.events[-1]
+            rig.wait(
+                lambda: (
+                    p.exact()
+                    and c.ranges[0] == x_drag
+                    and exact_painted(t_drag, x_drag, log.views, clock)
+                )
+            )
+            drag_settled, drag_view = settled_after(t_drag, x_drag, log.views, clock)
+            drag_lat = served_latencies(drag_log.events, log.views, clock)
+            drag_regimes = _regimes(log.views)
+            # reset to the full range: the file's levels at once, then the worker's exact M4
+            log.clear()
+            t_reset = time.perf_counter_ns()
+            QTest.keyClick(view, Qt.Key.Key_R)
+            full = c.ranges[0]
+            rig.wait(
+                lambda: (
+                    p.exact()
+                    and c.ranges[0] == full
+                    and exact_painted(t_reset, full, log.views, clock)
+                )
+            )
+            reset_served, _v = settled_after(t_reset, full, log.views, clock)
+            worker_views = [v for v in log.views if v.applied and v.worker and v.x == full]
+            reset_exact = (
+                _ms(clock.first_after(worker_views[0].t_ns), t_reset) if worker_views else math.inf
+            )
+            m.notes["wheel events (that moved the view)"] = f"{wheel.inputs} ({len(wheel.events)})"
+            m.notes["wheel: event to served frame"] = _note_ms(wheel_lat)
+            m.notes["wheel: views applied"] = wheel_regimes
+            wheel_bytes = wheel_view.decode_bytes if wheel_view is not None else -1
+            m.notes["wheel: settled (exact) after the last event"] = (
+                f"{wheel_settled:.1f} ms, decode {wheel_bytes:,} B"
+            )
+            m.notes["drag moves (that moved the view)"] = f"{drag.inputs} ({len(drag.events)})"
+            m.notes["drag: move to served frame"] = _note_ms(drag_lat)
+            m.notes["drag: views applied"] = drag_regimes
+            drag_bytes = drag_view.decode_bytes if drag_view is not None else -1
+            m.notes["drag: settled (exact) after the last move"] = (
+                f"{drag_settled:.1f} ms, decode {drag_bytes:,} B"
+            )
+            m.notes["reset: served from the file"] = f"{reset_served:.1f} ms"
+            m.notes["reset: worker's exact refinement painted"] = (
+                f"{reset_exact:.1f} ms ({log.m4_ranges} M4_RANGE; {wheel_m4} during the wheel)"
+            )
+    finally:
+        clock.close()
+        wheel.close()
+        if drag is not None:
+            drag.close()
+    rig.check(m)
+    rig.watch.record("p2_series_1e9", json.dumps(m.notes, default=str))
+    limit_ms = ui_limit(SERVED_PAINTED_MS)
+    assert wheel.inputs == P2_WHEEL_EVENTS
+    assert len(wheel.events) == P2_WHEEL_EVENTS, "every notch zooms"
+    assert drag is not None
+    assert len(drag.events) >= P2_DRAG_MOVES // 2, "the drag moved nothing"
+    assert max(wheel_lat) <= limit_ms, m.notes
+    assert max(drag_lat) <= limit_ms, m.notes
+    assert 0 <= wheel_bytes <= RAW_VIEW_IO_MAX_BYTES, m.notes  # the storm ends on a raw view
+    assert 0 <= drag_bytes <= RAW_VIEW_IO_MAX_BYTES, m.notes
+    assert wheel_settled <= limit_ms, m.notes
+    assert drag_settled <= limit_ms, m.notes
+    assert reset_served <= limit_ms, m.notes
+    assert worker_views, m.notes  # the full range (64 MiB) is refined by the worker
+    assert log.failures == []
+    assert rig.internal_errors() == []
+
+
+def _plot_mouse(view: Any, kind: str, pos: QPointF) -> None:
+    """A left-button press, move (button held), release or hover (a move with no button) at
+    viewport position ``pos``, sent as an explicit event (rule 34)."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QMouseEvent
+
+    types = {
+        "press": QEvent.Type.MouseButtonPress,
+        "move": QEvent.Type.MouseMove,
+        "hover": QEvent.Type.MouseMove,
+        "release": QEvent.Type.MouseButtonRelease,
+    }
+    left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+    button = none if kind in ("move", "hover") else left
+    buttons = none if kind in ("release", "hover") else left
+    global_pos = QPointF(view.viewport().mapToGlobal(pos.toPoint()))
+    event = QMouseEvent(
+        types[kind], pos, global_pos, button, buttons, Qt.KeyboardModifier.NoModifier
+    )
+    QApplication.sendEvent(view.viewport(), event)
+
+
+# =============================================================================================
+# P3 histogram (M4 8.4)
+# =============================================================================================
+#: (file, dataset, the plotted series' finite count): big_table's ``value`` (the compound's
+#: first float field, 5.2) and ``/sparse`` column 0 (a 2-D dataset's default; its fill -1.0
+#: is a finite value).
+P3_CASES: Final = (
+    ("big_table.h5", "/table", 262_144),
+    ("huge_sparse.h5", "/sparse", 1_049_076),
+)
+
+
+def test_p3_histogram(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
+    """Chart > Histogram of the plotted series (the worker's scan): the exact snapshot's counts
+    sum to the finite count; then the display steps through every ``BIN_CHOICES`` entry
+    (capped at the plot's width in pixels) without a request to the service or the worker,
+    each re-binning keeping the sum."""
+    from tinyh5.core.stats import BIN_CHOICES
+
+    rig = make_rig(plot={})
+    p = rig.plot()
+    log = rig.plot_log
+    assert log is not None
+    names = sorted({f for f, _p, _n in P3_CASES})
+    files = {name: ci_file(fixtures, name) for name in names}
+    opened = rig.open_paths(list(files.values()))
+    for name, path, finite in P3_CASES:
+        fid = opened[files[name]]
+        p.show(fid, path)
+        rig.wait(p.ready)
+        c = p.controller
+        with rig.measure(f"P3 histogram {path}") as m:
+            t0 = p.action("plot.type_histogram")
+            rig.wait(p.histogram_exact)
+            exact_ms = (time.perf_counter_ns() - t0) / 1e6
+            hist = c.histogram()
+            assert hist is not None
+            total = int(hist[1].sum())
+            requests, scans = log.chart_requests, log.scans
+            width = int(p.view.plot_size_px()[0])
+            steps: list[tuple[int, int, int, float]] = []
+            for bins in BIN_CHOICES:
+                t1 = time.perf_counter_ns()
+                p.panel.series_panel.binsEdited.emit(bins)  # the Bins box
+                ms = (time.perf_counter_ns() - t1) / 1e6
+                shown = c.histogram()
+                assert shown is not None
+                steps.append((bins, int(shown[1].shape[0]), int(shown[1].sum()), ms))
+            rig.wait(lambda: not p.panel.sync_pending())
+            m.notes["series"] = repr(c.spec.ys if c.spec is not None else None)
+            m.notes["exact snapshot"] = f"{exact_ms:.1f} ms after the action"
+            m.notes["status"] = c.status_text()
+            m.notes["plot width"] = f"{width} px"
+            m.notes["re-bin"] = _note_ms([ms for *_r, ms in steps])
+            m.notes["bins shown"] = " ".join(f"{b}->{n}" for b, n, _s, _ms in steps)
+        rig.check(m)
+        rig.watch.record(f"p3_{path.strip('/')}", json.dumps(m.notes, default=str))
+        assert total == finite, m.notes
+        assert (log.chart_requests, log.scans) == (requests, scans), "re-binning asked again"
+        # float values: exactly the bins asked for, capped at the widest choice that fits
+        fitting = [b for b in BIN_CHOICES if b <= width]
+        cap = fitting[-1] if fitting else BIN_CHOICES[0]
+        for bins, shown, summed, _ms in steps:
+            assert summed == finite, (bins, shown, summed)
+            assert shown == min(bins, cap), (bins, shown, width)
+        assert c.bins == BIN_CHOICES[-1]
+        assert c.status_text() == f"{finite:,} values in {cap:,} bins · 0 NaN skipped", m.notes
+    assert log.failures == []
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# P4 density and scatter (M4 8.4), with its DPR-2 child
+# =============================================================================================
+MAKE_SCATTER = """
+import sys
+import h5py
+import numpy as np
+
+path, pair_rows, three_rows = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+rng = np.random.default_rng(4)
+with h5py.File(path, "w") as f:
+    pair = np.zeros(pair_rows, dtype=[("x", "<f8"), ("y", "<f8")])
+    pair["x"] = rng.random(pair_rows)  # unsorted: points, never a line
+    pair["y"] = rng.normal(size=pair_rows)
+    f.create_dataset("pair", data=pair)
+    three = np.zeros(three_rows, dtype=[("a", "<f8"), ("b", "<f8"), ("c", "<f8")])
+    for k, name in enumerate("abc"):
+        three[name] = np.cumsum(rng.normal(size=three_rows)) + 40 * k
+    f.create_dataset("three", data=three)
+"""
+
+
+@pytest.fixture(scope="session")
+def scatter_file(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """P4's file: ``/pair`` (x, y: 199,999 rows, x unsorted) and ``/three`` (a, b, c: 66,666
+    random walks), written by a child process."""
+    path = tmp_path_factory.mktemp("p4") / "scatter.h5"
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            MAKE_SCATTER,
+            str(path),
+            str(SCATTER_PAIR_ROWS),
+            str(SCATTER_THREE_ROWS),
+        ],
+        check=True,
+        timeout=120,
+    )
+    return path
+
+
+def scatter_specs() -> dict[str, tuple[Any, int]]:
+    """P4's two scatters: ``/pair``'s y against its x (199,999 drawn points, the density
+    threshold minus one) and ``/three``'s a, b, c against the row index (199,998), as
+    ``(PlotSpec, drawn points)`` by dataset; Scatter chosen, not automatic."""
+    from tinyh5.core.decimate import Selector
+    from tinyh5.services.plot_types import ColumnRef
+    from tinyh5.ui.plot.controller import PlotSpec
+
+    pair = PlotSpec(
+        (ColumnRef("/pair", ("y",)),), ColumnRef("/pair", ("x",)), "scatter", False, Selector.VALUE
+    )
+    three = PlotSpec(
+        tuple(ColumnRef("/three", (name,)) for name in "abc"),
+        None,
+        "scatter",
+        False,
+        Selector.VALUE,
+    )
+    return {"/pair": (pair, SCATTER_PAIR_ROWS), "/three": (three, 3 * SCATTER_THREE_ROWS)}
+
+
+def density_spec() -> Any:
+    """big_table's ``value`` against ``id`` as a Scatter that may change by itself: 262,144
+    points are above the density threshold, so it is drawn as a density (5.2)."""
+    from tinyh5.core.decimate import Selector
+    from tinyh5.services.plot_types import ColumnRef
+    from tinyh5.ui.plot.controller import PlotSpec
+
+    return PlotSpec(
+        (ColumnRef("/table", ("value",)),),
+        ColumnRef("/table", ("id",)),
+        "scatter",
+        True,
+        Selector.VALUE,
+    )
+
+
+def scatter_drawn(controller: Any) -> int:
+    """The points the scatter chart draws (every series)."""
+    if controller.chart != "scatter":
+        return 0
+    total = 0
+    for i in range(len(controller.styles)):
+        pts = controller.scatter(i)
+        total += 0 if pts is None else int(pts[0].shape[0])
+    return total
+
+
+def drawn_is(p: PlotDriver, points: int) -> Pred:
+    """The scatter chart draws ``points`` points."""
+    return lambda: scatter_drawn(p.controller) == points
+
+
+def painted_since(clock: PaintClock, t_ns: int) -> Pred:
+    """A plot frame started at or after ``t_ns``."""
+    return lambda: clock.first_after(t_ns) is not None
+
+
+def density_exact(p: PlotDriver) -> bool:
+    c = p.controller
+    snap = c.density()
+    return c.chart == "density" and p.ready() and snap is not None and bool(snap.exact)
+
+
+def hover_path(p: PlotDriver, i: int) -> QPointF:
+    """The ``i``-th position of a Lissajous path across the plot area (10 px from its edges)."""
+    top_left, bottom_right = p.area()
+    w = bottom_right.x() - top_left.x() - 20
+    h = bottom_right.y() - top_left.y() - 20
+    fx = 0.5 + 0.5 * math.sin(2 * math.pi * i / 97)
+    fy = 0.5 + 0.5 * math.sin(2 * math.pi * i / 61 + 1.0)
+    return QPointF(top_left.x() + 10 + fx * w, top_left.y() + 10 + fy * h)
+
+
+def hover(p: PlotDriver, wait: WaitFn, seconds: float = HOVER_S) -> tuple[int, int, int]:
+    """Mouse moves (no button) along :func:`hover_path` every ``HOVER_MS`` for ``seconds``,
+    every move delivered (``plot_events``); returns (moves, start ns, end ns)."""
+    from tests.ui import plotdriver
+
+    count = round(seconds * 1000 / HOVER_MS)
+    view = p.view
+    with plotdriver.plot_events():
+        ticker = Ticker(HOVER_MS, count, lambda i: _plot_mouse(view, "hover", hover_path(p, i)))
+        t0 = time.perf_counter_ns()
+        try:
+            ticker.start()
+            wait(lambda: ticker.done, WAIT_MS)
+            if ticker.failure is not None:
+                raise ticker.failure
+        finally:
+            t1 = time.perf_counter_ns()
+            dispose(ticker)
+    return count, t0, t1
+
+
+def test_p4_density_and_scatter(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, scatter_file: Path, tmp_path: Path
+) -> None:
+    """big_table ``value`` against ``id`` (262,144 points: a density), ``/pair`` (199,999
+    points: a scatter at the threshold minus one) and ``/three`` (three series of 66,666 rows:
+    199,998 points, a scatter), then hover at 100 Hz for 5 s over ``/pair``: each window
+    within the scenario limits, here at DPR 1 and in a fresh child at ``QT_SCALE_FACTOR=2``
+    [TS14][PL21] (the hover there is RV2's case); hover frames reported (8.5: 16.7 ms)."""
+    rig = make_rig(plot={})
+    p = rig.plot()
+    log = rig.plot_log
+    assert log is not None
+    table = ci_file(fixtures, "big_table.h5")
+    opened = rig.open_paths([table, scatter_file])
+    clock = p.clock()
+    shown: dict[str, int] = {}
+    try:
+        with rig.measure("P4 density and scatter, DPR 1") as m:
+            p.show(opened[table], "/table", density_spec())
+            rig.wait(lambda: density_exact(p))
+            snap = p.controller.density()
+            assert snap is not None
+            m.notes["density"] = (
+                f"{snap.counts.shape[1]} x {snap.counts.shape[0]} bins, {snap.n_in:,} rows in"
+            )
+            for path, (spec, points) in scatter_specs().items():
+                t0 = time.perf_counter_ns()
+                p.show(opened[scatter_file], path, spec)
+                rig.wait(drawn_is(p, points))
+                done = log.points[-1].t_ns  # the points handed to the view
+                rig.wait(painted_since(clock, done))
+                shown[path] = scatter_drawn(p.controller)
+                m.notes[f"{path} scatter painted"] = (
+                    f"{_ms(clock.first_after(done), t0):.1f} ms, {shown[path]:,} points"
+                )
+        rig.check(m)
+        p.show(opened[scatter_file], "/pair", scatter_specs()["/pair"][0])
+        rig.wait(lambda: scatter_drawn(p.controller) == SCATTER_PAIR_ROWS)
+        with rig.measure("P4 scatter hover 100 Hz, DPR 1") as m:
+            moves, t0, t1 = hover(p, rig.wait)
+            frames = clock.frame_ms(t0, t1)
+            m.notes["hover moves"] = moves
+            m.notes["hover frames"] = _note_ms(frames)
+        rig.check(m)
+    finally:
+        clock.close()
+    rig.watch.record("p4_dpr1", json.dumps(m.notes, default=str))
+    assert shown == {path: n for path, (_s, n) in scatter_specs().items()}
+    assert snap.n_in == 262_144
+    assert frames, "the hover painted nothing"
+    assert statistics.median(frames) <= ui_limit(16.7), m.notes
+    assert log.failures == []
+    assert rig.internal_errors() == []
+
+    child = run_plot_child(tmp_path, "p4", [str(scatter_file)])
+    sys.stdout.write(f"P4 DPR 2 child: {json.dumps(child)}\n")
+    rig.watch.record("p4_dpr2", json.dumps(child))
+    assert child["errors"] == [], child["errors"]
+    assert child["dpr"] == 2.0, child
+    assert child["clean_shutdown"] is True
+    assert child["shown"] == {path: n for path, (_s, n) in scatter_specs().items()}, child
+    assert child["hover_frames"]["n"] > 0, child
+    assert child["hover_frames"]["median"] <= ui_limit(16.7), child
+    for name, watchdog in child["watchdog"].items():
+        assert watchdog["ticks"] >= MIN_TICKS, (name, watchdog)
+        assert watchdog["max_gap_ms"] <= scenario_max_gap_ms(), (name, watchdog)
+        assert watchdog["p99_corrected_ms"] <= scenario_p99_ms(), (name, watchdog)
+
+
+#: The plot scenarios' DPR-2 child (``python -c``: spawn must not re-import a main module that
+#: imports Qt in the worker).
+PLOT_CHILD_DRIVER: Final = (
+    "import sys\n"
+    "from tests.ui.test_responsiveness import plot_child_main\n"
+    "raise SystemExit(plot_child_main(sys.argv[1:]))\n"
+)
+
+
+def run_plot_child(tmp_path: Path, scenario: str, files: Sequence[str]) -> dict[str, Any]:
+    """``plot_child_main`` for ``scenario`` at DPR 2 in a fresh interpreter (rule 18) on the
+    real window and services; returns its JSON."""
+    from tests.ui.plotdriver import REPO, offscreen_env
+
+    out = tmp_path / f"{scenario}_dpr2.json"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            PLOT_CHILD_DRIVER,
+            "--scenario",
+            scenario,
+            "--out",
+            str(out),
+            "--work",
+            str(tmp_path / f"{scenario}_child"),
+            *files,
+        ],
+        cwd=REPO,
+        env=offscreen_env(tmp_path, scale=2),
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    output = f"exit {proc.returncode}\n{proc.stdout[-3000:]}\n{proc.stderr[-6000:]}"
+    assert proc.returncode == 0, output
+    assert out.exists(), output
+    result: dict[str, Any] = json.loads(out.read_text(encoding="utf-8"))
+    return result
+
+
+def _watchdog_json(dog: EventLoopWatchdog) -> dict[str, Any]:
+    rep = dog.report()
+    return {
+        "ticks": rep.ticks,
+        "p99_corrected_ms": round(rep.p99_corrected_ms, 2),
+        "max_gap_ms": round(rep.max_gap_ms, 2),
+        "stalls": [[round(st.duration_ms, 1), list(st.tasks)[:6]] for st in rep.stalls[:20]],
+    }
+
+
+def _frame_json(frames: Sequence[float]) -> dict[str, float]:
+    if not frames:
+        return {"n": 0}
+    ordered = sorted(frames)
+    return {
+        "n": len(ordered),
+        "median": round(statistics.median(ordered), 2),
+        "p95": round(ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)], 2),
+        "max": round(ordered[-1], 2),
+    }
+
+
+def plot_child_main(argv: Sequence[str]) -> int:
+    """A plot scenario's DPR-2 child (:data:`PLOT_CHILD_DRIVER`): the window on the real
+    services (512 MiB, as the rig), 1200 × 800, pyqtgraph ready, warmed up; ``--scenario p4``:
+    ``/pair`` and ``/three`` shown as scatters, each under a 5 ms watchdog padded to 5 s and
+    1,000 ticks, then the hover at 100 Hz for 5 s over ``/pair``; the JSON written to
+    ``--out``."""
+    import argparse
+
+    from tinyh5.app import build_services
+    from tinyh5.services.runtime import configure_runtime
+    from tinyh5.ui.theme.icons import IconSet
+    from tinyh5.ui.theme.manager import ThemeManager
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--scenario", required=True, choices=["p4"])
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--work", required=True)
+    parser.add_argument("files", nargs="+")
+    args = parser.parse_args(list(argv))
+    work = Path(args.work)
+    app = QApplication(sys.argv[:1])
+    configure_runtime()
+    budget = MemoryBudget(BUDGET_MIB * MiB)
+    settings = Settings(work / "settings.ini")
+    services = build_services(
+        budget,
+        AppPaths(work / "config", work / "log", work / "cache"),
+        check_payloads=True,
+        settings=settings,
+    )
+    log = PlotLog(services)
+    icons = IconSet()
+    theme = ThemeManager(app, icons, preference="light")
+    window = MainWindow(services, theme, icons, settings, fallback_data_font())
+    log.attach(window.plot_panel().controller)
+    result: dict[str, Any] = {"errors": [], "watchdog": {}, "shown": {}}
+    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, io=services.io)
+    dog.add_ui_trace(window.plot_panel().paint_trace.entries)
+    try:
+        window.plot_runtime().ensure_ready()
+        window.restore_layout()
+        window.show()
+        window.resize(*PLOT_WINDOW)
+        _loop_wait(lambda: window.splitter().width() == PLOT_WINDOW[0], WAIT_MS)
+        _loop_wait(lambda: services.plot.worker_available() and bool(services.worker.pid), WAIT_MS)
+        labels = []
+        for font in (ui_font(), fallback_data_font()):
+            label = QLabel("TinyH5 warm-up 0123456789 · × →", window)
+            label.setFont(font)
+            label.show()
+            labels.append(label)
+        t_warm = time.perf_counter()
+        _loop_wait(lambda: time.perf_counter() - t_warm >= WARMUP_MS / 1000, WAIT_MS)
+        for label in labels:
+            label.hide()
+            label.deleteLater()
+        model = window.model()
+        window.opener().open_paths(args.files)
+        _loop_wait(
+            lambda: (
+                len(model.files()) == len(args.files)
+                and all(model.file_kind(f) == Kind.FILE for f, _n in model.files())
+            ),
+            WAIT_MS,
+        )
+        fid = model.files()[0][0]
+        driver = PlotDriver(window, services, _loop_wait, log)
+        clock = driver.clock()
+        result["dpr"] = window.devicePixelRatioF()
+
+        def window_end(t0: float) -> Callable[[], bool]:
+            return lambda: (
+                time.perf_counter() - t0 >= MIN_SCENARIO_S and dog.report().ticks >= MIN_TICKS
+            )
+
+        for path, (spec, points) in scatter_specs().items():
+            gc.collect()
+            dog.start()
+            t0 = time.perf_counter()
+            driver.show(fid, path, spec)
+            _loop_wait(drawn_is(driver, points), WAIT_MS)
+            result["shown"][path] = scatter_drawn(driver.controller)
+            _loop_wait(window_end(t0), WAIT_MS)
+            dog.stop()
+            result["watchdog"][f"scatter {path}"] = _watchdog_json(dog)
+        driver.show(fid, "/pair", scatter_specs()["/pair"][0])
+        _loop_wait(lambda: scatter_drawn(driver.controller) == SCATTER_PAIR_ROWS, WAIT_MS)
+        gc.collect()
+        dog.start()
+        t0 = time.perf_counter()
+        moves, h0, h1 = hover(driver, _loop_wait)
+        _loop_wait(window_end(t0), WAIT_MS)
+        dog.stop()
+        result["watchdog"]["hover /pair"] = _watchdog_json(dog)
+        result["hover_moves"] = moves
+        result["hover_frames"] = _frame_json(clock.frame_ms(h0, h1))
+        clock.close()
+        result["plot_failures"] = list(log.failures)
+        result["errors"].extend(log.failures)
+        result["swap_used_mb"] = round(swap_used_mb())
+        result["load"] = round(load_average(), 2)
+    except Exception as exc:
+        result["errors"].append(f"{type(exc).__name__}: {exc}")
+    finally:
+        log.close()
+        shiboken6.delete(log)
+        window.release()
+        window.close()
+        result["clean_shutdown"] = bool(services.shutdown(2.0))
+        Path(args.out).write_text(json.dumps(result, default=str), encoding="utf-8")
+    return 0
+
+
+# =============================================================================================
+# P5 crosshair and linked cursor (M4 8.4)
+# =============================================================================================
+#: (file, dataset, the row clicked): ``/contig_200g``'s last row (2.68 x 10^10 rows, flow B)
+#: and a row of big_table's ``value``.
+P5_CASES: Final = (
+    ("huge_contig.h5", "/contig_200g", 26_843_545_599),
+    ("big_table.h5", "/table", 100_000),
+)
+#: P6's window for the density export: its plot area makes a grid above the SVG's
+#: ``SVG_DENSITY_MAX_BINS`` (131,072), which the SVG merges 2 × 2.
+P6_DENSITY_WINDOW: Final = (2400, 1400)
+#: The zoom before the click: 64 rows around the row (the view ends half a row after the
+#: last row, so that it is inside), every row drawn.
+P5_ROWS: Final = 64
+
+
+def test_p5_crosshair_and_linked_cursor(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore
+) -> None:
+    """Each dataset shown on the Data tab (its grid stays open, hidden, under the plot), then
+    View > Show Plot: hover at 100 Hz for 5 s (crosshair and readout), then a zoom to 64 rows
+    and a click on the point of the row: ``GridPanel.show_point`` is called once the
+    double-click interval has passed, with Python ints (row 26,843,545,599 of
+    ``/contig_200g``), and the grid's current row becomes it; the windows within the scenario
+    limits."""
+    from tests.ui import plotdriver
+
+    rig = make_rig(plot={})
+    p = rig.plot()
+    g = rig.grid()
+    log = rig.plot_log
+    assert log is not None
+    names = sorted({f for f, _p, _r in P5_CASES})
+    files = {name: ci_file(fixtures, name) for name in names}
+    opened = rig.open_paths(list(files.values()))
+    grid_panel = rig.window.grid_panel()
+    calls: list[tuple[int, tuple[int, ...], int | None, bool]] = []
+    real_show_point = grid_panel.show_point
+
+    def spy(index: tuple[int, ...], logical: int | None) -> bool:
+        t = time.perf_counter_ns()
+        done = bool(real_show_point(index, logical))
+        calls.append((t, index, logical, done))
+        return done
+
+    grid_panel.show_point = spy  # type: ignore[method-assign]
+    interval = QGuiApplication.styleHints().mouseDoubleClickInterval()
+    clock = p.clock()
+    results: dict[str, dict[str, object]] = {}
+    try:
+        for name, path, row in P5_CASES:
+            fid = opened[files[name]]
+            if rig.window.center().page() == "plot":  # the tab is the center's choice
+                p.action("view.center_data")
+            g.show(fid, path)
+            p.action("view.center_plot")
+            rig.wait(p.shown(fid, path))
+            rig.wait(p.refined)
+            c = p.controller
+            n = int(c.opened.n) if c.opened is not None else 0
+            calls.clear()
+            with rig.measure(f"P5 crosshair and linked cursor {path}") as m:
+                moves, h0, h1 = hover(p, rig.wait)
+                hover_frames = clock.frame_ms(h0, h1)
+                readout = p.panel.readout_text()
+                first = max(0, min(row - P5_ROWS // 2, n - P5_ROWS))
+                p.box_zoom((float(first), first + P5_ROWS - 0.5))
+                rig.wait(p.row_drawn_exactly(row))
+                with plotdriver.plot_events():
+                    t_click = time.perf_counter_ns()
+                    plotdriver.send_click(p.view, p.point_pos(row))
+                selected = c.selected
+                rig.wait(lambda: bool(calls))
+                t_call, index, logical, moved = calls[0]
+                gc_ = grid_panel.controller
+                rig.wait(grid_row_is(grid_panel, row))
+                m.notes["grid"] = (
+                    f"current {gc_.selection.current}, shown {grid_panel.current()}, moved {moved}"
+                )
+                m.notes["hover moves"] = moves
+                m.notes["hover frames"] = _note_ms(hover_frames)
+                m.notes["readout while hovering"] = readout
+                m.notes["click to show_point"] = (
+                    f"{_ms(t_call, t_click):.1f} ms (double-click interval {interval} ms)"
+                )
+                m.notes["show_point"] = f"index {index}, logical {logical}"
+            rig.check(m)
+            results[path] = dict(m.notes)
+            assert hover_frames, m.notes
+            assert statistics.median(hover_frames) <= ui_limit(8.0), m.notes  # 8.5 crosshair
+            assert selected is not None
+            assert selected.row == row
+            assert len(calls) == 1, calls
+            # after the interval (a coarse QTimer may fire up to 5 % early)
+            assert _ms(t_call, t_click) >= 0.95 * interval - 1, m.notes
+            assert index[0] == row
+            assert all(type(i) is int for i in index), index
+            assert logical is None or type(logical) is int, logical
+            assert rig.window.center().page() == "plot"  # the grid moved hidden
+    finally:
+        clock.close()
+        grid_panel.show_point = real_show_point  # type: ignore[method-assign]
+    rig.watch.record("p5", json.dumps(results, default=str))
+    assert log.failures == []
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# P6 export (M4 8.4)
+# =============================================================================================
+def test_p6_export(
+    make_rig: Callable[..., Rig],
+    fixtures: FixtureStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """big_table's ``value`` line and its density against ``id``, each exported as PNG, SVG
+    and CSV through the panel (``export_to``, as the save dialog's choice) under the watchdog:
+    the PNG is encoded and both files written on ``tinyh5-export`` (never the UI thread), the
+    windows within the scenario limits; the PNG starts with the PNG signature, the SVGs parse
+    and hold no "nan", the density SVG has at most ``SVG_DENSITY_MAX_BINS`` bins (merged 2 × 2
+    while larger, with the notice saying so), and the CSVs hold the drawn points (the line's
+    long form) and the non-empty bins (the density's)."""
+    import xml.etree.ElementTree as ET
+
+    from tinyh5.ui.plot import export as plot_export
+
+    writers: list[tuple[str, str, float]] = []
+    real_write = plot_export._write_file
+
+    def write_spy(key: int, bridge: Any, path: str, image: Any, data: Any) -> None:
+        t0 = time.perf_counter_ns()
+        try:
+            real_write(key, bridge, path, image, data)
+        finally:
+            ms = (time.perf_counter_ns() - t0) / 1e6
+            writers.append((os.path.basename(path), threading.current_thread().name, ms))
+
+    monkeypatch.setattr(plot_export, "_write_file", write_spy)
+    rig = make_rig(plot={})
+    p = rig.plot()
+    log = rig.plot_log
+    assert log is not None
+    fid = rig.open(ci_file(fixtures, "big_table.h5"))
+    finished: list[tuple[int, str]] = []
+    notices: list[str] = []
+    panel = p.panel
+    panel.exportFinished.connect(lambda path: finished.append((time.perf_counter_ns(), path)))
+    panel.noticeRequested.connect(notices.append)
+
+    def export_all(stem: str, m: Measurement) -> dict[str, Path]:
+        out: dict[str, Path] = {}
+        for kind in ("png", "svg", "csv"):
+            path = tmp_path / f"{stem}.{kind}"
+            t0 = time.perf_counter_ns()
+            panel.export_to(kind, str(path))
+            rendered = time.perf_counter_ns()
+            rig.wait(exported(finished, path))
+            done = next(t for t, f in finished if f == str(path))
+            m.notes[f"{kind}: on the UI thread"] = f"{_ms(rendered, t0):.1f} ms"
+            m.notes[f"{kind}: written"] = f"{_ms(done, t0):.1f} ms, {path.stat().st_size:,} B"
+            out[kind] = path
+        return out
+
+    # the line of `value` (the table's default plot)
+    p.show(fid, "/table")
+    rig.wait(p.refined)
+    rig.wait(p.served)
+    with rig.measure("P6 export /table value line") as m:
+        line = export_all("table_value", m)
+    rig.check(m)
+    drawn = p.controller.drawn(0)
+    assert drawn is not None
+    line_notes = dict(m.notes)
+    # the density of `value` against `id`, at the plot's size (a first density of a new view
+    # is asked again once the view has its size), in a window large enough for a grid above
+    # SVG_DENSITY_MAX_BINS, so that the SVG merges it
+    window = rig.window
+    window.resize(*P6_DENSITY_WINDOW)
+    rig.wait(lambda: window.splitter().width() == P6_DENSITY_WINDOW[0])
+    p.show(fid, "/table", density_spec())
+    rig.wait(lambda: density_sized(p))
+    snap = p.controller.density()
+    assert snap is not None
+    notices.clear()
+    with rig.measure("P6 export density /table value against id") as m:
+        density = export_all("table_density", m)
+        m.notes["density grid"] = f"{snap.counts.shape[1]} x {snap.counts.shape[0]} bins"
+        m.notes["notices"] = list(notices)
+    rig.check(m)
+    rig.watch.record("p6", json.dumps({"line": line_notes, "density": m.notes}, default=str))
+    # written off the UI thread
+    threads = {name: thread for name, thread, _ms in writers}
+    for path in (line["png"], line["svg"], density["png"], density["svg"]):
+        assert threads[path.name] == plot_export.EXPORT_THREAD, writers
+    # PNG, SVG, CSV of the line
+    assert line["png"].read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    svg = line["svg"].read_text(encoding="utf-8")
+    ET.fromstring(svg)  # noqa: S314  (our own output)
+    assert "nan" not in _without_data_uris(svg).lower()
+    rows = line["csv"].read_text(encoding="utf-8").splitlines()
+    assert rows[0] == "series,row,x,y", rows[:2]
+    assert len(rows) - 1 == drawn.x.shape[0], (len(rows), drawn.x.shape)
+    # the density's
+    assert density["png"].read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    svg = density["svg"].read_text(encoding="utf-8")
+    ET.fromstring(svg)  # noqa: S314  (our own output)
+    assert "nan" not in _without_data_uris(svg).lower()  # the image's base64 may hold "nan"
+    ny, nx = (int(v) for v in snap.counts.shape)
+    merged = [text for text in notices if "density bins" in text]
+    assert nx * ny > plot_export.SVG_DENSITY_MAX_BINS, (nx, ny)  # the SVG merges it
+    assert merged, notices
+    bins = merged[0].split(" with ")[1].split(" density")[0]  # "{nx:,} × {ny:,}"
+    mx, my = (int(v.replace(",", "")) for v in bins.split(" × "))
+    assert mx * my <= plot_export.SVG_DENSITY_MAX_BINS, merged
+    rows = density["csv"].read_text(encoding="utf-8").splitlines()
+    assert rows[0] == "x_start,x_end,y_start,y_end,count", rows[:2]
+    assert len(rows) - 1 == int(np.count_nonzero(snap.counts))
+    assert sum(int(r.rsplit(",", 1)[1]) for r in rows[1:]) == 262_144
+    assert log.failures == []
+    assert rig.internal_errors() == []
+
+
+def _without_data_uris(svg: str) -> str:
+    """``svg`` without its embedded ``data:`` URIs (an image's base64 text)."""
+    return re.sub(r"data:[^\"']*", "", svg)
+
+
+def grid_row_is(grid_panel: Any, row: int) -> Pred:
+    """The data grid's current cell is on ``row``."""
+    return lambda: grid_panel.controller.selection.current[0] == row
+
+
+def exported(finished: Sequence[tuple[int, str]], path: Path) -> Pred:
+    """The panel announced the export of ``path`` (``exportFinished``)."""
+    return lambda: any(f == str(path) for _t, f in finished)
+
+
+def density_sized(p: PlotDriver) -> bool:
+    """The density is exact and its grid follows the plot's size (5.2: ``nx = clamp(width //
+    2, 64, 1024)``, ``ny`` likewise)."""
+    if not density_exact(p):
+        return False
+    snap = p.controller.density()
+    width, height = p.view.plot_size_px()
+    want = (min(1024, max(64, height // 2)), min(1024, max(64, width // 2)))
+    return snap is not None and tuple(snap.counts.shape) == want

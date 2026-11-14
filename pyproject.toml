@@ -109,12 +109,25 @@ warn_return_any = false
 disallow_any_generics = false
 
 [[tool.mypy.overrides]]
+# The plot widgets (Milestone 4, rule 33): the UI relaxations, and subclassing pyqtgraph's
+# classes is allowed because pyqtgraph ships no py.typed (its names are Any, and strict mypy
+# rejects every subclass: "Class cannot subclass X (has type Any)" [PL33]).
+module = "tinyh5.ui.plot.*"
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+warn_return_any = false
+disallow_any_generics = false
+disallow_subclassing_any = false
+
+[[tool.mypy.overrides]]
 # Qt-using services modules and the Qt test helpers get the same relaxations as the UI layer;
-# every Qt-free services module stays fully strict.
+# every Qt-free services module stays fully strict (Milestone 4's plot_types, plot_axes,
+# plot_scan, plot_jobs and plot_cache included; PlotService is a QObject).
 module = [
   "tinyh5.services.io_service", "tinyh5.services.budget_bridge", "tinyh5.services.browse",
   "tinyh5.services.worker_client", "tinyh5.services.tasks", "tinyh5.services.settings",
-  "tinyh5.services.grid_service",
+  "tinyh5.services.grid_service", "tinyh5.services.plot_service",
   "tests.ui.*", "tests.fakes.*", "tests.system.*",
 ]
 disallow_untyped_defs = false

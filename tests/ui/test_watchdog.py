@@ -1,6 +1,8 @@
 """Event-loop watchdog self-test and the debug overlay (contract 4.20, 8.2); Milestone 3 (4.7,
 8.4 [TS5]): stalls attributed to the data grid's ``PaintTrace`` entries as well as I/O traces
-(``add_ui_trace``), and the overlay's grid paint line (last and p95 paint times).
+(``add_ui_trace``), and the overlay's grid paint line (last and p95 paint times). Milestone 4
+(4.5.6): the plot panel's ``PaintTrace`` beside the grid's, so stalls read "UI plot … ms", and
+the overlay's plot paint line (``DebugOverlay.set_plot_trace``; export renders are not frames).
 
 The self-test busy-waits 120 ms inside a slot (the stall it must see); ``qtbot.wait`` is used
 only as the watchdog's measuring window (8 General). Limits come from ``tests/timing.py``:
@@ -30,7 +32,13 @@ from tinyh5.core.util import MiB
 from tinyh5.services.io_service import IoService
 from tinyh5.services.requests import CancelToken, Priority, TaskTrace
 from tinyh5.ui import watchdog as watchdog_module
-from tinyh5.ui.debug_overlay import REFRESH_MS, DebugOverlay, paint_summary
+from tinyh5.ui.debug_overlay import (
+    NOT_PAINTS,
+    PLOT_NOT_PAINTS,
+    REFRESH_MS,
+    DebugOverlay,
+    paint_summary,
+)
 from tinyh5.ui.grid.controller import PaintTrace
 from tinyh5.ui.theme.tokens import Space
 from tinyh5.ui.watchdog import (
@@ -238,6 +246,49 @@ def test_stalls_are_attributed_to_overlapping_paint_traces(qtbot: QtBot) -> None
     assert all(not t.startswith("UI ") for s in report.stalls for t in s.tasks), _describe(report)
 
 
+def test_stalls_are_attributed_to_the_plots_paint_trace_beside_the_grids(qtbot: QtBot) -> None:
+    """M4 4.5.6: the window registers the plot panel's PaintTrace next to the grid's; a stall
+    during a plot frame reads "UI plot … ms" (an export render "UI plot export … ms"), after
+    the grid's labels; removing the plot's source leaves the grid's."""
+    grid = PaintTrace()
+    plot = PaintTrace()
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS, stall_ms=50.0)
+    wd.add_ui_trace(grid.entries)
+    wd.add_ui_trace(plot.entries)
+
+    def slot() -> None:
+        t0 = time.perf_counter_ns()
+        plot.record("plot", t0 - 10**10, 30.0)  # an old frame: not attributed
+        grid.record("cells", t0, 4.0)
+        plot.record("plot", t0, 61.0)
+        plot.record("plot", t0 + 62_000_000, 52.5)
+        plot.record("plot export", t0 + 1_000_000, 9.0)
+        _busy(BUSY_MS)
+
+    report = _measure_busy_slot(qtbot, wd, slot)
+    # the busy slot's stall; a loaded machine can add a stall of its own, which no trace
+    # entry overlaps (no tasks): seen once at load 10.8 in the wave-3b gate's flakiness runs
+    attributed = [s for s in report.stalls if s.tasks]
+    assert len(attributed) == 1, _describe(report)
+    assert attributed[0].tasks == (
+        "UI cells 4.0 ms",
+        "UI plot 2× 113.5 ms",
+        "UI plot export 9.0 ms",
+    )
+    wd.remove_ui_trace(plot.entries)
+
+    def grid_only() -> None:
+        t0 = time.perf_counter_ns()
+        grid.record("header", t0, 2.0)
+        plot.record("plot", t0, 70.0)  # no longer read
+        _busy(BUSY_MS)
+
+    report = _measure_busy_slot(qtbot, wd, grid_only)
+    attributed = [s for s in report.stalls if s.tasks]
+    assert len(attributed) == 1, _describe(report)
+    assert attributed[0].tasks == ("UI header 2.0 ms",)
+
+
 def test_ui_trace_labels_are_capped_and_a_failing_source_is_dropped(
     qtbot: QtBot, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -442,4 +493,66 @@ def test_overlay_shows_the_grids_paint_times(
         overlay.set_paint_trace(broken)
     assert overlay.text().splitlines()[-1] == "Grid paint not connected"
     assert [r.getMessage() for r in caplog.records] == ["reading the grid's paint trace failed"]
+    overlay.set_active(False)
+
+
+def test_paint_summary_of_the_plots_frames() -> None:
+    """The plot's trace holds frames ("plot") and export renders ("plot export"): only frames
+    count; the grid's parts are left out by their own set only."""
+    assert frozenset({"plot export"}) == PLOT_NOT_PAINTS
+    assert NOT_PAINTS.isdisjoint(PLOT_NOT_PAINTS)
+    entries = [("plot", i, float(i)) for i in range(1, 21)]
+    entries.append(("plot export", 100, 900.0))
+    assert (
+        paint_summary(entries, not_paints=PLOT_NOT_PAINTS)
+        == "last 20.0 ms (plot) · p95 19.0 ms · 20 paints"
+    )
+    assert paint_summary([("plot export", 1, 5.0)], not_paints=PLOT_NOT_PAINTS) == "no paints yet"
+    # the default leaves the grid's opens and tile applications out, not the plot's exports
+    assert paint_summary([("plot export", 1, 5.0)]).endswith("1 paint")
+
+
+def test_overlay_shows_the_plots_paint_times_beside_the_grids(
+    qtbot: QtBot, icons_theme: IconsTheme, caplog: pytest.LogCaptureFixture
+) -> None:
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    parent.resize(800, 400)
+    parent.show()
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS)
+    grid = PaintTrace()
+    plot = PaintTrace()
+    overlay = DebugOverlay(parent, wd, theme=icons_theme.theme, paint_trace=grid.entries)
+    overlay.set_active(True)
+    assert overlay.text().splitlines()[-2:] == [
+        "Plot paint not connected",
+        "Grid paint no paints yet",
+    ]
+    overlay.set_plot_trace(plot.entries)  # the panel's trace exists before its view
+    assert overlay.text().splitlines()[-2] == "Plot paint no paints yet"
+    plot.record("plot", time.perf_counter_ns(), 12.25)
+    plot.record("plot export", time.perf_counter_ns(), 140.0)
+    grid.record("cells", time.perf_counter_ns(), 3.5)
+    qtbot.waitUntil(lambda: "last 12.2 ms (plot)" in overlay.text(), timeout=5 * REFRESH_MS)
+    assert overlay.text().splitlines()[-2:] == [
+        "Plot paint last 12.2 ms (plot) · p95 12.2 ms · 1 paint",
+        "Grid paint last 3.5 ms (cells) · p95 3.5 ms · 1 paint",
+    ]
+    assert overlay.accessibleDescription() == overlay.text()
+
+    def broken() -> list[tuple[str, int, float]]:
+        raise RuntimeError("the plot panel is gone")
+
+    with caplog.at_level(logging.WARNING, logger="tinyh5.ui.debug_overlay"):
+        overlay.set_plot_trace(broken)
+    assert overlay.text().splitlines()[-2] == "Plot paint not connected"
+    assert overlay.text().splitlines()[-1].startswith("Grid paint last 3.5 ms")
+    assert [r.getMessage() for r in caplog.records] == ["reading the plot's paint trace failed"]
+    overlay.set_plot_trace(plot.entries)
+    overlay.set_plot_trace(None)  # the window released the panel
+    assert overlay.text().splitlines()[-2] == "Plot paint not connected"
+    overlay.set_active(False)
+    overlay.set_plot_trace(plot.entries)  # a hidden overlay reads it on its next refresh
+    overlay.set_active(True)
+    assert overlay.text().splitlines()[-2].startswith("Plot paint last 12.2 ms (plot)")
     overlay.set_active(False)

@@ -15,38 +15,59 @@ read, the child Slicer's lifetime; PING's ``env_malloc`` and ``child_hook``, and
 from __future__ import annotations
 
 import collections
+import contextlib
+import errno
 import logging
+import multiprocessing
 import os
 import pickle
 import shutil
 import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import h5py
 import numpy as np
 import pytest
 
+from tests import guard
 from tests.conftest import FixtureStore
+from tests.core import oracles as orc
 from tests.fakes import worker as fake_worker
 from tests.services.plain import assert_plain
+from tinyh5.core import decimate as dm
 from tinyh5.core.budget import (
     DECODED_STRINGS,
     HDF5_CACHES,
     MIN_TOTAL,
     READ_SCRATCH,
+    WORKER,
     MemoryBudget,
 )
+from tinyh5.core.decimate import Selector
+from tinyh5.core.errors import ObjectNotFoundError
 from tinyh5.core.filehandle import FileKey, LocalH5File
 from tinyh5.core.nodeinfo import child_entries, inspect_node, storage_size
+from tinyh5.core.pyramidfile import PyramidReader
 from tinyh5.core.refs import locate_addresses
 from tinyh5.core.slicer import Slicer
 from tinyh5.core.util import MiB
+from tinyh5.services import grid_jobs
 from tinyh5.services.badges import BadgeRows, compute_badges
 from tinyh5.services.describe import PREVIEW_CHARS
 from tinyh5.services.io_context import ATTR_TEXT_MAX
 from tinyh5.services.page_cost import WORKER_PAGE_SIZE
+from tinyh5.services.plot_axes import agg_dtype_for, axis_for, numeric_block, to_coords
+from tinyh5.services.plot_cache import CacheKey, PlotCache
+from tinyh5.services.plot_types import (
+    ColumnRef,
+    RangeSpec,
+    ScanPartial,
+    ScanResult,
+    ScanSpec,
+    ViewResult,
+)
 from tinyh5.services.requests import Priority
 from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV
 from tinyh5.services.types import Kind
@@ -55,16 +76,20 @@ from tinyh5.services.worker_main import (
     CHILD_HOOK_ENV,
     CONVENTION_TEXT_MAX,
     CONVENTION_TOO_LONG,
+    CONVENTION_VALUE_LIMIT,
     LOCATE_ADDRS_MAX,
     MAX_PAGE_COUNT,
     NO_KEY,
     WORKER_IDLE_CLOSE_S,
     WorkerLoop,
     convention_text,
+    dataset_columns,
     keys_match,
     run_child_hook,
+    series_origin,
+    worker_main,
 )
-from tinyh5.services.worker_protocol import WOp, WReply, WRequest
+from tinyh5.services.worker_protocol import WOp, WProgress, WReply, WRequest
 
 WIDE_LINKS = 20_004  # /wide of the ci wide_group.h5
 
@@ -76,6 +101,10 @@ class FakeConn:
     def __init__(self) -> None:
         self.inbox: collections.deque[bytes] = collections.deque()
         self.replies: list[WReply] = []
+        #: The step jobs' ``WProgress`` messages, in order (M4 contract 3.7).
+        self.progress: list[WProgress] = []
+        #: Every message sent, replies and progress, in order.
+        self.sent: list[WReply | WProgress] = []
         self.polls = 0
         self.poll_hook: Callable[[int], None] | None = None
         self.eof = False
@@ -97,10 +126,14 @@ class FakeConn:
 
     def send(self, obj: Any) -> None:
         data = pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL)
-        reply = pickle.loads(data)  # noqa: S301
-        assert isinstance(reply, WReply)
-        assert_plain(reply)
-        self.replies.append(reply)
+        message = pickle.loads(data)  # noqa: S301
+        assert isinstance(message, (WReply, WProgress))
+        assert_plain(message, max_items=None)
+        self.sent.append(message)
+        if isinstance(message, WProgress):
+            self.progress.append(message)
+        else:
+            self.replies.append(message)
 
     def take(self) -> list[WReply]:
         out, self.replies = self.replies, []
@@ -1146,3 +1179,1023 @@ def test_fake_worker_agrees_with_the_worker() -> None:
     assert fake_worker.CONVENTION_TOO_LONG == CONVENTION_TOO_LONG
     assert fake_worker.LOCATE_ADDRS_MAX == LOCATE_ADDRS_MAX
     assert fake_worker.ATTR_TEXT_MAX == ATTR_TEXT_MAX
+    # the step jobs' answers (M4 contract 3.7): a closed step job is "Cancelled" in both
+    assert fake_worker.STEP_CANCELLED == CANCELLED
+
+
+# ================================================================ M4 step jobs (contract 3.7)
+#: The step-job column: 4 Mi float64 rows in chunks of 2**17 rows (1 MiB), so a scan reads it
+#: in 4 windows of 8 MiB; chunks UNWRITTEN hold the fill and are fed by arithmetic.
+COL_N = 1 << 22
+COL_CHUNK = 1 << 17
+COL_FILL = 2.5
+COL_UNWRITTEN = (5, 20)
+VIEW = ("plot", 0)
+
+
+class RecordingSlot:
+    """A running slot that records every value the loop writes into it."""
+
+    def __init__(self) -> None:
+        self.writes: list[int] = []
+        self._value = 0
+
+    @property
+    def value(self) -> int:
+        return self._value
+
+    @value.setter
+    def value(self, v: int) -> None:
+        self._value = v
+        self.writes.append(v)
+
+    def runs(self) -> list[int]:
+        """The rids of the steps (and one-shot jobs) in the order they ran."""
+        return [v for v in self.writes if v]
+
+
+def _make_column(path: Path) -> np.ndarray[Any, Any]:
+    rng = np.random.default_rng(20261112)
+    values = np.cumsum(rng.normal(size=COL_N))
+    values[rng.integers(0, COL_N, 300)] = np.nan
+    values[rng.integers(0, COL_N, 5)] = np.inf
+    with h5py.File(path, "w") as f:
+        ds = f.create_dataset(
+            "/col", shape=(COL_N,), dtype="f8", chunks=(COL_CHUNK,), fillvalue=COL_FILL
+        )
+        for k in range(COL_N // COL_CHUNK):
+            r0 = k * COL_CHUNK
+            if k in COL_UNWRITTEN:
+                values[r0 : r0 + COL_CHUNK] = COL_FILL
+            else:
+                ds[r0 : r0 + COL_CHUNK] = values[r0 : r0 + COL_CHUNK]
+        f.create_group("g")
+    return values
+
+
+@pytest.fixture(scope="module")
+def column(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, np.ndarray[Any, Any]]:
+    path = tmp_path_factory.mktemp("steps") / "col.h5"
+    return path, _make_column(path)
+
+
+@pytest.fixture
+def big_table(fixtures: FixtureStore) -> Path:
+    return fixtures.path("big_table", "big_table.h5")
+
+
+@pytest.fixture
+def series(fixtures: FixtureStore) -> Path:
+    return fixtures.path("huge_sparse", "huge_sparse.h5")
+
+
+def _scan_spec(path: str, refs: tuple[ColumnRef, ...], n: int, **kw: Any) -> ScanSpec:
+    fields: dict[str, Any] = {
+        "view": VIEW,
+        "gen": 1,
+        "scan_id": 7,
+        "path": path,
+        "refs": refs,
+        "roles": ("y",) * len(refs),
+        "n": n,
+        "pyramid": True,
+        "emit_from": 1,
+        "ui_from": 2,
+        "file_levels": (),
+        "cache_dir": None,
+        "cache_cap": 0,
+        "cache_min_free": 0,
+        "cache_final": None,
+        "cache_key": None,
+        "min_cache_s": 0.0,
+        "hist": None,
+        "density": None,
+        "known_stats": (),
+        "partial_ms": 0.0,
+        "hist_ms": 0.0,
+        "density_ms": 0.0,
+    }
+    fields.update(kw)
+    return ScanSpec(**fields)
+
+
+def _col_spec(**kw: Any) -> ScanSpec:
+    return _scan_spec("/col", (ColumnRef("/col"),), COL_N, **kw)
+
+
+def _cache_key(path: Path, ref: ColumnRef) -> CacheKey:
+    """The key ``job_plot_open`` builds (3.9), with the specs this worker builds."""
+    budget = MemoryBudget(64 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(path, budget) as handle:
+            info = slicer.info(handle, ref.path)
+            columns = dataset_columns(slicer, handle, ref.path, budget)
+            spec = next(c for c in columns if c.member_path == ref.member)
+            dtype = agg_dtype_for(spec, ref.part)
+    finally:
+        slicer.close()
+    fk = FileKey.from_path(path)
+    return CacheKey(
+        fk.path, fk.size, fk.mtime_ns, ref.path, ref.cache_column(), str(dtype), info.shape or ()
+    )
+
+
+def _cached_spec(path: Path, cache_dir: Path, **kw: Any) -> ScanSpec:
+    key = _cache_key(path, ColumnRef("/col"))
+    fields: dict[str, Any] = {
+        "file_levels": (1, 2),
+        "cache_dir": str(cache_dir),
+        "cache_cap": 256 * MiB,
+        "cache_min_free": 0,
+        "cache_key": key.as_json(),
+        "cache_final": str(cache_dir / key.name()),
+    }
+    fields.update(kw)
+    return _col_spec(**fields)
+
+
+def _temporaries(cache_dir: Path) -> list[Path]:
+    if not cache_dir.exists():
+        return []
+    return [p for p in cache_dir.iterdir() if ".tmp." in p.name]
+
+
+def _replies_for(conn: FakeConn, rid: int) -> list[WReply]:
+    return [r for r in conn.replies if r.rid == rid]
+
+
+def _run_until_answered(h: Harness, rid: int, *, max_runs: int = 10_000) -> WReply:
+    for _ in range(max_runs):
+        h.loop.drain(0.0)
+        found = _replies_for(h.conn, rid)
+        if found:
+            (reply,) = found
+            return reply
+        assert h.loop.run_next(), f"request {rid} was never answered"
+    raise AssertionError(f"request {rid} did not finish in {max_runs} runs")
+
+
+def _levels_of(
+    progress: list[WProgress], result: ScanResult, n: int, dtype: str = "f8"
+) -> dict[int, dm.LevelBuffer]:
+    """The UI level buffers rebuilt from every partial's deltas and the result's."""
+    buffers: dict[int, dm.LevelBuffer] = {}
+    groups = [cast("ScanPartial", p.value).deltas[0] for p in progress]
+    for deltas in [*groups, result.deltas[0]]:
+        for delta in deltas:
+            buffers.setdefault(delta.level, dm.LevelBuffer(delta.level, n, np.dtype(dtype)))
+            buffers[delta.level].append(delta)
+    return buffers
+
+
+def _assert_levels(buffers: dict[int, dm.LevelBuffer], values: np.ndarray[Any, Any]) -> None:
+    assert buffers
+    for level, buf in buffers.items():
+        view = buf.view()
+        got = view.records(view.j0, view.j0 + view.count)
+        assert orc.compare_records(got, orc.reduceat_level(values, level)) == [], level
+
+
+def test_a_scan_runs_in_steps_with_progress_and_an_exact_result(
+    column: tuple[Path, np.ndarray[Any, Any]],
+) -> None:
+    """A SCAN is a plan step plus one step per 8 MiB window; each read step but the last sends
+    one ``WProgress`` (``partial_ms=0``) with ``files_open``; the deltas of the progress and of
+    the reply rebuild every UI level exactly; the running slot holds the rid during each step
+    and 0 between steps; the scan's reservation is freed after its reply."""
+    path, values = column
+    h = Harness()
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    seen: list[int] = []
+    h.conn.poll_hook = lambda _n: seen.append(running.value)  # check() polls before each read
+    try:
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_col_spec())
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        result = cast("ScanResult", reply.value)
+        assert isinstance(result, ScanResult)
+        assert result.cache_path is None
+        assert result.rows_done == COL_N
+        assert result.scan_id == 7
+        steps = running.runs()
+        assert steps == [req.rid] * len(steps)
+        assert len(steps) >= 5  # the plan and at least 4 read windows
+        assert running.writes == [req.rid, 0] * len(steps)  # 0 between steps
+        assert req.rid in seen  # the slot names the step while it reads
+        progress = h.conn.progress
+        assert 1 <= len(progress) <= len(steps) - 1  # at most once per step, none for the plan
+        assert all(p.rid == req.rid and p.files_open == 1 for p in progress)
+        assert all(isinstance(p.value, ScanPartial) for p in progress)
+        assert h.conn.sent[-1] is reply  # every progress message comes before the reply
+        rows = [cast("ScanPartial", p.value).rows_done for p in progress]
+        assert rows == sorted(rows)
+        _assert_levels(_levels_of(progress, result, COL_N), values)
+        stats = result.stats[0]
+        want = orc.brute_counts(values)
+        assert stats.n_finite == want["n_finite"]
+        assert (stats.min, stats.max) == (want["min"], want["max"])
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+        assert reply.elapsed_ms > 0
+    finally:
+        h.loop.close_all()
+
+
+def test_progress_follows_the_cadence(column: tuple[Path, np.ndarray[Any, Any]]) -> None:
+    """With a cadence longer than the scan no ``WProgress`` is sent: the reply carries all."""
+    path, values = column
+    h = Harness()
+    try:
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_col_spec(partial_ms=1e9))
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        assert h.conn.progress == []
+        _assert_levels(_levels_of([], cast("ScanResult", reply.value), COL_N), values)
+    finally:
+        h.loop.close_all()
+
+
+def test_a_scan_and_a_count_of_one_priority_interleave(
+    column: tuple[Path, np.ndarray[Any, Any]], wide: Path
+) -> None:
+    """A one-shot COUNT queued at METADATA behind a METADATA scan runs after the scan's first
+    step, not after the whole scan [SC15]."""
+    path, _ = column
+    h = Harness()
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    try:
+        scan = h.request(
+            WOp.SCAN, path, file_key=_key(path), spec=_col_spec(), priority=Priority.METADATA
+        )
+        count = h.request(WOp.COUNT, wide, group="/wide", priority=Priority.METADATA)
+        _run_until_answered(h, scan.rid)
+        order = [r.rid for r in h.conn.replies if r.rid]
+        assert order == [count.rid, scan.rid]
+        assert _value(_replies_for(h.conn, count.rid)[0]) == WIDE_LINKS
+        assert running.runs()[:2] == [scan.rid, count.rid]
+    finally:
+        h.loop.close_all()
+
+
+def test_two_scans_alternate_steps(column: tuple[Path, np.ndarray[Any, Any]]) -> None:
+    path, values = column
+    h = Harness()
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    try:
+        first = h.request(WOp.SCAN, path, file_key=_key(path), spec=_col_spec(scan_id=1))
+        second = h.request(WOp.SCAN, path, file_key=_key(path), spec=_col_spec(scan_id=2))
+        _run_until_answered(h, first.rid)
+        _run_until_answered(h, second.rid)
+        steps = running.runs()
+        both = len(steps) // 2
+        assert steps[: 2 * both] == [first.rid, second.rid] * both
+        for rid in (first.rid, second.rid):
+            (reply,) = _replies_for(h.conn, rid)
+            assert reply.ok, reply.error
+            progress = [p for p in h.conn.progress if p.rid == rid]
+            _assert_levels(_levels_of(progress, cast("ScanResult", reply.value), COL_N), values)
+    finally:
+        h.loop.close_all()
+
+
+def test_a_visible_m4_range_runs_before_the_next_scan_step(
+    column: tuple[Path, np.ndarray[Any, Any]],
+) -> None:
+    """A VISIBLE ``M4_RANGE`` submitted between two steps of a METADATA scan runs all its
+    steps before the scan's next one; its points equal brute-force M4 on the view's pixel grid
+    (``served``, ``exact``, level 0, ``decode_bytes`` of the range)."""
+    path, values = column
+    h = Harness()
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    try:
+        scan = h.request(
+            WOp.SCAN, path, file_key=_key(path), spec=_col_spec(), priority=Priority.METADATA
+        )
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the scan's plan
+        assert h.loop.run_next()  # and its first window
+        grid = dm.PixelGrid(58.0, 1141.0)
+        i0, i1 = 1_000, 3_000_001
+        spec = RangeSpec(VIEW, 1, 4, "/col", (ColumnRef("/col"),), None, i0, i1, i0, i1, grid)
+        rng = h.request(
+            WOp.M4_RANGE, path, file_key=_key(path), spec=spec, priority=Priority.VISIBLE
+        )
+        reply = _run_until_answered(h, rng.rid)
+        assert not _replies_for(h.conn, scan.rid)
+        steps = running.runs()
+        first = steps.index(rng.rid)
+        assert steps[:first] == [scan.rid, scan.rid]
+        assert set(steps[first:]) == {rng.rid}
+        assert reply.ok, reply.error
+        view = cast("ViewResult", reply.value)
+        assert (view.served, view.exact, view.level) == (True, True, 0)
+        assert (view.seq, view.i0, view.i1, view.grid) == (4, i0, i1, grid)
+        edges = dm.pixel_edges(float(i0), float(i1), grid, COL_N)
+        want = orc.brute_m4(values, 0, edges)
+        expected = dm.line_points(dm.BucketRecords(*(getattr(want, f) for f in orc.M4_FIELDS)))
+        (points,) = view.points
+        assert np.array_equal(points.rows, expected.rows)
+        assert np.array_equal(points.y, expected.y, equal_nan=True)
+        chunks = {r // COL_CHUNK for r in range(i0, i1, COL_CHUNK)} | {(i1 - 1) // COL_CHUNK}
+        assert view.decode_bytes == len(chunks - set(COL_UNWRITTEN)) * COL_CHUNK * 8
+        assert _run_until_answered(h, scan.rid).ok
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_cancel_of_a_running_scan_answers_cancelled_and_leaves_no_temporary(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """A CANCEL read at a ``check()`` inside a step stops it: one ``Cancelled`` reply, no more
+    progress, the cache file's temporary removed and the scan's memory freed."""
+    path, _ = column
+    cache_dir = tmp_path / "pyramids"
+    h = Harness()
+    try:
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir))
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # plan: the temporary exists from here
+        assert len(_temporaries(cache_dir)) == 1
+        conn = h.conn
+        start = conn.polls
+
+        def inject(n: int) -> None:
+            if n == start + 2:
+                conn.put(WRequest(req.rid, WOp.CANCEL))
+
+        conn.poll_hook = inject
+        assert h.loop.run_next()
+        conn.poll_hook = None
+        (reply,) = _replies_for(conn, req.rid)
+        assert reply.error == CANCELLED
+        assert conn.progress == []
+        assert _temporaries(cache_dir) == []
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+        assert not h.loop.run_next()
+    finally:
+        h.loop.close_all()
+
+
+def test_cancel_between_steps_and_by_the_slot(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """A step job waiting between steps is closed and answered at once when its CANCEL is
+    read; the shared cancel slot stops a running step at its next check."""
+    path, _ = column
+    cache_dir = tmp_path / "pyramids"
+    h = Harness()
+    try:
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir))
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        assert h.loop.live_steps() == [req.rid]
+        h.conn.put(WRequest(req.rid, WOp.CANCEL))
+        h.loop.drain(0.0)
+        (reply,) = _replies_for(h.conn, req.rid)
+        assert reply.error == CANCELLED
+        assert _temporaries(cache_dir) == []
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+
+        other = h.request(WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir))
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        h.slot.value = other.rid  # the client wrote the rid into the shared slot
+        assert h.loop.run_next()
+        (stopped,) = _replies_for(h.conn, other.rid)
+        assert stopped.error == CANCELLED
+        assert _temporaries(cache_dir) == []
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_a_step_jobs_file_survives_idle_time_between_steps(
+    column: tuple[Path, np.ndarray[Any, Any]],
+) -> None:
+    """30 s of injected clock between two steps (a gzip 10**9 scan takes 26-30 s [TS18]): the
+    idle close skips the live step job's file, each step refreshes its ``last_used``, and the
+    scan finishes on its handle; afterwards the file is idle-closed as usual."""
+    path, values = column
+    h = Harness()
+    try:
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_col_spec())
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        (opened,) = h.loop.open_files()
+        h.clock.now += WORKER_IDLE_CLOSE_S + 1
+        assert h.loop.close_idle() == 0
+        assert h.loop.open_files() == [opened]
+        assert h.loop.run_next()
+        assert h.loop._files[opened].last_used == h.clock.now  # refreshed by the step
+        h.clock.now += WORKER_IDLE_CLOSE_S + 1
+        assert h.loop.close_idle() == 0
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        _assert_levels(_levels_of(h.conn.progress, cast("ScanResult", reply.value), COL_N), values)
+        h.clock.now += WORKER_IDLE_CLOSE_S + 1
+        assert h.loop.close_idle() == 1
+        assert h.budget.used() == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_a_plan_first_closes_files_no_job_uses(
+    column: tuple[Path, np.ndarray[Any, Any]], wide: Path, zoo: Path
+) -> None:
+    """Before a step job plans, the loop closes the open files that neither it nor a queued
+    job uses (each holds its metadata cache and slack), and reports the usage."""
+    path, _ = column
+    h = Harness()
+    try:
+        h.request(WOp.COUNT, wide, group="/wide")
+        h.run_all()
+        assert len(h.loop.open_files()) == 1
+        scan = h.request(WOp.SCAN, path, file_key=_key(path), spec=_col_spec())
+        queued = h.request(WOp.COUNT, zoo, group="/", priority=Priority.METADATA)
+        h.request(WOp.COUNT, zoo, group="/dtypes", priority=Priority.METADATA)
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the scan's plan (VISIBLE) runs before the zoo counts
+        files = h.loop.open_files()
+        assert len(files) == 1  # wide closed, the scan's own file open
+        assert files[0].endswith("col.h5")
+        assert any(r.rid == 0 for r in h.conn.replies)  # the usage update
+        assert _run_until_answered(h, scan.rid).ok
+        assert _run_until_answered(h, queued.rid).ok  # the counts reopen zoo when they run
+    finally:
+        h.loop.close_all()
+
+
+def test_close_file_of_a_live_step_job_answers_it_cancelled_first(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """``CLOSE_FILE`` between steps closes the file's step job (answered ``Cancelled``, its
+    temporary removed) before the handle, then the Slicer goes with the last file. Arriving
+    during a step it waits for the step, then does the same (no progress for that step)."""
+    path, _ = column
+    cache_dir = tmp_path / "pyramids"
+    h = Harness()
+    try:
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir))
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        assert _has_slicer(h.loop)
+        h.conn.take()
+        h.conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(path)))
+        h.loop.drain(0.0)
+        cancelled, usage = h.conn.take()
+        assert (cancelled.rid, cancelled.error) == (req.rid, CANCELLED)
+        assert (usage.rid, usage.worker_used) == (0, 0)
+        assert h.loop.open_files() == []
+        assert not _has_slicer(h.loop)
+        assert _temporaries(cache_dir) == []
+        assert h.budget.used() == 0
+
+        again = h.request(WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir))
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        h.conn.progress.clear()
+        conn = h.conn
+        start = conn.polls
+
+        def inject(n: int) -> None:
+            if n == start + 1:
+                conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(path)))
+
+        conn.poll_hook = inject
+        assert h.loop.run_next()  # the step finishes on its handle, then the close applies
+        conn.poll_hook = None
+        (reply,) = _replies_for(conn, again.rid)
+        assert reply.error == CANCELLED
+        assert conn.progress == []
+        assert h.loop.open_files() == []
+        assert _temporaries(cache_dir) == []
+        assert h.budget.used() == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_the_slicer_is_never_closed_under_a_live_step_job(
+    column: tuple[Path, np.ndarray[Any, Any]],
+) -> None:
+    """Closing the last open file (as ``_drop_if_stale`` does after another job found the file
+    changed) keeps the Slicer while a step job lives; the scan reopens its file at its next
+    step and finishes exactly; the Slicer goes with the step job."""
+    path, values = column
+    h = Harness()
+    try:
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_col_spec())
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        (opened,) = h.loop.open_files()
+        assert h.loop._close_file(opened)
+        assert h.loop.open_files() == []
+        assert _has_slicer(h.loop)  # a step job lives
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        _assert_levels(_levels_of(h.conn.progress, cast("ScanResult", reply.value), COL_N), values)
+        h.conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(path)))
+        h.loop.drain(0.0)
+        assert not _has_slicer(h.loop)
+        assert h.budget.used() == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_a_changed_file_fails_the_step_job_mid_way(tmp_path: Path) -> None:
+    """The step job's handle went (another job found the file changed) and the file on disk is
+    no longer the version the UI opened: the scan's next step fails with ``FileChangedError``
+    and nothing stays reserved."""
+    path = tmp_path / "small.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("/col", data=np.arange(1 << 21, dtype="f8"), chunks=(1 << 17,))
+    h = Harness()
+    try:
+        spec = _scan_spec("/col", (ColumnRef("/col"),), 1 << 21, partial_ms=1e9)
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=spec)
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        assert h.loop.live_steps() == [req.rid]
+        (opened,) = h.loop.open_files()
+        assert h.loop._close_file(opened)
+        with h5py.File(path, "a") as f:
+            f["/col"].attrs["touched"] = 1
+        os.utime(path, ns=(10**18, 10**18))
+        reply = _run_until_answered(h, req.rid)
+        assert not reply.ok
+        assert reply.error is not None
+        assert reply.error.kind == "FileChangedError"
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+def test_a_step_job_needs_its_spec(column: tuple[Path, np.ndarray[Any, Any]]) -> None:
+    path, _ = column
+    h = Harness()
+    try:
+        bad = h.request(WOp.SCAN, path, file_key=_key(path))
+        wrong = h.request(WOp.M4_RANGE, path, file_key=_key(path), spec=_col_spec())
+        replies = h.run_all()
+        for req in (bad, wrong):
+            (reply,) = [r for r in replies if r.rid == req.rid]
+            assert not reply.ok
+            assert reply.error is not None
+            assert reply.error.kind == "ValueError"
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+# ------------------------------------------------------------------ room for a scan (3.7)
+def _worker_share(total: int) -> int:
+    """The child's budget total: the ``worker`` account of a parent budget of ``total``."""
+    return MemoryBudget(total).limit(WORKER)
+
+
+def _series_spec() -> ScanSpec:
+    """``/series_1e9`` as a line chart's worker scan: levels from 3 up (``Lui``), no file."""
+    return _scan_spec("/series_1e9", (ColumnRef("/series_1e9"),), 10**9, emit_from=3, ui_from=3)
+
+
+def test_a_series_scan_after_a_big_table_job_fits_the_session_budget(
+    big_table: Path, series: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """At the session's 256 MiB budget (worker share 38.4 MiB) a SCAN of ``/series_1e9`` right
+    after a job on big_table.h5 succeeds, because its plan closes big_table first [RV1][CR2];
+    with that close disabled the same scan is refused for memory."""
+    share = _worker_share(256 * MiB)
+    assert abs(share - 38.4 * MiB) < MiB  # the session's worker share [RV1]
+    h = Harness(budget_total=share)
+    try:
+        h.request(WOp.READ_CELL, big_table, group="/table", index=(5,), fields=("value",))
+        h.run_all()
+        assert len(h.loop.open_files()) == 1
+        req = h.request(WOp.SCAN, series, file_key=_key(series), spec=_series_spec())
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        result = cast("ScanResult", reply.value)
+        assert result.stats[0].n_finite == 8_047_104
+        (left,) = h.loop.open_files()
+        assert left.endswith("huge_sparse.h5")
+    finally:
+        h.loop.close_all()
+
+    h = Harness(budget_total=share)
+    monkeypatch.setattr(WorkerLoop, "_make_room", lambda *_a, **_k: 0)
+    try:
+        h.request(WOp.READ_CELL, big_table, group="/table", index=(5,), fields=("value",))
+        h.run_all()
+        req = h.request(WOp.SCAN, series, file_key=_key(series), spec=_series_spec())
+        reply = _run_until_answered(h, req.rid)
+        assert not reply.ok
+        assert reply.error is not None
+        assert reply.error.kind == "BudgetExceededError"
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_a_refused_plan_succeeds_after_the_one_retry(
+    big_table: Path, series: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """big_table.h5 stays open for a COUNT queued behind the scan, so the plan's first close
+    keeps it; the scan is refused for memory (at its plan or a step), the loop closes the
+    files no live step job uses and retries once, and the scan succeeds; the COUNT reopens its
+    file when it runs and is answered."""
+    share = _worker_share(256 * MiB)
+    h = Harness(budget_total=share)
+    calls: list[bool] = []
+    real = WorkerLoop._make_room
+
+    def spy(self: WorkerLoop, keep: str, *, aggressive: bool = False) -> int:
+        calls.append(aggressive)
+        return real(self, keep, aggressive=aggressive)
+
+    monkeypatch.setattr(WorkerLoop, "_make_room", spy)
+    try:
+        h.request(WOp.READ_CELL, big_table, group="/table", index=(5,), fields=("value",))
+        h.run_all()
+        scan = h.request(
+            WOp.SCAN, series, file_key=_key(series), spec=_series_spec(), priority=Priority.METADATA
+        )
+        count = h.request(WOp.COUNT, big_table, group="/", priority=Priority.METADATA)
+        reply = _run_until_answered(h, scan.rid)
+        assert reply.ok, reply.error
+        assert True in calls  # refused once, then retried after the aggressive close
+        (counted,) = _replies_for(h.conn, count.rid)
+        assert counted.ok, counted.error
+    finally:
+        h.loop.close_all()
+
+
+# ------------------------------------------------------------------ the cache file (3.9)
+def _committed(cache_dir: Path) -> list[Path]:
+    if not cache_dir.exists():
+        return []
+    return [p for p in cache_dir.iterdir() if p.name.endswith(".pyr")]
+
+
+def test_the_cache_file_is_committed_after_min_cache_s(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """A scan that ran at least ``min_cache_s`` (injected clock) commits its file: the reply's
+    ``cache_path`` is the key's name and holds levels 1-2 equal to brute force. A shorter scan
+    commits nothing and leaves no temporary."""
+    path, values = column
+    cache_dir = tmp_path / "pyramids"
+    h = Harness()
+    try:
+        short = h.request(
+            WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir, min_cache_s=5)
+        )
+        reply = _run_until_answered(h, short.rid)
+        assert reply.ok, reply.error
+        assert cast("ScanResult", reply.value).cache_path is None
+        assert _committed(cache_dir) == []
+        assert _temporaries(cache_dir) == []
+
+        spec = _cached_spec(path, cache_dir, min_cache_s=5)
+        long = h.request(WOp.SCAN, path, file_key=_key(path), spec=spec)
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        h.clock.now += 6.0
+        reply = _run_until_answered(h, long.rid)
+        assert reply.ok, reply.error
+        cache_path = cast("ScanResult", reply.value).cache_path
+        assert cache_path is not None
+        assert Path(cache_path) == cache_dir / CacheKey.from_json(spec.cache_key or {}).name()
+        assert spec.cache_final == cache_path
+        assert _temporaries(cache_dir) == []
+        with PyramidReader(cache_path) as reader:
+            assert reader.header.complete
+            for level in (1, 2):
+                entry = next(e for e in reader.header.levels if e.level == level)
+                got = reader.read_level(level, 0, entry.count)
+                records = got.records(got.j0, got.j0 + got.count)
+                assert orc.compare_records(records, orc.reduceat_level(values, level)) == []
+    finally:
+        h.loop.close_all()
+
+
+def test_the_cache_file_is_kept_only_when_can_store_holds_at_commit(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path, _ = column
+    cache_dir = tmp_path / "pyramids"
+    monkeypatch.setattr(PlotCache, "can_store", lambda *_a: False)
+    h = Harness()
+    try:
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir))
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        assert cast("ScanResult", reply.value).cache_path is None
+        assert _committed(cache_dir) == []
+        assert _temporaries(cache_dir) == []
+    finally:
+        h.loop.close_all()
+
+
+def _cache_failure_case(
+    h: Harness,
+    path: Path,
+    values: np.ndarray[Any, Any],
+    cache_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> list[logging.LogRecord]:
+    """Run a cached scan that hits a cache error: it finishes with ``cache_path=None``, the
+    exact UI levels and no file left; returns the WARNING records."""
+    with caplog.at_level(logging.WARNING, logger="tinyh5"):
+        req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir))
+        reply = _run_until_answered(h, req.rid)
+    assert reply.ok, reply.error
+    result = cast("ScanResult", reply.value)
+    assert result.cache_path is None
+    progress = [p for p in h.conn.progress if p.rid == req.rid]
+    _assert_levels(_levels_of(progress, result, COL_N), values)
+    assert _committed(cache_dir) == []
+    assert _temporaries(cache_dir) == []
+    assert h.budget.used(READ_SCRATCH) == 0
+    return [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+def test_a_full_disk_finishes_the_scan_without_its_cache_file(
+    column: tuple[Path, np.ndarray[Any, Any]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    path, values = column
+    real = os.pwrite
+    calls = {"n": 0}
+
+    def full_disk(fd: int, data: Any, offset: int) -> int:
+        calls["n"] += 1
+        if calls["n"] > 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real(fd, data, offset)
+
+    monkeypatch.setattr(os, "pwrite", full_disk)
+    h = Harness()
+    try:
+        warnings = _cache_failure_case(h, path, values, tmp_path / "pyramids", caplog)
+    finally:
+        h.loop.close_all()
+    assert calls["n"] > 2
+    assert any("No space left" in r.getMessage() for r in warnings)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_a_read_only_cache_folder_finishes_the_scan_without_its_file(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    path, values = column
+    cache_dir = tmp_path / "pyramids"
+    cache_dir.mkdir()
+    cache_dir.chmod(0o500)
+    h = Harness()
+    try:
+        warnings = _cache_failure_case(h, path, values, cache_dir, caplog)
+    finally:
+        h.loop.close_all()
+        cache_dir.chmod(0o700)
+    assert any("cannot be written" in r.getMessage() for r in warnings)
+
+
+def test_a_temporary_unlinked_before_commit_finishes_the_scan_without_its_file(
+    column: tuple[Path, np.ndarray[Any, Any]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Another instance's ``clear()`` removed the temporary: ``os.replace`` finds nothing."""
+    path, values = column
+    real = PlotCache.commit
+
+    def unlink_first(self: PlotCache, tmp: Path, key: CacheKey) -> Path | None:
+        Path(tmp).unlink()
+        return real(self, tmp, key)
+
+    monkeypatch.setattr(PlotCache, "commit", unlink_first)
+    h = Harness()
+    try:
+        warnings = _cache_failure_case(h, path, values, tmp_path / "pyramids", caplog)
+    finally:
+        h.loop.close_all()
+    assert any("vanished" in r.getMessage() for r in warnings)
+
+
+# ------------------------------------------------------------------ specs and origins
+def test_column_specs_follow_the_grid_conventions(big_table: Path, zoo: Path) -> None:
+    """The worker builds a dataset's column specs as the grid does: big_table's ``ts`` is a
+    time column only through its variable-length ``ts_units`` (read here), zoo's CF time through
+    its ``units``; the value limit is the grid's."""
+    assert CONVENTION_VALUE_LIMIT == grid_jobs.CONVENTION_VALUE_LIMIT
+    budget = MemoryBudget(256 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(big_table, budget) as handle:
+            columns = dataset_columns(slicer, handle, "/table", budget)
+            ts = next(c for c in columns if c.member_path == ("ts",))
+            assert axis_for(ts, Selector.VALUE).kind == "time"
+            value = next(c for c in columns if c.member_path == ("value",))
+            assert axis_for(value, Selector.VALUE).kind == "number"
+            with pytest.raises(ObjectNotFoundError):
+                dataset_columns(slicer, handle, "/", budget)
+        with LocalH5File(zoo, budget) as handle:
+            (cf,) = dataset_columns(slicer, handle, "/dtypes/time_cf", budget)
+            assert cf.kind == "cf_time"
+    finally:
+        slicer.close()
+
+
+def test_series_origin_is_the_first_finite_value(tmp_path: Path) -> None:
+    """The origin of a time series: its first finite value past NaT rows and unwritten chunks,
+    else a finite fill, else none; numbers are not read beyond what that needs."""
+    path = tmp_path / "times.h5"
+    nat = np.iinfo(np.int64).min
+    with h5py.File(path, "w") as f:
+        f.attrs["dummy"] = 0
+        a = f.create_dataset("/a", shape=(1 << 18,), dtype="i8", chunks=(1 << 16,), fillvalue=nat)
+        block = np.full(1 << 16, nat, dtype=np.int64)
+        block[100:] = np.arange(5_000, 5_000 + (1 << 16) - 100)
+        a[1 << 17 : (1 << 17) + (1 << 16)] = block  # chunks 0 and 1 unwritten
+        a.attrs["units"] = "seconds since 1970-01-01"
+        f.create_dataset("/b", shape=(1 << 17,), dtype="i8", chunks=(1 << 16,), fillvalue=42).attrs[
+            "units"
+        ] = "seconds since 1970-01-01"
+        f.create_dataset(
+            "/c", shape=(1 << 17,), dtype="i8", chunks=(1 << 16,), fillvalue=nat
+        ).attrs["units"] = "seconds since 1970-01-01"
+    budget = MemoryBudget(256 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(path, budget) as handle:
+            got = {}
+            for name in ("/a", "/b", "/c"):
+                (spec,) = dataset_columns(slicer, handle, name, budget)
+                assert axis_for(spec, Selector.VALUE).kind == "time"
+                got[name] = series_origin(slicer, handle, ColumnRef(name), spec)
+    finally:
+        slicer.close()
+    assert got == {"/a": 5_000, "/b": 42, "/c": None}
+    assert budget.used(READ_SCRATCH) == 0
+
+
+def test_an_m4_range_of_a_time_column_is_placed_at_its_origin(big_table: Path) -> None:
+    """``M4_RANGE`` of big_table's ``ts`` by row: y in seconds from the column's first finite
+    value (the origin ``SeriesInfo.axis`` has), equal to brute-force M4 mapped the same way."""
+    with h5py.File(big_table, "r") as f, guard.allow_direct_reads():
+        ts = np.asarray(f["/table"]["ts"])
+    budget = MemoryBudget(256 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(big_table, budget) as handle:
+            columns = dataset_columns(slicer, handle, "/table", budget)
+    finally:
+        slicer.close()
+    spec_ts = next(c for c in columns if c.member_path == ("ts",))
+    agg = numeric_block(ts, spec_ts, Selector.VALUE)
+    first = int(agg[int(np.flatnonzero(agg != np.iinfo(np.int64).min)[0])])
+    axis = axis_for(spec_ts, Selector.VALUE, origin=first)
+    h = Harness()
+    try:
+        n = ts.shape[0]
+        grid = dm.PixelGrid(0.0, 640.0)
+        ref = ColumnRef("/table", member=("ts",))
+        spec = RangeSpec(VIEW, 1, 9, "/table", (ref,), None, 0.0, float(n), 0, n, grid)
+        req = h.request(WOp.M4_RANGE, big_table, file_key=_key(big_table), spec=spec)
+        reply = _run_until_answered(h, req.rid)
+    finally:
+        h.loop.close_all()
+    assert reply.ok, reply.error
+    (points,) = cast("ViewResult", reply.value).points
+    edges = dm.pixel_edges(0.0, float(n), grid, n)
+    want = orc.brute_m4(ts, 0, edges, nat=True)
+    expected = dm.line_points(
+        dm.BucketRecords(*(getattr(want, f) for f in orc.M4_FIELDS)),
+        y_of_values=lambda v: to_coords(v, axis),
+    )
+    assert np.array_equal(points.rows, expected.rows)
+    assert np.array_equal(points.y, expected.y, equal_nan=True)
+    assert np.isfinite(points.y).any()
+
+
+# ------------------------------------------------------------------ a real child (PING)
+def test_ping_reports_no_qt_after_a_scan_in_a_real_child(
+    column: tuple[Path, np.ndarray[Any, Any]],
+) -> None:
+    """A spawned worker (the read-path hook installed, as the suite sets it) scans the column,
+    sends its progress and reply, then PING reports no Qt module, the hook and ``files_open``
+    [TS27]."""
+    path, _ = column
+    assert os.environ.get(CHILD_HOOK_ENV) == "tests.guard:install"
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=True)
+    slot = ctx.Value("q", 0, lock=False)
+    running = ctx.Value("q", 0, lock=False)
+    process = ctx.Process(
+        target=worker_main, args=(child, slot, 128 * MiB, running), name="tinyh5-worker-test"
+    )
+    process.start()
+    child.close()
+    messages: list[object] = []
+
+    def until(rid: int) -> None:
+        while not any(isinstance(m, WReply) and m.rid == rid for m in messages):
+            assert parent.poll(60.0), "the child did not answer"
+            messages.append(parent.recv())
+
+    try:
+        parent.send(WRequest(1, WOp.SCAN, str(path), _key(path), spec=_col_spec()))
+        until(1)
+        parent.send(WRequest(2, WOp.PING))
+        until(2)
+    finally:
+        with contextlib.suppress(OSError):
+            parent.send(WRequest(0, WOp.SHUTDOWN))
+        process.join(10.0)
+        if process.is_alive():
+            process.kill()
+            process.join(5.0)
+        parent.close()
+    replies = [m for m in messages if isinstance(m, WReply) and m.rid]
+    assert [r.rid for r in replies] == [1, 2]
+    scan, ping = replies
+    assert scan.ok, scan.error
+    assert any(isinstance(m, WProgress) and m.rid == 1 for m in messages)
+    info = _value(ping)
+    assert info["qt_modules"] == []
+    assert info["pyside6"] is False
+    assert info["child_hook"] == "tests.guard:install"
+    assert info["files_open"] == 1
+    assert process.exitcode == 0
+
+
+def test_a_huge_chunk_scan_is_refused_with_its_raise_then_runs_with_it(series: Path) -> None:
+    """``/bigchunk_128m`` column 0 (one written 128 MiB gzip chunk): at the panel harness's
+    512 MiB budget (worker share 76.8 MiB) the scan is refused (``ChunkTooLargeError``: no
+    room to make helps) with ``required_raise`` and
+    nothing stays reserved; with that raise approved it runs, and the raised chunk cache is
+    given back."""
+    share = _worker_share(512 * MiB)
+    ref = ColumnRef("/bigchunk_128m", axis=0, index=(0, 0))
+    spec = _scan_spec("/bigchunk_128m", (ref,), 8192, ui_from=1)
+    h = Harness(budget_total=share)
+    try:
+        req = h.request(WOp.SCAN, series, file_key=_key(series), spec=spec)
+        reply = _run_until_answered(h, req.rid)
+        assert not reply.ok
+        assert reply.error is not None
+        assert reply.error.kind == "ChunkTooLargeError"  # larger than the whole share
+        raise_bytes = reply.error.get("required_raise")
+        assert isinstance(raise_bytes, int)
+        assert raise_bytes > 0
+        assert h.budget.used(READ_SCRATCH) == 0
+        raised = _scan_spec(
+            "/bigchunk_128m", (ref,), 8192, ui_from=1, allow_temporary_budget=raise_bytes
+        )
+        again = h.request(WOp.SCAN, series, file_key=_key(series), spec=raised)
+        reply = _run_until_answered(h, again.rid)
+        assert reply.ok, reply.error
+        stats = cast("ScanResult", reply.value).stats[0]
+        assert (stats.n_finite, stats.min, stats.max) == (8192, 0.0, 1.0)
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_shutdown_while_a_step_job_lives_frees_it(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """SHUTDOWN between steps ends the loop; closing it closes the live scan (its temporary
+    removed, its memory freed) without another reply."""
+    path, _ = column
+    cache_dir = tmp_path / "pyramids"
+    h = Harness()
+    req = h.request(WOp.SCAN, path, file_key=_key(path), spec=_cached_spec(path, cache_dir))
+    h.loop.drain(0.0)
+    assert h.loop.run_next()
+    assert h.loop.run_next()
+    assert len(_temporaries(cache_dir)) == 1
+    h.conn.put(WRequest(0, WOp.SHUTDOWN))
+    h.loop.run()
+    assert h.loop.stopped
+    h.loop.close_all()
+    assert _replies_for(h.conn, req.rid) == []
+    assert _temporaries(cache_dir) == []
+    assert h.budget.used() == 0
+    assert not _has_slicer(h.loop)

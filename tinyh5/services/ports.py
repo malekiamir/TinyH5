@@ -1,15 +1,17 @@
 """Interfaces between waves (Qt-free ``typing.Protocol``s).
 
-:class:`WorkerPort` is implemented by ``WorkerClient`` and ``tests.fakes.worker.FakeWorker``;
-:class:`BrowsePort` by ``BrowseService`` and ``tests.fakes.browse.FakeBrowse``;
-:class:`GridPort` (M3 contract 4.3) by ``GridService`` and ``tests.fakes.grid.FakeGrid``. Every
+:class:`WorkerPort` is implemented by ``WorkerClient`` and ``tests.fakes.worker.FakeWorker``
+(Milestone 4 adds the step jobs' ``spec`` and ``on_progress`` and the process id, M4 contract
+4.2.6); :class:`BrowsePort` by ``BrowseService`` and ``tests.fakes.browse.FakeBrowse``;
+:class:`GridPort` (M3 contract 4.3) by ``GridService`` and ``tests.fakes.grid.FakeGrid``;
+:class:`PlotPort` (M4 contract 4.3) by ``PlotService`` and ``tests.fakes.plot.FakePlot``. Every
 method is called on the UI thread. The result signals of a BrowsePort implementation are
 documented on ``BrowseService`` (contract 4.4) and those of a GridPort on ``GridService``, each
 a ``Signal(object)`` carrying a ``grid_types`` record: ``opened`` (``GridOpened``),
 ``tilesReady`` (``GridTiles``), ``conventionsReady`` (``Conventions``), ``pathsReady``
 (``LocatedAddrs``), ``cellReady`` (``CellValue``), ``copyProgress`` (``CopyProgress``),
-``copyReady`` (``CopyText``) and ``failed`` (``GridFailed``). Protocols cannot declare Qt
-signals.
+``copyReady`` (``CopyText``) and ``failed`` (``GridFailed``); those of a PlotPort are listed on
+:class:`PlotPort`. Protocols cannot declare Qt signals.
 """
 
 from __future__ import annotations
@@ -18,11 +20,22 @@ from collections.abc import Callable, Collection, Hashable, Iterable, Sequence
 from typing import Literal, Protocol
 
 from tinyh5.services.grid_types import CellRequest, CopyRequest, TileRequest
+from tinyh5.services.plot_types import (
+    ColumnRef,
+    CsvRequest,
+    DensitySpec,
+    HistSpec,
+    PlotRequest,
+    PointsRequest,
+    SiblingsRequest,
+    ValueRequest,
+    ViewRequest,
+)
 from tinyh5.services.requests import Priority, ViewKey
 from tinyh5.services.types import FileOpened, GroupHint
-from tinyh5.services.worker_protocol import WOp, WReply
+from tinyh5.services.worker_protocol import WOp, WProgress, WReply
 
-__all__ = ["BrowsePort", "GridPort", "WorkerPort", "WorkerState"]
+__all__ = ["BrowsePort", "GridPort", "PlotPort", "WorkerPort", "WorkerState"]
 
 type WorkerState = Literal["starting", "ready", "restarting", "unavailable", "stopped"]
 
@@ -46,15 +59,21 @@ class WorkerPort(Protocol):
         addrs: tuple[int, ...] = (),
         index: tuple[int, ...] = (),
         fields: tuple[str, ...] = (),
+        spec: object = None,
         priority: Priority = Priority.VISIBLE,
         on_reply: Callable[[WReply], None],
+        on_progress: Callable[[WProgress], None] | None = None,
     ) -> int:
         """Queue a job; ``on_reply`` runs on the UI thread with its one reply. Returns the
-        request id. The keywords fill the ``WRequest`` fields of the same names."""
+        request id. The keywords fill the ``WRequest`` fields of the same names (``spec``: the
+        ``ScanSpec`` of a ``SCAN`` or the ``RangeSpec`` of an ``M4_RANGE``). ``on_progress``
+        runs on the UI thread with each ``WProgress`` of the request (a step job's partial
+        results) until its reply or its cancel; it is never called after either."""
         ...
 
     def cancel(self, rid: int) -> None:
-        """Drop the callback at once (nothing more is delivered) and stop the job."""
+        """Drop the callbacks at once (nothing more is delivered, progress included) and stop
+        the job."""
         ...
 
     def close_file(self, file_path: str) -> None: ...
@@ -69,6 +88,13 @@ class WorkerPort(Protocol):
     @property
     def available(self) -> bool:
         """``state`` is not ``"unavailable"`` or ``"stopped"``."""
+        ...
+
+    @property
+    def pid(self) -> int | None:
+        """Process id of the current worker process, ``None`` when none runs. Recorded when a
+        scan is submitted, so the temporary cache files of a process that crashed or was
+        ended can be removed by its pid (M4 contract 3.7)."""
         ...
 
 
@@ -225,4 +251,111 @@ class GridPort(Protocol):
 
     def worker_available(self) -> bool:
         """Whether the background worker can take requests (degraded mode otherwise)."""
+        ...
+
+
+class PlotPort(Protocol):
+    """What ``tinyh5/ui/plot`` needs from the plot service (M4 contract 4.3, 3.3-3.11).
+
+    Results arrive through the implementation's signals, each a ``Signal(object)`` carrying a
+    ``plot_types`` record: ``opened`` (``PlotOpened``), ``updated`` (``PlotUpdate``: coarse
+    parts, scan partials and results, histogram and density snapshots, rebuilt column specs),
+    ``viewReady`` (``ViewResult``), ``pointsReady`` (``PointsResult``), ``valueReady``
+    (``ValueResult``), ``exportProgress`` (``ExportProgress``), ``exportDone``
+    (``ExportDone``), ``siblingsReady`` (``Siblings``), ``cacheInfo`` (``CacheInfo``) and
+    ``failed`` (``PlotFailed``). A view ``("plot", v)`` has one generation: :meth:`bump`
+    changes it only when what the plot means changes (another dataset, series set, X, chart,
+    complex part, slice, a density plot's log axis, a file refresh, close or change, an
+    approved raise), never on zoom or pan; results of an older generation are dropped and
+    never emitted. Thread: UI (every method)."""
+
+    def bump(self, view: ViewKey) -> int:
+        """Make every earlier request of ``view`` stale and cancel its worker jobs (scans
+        included); returns the new generation."""
+        ...
+
+    def open(self, request: PlotRequest) -> None:
+        """Open the plot of ``request`` (``job_plot_open``, then the flow of 3.3 its
+        ``PlotOpened.flow`` names): ``opened``, then ``updated`` (``PlotUpdate`` phases
+        ``"coarse"``, ``"scanning"``, ``"complete"`` or ``"approximate"``), or
+        ``failed(op="open")`` (``"coarse"``, ``"scan"`` for the later steps). Earlier work of
+        the view is cancelled; results carry ``request.gen``."""
+        ...
+
+    def request_view(self, request: ViewRequest) -> None:
+        """The visible range at screen resolution (3.6 #6): ``viewReady`` (``ViewResult``,
+        raw M4, file levels or ``served=False``) and, for a settled non-exact answer, the
+        worker's exact one (``M4_RANGE``) as a second ``viewReady``; ``failed(op="view")`` or
+        ``failed(op="range")``. A newer request of the view replaces a queued one (key
+        ``("plot-view", view)``)."""
+        ...
+
+    def request_points(self, request: PointsRequest) -> None:
+        """The raw points of one scatter series: ``pointsReady`` (``PointsResult``) or
+        ``failed(op="points")``."""
+        ...
+
+    def request_value(self, request: ValueRequest) -> None:
+        """The stored values of one row (the selected point, 3.6 #9): ``valueReady``
+        (``ValueResult``) or ``failed(op="value")``. A newer request of the view replaces a
+        queued one."""
+        ...
+
+    def request_hist(self, view: ViewKey, ref: ColumnRef, spec: HistSpec) -> None:
+        """A histogram scan of one series in the worker: ``updated`` with ``ScanPartial.hist``
+        snapshots, then ``ScanResult.hist``; ``failed(op="hist")`` (``WorkerUnavailable`` when
+        the worker is down)."""
+        ...
+
+    def request_density(
+        self, view: ViewKey, x: ColumnRef | None, y: ColumnRef, spec: DensitySpec
+    ) -> None:
+        """A density scan of one series (``y`` against ``x``, or against the row index when
+        ``x`` is ``None``) in the worker: ``updated`` with
+        ``ScanPartial.density`` snapshots, then ``ScanResult.density``;
+        ``failed(op="density")``."""
+        ...
+
+    def cancel(self, view: ViewKey) -> None:
+        """Stop every request and worker job of ``view`` (scans included, 7 #3); nothing more
+        is delivered for them. A CSV export is not touched (:meth:`cancel_export`)."""
+        ...
+
+    def export_csv(self, request: CsvRequest, *, label: str) -> None:
+        """Write the plotted data of ``request`` off the UI thread as a task named ``label``
+        (5.4, rule 16): ``exportProgress`` then ``exportDone``, or ``failed(op="export")``. One
+        export per view: a new one replaces the old; a bump does not touch it."""
+        ...
+
+    def cancel_export(self, view: ViewKey) -> None:
+        """Stop the CSV export of ``view``; its part file is removed and nothing more is
+        delivered for it."""
+        ...
+
+    def siblings(self, request: SiblingsRequest) -> None:
+        """Equal-length 1-D datasets among the first 1,000 links of ``request.group``
+        [UX4]: ``siblingsReady`` (``Siblings``) or ``failed(op="siblings")``."""
+        ...
+
+    def cache_info(self) -> None:
+        """The disk cache's size: ``cacheInfo`` (``CacheInfo``, ``freed`` 0) or
+        ``failed(op="cache")``."""
+        ...
+
+    def clear_cache(self) -> None:
+        """Delete the cache files (temporaries of live writers are kept): ``cacheInfo`` with
+        what was freed, or ``failed(op="cache")``."""
+        ...
+
+    def set_cache_cap(self, cap: int) -> None:
+        """The disk cache's cap in bytes (0: no disk cache) for later lookups and scans."""
+        ...
+
+    def end_raise(self, view: ViewKey) -> None:
+        """Drop the temporary memory raise held for ``view`` (Stop Raise)."""
+        ...
+
+    def worker_available(self) -> bool:
+        """Whether the background worker can take scans (flow E and the histogram and density
+        state of 4.6 otherwise)."""
         ...

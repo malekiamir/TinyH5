@@ -13,7 +13,7 @@ strings) [G5][C1][C2]. In a spawned child the UI process's longest pause stayed 
 slot, and runs it until ``SHUTDOWN`` or until the parent goes away. The loop:
 
 * before each job, reads every message waiting on the pipe: cancels, budget changes, file
-  closes and new jobs; then runs the queued job with the lowest ``(priority, rid)``, so twenty
+  closes and new jobs; then runs the queued job with the lowest ``(priority, seq)``, so twenty
   queued counts never delay a locate the user is waiting for;
 * answers every job request with exactly one :class:`WReply` (``ok=False`` with an
   ``ErrorInfo`` of kind ``"Cancelled"`` for a cancelled one, so the client knows it ended);
@@ -56,6 +56,39 @@ The data grid's jobs (M3 contract 3.5):
   ``describe.format_value`` (:func:`cell_text`). A raised chunk cache the read needed is
   released right after it: the raise was approved for this one read.
 
+The plot's step jobs (M4 contract 3.7, 4.2.6):
+
+* ``SCAN`` (``WRequest.spec`` a ``plot_types.ScanSpec``) and ``M4_RANGE`` (a ``RangeSpec``) are
+  the jobs of ``STEP_OPS``. Each runs as a generator, one bounded step per ``next()``: the plan
+  (``plot_scan.plan_scan`` / ``plan_range``), then one read or fill segment per step. The heap
+  holds ``(priority, seq, arrival, rid)`` with a fresh ``seq`` at arrival and at every re-queue,
+  so every better job runs between two steps and jobs of equal priority (two scans; a scan and
+  a count) take turns step by step. ``SCAN`` runs at METADATA, ``M4_RANGE`` at VISIBLE (the
+  priorities the client gives them). The running slot holds a step's rid while it runs, 0
+  between steps.
+* A scan sends ``WProgress(rid, ScanPartial, worker_used, files_open)`` when its cadence is due,
+  at most once per step, before its one reply (the ``ScanResult``; ``M4_RANGE``: a
+  ``ViewResult`` with ``served=True, exact=True, level=0``).
+* **Files of step jobs.** Each step reopens or checks its file (``_handle_for``, which
+  refreshes ``last_used``); the idle close skips files a live step job uses; ``CLOSE_FILE`` for
+  such a file first closes its step jobs (each answered ``Cancelled``), then the handle; the
+  child Slicer (shared with READ_CELL) is never closed while a step job lives.
+* **Room for a scan.** Before a plan the loop closes every open file that neither the job nor
+  a queued job uses (each open file holds about 12.5 MiB of the child's budget). When a plan or
+  a step is refused for memory (``BudgetExceededError``), the loop also closes the files of
+  queued jobs that have not started (they reopen when they run) and retries once.
+* **The cache file** (3.9): a ``SCAN`` with ``file_levels`` and a cache folder writes a
+  ``PyramidWriter`` at ``PlotCache.temp_path(key, os.getpid())`` as the scan's ``LevelSink``,
+  and at the end, when the scan ran at least ``spec.min_cache_s`` and ``can_store`` still
+  holds, finishes it and commits it (``ScanResult.cache_path``). A cache error (``OSError``, or
+  a delta the file refuses) aborts the writer with a WARNING and the scan goes on without it.
+  The generator's ``finally`` closes the scan and aborts an uncommitted writer, so a cancelled,
+  failed or closed step job leaves no temporary file.
+* The column specs a step job needs are built here as the grid builds them (the dataset's and
+  the root's convention attributes, variable-length ones included: :func:`dataset_columns`);
+  a time or duration series is placed relative to its first finite value
+  (:func:`series_origin`), the origin its ``SeriesInfo.axis`` has.
+
 Every exception is converted to an :class:`ErrorInfo` here, where it was raised; the reply
 holds only plain values.
 """
@@ -64,6 +97,7 @@ from __future__ import annotations
 
 import contextlib
 import faulthandler
+import functools
 import heapq
 import importlib
 import itertools
@@ -75,14 +109,18 @@ import sys
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 import numpy as np
+from numpy.typing import NDArray
 
 from tinyh5.core.budget import MIN_TOTAL, MemoryBudget
+from tinyh5.core.decimate import NAT, PyramidLevel
 from tinyh5.core.errors import (
+    BudgetExceededError,
     FileChangedError,
     FileGoneError,
     ObjectNotFoundError,
@@ -97,16 +135,40 @@ from tinyh5.core.nodeinfo import (
     read_attr,
     storage_size,
 )
+from tinyh5.core.pyramidfile import PyramidWriter
 from tinyh5.core.refs import locate_addresses
 from tinyh5.core.slicer import ReadRequest, Slicer
+from tinyh5.services import plot_scan
 from tinyh5.services.badges import BadgeRows, compute_badges
+from tinyh5.services.colspec import (
+    CONVENTION_NAMES,
+    ColumnSpec,
+    column_specs,
+    convention_names,
+)
 from tinyh5.services.describe import PREVIEW_CHARS, decode_bytes, display_text, format_value
 from tinyh5.services.errorinfo import ErrorInfo, error_info, plain_error, strip_exception
-from tinyh5.services.io_context import ATTR_TEXT_MAX, page_nbytes
+from tinyh5.services.io_context import (
+    ATTR_TEXT_MAX,
+    ROOT_ATTR_VALUE_LIMIT,
+    listed_conventions,
+    page_nbytes,
+)
 from tinyh5.services.page_cost import WORKER_PAGE_SIZE
+from tinyh5.services.plot_axes import AxisSpec, axis_for, numeric_block
+from tinyh5.services.plot_cache import CacheKey, PlotCache
+from tinyh5.services.plot_types import ColumnRef, RangeSpec, ScanSpec, ViewResult
 from tinyh5.services.requests import Cancelled
 from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV
-from tinyh5.services.worker_protocol import JOB_OPS, WLog, WOp, WReply, WRequest
+from tinyh5.services.worker_protocol import (
+    JOB_OPS,
+    STEP_OPS,
+    WLog,
+    WOp,
+    WProgress,
+    WReply,
+    WRequest,
+)
 
 if TYPE_CHECKING:
     from multiprocessing.connection import Connection
@@ -120,18 +182,22 @@ __all__ = [
     "CHILD_HOOK_ENV",
     "CONVENTION_TEXT_MAX",
     "CONVENTION_TOO_LONG",
+    "CONVENTION_VALUE_LIMIT",
     "LOCATE_ADDRS_MAX",
     "MAX_PAGE_COUNT",
     "NO_KEY",
+    "ORIGIN_ROWS_MAX",
     "QT_MODULES",
     "WORKER_IDLE_CLOSE_S",
     "WorkerLoop",
     "cell_text",
     "convention_text",
+    "dataset_columns",
     "keys_match",
     "leaf_path",
     "read_conventions",
     "run_child_hook",
+    "series_origin",
     "vlen_attr_previews",
     "worker_main",
 ]
@@ -166,6 +232,14 @@ LOCATE_ADDRS_MAX: Final = 4_096
 #: A UTF-8 character takes at most this many bytes, so a string of more bytes than this many
 #: times the limit is too long whatever it holds (escapes only lengthen text).
 _UTF8_MAX_BYTES: Final = 4
+#: Largest fixed-size convention value read with a dataset's column specs, as the grid reads
+#: them (``grid_jobs.CONVENTION_VALUE_LIMIT``, M3 contract 3.5; the tests check they agree).
+CONVENTION_VALUE_LIMIT: Final = 4_096
+#: Rows read to find a time or duration series' origin (its first finite value) before the
+#: fill value is used instead (the rule ``FakePlot`` follows too).
+ORIGIN_ROWS_MAX: Final = 1 << 16
+#: Axis kinds whose plot coordinates depend on the series' origin.
+_ORIGIN_KINDS: Final = frozenset({"time", "duration"})
 
 
 def run_child_hook(spec: str | None) -> bool:
@@ -428,6 +502,270 @@ def _norm(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
+# ------------------------------------------------------------------------------ M4 step jobs
+def dataset_columns(
+    slicer: Slicer,
+    handle: FileHandle,
+    path: str,
+    budget: MemoryBudget,
+    *,
+    check: Callable[[], None] | None = None,
+) -> tuple[ColumnSpec, ...]:
+    """The column specs of the dataset at ``path`` as the grid and the plot's open build them:
+    ``colspec.column_specs`` with the dataset's convention attributes (fixed-size values of at
+    most :data:`CONVENTION_VALUE_LIMIT` bytes, and the variable-length ones the UI process asks
+    this worker for with ``CONVENTIONS``, read here by :func:`read_conventions`) and the root's
+    fixed-size convention attributes (``IoContext.root_attrs``' rule). A listing that fails
+    (other than the file changing or going) gives no conventions. Raises
+    :class:`ObjectNotFoundError` for anything but a dataset."""
+    info = slicer.info(handle, path)
+    if not info.is_dataset or info.dtype_info is None:
+        raise ObjectNotFoundError(path, detail=f"'{info.path}' is not a dataset")
+
+    def wanted(name: str) -> bool:
+        return bool(convention_names(info, (name,)))
+
+    try:
+        fixed, vlen = listed_conventions(
+            handle, info.path, wanted, value_limit=CONVENTION_VALUE_LIMIT
+        )
+    except (FileChangedError, FileGoneError):
+        raise
+    except TinyH5Error as exc:
+        log.debug("the attributes of %s cannot be listed", info.path, exc_info=True)
+        strip_exception(exc)
+        fixed, vlen = {}, frozenset()
+    try:
+        root, _ = listed_conventions(
+            handle, "/", CONVENTION_NAMES.__contains__, value_limit=ROOT_ATTR_VALUE_LIMIT
+        )
+    except (FileChangedError, FileGoneError):
+        raise
+    except TinyH5Error as exc:
+        log.debug("the root attributes cannot be listed", exc_info=True)
+        strip_exception(exc)
+        root = {}
+    attrs: dict[str, object] = dict(fixed)
+    if vlen:
+        texts = read_conventions(handle, budget, (info.path,), sorted(vlen), check=check)
+        attrs.update({name: text for _path, name, text, _error in texts})
+    return column_specs(info, attrs, root)
+
+
+def _column_for(ref: ColumnRef, columns: Sequence[ColumnSpec]) -> ColumnSpec:
+    """The spec of ``columns`` (one dataset's) whose member path is ``ref.member``."""
+    for spec in columns:
+        if spec.member_path == ref.member:
+            return spec
+    name = ".".join(ref.member) or ref.path
+    raise ObjectNotFoundError(ref.path, detail=f"no column '{name}' in '{ref.path}'")
+
+
+def _finite_mask(agg: NDArray[Any]) -> NDArray[np.bool_]:
+    """Which aggregation values are finite (int64 ``NAT`` is not, as in ``decimate``)."""
+    if agg.dtype.kind in "fc":
+        return np.asarray(np.isfinite(agg), dtype=np.bool_)
+    if agg.dtype == np.dtype(np.int64):
+        return np.asarray(agg != NAT, dtype=np.bool_)
+    return np.ones(agg.shape, dtype=np.bool_)
+
+
+def series_origin(
+    slicer: Slicer,
+    handle: FileHandle,
+    ref: ColumnRef,
+    spec: ColumnSpec,
+    *,
+    check: Callable[[], None] | None = None,
+    allow_temporary_budget: int = 0,
+) -> int | float | None:
+    """The origin of a time or duration series (``AxisSpec.origin``): its first finite
+    aggregation value (``plot_axes.numeric_block``) as a Python scalar, looked for in the first
+    :data:`ORIGIN_ROWS_MAX` rows that may hold data (the written runs of its ``FillRuns``), else
+    the fill value when it is finite; ``None`` when there is none. Reads go through ``slicer``
+    (``use_cache=False``, with the job's approved raise); ``check`` runs before each read."""
+    info = slicer.info(handle, ref.path)
+    shape = info.shape or ()
+    if ref.axis >= len(shape):
+        return None
+    n = int(shape[ref.axis])
+    fill = slicer.fill_runs(handle, ref.path, axis=ref.axis, index=ref.index)
+    runs: list[tuple[int, int]]
+    if fill is not None and fill.fill is not None:
+        runs = [(int(a), int(b)) for a, b in fill.written.tolist()]
+    else:
+        runs = [(0, n)] if n else []
+    remaining = ORIGIN_ROWS_MAX
+    fields = (ref.member[0],) if ref.member else None
+    for a, b in runs:
+        if remaining <= 0:
+            break
+        stop = min(b, a + remaining)
+        if check is not None:
+            check()
+        selection = tuple(
+            slice(a, stop) if dim == ref.axis else int(i) for dim, i in enumerate(ref.index)
+        )
+        request = ReadRequest(
+            ref.path,
+            selection,
+            fields=fields,
+            use_cache=False,
+            allow_temporary_budget=allow_temporary_budget,
+        )
+        with slicer.read(handle, request) as result:
+            values: Any = result.array
+            for name in ref.member:
+                values = values[name]
+            agg = numeric_block(np.asarray(values).reshape(-1), spec, ref.part)
+            del values
+        good = np.flatnonzero(_finite_mask(agg))
+        if good.shape[0]:
+            first: int | float = agg[int(good[0])].item()
+            return first
+        remaining -= stop - a
+    if fill is None or fill.fill is None:
+        return None
+    try:
+        leaf: Any = fill.fill
+        for name in ref.member:
+            leaf = leaf[name]
+        agg = numeric_block(np.asarray(leaf).reshape(1), spec, ref.part)
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+        return None
+    if not bool(_finite_mask(agg)[0]):
+        return None
+    value: int | float = agg[0].item()
+    return value
+
+
+class _CacheSink:
+    """A scan's ``plot_scan.LevelSink``: the ``PyramidWriter`` of its cache file (3.9). A cache
+    error never fails the scan: an ``OSError`` (or a delta the file refuses) aborts the writer,
+    is logged once at WARNING, and the sink drops everything after it (:attr:`failed`)."""
+
+    __slots__ = ("cache", "committed", "dataset", "key", "writer")
+
+    def __init__(self, cache: PlotCache, key: CacheKey, writer: PyramidWriter, dataset: str):
+        self.cache = cache
+        self.key = key
+        self.writer: PyramidWriter | None = writer
+        self.dataset = dataset
+        self.committed: str | None = None
+
+    @classmethod
+    def open(cls, spec: ScanSpec) -> _CacheSink | None:
+        """The sink of ``spec``'s cache file, or ``None`` when the scan writes none (no file
+        levels, no cache folder or key, a cap of 0, no pyramid) or the file cannot be created
+        (a WARNING: a read-only folder, no space, a malformed key)."""
+        if not (
+            spec.pyramid
+            and spec.file_levels
+            and spec.cache_dir
+            and spec.cache_key is not None
+            and spec.cache_cap > 0
+        ):
+            return None
+        try:
+            cache = PlotCache(Path(spec.cache_dir), spec.cache_cap, min_free=spec.cache_min_free)
+            key = CacheKey.from_json(spec.cache_key)
+            tmp = cache.temp_path(key, os.getpid())
+            writer = PyramidWriter(
+                str(tmp), spec.n, np.dtype(key.dtype), spec.file_levels, key.as_json()
+            )
+        except (OSError, ValueError, TypeError) as exc:
+            log.warning(
+                "the plot cache file of %s cannot be written (%s: %s); the scan goes on without it",
+                spec.path,
+                type(exc).__name__,
+                exc,
+            )
+            strip_exception(exc)
+            return None
+        return cls(cache, key, writer, spec.path)
+
+    @property
+    def failed(self) -> bool:
+        """The writer was aborted (or committed): nothing more is written."""
+        return self.writer is None
+
+    @property
+    def temp_path(self) -> str | None:
+        """The temporary file being written, while it is."""
+        return None if self.writer is None else self.writer.path
+
+    def _fail(self, what: str, exc: BaseException) -> None:
+        writer, self.writer = self.writer, None
+        if writer is not None:
+            writer.abort()
+        log.warning(
+            "%s the plot cache file of %s failed (%s: %s); the scan goes on without it",
+            what,
+            self.dataset,
+            type(exc).__name__,
+            exc,
+        )
+        strip_exception(exc)
+
+    def write(self, delta: PyramidLevel) -> None:
+        writer = self.writer
+        if writer is None:
+            return
+        try:
+            writer.write(delta)
+        except (OSError, ValueError) as exc:
+            self._fail("writing", exc)
+
+    def touch(self) -> None:
+        writer = self.writer
+        if writer is None:
+            return
+        try:
+            writer.touch()
+        except OSError as exc:
+            self._fail("touching", exc)
+
+    def commit(self, state: plot_scan.ScanState, *, elapsed_s: float, min_s: float) -> str | None:
+        """Finish and commit the file of a completed scan that ran ``elapsed_s`` seconds, when
+        that is at least ``min_s`` and ``PlotCache.can_store`` still holds; the committed path,
+        or ``None`` (the writer is then left for :meth:`abort`)."""
+        writer = self.writer
+        if writer is None or elapsed_s < min_s or not self.cache.can_store(writer.nbytes):
+            return None
+        try:
+            writer.finish(*plot_scan.sink_header(state))
+        except (OSError, ValueError) as exc:
+            self._fail("finishing", exc)
+            return None
+        self.writer = None
+        final = self.cache.commit(Path(writer.path), self.key)  # logs its own WARNING
+        if final is None:
+            writer.abort()
+            return None
+        self.committed = str(final)
+        return self.committed
+
+    def abort(self) -> None:
+        """Remove the temporary file unless it was committed; never raises."""
+        writer, self.writer = self.writer, None
+        if writer is not None:
+            writer.abort()
+
+
+@dataclass(slots=True, eq=False)
+class _Job:
+    """A queued job. A step job (``STEP_OPS``) keeps its generator while it lives; ``seq`` is
+    the heap entry that is current (older entries of a re-queued step job are skipped)."""
+
+    request: WRequest
+    seq: int
+    arrival: int
+    path: str  #: the normalized file path ("" for PING)
+    gen: Generator[object, None, object] | None = None
+    started: float = 0.0  #: the loop clock when the first step ran
+    elapsed_ms: float = 0.0  #: summed over its steps
+
+
 @dataclass(slots=True)
 class _OpenFile:
     handle: LocalH5File
@@ -464,14 +802,21 @@ class WorkerLoop:
         self._running_rid = running_rid
         self._idle_close_s = float(idle_close_s)
         self._clock = clock
-        #: READ_CELL's Slicer: created on first use, closed when the last file closes.
+        #: The child Slicer of READ_CELL and the step jobs: created on first use, closed when
+        #: the last file closes and no step job lives.
         self._slicer: Slicer | None = None
-        #: ``(priority, rid, arrival, request)``: the arrival number keeps entries comparable
-        #: even if a rid ever came twice.
-        self._heap: list[tuple[int, int, int, WRequest]] = []
+        #: ``(priority, seq, arrival, rid)``: ``seq`` is fresh at arrival and at every
+        #: re-queue of a step job (M4 contract 3.7), so equal priorities take turns.
+        self._heap: list[tuple[int, int, int, int]] = []
         self._arrivals = itertools.count()
-        self._queued: dict[int, WRequest] = {}
+        self._seqs = itertools.count(1)
+        #: rid -> queued job; a live step job stays here while it runs and between steps.
+        self._queued: dict[int, _Job] = {}
         self._files: dict[str, _OpenFile] = {}
+        #: ``(file, dataset) -> column specs`` and ``(file, dataset, column) -> origin`` of
+        #: the step jobs, dropped when the file closes.
+        self._columns: dict[tuple[str, str], tuple[ColumnSpec, ...]] = {}
+        self._origins: dict[tuple[str, str, str], int | float | None] = {}
         self._current = 0  # rid of the running job; 0 while idle
         self._current_cancelled = False
         self._deferred_closes: list[str] = []
@@ -483,17 +828,27 @@ class WorkerLoop:
 
     # ------------------------------------------------------------------ introspection
     def pending(self) -> list[WRequest]:
-        """Queued jobs in the order they will run (lowest ``(priority, rid)`` first)."""
-        ordered = sorted(self._heap, key=lambda entry: entry[:3])
-        return [req for *_, req in ordered if self._queued.get(req.rid) is req]
+        """Queued jobs (live step jobs included) in the order they will run next (lowest
+        ``(priority, seq)`` first)."""
+        out: list[WRequest] = []
+        for _priority, seq, _arrival, rid in sorted(self._heap):
+            job = self._queued.get(rid)
+            if job is not None and job.seq == seq:
+                out.append(job.request)
+        return out
 
     def open_files(self) -> list[str]:
         """Normalized paths of the files open now."""
         return list(self._files)
 
+    def live_steps(self) -> list[int]:
+        """The rids of the step jobs that have started and not ended (running or between
+        steps)."""
+        return [rid for rid, job in self._queued.items() if job.gen is not None]
+
     @property
     def has_slicer(self) -> bool:
-        """Whether READ_CELL's Slicer exists now (created on first use)."""
+        """Whether the child Slicer exists now (created on first use)."""
         return self._slicer is not None
 
     # ------------------------------------------------------------------ loop
@@ -521,20 +876,31 @@ class WorkerLoop:
             self.parent_gone = True
 
     def run_next(self) -> bool:
-        """Run the queued job with the lowest ``(priority, rid)``; False when none is queued."""
+        """Run the queued job with the lowest ``(priority, seq)``, or one step of it for a step
+        job; False when none is queued."""
         while self._heap:
-            req = heapq.heappop(self._heap)[3]
-            if self._queued.get(req.rid) is not req:
-                continue  # cancelled while queued (lazy deletion)
-            del self._queued[req.rid]
-            self._run(req)
+            _priority, seq, _arrival, rid = heapq.heappop(self._heap)
+            job = self._queued.get(rid)
+            if job is None or job.seq != seq:
+                continue  # cancelled while queued, or an older entry of a step job
+            if job.request.op in STEP_OPS:
+                self._step(job)
+            else:
+                del self._queued[rid]
+                self._run(job.request)
             return True
         return False
 
     def close_idle(self, now: float | None = None) -> int:
-        """Close files unused for :data:`WORKER_IDLE_CLOSE_S`; returns how many."""
+        """Close files unused for :data:`WORKER_IDLE_CLOSE_S` that no live step job uses;
+        returns how many."""
         when = self._clock() if now is None else now
-        stale = [p for p, f in self._files.items() if when - f.last_used >= self._idle_close_s]
+        live = self._step_paths()
+        stale = [
+            p
+            for p, f in self._files.items()
+            if when - f.last_used >= self._idle_close_s and p not in live
+        ]
         for path in stale:
             self._close_file(path)
         if stale:
@@ -542,7 +908,12 @@ class WorkerLoop:
         return len(stale)
 
     def close_all(self) -> None:
-        """Close every file and READ_CELL's Slicer (end of the process)."""
+        """Close every step job (no reply: the process ends), every file and the Slicer."""
+        jobs = list(self._queued.values())
+        self._queued.clear()
+        self._heap.clear()
+        for job in jobs:
+            self._close_gen(job)
         for path in list(self._files):
             self._close_file(path)
         self._close_slicer()
@@ -584,27 +955,74 @@ class WorkerLoop:
                 del self._early_cancels[msg.rid]
                 self._send(WReply(msg.rid, False, error=CANCELLED, worker_used=self._used()))
                 return
-            self._queued[msg.rid] = msg
-            entry = (int(msg.priority), int(msg.rid), next(self._arrivals), msg)
-            heapq.heappush(self._heap, entry)
+            path = _norm(msg.file_path) if msg.file_path else ""
+            job = _Job(msg, 0, next(self._arrivals), path)
+            previous = self._queued.get(msg.rid)
+            if previous is not None and previous.gen is not None:
+                # a rid that came twice while its step job lives: that job answers it once
+                log.warning("ignored a second request %d while its step job runs", msg.rid)
+                return
+            self._queued[msg.rid] = job  # otherwise the newer request wins, as before
+            self._push(job)
         else:  # pragma: no cover  (WOp is closed; a new member must be handled here)
             log.warning("ignored unknown worker operation %r", op)
+
+    def _push(self, job: _Job) -> None:
+        """Queue ``job`` (again) under a fresh ``seq``."""
+        job.seq = next(self._seqs)
+        heapq.heappush(
+            self._heap, (int(job.request.priority), job.seq, job.arrival, job.request.rid)
+        )
 
     def _cancel(self, rid: int) -> None:
         if rid and rid == self._current:
             self._current_cancelled = True
             return
-        req = self._queued.pop(rid, None)
-        if req is not None:
+        job = self._queued.pop(rid, None)
+        if job is not None:
+            self._close_gen(job)  # a started step job: its finally frees what it holds
             self._send(WReply(rid, False, error=CANCELLED, worker_used=self._used()))
+            self._release_slicer_if_idle()
             return
         self._early_cancels[rid] = None
         while len(self._early_cancels) > _EARLY_CANCELS_KEPT:
             self._early_cancels.popitem(last=False)
 
     def _close_requested(self, file_path: str) -> None:
-        if self._close_file(_norm(file_path)):
+        path = _norm(file_path)
+        cancelled = self._cancel_steps_on(path)
+        if self._close_file(path) or cancelled:
             self._send_usage()
+
+    def _cancel_steps_on(self, path: str) -> int:
+        """Close the live step jobs of the file ``path`` (not a running one), each answered
+        ``Cancelled``, before its handle closes (``CLOSE_FILE``)."""
+        doomed = [
+            job
+            for rid, job in self._queued.items()
+            if job.gen is not None and job.path == path and rid != self._current
+        ]
+        for job in doomed:
+            rid = job.request.rid
+            del self._queued[rid]
+            self._close_gen(job)
+            self._send(WReply(rid, False, error=CANCELLED, worker_used=self._used()))
+        return len(doomed)
+
+    def _close_gen(self, job: _Job) -> None:
+        """Close a step job's generator (its ``finally`` closes the scan or view and aborts an
+        uncommitted cache file). Never the running one."""
+        gen, job.gen = job.gen, None
+        if gen is None:
+            return
+        try:
+            gen.close()
+        except Exception:
+            log.warning("closing a background plot job failed", exc_info=True)
+
+    def _step_paths(self) -> set[str]:
+        """The files live step jobs use."""
+        return {job.path for job in self._queued.values() if job.gen is not None and job.path}
 
     # ------------------------------------------------------------------ jobs
     def _run(self, req: WRequest) -> None:
@@ -640,13 +1058,315 @@ class WorkerLoop:
             if running is not None:
                 running.value = 0
         elapsed_ms = (time.perf_counter() - t0) * 1e3
-        for path in self._deferred_closes:  # the reply carries the usage after closing
-            self._close_file(_norm(path))
-        self._deferred_closes.clear()
+        self._apply_deferred_closes()  # the reply carries the usage after closing
         self._measure(req)
         reply = WReply(req.rid, ok, value, error, worker_used=self._used(), elapsed_ms=elapsed_ms)
         del value
         self._send(reply)
+
+    def _apply_deferred_closes(self) -> None:
+        """The ``CLOSE_FILE``\\ s that arrived while a job or step ran: the file's step jobs are
+        closed first (answered ``Cancelled``), then its handle."""
+        paths, self._deferred_closes = self._deferred_closes, []
+        for file_path in paths:
+            path = _norm(file_path)
+            self._cancel_steps_on(path)
+            self._close_file(path)
+
+    # ------------------------------------------------------------------ step jobs
+    def _step(self, job: _Job) -> None:
+        """Run one step of the step job ``job`` (its plan, or one segment), then send its
+        progress (when the step yielded a partial) and re-queue it under a fresh ``seq``, or
+        send its one reply when it ended (finished, failed or cancelled)."""
+        req = job.request
+        rid = req.rid
+        self._current = rid
+        self._current_cancelled = False
+        running = self._running_rid
+        if running is not None:
+            running.value = rid
+        t0 = time.perf_counter()
+        done = False
+        ok = False
+        value: object = None
+        error: ErrorInfo | None = CANCELLED
+        cancelled = False
+        try:
+            gen = job.gen
+            if gen is None:
+                job.started = self._clock()
+                gen = job.gen = self._step_job(job)
+            value = next(gen)
+        except StopIteration as stop:
+            done = True
+            if not self._current_cancelled:
+                ok, value, error = True, stop.value, None
+        except (Cancelled, InterruptedError) as exc:
+            done = True
+            strip_exception(exc)
+        except Exception as exc:
+            done = True
+            if self._current_cancelled or self.stopped:
+                strip_exception(exc)
+            else:
+                spec_path = getattr(req.spec, "path", None)
+                object_path = req.group or (spec_path if isinstance(spec_path, str) else None)
+                error = error_info(exc, file_path=req.file_path or None, object_path=object_path)
+                if isinstance(exc, (FileGoneError, FileChangedError)):
+                    self._drop_if_stale(req.file_path)
+        finally:
+            cancelled = self._current_cancelled
+            self._current = 0
+            self._current_cancelled = False
+            if running is not None:
+                running.value = 0
+        job.elapsed_ms += (time.perf_counter() - t0) * 1e3
+        if done:
+            job.gen = None  # the generator ended: its finally ran
+        elif cancelled:  # the step ended normally, but a cancel came during it
+            self._close_gen(job)
+            done, value = True, None
+        if done and self._queued.get(rid) is job:
+            del self._queued[rid]
+        self._apply_deferred_closes()
+        self._measure(req)
+        if done:
+            reply = WReply(
+                rid, ok, value, error, worker_used=self._used(), elapsed_ms=job.elapsed_ms
+            )
+            del value
+            self._send(reply)
+            self._release_slicer_if_idle()
+            return
+        if self._queued.get(rid) is not job:  # closed by a deferred CLOSE_FILE (answered)
+            return
+        if value is not None:
+            progress = WProgress(rid, value, self._used(), len(self._files))
+            del value
+            self._send(progress)
+        self._push(job)
+
+    def _step_job(self, job: _Job) -> Generator[object, None, object]:
+        op = job.request.op
+        if op is WOp.SCAN:
+            return self._scan_job(job)
+        if op is WOp.M4_RANGE:
+            return self._range_job(job)
+        raise ValueError(f"{op} is not a step job")  # pragma: no cover  (STEP_OPS is closed)
+
+    def _step_slicer(self) -> Slicer:
+        """The child Slicer (READ_CELL's), created on first use."""
+        if self._slicer is None:
+            self._slicer = Slicer(self.budget)
+        return self._slicer
+
+    def _scan_job(self, job: _Job) -> Generator[object, None, object]:
+        """``SCAN``: plan (a step), then one segment per step, each yielding the partial when
+        its cadence is due (``None`` otherwise); returns the ``ScanResult`` with the committed
+        cache file's path."""
+        req = job.request
+        spec = req.spec
+        if not isinstance(spec, ScanSpec):
+            raise ValueError("a SCAN request carries a plot_types.ScanSpec")
+        self.check()
+        slicer = self._step_slicer()
+        handle = self._handle_for(req)
+        self._make_room(job.path)
+        columns = self._columns_of(slicer, handle, job.path, spec.refs)
+        sink = _CacheSink.open(spec)
+        state: plot_scan.ScanState | None = None
+        try:
+            state = self._with_room(
+                job.path,
+                functools.partial(
+                    plot_scan.plan_scan, slicer, handle, spec, columns=columns, sink=sink
+                ),
+            )
+            del handle  # each step takes the handle afresh (no handle held between steps)
+            yield None
+            while True:
+                step = functools.partial(
+                    plot_scan.scan_step, state, slicer, self._handle_for(req), check=self.check
+                )
+                more = self._with_room(job.path, step)
+                del step
+                if not more:
+                    break
+                partial = plot_scan.scan_partial(state, now=time.monotonic())
+                if sink is not None and sink.failed:
+                    plot_scan.detach_sink(state)
+                yield partial
+                del partial
+            result = plot_scan.scan_result(state)
+            cache_path = None
+            if sink is not None:
+                cache_path = sink.commit(
+                    state, elapsed_s=self._clock() - job.started, min_s=spec.min_cache_s
+                )
+            return replace(result, cache_path=cache_path)
+        finally:
+            if state is not None:
+                plot_scan.close_scan(state)
+            if sink is not None:
+                sink.abort()
+            if spec.allow_temporary_budget > 0:
+                self._release_raised(job.path, spec.refs)
+
+    def _range_job(self, job: _Job) -> Generator[object, None, object]:
+        """``M4_RANGE``: plan (a step), then one segment per step; returns the exact
+        ``ViewResult`` of the view."""
+        req = job.request
+        spec = req.spec
+        if not isinstance(spec, RangeSpec):
+            raise ValueError("an M4_RANGE request carries a plot_types.RangeSpec")
+        self.check()
+        slicer = self._step_slicer()
+        handle = self._handle_for(req)
+        self._make_room(job.path)
+        refs = (*spec.refs, *(() if spec.x is None else (spec.x,)))
+        columns = self._columns_of(slicer, handle, job.path, refs)
+        axes = [
+            self._axis_of(slicer, handle, job.path, ref, column, spec.allow_temporary_budget)
+            for ref, column in zip(refs, columns, strict=True)
+        ]
+        state: plot_scan.RangeState | None = None
+        try:
+            state = self._with_room(
+                job.path,
+                functools.partial(
+                    plot_scan.plan_range, slicer, handle, spec, columns=columns, axes=axes
+                ),
+            )
+            del handle  # each step takes the handle afresh (no handle held between steps)
+            yield None
+            while True:
+                step = functools.partial(
+                    plot_scan.range_step, state, slicer, self._handle_for(req), check=self.check
+                )
+                more = self._with_room(job.path, step)
+                del step
+                if not more:
+                    break
+                yield None
+            points = plot_scan.range_points(state)
+            handle = self._handle_for(req)
+            decode = sum(
+                plot_scan.decode_estimate(
+                    slicer.info(handle, ref.path),
+                    slicer.fill_runs(handle, ref.path, axis=ref.axis, index=ref.index),
+                    spec.i0,
+                    spec.i1,
+                )
+                for ref in refs
+            )
+            return ViewResult(
+                view=spec.view,
+                gen=spec.gen,
+                seq=spec.seq,
+                x0=spec.x0,
+                x1=spec.x1,
+                i0=spec.i0,
+                i1=spec.i1,
+                grid=spec.grid,
+                served=True,
+                exact=True,
+                level=0,
+                points=points,
+                decode_bytes=decode,
+            )
+        finally:
+            if state is not None:
+                plot_scan.close_range(state)
+            if spec.allow_temporary_budget > 0:
+                self._release_raised(job.path, refs)
+
+    def _columns_of(
+        self, slicer: Slicer, handle: FileHandle, file: str, refs: Sequence[ColumnRef]
+    ) -> list[ColumnSpec]:
+        """One column spec per ref (its dataset's specs, built once per open file)."""
+        out: list[ColumnSpec] = []
+        for ref in refs:
+            key = (file, ref.path)
+            columns = self._columns.get(key)
+            if columns is None:
+                columns = dataset_columns(slicer, handle, ref.path, self.budget, check=self.check)
+                self._columns[key] = columns
+            out.append(_column_for(ref, columns))
+        return out
+
+    def _axis_of(  # noqa: PLR0917  (the job's context)
+        self,
+        slicer: Slicer,
+        handle: FileHandle,
+        file: str,
+        ref: ColumnRef,
+        column: ColumnSpec,
+        allowance: int,
+    ) -> AxisSpec:
+        """The series' axis, a time or duration one placed at the series' origin (found once
+        per open file; a read refused for memory makes room once, as a plan does)."""
+        axis = axis_for(column, ref.part)
+        if axis.kind not in _ORIGIN_KINDS:
+            return axis
+        key = (file, ref.path, ref.cache_column())
+        if key not in self._origins:
+            self._origins[key] = self._with_room(
+                file,
+                functools.partial(
+                    series_origin,
+                    slicer,
+                    handle,
+                    ref,
+                    column,
+                    check=self.check,
+                    allow_temporary_budget=allowance,
+                ),
+            )
+        origin = self._origins[key]
+        return axis if origin is None else axis_for(column, ref.part, origin=origin)
+
+    def _make_room(self, keep: str, *, aggressive: bool = False) -> int:
+        """Close every open file but ``keep`` and those queued jobs use (``aggressive``: only
+        those of live step jobs, whose handles must survive; the others reopen when they run);
+        returns how many closed (3.7)."""
+        used = {keep}
+        for job in self._queued.values():
+            if job.path and (job.gen is not None or not aggressive):
+                used.add(job.path)
+        stale = [path for path in self._files if path not in used]
+        for path in stale:
+            self._close_file(path)
+        if stale:
+            self._send_usage()
+        return len(stale)
+
+    def _with_room[T](self, keep: str, call: Callable[[], T]) -> T:
+        """``call()``; refused for memory, once more after :meth:`_make_room` (aggressive)
+        closed at least one file (nothing closed: the refusal stands)."""
+        try:
+            return call()
+        except BudgetExceededError:
+            if not self._make_room(keep, aggressive=True):
+                raise
+        return call()
+
+    def _release_raised(self, file: str, refs: Iterable[ColumnRef]) -> None:
+        """Give back a chunk cache an approved raise made for these datasets (READ_CELL's
+        rule: the raise was for this job only)."""
+        entry = self._files.get(file)
+        if entry is None or not entry.handle.is_open:
+            return
+        for path in {ref.path for ref in refs}:
+            try:
+                entry.handle.release_raised_cache(path)
+            except Exception as exc:
+                log.debug("releasing the raised cache of %r failed", path, exc_info=True)
+                strip_exception(exc)
+
+    def _release_slicer_if_idle(self) -> None:
+        """Close the Slicer once no file is open and no step job lives."""
+        if not self._files and not self.live_steps():
+            self._close_slicer()
 
     def _job(self, req: WRequest) -> object:
         op = req.op
@@ -686,6 +1406,7 @@ class WorkerLoop:
             "qt_modules": qt,
             "budget_total": self.budget.total,
             "files": len(self._files),
+            "files_open": len(self._files),
             "threads": threading.active_count(),
             "env_malloc": os.environ.get(MALLOC_LARGE_CACHE_ENV),
             "child_hook": self.child_hook,
@@ -854,8 +1575,11 @@ class WorkerLoop:
             entry.handle.close()
         except Exception:
             log.warning("closing %r in the background worker failed", path, exc_info=True)
-        if not self._files:
-            self._close_slicer()
+        for key in [k for k in self._columns if k[0] == path]:
+            del self._columns[key]
+        for okey in [k for k in self._origins if k[0] == path]:
+            del self._origins[okey]
+        self._release_slicer_if_idle()  # never under a live step job (M4 contract 3.7)
         return True
 
     def _close_slicer(self) -> None:
@@ -881,14 +1605,19 @@ class WorkerLoop:
         """``WReply(rid=0)``: no job, only the new ``worker_used`` for the parent's mirror."""
         self._send(WReply(0, True, None, worker_used=self._used()))
 
-    def _send(self, reply: WReply) -> None:
+    def _send(self, reply: WReply | WProgress) -> None:
         if self.parent_gone:
             return
         try:
             try:
                 self._conn.send(reply)
             except (pickle.PicklingError, TypeError, AttributeError) as exc:
-                # pickling happens before anything is written: send the failure instead
+                # pickling happens before anything is written: send the failure instead (a
+                # progress message answers nothing: it is dropped, the reply still comes)
+                if isinstance(reply, WProgress):
+                    log.warning("a progress message of request %d could not be sent", reply.rid)
+                    strip_exception(exc)
+                    return
                 info = error_info(exc)
                 self._conn.send(WReply(reply.rid, False, error=info, worker_used=reply.worker_used))
         except (EOFError, OSError, ValueError):

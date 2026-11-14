@@ -115,11 +115,16 @@ MiB = 1 << 20
 #: about 5 s and 52 MB"). Measured after Milestone 3's additions: 56,379,099 B (53.8 MiB) in 25
 #: files, against 51.0 MiB before them; the 52 MB target is missed by the two 1 MiB
 #: variable-length values the contract asks for (``/dtypes/long_text``, ``/dtypes/vlen_f8_big``),
-#: which HDF5 keeps unfiltered in the global heap. The bound stops further growth going unnoticed.
+#: which HDF5 keeps unfiltered in the global heap. Milestone 4's ``huge_sparse.h5``
+#: ``/series_1e9`` (16 zstd chunks of 4 MiB) adds 109,434 B: 56,488,533 B (53.9 MiB). The bound
+#: stops further growth going unnoticed.
 CI_SET_MAX_BYTES = 56 * MiB
-#: Generator seconds of the whole ci set, strict locally (median 4.38-4.54 s, max 4.72 s over
-#: 10 runs of ``make_fixtures.py --ci``, swap 2.8 of 4 GB used, load 2-4).
-CI_SET_SECONDS = (5.0, 25.0)
+#: Generator seconds of the whole ci set (the sum of the manifest's ``seconds``), strict
+#: locally: the max of 10 runs of ``make_fixtures.py --ci`` x 1.15, rounded up to 0.5 s
+#: (Milestone 4 contract 8.1.4). Measured 2026-11-11 with ``/series_1e9``: median 4.55 s, max
+#: 5.12 s (the first run; pandas_store 0.89 s cold, 0.37-0.38 s warm), swap 985 MB of 2 GB used,
+#: load 2.6-2.8. CI keeps the relaxed 5x.
+CI_SET_SECONDS = (6.0, 30.0)
 
 
 def test_ci_set_stays_small_and_quick(fixtures: FixtureStore) -> None:
