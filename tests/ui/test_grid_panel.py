@@ -31,6 +31,7 @@ import shiboken6
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QWidget
 from pytestqt.qtbot import QtBot
 
 from tests.conftest import FixtureStore
@@ -62,6 +63,8 @@ from tinyh5.ui import errors
 from tinyh5.ui.grid.controller import GridViewState
 from tinyh5.ui.grid.panel import (
     COPY_CANCELLED_NOTICE,
+    COPY_LIMIT_TEXT,
+    EXPORT_SELECTION_TEXT,
     GRID_STATE_ENTRY_MAX,
     NULL_MESSAGE,
     NULL_TITLE,
@@ -821,7 +824,7 @@ def test_copy_small_selection_and_the_100000_cell_banner(
     banner = panel.late_banner("copy")
     assert banner is not None
     assert banner.message() == "This selection has 100,001 cells. Copy is limited to 100,000 cells."
-    assert [b.text() for b in banner.buttons()] == ["Copy First 9,090 Rows"]
+    assert [b.text() for b in banner.buttons()] == ["Copy First 9,090 Rows", "Export Selection…"]
     dismiss = banner.close_button()
     assert dismiss is not None
     assert dismiss.accessibleName() == "Dismiss"
@@ -1303,7 +1306,10 @@ def test_ten_billion_rows_and_a_million_columns(make_rig: Callable[..., Rig], hu
     assert banner.message() == (
         "This selection has 10,000,000,000,000,000 cells. Copy is limited to 100,000 cells."
     )
-    assert [b.text() for b in banner.buttons()] == ["Copy First 100,000 Columns"]
+    assert [b.text() for b in banner.buttons()] == [
+        "Copy First 100,000 Columns",
+        "Export Selection…",
+    ]
     rig.notices.clear()
     started = time.monotonic()
     banner.buttons()[0].click()
@@ -1558,3 +1564,85 @@ def test_pending_column_makes_the_plotted_field_current_on_open(
     rig.show(table, "/table", pending_bbox=((131_072, 131_073),), pending_column=6)
     assert c.selection.current == (131_072, 6)
     assert c.header(6)[0] == "ts"
+
+
+# =================================================================== M5a: export and statistics
+def test_the_copy_banner_offers_export_selection(make_rig: Callable[..., Rig], huge: Path) -> None:
+    """M5a 4.5 #4, 5.3: the copy-limit banner keeps its text and gains "Export Selection…",
+    which asks the window for the export dialog (``exportRequested("selection")``) and leaves
+    the strip; the grid's cells keep their place."""
+    rig = make_rig()
+    panel = rig.show(rig.file(huge), "/sparse")
+    c = rig.c
+    scopes: list[str] = []
+    panel.exportRequested.connect(scopes.append)
+    c.selection.click(0, 0)
+    c.selection.shift_click(9_090, 10)
+    panel.copy(headers=True)
+    banner = panel.late_banner("copy")
+    assert banner is not None
+    assert banner.message() == COPY_LIMIT_TEXT.format(n=100_001)
+    assert [b.text() for b in banner.buttons()][1] == EXPORT_SELECTION_TEXT == "Export Selection…"
+    rig.qtbot.waitUntil(lambda: panel.late_strip.height() > 0, timeout=WAIT_MS)
+    top = cells_top_left(panel)
+    banner.buttons()[1].click()
+    assert scopes == ["selection"]
+    assert panel.late_banner("copy") is None
+    assert cells_top_left(panel) == top
+    assert not rig.notices  # nothing was copied
+    assert c.selection.ranges == [CellRange(0, 9_091, 0, 11)]  # the selection stays for it
+
+
+def test_the_stats_pane_sits_below_the_grid(
+    make_rig: Callable[..., Rig], zoo: Path, settings: Settings
+) -> None:
+    """M5a 4.5 #4, 7 #17: ``stats_host()`` is a vertical splitter, the grid first; the
+    window's pane added below shows and hides with ``set_stats_visible`` (sizes of
+    ``grid/stats_sizes`` the first time), the grid giving up height at its bottom only;
+    dragging the handle saves the sizes; the pane moves with the panel."""
+    settings.set_stats_sizes(500, 200)
+    rig = make_rig()
+    panel = rig.show(rig.file(zoo), "/layouts/contiguous")
+    splitter = panel.stats_host()
+    assert splitter is panel.stats_splitter
+    assert splitter.orientation() == Qt.Orientation.Vertical
+    assert splitter.widget(0) is panel.grid_area
+    assert panel.grid_area.isAncestorOf(panel.grid)
+    assert not panel.stats_visible()
+    assert panel.stats_sizes() == (500, 200)
+    pane = QWidget()
+    pane.setObjectName("statsPane")
+    splitter.addWidget(pane)
+    assert pane.parent() is splitter
+    rig.qtbot.waitUntil(pane.isHidden, timeout=WAIT_MS)  # added while off: hidden
+    assert pane.minimumHeight() > 0
+    panel.set_stats_visible(False)
+    assert pane.isHidden()
+    rects, top = visible_rects(panel), cells_top_left(panel)
+    rig.qtbot.waitUntil(lambda: bool(rects), timeout=WAIT_MS)
+    panel.set_stats_visible(True)
+    assert panel.stats_visible()
+    rig.qtbot.waitUntil(lambda: pane.isVisible() and pane.height() > 0, timeout=WAIT_MS)
+    rig.qtbot.waitUntil(  # laid out: the two parts and the handle fill the splitter
+        lambda: sum(splitter.sizes()) + splitter.handleWidth() == splitter.height(),
+        timeout=WAIT_MS,
+    )
+    grid_h, pane_h = splitter.sizes()
+    assert pane_h == 200  # the saved pane height; the grid takes the rest (stretch)
+    assert grid_h + pane_h + splitter.handleWidth() == splitter.height()
+    assert cells_top_left(panel) == top
+    assert panel.grid_area.height() + pane.height() < HEIGHT
+    rig.qtbot.waitUntil(lambda: panel.stats_sizes() == (grid_h, pane_h), timeout=WAIT_MS)
+    splitter.moveSplitter(grid_h - 40, 1)  # the user drags the handle up
+    sizes = splitter.sizes()
+    assert sizes[1] > pane_h
+    assert settings.stats_sizes() == (sizes[0], sizes[1])
+    panel.set_stats_visible(False)
+    rig.qtbot.waitUntil(lambda: not pane.isVisible(), timeout=WAIT_MS)
+    assert not panel.stats_visible()
+    assert panel.stats_sizes() == settings.stats_sizes()
+    splitter.moveSplitter(10, 1)  # hidden: nothing is saved
+    assert settings.stats_sizes() == (sizes[0], sizes[1])
+    panel.set_stats_visible(True)  # shown again: the size the user left, not the saved one
+    rig.qtbot.waitUntil(pane.isVisible, timeout=WAIT_MS)
+    assert cells_top_left(panel) == top

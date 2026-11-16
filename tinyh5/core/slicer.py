@@ -59,6 +59,10 @@ Plots plan their reads with :meth:`Slicer.fill_runs`: for one 1-D series of a da
 plans with (layout, chunk extent, decoded bytes per chunk and per row). It reads no values:
 through :meth:`iter_blocks` the fill blocks of a 10^10-row column of unwritten chunks would take
 about 145 s, and the 2.68 × 10^10 rows of an unallocated 200 GB contiguous dataset about 5.9 s.
+Images plan theirs with :meth:`Slicer.plane_tiles` (Milestone 5a): for one 2-D plane, a
+:class:`PlaneTiles` record of the tiles (the plane's parts of chunks) that hold data, from the
+same listing, so overviews, detail regions and exports never read an unwritten tile (260 fill
+tiles of ``/sparse`` took 2.0 s through :meth:`read`).
 
 A read that carries an approved temporary budget raise (``allow_temporary_budget``) fetches
 its dataset from the pool with that ``cache_allowance``: a filtered dataset whose chunks bypass
@@ -241,6 +245,7 @@ __all__ = [
     "VLEN_EMA_ALPHA",
     "VLEN_PROBE_ELEMENTS",
     "FillRuns",
+    "PlaneTiles",
     "ReadPlan",
     "ReadRequest",
     "ReadResult",
@@ -286,6 +291,10 @@ SLAB_SPAN_MAX_BYTES: Final = 8 * MiB
 #: Seconds between checks, during a read, that no other program changed the file: one
 #: ``os.stat`` per block (1.8 µs locally) would add up on network storage.
 CHANGE_CHECK_SECONDS: Final = 0.1
+#: Tiles :meth:`PlaneTiles.tiles_in` lists at most for a plane whose tiles are not listed
+#: (16 B each: 64 MiB): callers ask for the tiles of one band or region, never of a whole
+#: unlisted plane of 10**9 tiles.
+_TILES_IN_MAX: Final = 1 << 22
 #: NodeInfo snapshots (with their lists of written chunks) and estimates kept, least recently
 #: used dropped first; snapshots also within what ``decoded_strings`` lets them reserve.
 _INFO_ENTRIES: Final = 512
@@ -586,6 +595,212 @@ def _runs_array(value: object, n: int) -> NDArray[np.int64]:
             "FillRuns.written must hold sorted, merged, non-empty runs [r0, r1) within [0, n]"
         )
     return runs
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class PlaneTiles:
+    """Which tiles of a 2-D plane of a dataset hold data, from metadata only. Thread: any.
+
+    A plane is the dataset's elements along its row and column dimensions at one index of every
+    other dimension (:meth:`Slicer.plane_tiles`); a tile is the plane's part of one chunk.
+    ``written`` lists the tiles holding data as ``(tile_row, tile_col)`` pairs (a chunk that
+    spans several planes counts for each plane it covers); tiles outside it read as ``fill``
+    without any data call (rule 51). Unchunked data has one tile, the whole plane
+    (``tile_rows`` and ``tile_cols`` 0, ``written`` ``None``), unless its storage was never
+    allocated. Plain values only (picklable, passes ``check_plain``); compared by identity. The
+    constructor checks every field (``TypeError`` / ``ValueError``) and stores ``written`` as a
+    read-only C-contiguous int64 array.
+    """
+
+    rows: int  #: extent of the plane's row dimension
+    cols: int  #: extent of the plane's column dimension
+    tile_rows: int  #: chunk extent on the row dimension; 0 unchunked
+    tile_cols: int  #: chunk extent on the column dimension; 0 unchunked
+    #: ``(k, 2)``: sorted unique ``(tile_row, tile_col)`` holding data in this plane; ``None``:
+    #: every tile counts as written (not listed: all written, too many to list, or unchunked).
+    written: NDArray[np.int64] | None
+    #: As :attr:`FillRuns.fill`: what unwritten tiles read as (a NumPy scalar of the native read
+    #: dtype), or ``None`` when undefined.
+    fill: object
+    layout: StorageLayout
+    #: Decoded bytes of one tile: one chunk (all the chunks across the channel dimension of an
+    #: RGB image, :meth:`Slicer.plane_tiles`); 0 unchunked.
+    chunk_bytes: int
+    #: Bytes of one element of the plane (all channels: one pixel of RGB is 3 elements).
+    item_bytes: int
+    #: Unchunked: storage allocated (``False``: every pixel is fill). Always ``True`` chunked.
+    allocated: bool
+
+    def __post_init__(self) -> None:
+        rows = _tiles_field("rows", self.rows)
+        cols = _tiles_field("cols", self.cols)
+        if rows > _MAX_LINEAR or cols > _MAX_LINEAR:
+            raise ValueError("PlaneTiles.rows and cols must fit in int64")
+        tile_rows = _tiles_field("tile_rows", self.tile_rows)
+        tile_cols = _tiles_field("tile_cols", self.tile_cols)
+        chunk_bytes = _tiles_field("chunk_bytes", self.chunk_bytes)
+        item_bytes = _tiles_field("item_bytes", self.item_bytes)
+        layout: object = self.layout
+        if not isinstance(layout, str) or layout not in _STORAGE_LAYOUTS:
+            raise ValueError(f"PlaneTiles.layout must be one of {sorted(_STORAGE_LAYOUTS)}")
+        allocated: object = self.allocated
+        if not isinstance(allocated, (bool, np.bool_)):
+            raise TypeError("PlaneTiles.allocated must be a bool")
+        if item_bytes < 1:
+            raise ValueError("PlaneTiles.item_bytes must be at least 1")
+        written: NDArray[np.int64] | None = None
+        if layout == "chunked":
+            if tile_rows < 1 or tile_cols < 1:
+                raise ValueError("chunked PlaneTiles need tile_rows and tile_cols >= 1")
+            if not allocated:
+                raise ValueError("chunked PlaneTiles are always allocated")
+            if self.written is not None:
+                written = _tiles_array(
+                    self.written, ceil_div(rows, tile_rows), ceil_div(cols, tile_cols)
+                )
+        elif tile_rows or tile_cols or chunk_bytes or self.written is not None:
+            raise ValueError(
+                f"{layout} PlaneTiles have no tiles: tile_rows, tile_cols and chunk_bytes are 0 "
+                "and written is None"
+            )
+        for name, value in (
+            ("rows", rows),
+            ("cols", cols),
+            ("tile_rows", tile_rows),
+            ("tile_cols", tile_cols),
+            ("written", written),
+            ("chunk_bytes", chunk_bytes),
+            ("item_bytes", item_bytes),
+            ("allocated", bool(allocated)),
+        ):
+            object.__setattr__(self, name, value)
+
+    def constant(self) -> bool:
+        """No written tile (or unallocated storage) and a defined fill: every pixel of the
+        plane reads as :attr:`fill`."""
+        if self.fill is None:
+            return False
+        if self.tile_rows == 0:
+            return not self.allocated
+        return self.written is not None and len(self.written) == 0
+
+    def decode_bytes(self, r0: int, r1: int, c0: int, c1: int) -> int:
+        """What reading the box ``[r0, r1) × [c0, c1)`` (clipped to the plane) decodes: the
+        written tiles overlapping it × :attr:`chunk_bytes`, or the box's bytes
+        ``(r1 - r0) × (c1 - c0) × item_bytes`` unchunked (a column window of a wide contiguous
+        image; 0 when the storage was never allocated). No tile is enumerated when ``written``
+        is ``None``."""
+        box = self._box(r0, r1, c0, c1)
+        if box is None:
+            return 0
+        lo_r, hi_r, lo_c, hi_c = box
+        if self.tile_rows == 0:
+            return (hi_r - lo_r) * (hi_c - lo_c) * self.item_bytes if self.allocated else 0
+        tr0, tr1, tc0, tc1 = self._tile_range(lo_r, hi_r, lo_c, hi_c)
+        if self.written is None:
+            return (tr1 - tr0) * (tc1 - tc0) * self.chunk_bytes
+        return len(self._listed_in(tr0, tr1, tc0, tc1)) * self.chunk_bytes
+
+    def tiles_in(self, r0: int, r1: int, c0: int, c1: int) -> NDArray[np.int64]:
+        """The written tiles overlapping the box ``[r0, r1) × [c0, c1)`` (clipped to the plane),
+        ``(k, 2)`` int64 ``(tile_row, tile_col)`` sorted by row then column. Every tile in the box
+        when ``written`` is ``None`` (``ValueError`` beyond 2**22 tiles: ask per band). Unchunked
+        data: the one tile ``(0, 0)`` when allocated and the box is not empty."""
+        box = self._box(r0, r1, c0, c1)
+        if box is None:
+            return np.zeros((0, 2), dtype=np.int64)
+        lo_r, hi_r, lo_c, hi_c = box
+        if self.tile_rows == 0:
+            if not self.allocated:
+                return np.zeros((0, 2), dtype=np.int64)
+            return np.zeros((1, 2), dtype=np.int64)
+        tr0, tr1, tc0, tc1 = self._tile_range(lo_r, hi_r, lo_c, hi_c)
+        if self.written is not None:
+            return np.array(self._listed_in(tr0, tr1, tc0, tc1), dtype=np.int64, copy=True)
+        nr, nc = tr1 - tr0, tc1 - tc0
+        if nr * nc > _TILES_IN_MAX:
+            raise ValueError(
+                f"{nr * nc:,} tiles lie in the box; list at most {_TILES_IN_MAX:,} at once"
+            )
+        out = np.empty((nr * nc, 2), dtype=np.int64)
+        out[:, 0] = np.broadcast_to(np.arange(tr0, tr1, dtype=np.int64)[:, None], (nr, nc)).reshape(
+            -1
+        )
+        out[:, 1] = np.broadcast_to(np.arange(tc0, tc1, dtype=np.int64), (nr, nc)).reshape(-1)
+        return out
+
+    def _box(self, r0: int, r1: int, c0: int, c1: int) -> tuple[int, int, int, int] | None:
+        """The box clipped to the plane; ``None`` when empty."""
+        lo_r = min(max(operator.index(r0), 0), self.rows)
+        hi_r = min(max(operator.index(r1), lo_r), self.rows)
+        lo_c = min(max(operator.index(c0), 0), self.cols)
+        hi_c = min(max(operator.index(c1), lo_c), self.cols)
+        if hi_r <= lo_r or hi_c <= lo_c:
+            return None
+        return lo_r, hi_r, lo_c, hi_c
+
+    def _tile_range(self, r0: int, r1: int, c0: int, c1: int) -> tuple[int, int, int, int]:
+        """Tile rows ``[tr0, tr1)`` and tile columns ``[tc0, tc1)`` a non-empty box touches."""
+        return (
+            r0 // self.tile_rows,
+            ceil_div(r1, self.tile_rows),
+            c0 // self.tile_cols,
+            ceil_div(c1, self.tile_cols),
+        )
+
+    def _listed_in(self, tr0: int, tr1: int, tc0: int, tc1: int) -> NDArray[np.int64]:
+        """The listed tiles in the tile ranges (a view or a fresh array): binary search on the
+        sorted tile rows, then a mask over those rows' entries."""
+        written = self.written if self.written is not None else _no_tiles()
+        i0 = int(np.searchsorted(written[:, 0], tr0, side="left"))
+        i1 = int(np.searchsorted(written[:, 0], tr1, side="left"))
+        rows = written[i0:i1]
+        cols = rows[:, 1]
+        inside: NDArray[np.int64] = rows[(cols >= tc0) & (cols < tc1)]
+        return inside
+
+
+def _tiles_field(name: str, value: object) -> int:
+    """A non-negative int field of :class:`PlaneTiles` (bools refused)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"PlaneTiles.{name} must be an int, not {type(value).__name__}")
+    count = int(value)
+    if count < 0:
+        raise ValueError(f"PlaneTiles.{name} must be >= 0, got {count}")
+    return count
+
+
+def _tiles_array(value: object, tile_rows: int, tile_cols: int) -> NDArray[np.int64]:
+    """``value`` as a read-only C-contiguous int64 ``(k, 2)`` array of sorted unique tiles of a
+    ``tile_rows × tile_cols`` tile grid; ``TypeError`` / ``ValueError`` otherwise."""
+    raw = np.asarray(value)
+    if raw.size == 0:
+        if raw.ndim == 2 and raw.shape[1] != 2:
+            raise ValueError("PlaneTiles.written must have shape (k, 2)")
+        return _no_tiles()
+    if raw.dtype.kind not in "iu":
+        raise TypeError(f"PlaneTiles.written must hold integers, not {raw.dtype}")
+    if raw.ndim != 2 or raw.shape[1] != 2:
+        raise ValueError(f"PlaneTiles.written must have shape (k, 2), not {raw.shape}")
+    if raw.dtype.kind == "u" and int(raw.max()) > _MAX_LINEAR:
+        raise ValueError("PlaneTiles.written tiles must fit in int64")
+    tiles: NDArray[np.int64] = np.array(raw, dtype=np.int64, order="C", copy=True)
+    tr, tc = tiles[:, 0], tiles[:, 1]
+    if bool(np.any(tr < 0) or np.any(tr >= tile_rows) or np.any(tc < 0) or np.any(tc >= tile_cols)):
+        raise ValueError(
+            f"PlaneTiles.written holds a tile outside the {tile_rows} × {tile_cols} tile grid"
+        )
+    ordered = (tr[1:] > tr[:-1]) | ((tr[1:] == tr[:-1]) & (tc[1:] > tc[:-1]))
+    if not bool(np.all(ordered)):
+        raise ValueError("PlaneTiles.written must be sorted by tile row, then column, unique")
+    tiles.flags.writeable = False
+    return tiles
+
+
+def _no_tiles() -> NDArray[np.int64]:
+    tiles: NDArray[np.int64] = np.zeros((0, 2), dtype=np.int64)
+    tiles.flags.writeable = False
+    return tiles
 
 
 @dataclass(frozen=True, slots=True)
@@ -1716,6 +1931,92 @@ def _series_runs(
     return runs
 
 
+def _plane_position(
+    path: str,
+    shape: tuple[int, ...],
+    dims: object,
+    index: object,
+    channel_dim: object,
+) -> tuple[int, int, int | None, tuple[int, ...]]:
+    """The row and column dimensions, the channel dimension (or ``None``) made non-negative,
+    and the full index (one entry per dimension; those three entries 0, negative entries
+    wrapped as NumPy does) of a plane of a dataset of ``shape``."""
+    ndim = len(shape)
+
+    def dimension(value: object, what: str) -> int:
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+            raise SelectionError(f"the {what} must be an int, not {type(value).__name__}")
+        d = int(value)
+        if not -ndim <= d < ndim:
+            raise SelectionError(
+                f"dimension {d} does not exist: '{path}' has {_plural(ndim, 'dimension')}"
+            )
+        return d % ndim
+
+    if not isinstance(dims, (tuple, list)) or len(dims) != 2:
+        raise SelectionError("the plane's dimensions must be a (row, column) pair of ints")
+    rd = dimension(dims[0], "row dimension")
+    cd = dimension(dims[1], "column dimension")
+    if rd == cd:
+        raise SelectionError(f"the plane's row and column dimensions are both {rd}")
+    ch = None if channel_dim is None else dimension(channel_dim, "channel dimension")
+    if ch in (rd, cd):
+        raise SelectionError(f"the channel dimension {ch} is a dimension of the plane")
+    if not isinstance(index, (tuple, list)):
+        raise SelectionError(f"the index must be a tuple of ints, not {type(index).__name__}")
+    items = tuple(index)
+    if len(items) != ndim:
+        raise SelectionError(
+            f"the index of a plane of '{path}' needs one int per dimension ({ndim}), "
+            f"got {len(items)}"
+        )
+    full: list[int] = []
+    for d, (item, size) in enumerate(zip(items, shape, strict=True)):
+        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+            raise SelectionError(
+                f"index entries must be ints, got {type(item).__name__} on axis {d}"
+            )
+        if d in (rd, cd, ch):
+            full.append(0)
+            continue
+        i = int(item)
+        if not -size <= i < size:
+            raise SelectionError(f"index {i} is out of range for axis {d} with size {size}")
+        full.append(i % size)
+    return rd, cd, ch, tuple(full)
+
+
+def _plane_written(
+    written: _WrittenChunks,
+    chunks: tuple[int, ...],
+    shape: tuple[int, ...],
+    *,
+    dims: tuple[int, int],
+    channel_dim: int | None,
+    index: tuple[int, ...],
+) -> NDArray[np.int64]:
+    """The tiles of the plane along ``dims`` at ``index`` whose chunks hold data, as sorted
+    unique ``(tile_row, tile_col)`` pairs; with a channel dimension a tile counts when any chunk
+    across it holds data. The listing has at most :data:`MAX_INDEXED_CHUNKS` entries, so this
+    is a few vectorised passes over them."""
+    rd, cd = dims
+    grid = tuple(ceil_div(s, c) for s, c in zip(shape, chunks, strict=True))
+    linear = written.linear
+    keep: NDArray[np.bool_] = linear < iprod(grid)  # no chunk beyond the extent wraps around
+    for d, (stride, size, extent) in enumerate(zip(written.strides, grid, chunks, strict=True)):
+        if d not in (rd, cd, channel_dim):
+            keep &= (linear // stride) % size == index[d] // extent
+    chosen = linear[keep]
+    tile_row = (chosen // written.strides[rd]) % grid[rd]
+    tile_col = (chosen // written.strides[cd]) % grid[cd]
+    pairs = np.unique(tile_row * grid[cd] + tile_col)
+    tiles: NDArray[np.int64] = np.empty((len(pairs), 2), dtype=np.int64)
+    tiles[:, 0] = pairs // grid[cd]
+    tiles[:, 1] = pairs % grid[cd]
+    tiles.flags.writeable = False
+    return tiles
+
+
 def _same_type(a: DtypeInfo, b: DtypeInfo) -> bool:
     """Whether two descriptions are of one type. ``==`` on NumPy dtypes ignores the metadata
     h5py keeps in them (vlen and enum base types, string encodings): that is compared too."""
@@ -2312,6 +2613,104 @@ class Slicer:
                 return None
             return FillRuns(n, _no_runs(), fill, name, 0, 0, row_bytes, False)
         return FillRuns(n, _one_run(n), fill, name, 0, 0, row_bytes, False)
+
+    def plane_tiles(
+        self,
+        handle: FileHandle,
+        path: str,
+        *,
+        dims: tuple[int, int],
+        index: tuple[int, ...],
+        channel_dim: int | None = None,
+    ) -> PlaneTiles | None:
+        """Which tiles of the 2-D plane of ``path`` along ``dims`` (row dimension, column
+        dimension) at ``index`` hold data (:class:`PlaneTiles`), from metadata only: the cached
+        snapshot and the written chunks, listed once per file generation and shared with reads
+        and :meth:`fill_runs`. It never reads values.
+
+        ``index`` gives one int per dimension (the row and column entries are ignored); negative
+        entries count from the end. ``channel_dim`` names the colour dimension of an RGB or RGBA
+        image, read whole with every pixel: its index entry is ignored, a tile counts as written
+        when any chunk across it holds data, :attr:`PlaneTiles.chunk_bytes` covers those chunks
+        and :attr:`PlaneTiles.item_bytes` all channels. A chunk spanning several planes counts as
+        written for each plane it covers. The record is:
+
+        * chunked data whose written chunks are listed: the plane's written tiles;
+        * chunked data with no listing (every chunk written, more than
+          :data:`MAX_INDEXED_CHUNKS` written, a grid beyond int64, a failed listing):
+          ``written`` ``None`` (every tile counts as written);
+        * contiguous or compact data: no tiles, ``allocated`` ``False`` for a contiguous
+          dataset whose storage was never allocated.
+
+        ``None`` as :meth:`fill_runs` returns it: virtual datasets, external raw storage, SWMR
+        files, an unknown layout, and unwritten tiles (or unallocated storage) whose fill value
+        reads do not see. Raises as :meth:`fill_runs` does (:class:`FileGoneError`,
+        :class:`FileChangedError`, :class:`BrokenLinkError`, :class:`NotADatasetError`,
+        :class:`UnsupportedDtypeError`), and :class:`SelectionError` for a null or scalar
+        dataspace or one dimension, for ``dims``, ``channel_dim`` or ``index`` that do not fit,
+        and for plane sides beyond 2**63 - 1. Thread: any (the I/O thread and the worker)."""
+        norm = normalize_path(path)
+        handle.check_alive()
+        self._check_unchanged(handle, norm)
+        key: _InfoKey = (handle.key, norm, handle.generation)
+        info = self.info(handle, norm)
+        _require_dataset(info)
+        if info.dtype_info is None:
+            raise UnsupportedDtypeError("unknown type", "the dataset's datatype could not be read")
+        shape = info.shape
+        if shape is None:
+            raise SelectionError(
+                f"'{info.path}' has an empty (null) dataspace: there are no values to select"
+            )
+        if len(shape) < 2:
+            raise SelectionError(
+                f"'{info.path}' has {_plural(len(shape), 'dimension')}: a plane needs two"
+            )
+        rd, cd, ch, full = _plane_position(info.path, shape, dims, index, channel_dim)
+        rows, cols = shape[rd], shape[cd]
+        if rows > _MAX_LINEAR or cols > _MAX_LINEAR:
+            raise SelectionError(
+                f"'{info.path}' has a plane of {rows:,} × {cols:,} elements, a side beyond "
+                f"{_MAX_LINEAR:,}"
+            )
+        layout = info.layout
+        if layout is None or layout is Layout.VIRTUAL or info.external_files or handle.is_swmr:
+            return None
+        fill = _fill_scalar(info)
+        channels = shape[ch] if ch is not None else 1
+        item_bytes = max(1, info.itemsize) * max(1, channels)
+        empty = rows == 0 or cols == 0 or channels == 0
+        if layout is Layout.CHUNKED:
+            chunks = info.chunks
+            if chunks is None or len(chunks) != len(shape):
+                return None
+            per_tile = ceil_div(channels, chunks[ch]) if ch is not None and channels else 1
+            chunk_bytes = (info.chunk_bytes or 0) * per_tile
+            tile_rows, tile_cols = chunks[rd], chunks[cd]
+
+            def chunked(written: NDArray[np.int64] | None) -> PlaneTiles:
+                return PlaneTiles(
+                    rows, cols, tile_rows, tile_cols, written, fill, "chunked", chunk_bytes,
+                    item_bytes, allocated=True,
+                )  # fmt: skip
+
+            if empty:
+                return chunked(_no_tiles())
+            listing = self._listed_chunks(handle, info, key)
+            if listing is None:
+                return chunked(None)
+            written = _plane_written(
+                listing, chunks, shape, dims=(rd, cd), channel_dim=ch, index=full
+            )
+            tiles = ceil_div(rows, tile_rows) * ceil_div(cols, tile_cols)
+            if fill is None and len(written) < tiles:
+                return None  # unwritten tiles read as nothing defined: HDF5 must answer
+            return chunked(written)
+        name: StorageLayout = "compact" if layout is Layout.COMPACT else "contiguous"
+        allocated = empty or not _unallocated_contiguous(info, swmr=False)
+        if not allocated and fill is None:
+            return None
+        return PlaneTiles(rows, cols, 0, 0, None, fill, name, 0, item_bytes, allocated)
 
     def _listed_chunks(self, handle: FileHandle, info: NodeInfo, key: _InfoKey) -> _Written:
         """The written chunks of a chunked dataset (:func:`_list_written`), listed once per

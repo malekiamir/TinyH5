@@ -293,6 +293,34 @@ class ColumnLayout:
             return self._run_vstart[i] + logical - start
         return None
 
+    def logical_runs(self, v0: int, v1: int) -> tuple[tuple[int, int], ...]:
+        """The visible columns ``[v0, v1)`` as ``(logical start, length)`` runs in visible
+        order (M5a contract 4.2.7): consecutive logical columns form one run, so a fresh layout
+        gives one run whatever the width. ``v0`` and ``v1`` are clamped to ``[0,
+        visual_count]`` as a slice is; an empty range gives ``()``. O(log runs + runs in the
+        range), never per column."""
+        n = self._visual_count
+        v0 = min(max(operator.index(v0), 0), n)
+        v1 = min(max(operator.index(v1), 0), n)
+        if v1 <= v0:
+            return ()
+        runs, vstart = self._runs, self._run_vstart
+        i = bisect_right(vstart, v0) - 1
+        out: list[list[int]] = []
+        v = v0
+        while v < v1:
+            start, length = runs[i]
+            off = v - vstart[i]
+            take = min(length - off, v1 - v)
+            first = start + off
+            if out and out[-1][0] + out[-1][1] == first:
+                out[-1][1] += take
+            else:
+                out.append([first, take])
+            v += take
+            i += 1
+        return tuple((a, k) for a, k in out)
+
     def _split_at(self, v: int) -> int:
         """Make a run boundary at visual index ``v``; returns the index of the run starting
         there."""

@@ -35,12 +35,14 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   that touch HDF5: ``inspect_node``, ``child_names``, ``child_links``, ``child_entries``,
   ``count_children``, ``list_attrs``, ``read_attr``, ``locate_child``,
   ``count_allocated_chunks``, ``open_file``, ``LocalH5File``, ``FileHandle``, ``resolve_refs``,
-  ``locate_addresses``, ``fill_runs``. The UI may import core records and formatters
-  (``nodeinfo`` dataclasses and enums, ``refs.RefCell``, ``errors``, ``util``, ``budget``,
-  ``dtypes``, ``filters``, ``scrollmap``, and the pure plot modules ``decimate`` and ``stats``):
-  every HDF5 call runs on the I/O thread or in the worker.
-* **R6** The Qt-free services modules (:data:`QT_FREE_SERVICES`) import no Qt module (R2's
-  list): they run on the I/O thread and in the spawned worker, which must not load Qt.
+  ``locate_addresses``, ``fill_runs``, ``plane_tiles`` (Milestone 5a). The UI may import core
+  records and formatters (``nodeinfo`` dataclasses and enums, ``refs.RefCell``, ``errors``,
+  ``util``, ``budget``, ``dtypes``, ``filters``, ``scrollmap``, and the pure modules
+  ``decimate``, ``stats`` and ``imaging``): every HDF5 call runs on the I/O thread or in the
+  worker.
+* **R6** The Qt-free services modules (:data:`QT_FREE_SERVICES`, Milestone 5a's image, statistics
+  and export records and jobs included) import no Qt module (R2's list): they run on the I/O
+  thread and in the spawned worker, which must not load Qt.
 * **R7** No call to an attribute named ``processEvents`` anywhere under ``tinyh5/``
   (re-entrant event processing; the code synchronises through signals).
 * **R8** No ``QSettings()`` call without positional arguments under ``tinyh5/``: settings live
@@ -56,32 +58,49 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
 * **R12** Under ``tinyh5/ui/`` no ``QStaticText`` (imported or referenced), and under
   ``tinyh5/ui/grid/`` no subclass of ``QStyledItemDelegate``: the grid paints text with
   ``QPainter.drawText(QPointF, str)``, which measured faster than either.
-* **R13** (Milestone 4, rule 26) ``pyqtgraph`` and any ``pyqtgraph.*`` are imported only by the
-  (pg) modules ``tinyh5/ui/plot/{axes,items,viewbox,view,export}.py``, and inside functions by
-  ``tinyh5/ui/plot/runtime.py`` (which imports it on its helper thread); ``pyqtgraph.exporters``
-  is never imported or referenced, not even by a (pg) module. No other module imports one of
-  the five (pg) modules, except ``tinyh5/ui/plot/panel.py`` inside a function (after
-  ``PlotRuntime.ready``); the (pg) modules may import each other, and any module under
-  ``tinyh5/ui/plot/`` may import them under ``if TYPE_CHECKING:`` (such imports never run). A
-  UI-thread import that waits on the helper thread's import lock would freeze the window.
-* **R14** (Milestone 4) The pure plot modules ``tinyh5/core/{decimate,stats,pyramidfile}.py``
-  import only the standard library, ``numpy``, ``tinyh5.core.errors``, ``tinyh5.core.util`` and
-  each other, and never memory-map: no ``mmap`` import, no ``numpy.memmap`` /
-  ``open_memmap`` and no ``mmap_mode=`` argument (cache files are read with positioned reads:
-  touching 208 MB through ``np.memmap`` raised RSS from 32 to 242 MB).
-* **R15** (Milestone 4, rule 27) Under ``tinyh5/ui/plot/`` no reference (a name, an attribute,
-  an imported name or a constant ``getattr``) to ``PlotDataItem``, ``ScatterPlotItem``,
-  ``DateAxisItem``, ``showGrid``, ``setDownsampling``, ``setClipToView`` or ``autoRange``, and
-  no ``name=`` keyword in a call that builds a view box or plot item (a callee whose name ends
-  in ``ViewBox``, ``PlotItem`` or ``PlotWidget``, or ``addPlot`` / ``addViewBox``): named views
-  join class-level registries.
+* **R13** (Milestone 4, rule 26; Milestone 5a, rule 48) ``pyqtgraph`` and any ``pyqtgraph.*``
+  are imported only by the (pg) modules :data:`PG_MODULES`
+  (``tinyh5/ui/plot/{axes,items,viewbox,view,export}.py`` and ``tinyh5/ui/image/canvas.py``;
+  each path is derived from the module's dotted name), and inside functions by
+  ``tinyh5/ui/plot/runtime.py`` (which imports it on its helper thread);
+  ``pyqtgraph.exporters`` is never imported or referenced, not even by a (pg) module. No other
+  module imports a (pg) module, except the panels ``tinyh5/ui/plot/panel.py`` and
+  ``tinyh5/ui/image/panel.py`` inside a function (after ``PlotRuntime.ready``); the (pg)
+  modules may import each other (the image canvas uses the plot's view box, axes and export),
+  and any module under ``tinyh5/ui/plot/`` or ``tinyh5/ui/image/`` may import them under
+  ``if TYPE_CHECKING:`` (such imports never run). A UI-thread import that waits on the helper
+  thread's import lock would freeze the window.
+* **R14** (Milestone 4; Milestone 5a) The pure modules
+  ``tinyh5/core/{decimate,stats,pyramidfile,imaging}.py`` import only the standard library,
+  ``numpy``, ``tinyh5.core.errors``, ``tinyh5.core.util`` and each other, and never memory-map:
+  no ``mmap`` import, no ``numpy.memmap`` / ``open_memmap`` and no ``mmap_mode=`` argument
+  (cache files are read with positioned reads: touching 208 MB through ``np.memmap`` raised RSS
+  from 32 to 242 MB).
+* **R15** (Milestone 4, rule 27; Milestone 5a, rule 49) Under ``tinyh5/ui/plot/`` and
+  ``tinyh5/ui/image/`` no reference (a name, an attribute, an imported name or a constant
+  ``getattr``) to ``PlotDataItem``, ``ScatterPlotItem``, ``DateAxisItem``, ``showGrid``,
+  ``setDownsampling``, ``setClipToView`` or ``autoRange``, and no ``name=`` keyword in a call
+  that builds a view box or plot item (a callee whose name ends in ``ViewBox``, ``PlotItem`` or
+  ``PlotWidget``, or ``addPlot`` / ``addViewBox``): named views join class-level registries.
+  Under ``tinyh5/ui/image/`` also none to ``ImageView``, ``HistogramLUTItem``,
+  ``HistogramLUTWidget``, ``ColorBarItem``, ``setAutoDownsample`` or ``autoDownsample`` (a
+  keyword argument of that name included): images are drawn from ``uint8`` indices with a
+  256-entry lookup table and ``levels=None``, the color bar is a separate ramp item, and
+  pyqtgraph never rescales or downsamples them (its float rescale took 25-129 ms at 14.7 Mpx).
+  The plot's density image keeps its ``ColorBarItem``.
+* **R16** (Milestone 5a, rule 54) ``numpy.lib.format`` (an import, or an attribute reference
+  such as ``np.lib.format``) only in ``tinyh5/services/export_jobs.py``; no reference to
+  ``save``, ``savez``, ``savez_compressed``, ``savetxt`` or ``load`` on the ``numpy`` module and
+  no ``.tofile`` attribute anywhere under ``tinyh5/``: each holds a whole array at once, and the
+  export writes NPY headers and bounded bands itself.
 
 Imports are resolved through aliases (``import h5py as h``, ``from h5py import h5d as d``),
 relative imports are resolved against the module's package, ``importlib.import_module`` /
 ``__import__`` with constant names count as imports (inside functions too), and
 ``getattr(obj, "name")`` with a constant name counts as ``obj.name``. Imports under
 ``if TYPE_CHECKING:`` count too: the layering is about dependencies, not only about what runs
-(R13's ``TYPE_CHECKING`` allowance under ``tinyh5/ui/plot/`` is the one exception).
+(R13's ``TYPE_CHECKING`` allowance under ``tinyh5/ui/plot/`` and ``tinyh5/ui/image/`` is the
+one exception).
 
 Files outside ``tinyh5/`` (tests, scripts) are not subject to these rules: they may import h5py,
 and the runtime guard (``tests/guard.py``) covers their reads.
@@ -146,6 +165,8 @@ UI_FORBIDDEN_CORE_NAMES: Final = frozenset(
         "resolve_refs",
         "locate_addresses",
         "fill_runs",
+        # Milestone 5a (contract 2.5, R5): the written tiles of an image plane (a chunk listing)
+        "plane_tiles",
     }
 )
 #: Services modules that must stay Qt-free (R6): they run on the I/O thread or in the worker.
@@ -184,6 +205,13 @@ QT_FREE_SERVICES: Final = frozenset(
         "plot_scan",
         "plot_jobs",
         "plot_cache",
+        # Milestone 5a (contract 2.2, 2.5, R6): image, statistics and export records and jobs
+        "image_types",
+        "image_scan",
+        "image_jobs",
+        "stats_types",
+        "export_types",
+        "export_jobs",
     )
 )
 #: Signal factories R10 looks at (the last component of the called name).
@@ -199,36 +227,47 @@ DELEGATE_BASE: Final = "QStyledItemDelegate"
 
 #: The plot package (R13, R15).
 PLOT_PREFIX: Final = "tinyh5/ui/plot/"
+#: The image package (Milestone 5a: R13, R15).
+IMAGE_PREFIX: Final = "tinyh5/ui/image/"
+#: Packages whose modules may import the (pg) modules under ``if TYPE_CHECKING:`` (R13) and
+#: where R15 applies.
+PG_PACKAGE_PREFIXES: Final = (PLOT_PREFIX, IMAGE_PREFIX)
 #: The (pg) modules: the only ones that import pyqtgraph at module level (R13).
 PG_MODULES: Final = frozenset(
-    f"tinyh5.ui.plot.{name}" for name in ("axes", "items", "viewbox", "view", "export")
+    {
+        *(f"tinyh5.ui.plot.{name}" for name in ("axes", "items", "viewbox", "view", "export")),
+        "tinyh5.ui.image.canvas",  # Milestone 5a (rule 48)
+    }
 )
-PG_RELPATHS: Final = frozenset(f"{PLOT_PREFIX}{name.rpartition('.')[2]}.py" for name in PG_MODULES)
+
+
+def _relpath_of(module: str) -> str:
+    """``tinyh5/ui/image/canvas.py`` for ``tinyh5.ui.image.canvas`` (a module, not a package)."""
+    return module.replace(".", "/") + ".py"
+
+
+#: The (pg) modules' files, each derived from its own dotted name.
+PG_RELPATHS: Final = frozenset(_relpath_of(name) for name in PG_MODULES)
 #: Imports pyqtgraph inside functions only, on its helper thread (R13).
 PG_RUNTIME_RELPATH: Final = "tinyh5/ui/plot/runtime.py"
-#: Imports the (pg) view inside a function, after the runtime is ready (R13).
+#: The panels: they import the (pg) modules inside a function, after the runtime is ready (R13).
 PG_PANEL_RELPATH: Final = "tinyh5/ui/plot/panel.py"
+IMAGE_PANEL_RELPATH: Final = "tinyh5/ui/image/panel.py"
+PG_PANEL_RELPATHS: Final = frozenset({PG_PANEL_RELPATH, IMAGE_PANEL_RELPATH})
 PYQTGRAPH: Final = "pyqtgraph"
 #: Never imported or referenced (R13): its exporters leave cyclic garbage (5,959 objects) and
 #: a 50,000-point scatter took 160 s and 652 MB through SVGExporter [PL24][PL28].
 PG_EXPORTERS: Final = "pyqtgraph.exporters"
-#: The pure plot modules (R14) and what they may import besides the standard library and numpy.
-PURE_RELPATHS: Final = frozenset(
-    f"tinyh5/core/{name}.py" for name in ("decimate", "stats", "pyramidfile")
+#: The pure modules (R14: the plot's of Milestone 4 and the image arithmetic of Milestone 5a) and
+#: what they may import besides the standard library and numpy.
+PURE_MODULES: Final = frozenset(
+    f"tinyh5.core.{name}" for name in ("decimate", "stats", "pyramidfile", "imaging")
 )
-PURE_ALLOWED: Final = frozenset(
-    {
-        "numpy",
-        "tinyh5.core.errors",
-        "tinyh5.core.util",
-        "tinyh5.core.decimate",
-        "tinyh5.core.stats",
-        "tinyh5.core.pyramidfile",
-    }
-)
+PURE_RELPATHS: Final = frozenset(_relpath_of(name) for name in PURE_MODULES)
+PURE_ALLOWED: Final = frozenset({"numpy", "tinyh5.core.errors", "tinyh5.core.util", *PURE_MODULES})
 #: Packages a pure module imports anyway with any of its submodules (their ``__init__``).
 PURE_PACKAGES: Final = frozenset({"tinyh5", "tinyh5.core"})
-#: Memory mapping, which the pure plot modules never use (R14).
+#: Memory mapping, which the pure modules never use (R14).
 MMAP_MODULE: Final = "mmap"
 MEMMAP_NAMES: Final = frozenset({"memmap", "open_memmap"})
 MMAP_KEYWORD: Final = "mmap_mode"
@@ -244,10 +283,49 @@ PG_FORBIDDEN_NAMES: Final = frozenset(
         "autoRange",
     }
 )
+#: pyqtgraph API the image view never uses either (R15 under ``tinyh5/ui/image/``, M5a rule 49):
+#: images are fed uint8 indices with a lookup table and ``levels=None``, the color bar is a
+#: separate ramp item, and pyqtgraph never rescales nor downsamples them [IM1].
+IMAGE_FORBIDDEN_NAMES: Final = frozenset(
+    {
+        "ImageView",
+        "HistogramLUTItem",
+        "HistogramLUTWidget",
+        "ColorBarItem",
+        "setAutoDownsample",
+        "autoDownsample",
+    }
+)
 #: Callees that build a view box or a plot item, where ``name=`` is refused (R15).
 NAMED_VIEW_SUFFIXES: Final = ("ViewBox", "PlotItem", "PlotWidget")
 NAMED_VIEW_METHODS: Final = frozenset({"addPlot", "addViewBox"})
+#: The NPY format module and its one user (R16, M5a rule 54).
+NUMPY_FORMAT: Final = "numpy.lib.format"
+NUMPY_FORMAT_RELPATH: Final = "tinyh5/services/export_jobs.py"
+#: Whole-array readers and writers of the numpy module, never used under tinyh5/ (R16).
+NUMPY_WHOLE_ARRAY_NAMES: Final = frozenset({"save", "savez", "savez_compressed", "savetxt", "load"})
+#: ``ndarray.tofile`` (R16).
+TOFILE_ATTR: Final = "tofile"
 _TYPE_CHECKING: Final = "TYPE_CHECKING"
+
+
+def _files_text(relpaths: Iterable[str]) -> str:
+    """Files grouped by folder for a message: ``a/x.py and b/{y,z}.py`` (sorted)."""
+    by_folder: dict[str, list[str]] = {}
+    for relpath in sorted(relpaths):
+        folder, _, name = relpath.rpartition("/")
+        by_folder.setdefault(folder, []).append(name.removesuffix(".py"))
+    parts = [
+        f"{folder}/{names[0]}.py" if len(names) == 1 else f"{folder}/{{{','.join(names)}}}.py"
+        for folder, names in by_folder.items()
+    ]
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+
+
+#: The (pg) modules and the panels as messages name them (R13).
+PG_MODULES_TEXT: Final = _files_text(PG_RELPATHS)
+PG_PANELS_TEXT: Final = _files_text(PG_PANEL_RELPATHS)
+PG_PACKAGES_TEXT: Final = " and ".join(PG_PACKAGE_PREFIXES)
 
 #: Packages each layer must not import (R3).
 FORBIDDEN_LAYERS: Final[dict[str, tuple[str, ...]]] = {
@@ -441,8 +519,19 @@ class _Checker:
         self.is_slicer = relpath == SLICER_RELPATH
         self.in_grid = relpath.startswith(GRID_PREFIX)
         self.in_plot = relpath.startswith(PLOT_PREFIX)
+        self.in_image = relpath.startswith(IMAGE_PREFIX)
+        self.in_pg_package = relpath.startswith(PG_PACKAGE_PREFIXES)
         self.is_pg_module = relpath in PG_RELPATHS
         self.is_pure = relpath in PURE_RELPATHS
+        # R15: the pyqtgraph names refused here (the image package refuses more, rule 49)
+        self.r15_names: frozenset[str] = (
+            PG_FORBIDDEN_NAMES | IMAGE_FORBIDDEN_NAMES
+            if self.in_image
+            else PG_FORBIDDEN_NAMES
+            if self.in_plot
+            else frozenset()
+        )
+        self.may_use_npy_format = relpath == NUMPY_FORMAT_RELPATH  # R16
         self.layer: str | None = None
         self.forbidden_layers: tuple[str, ...] = ()
         for layer, forbidden in FORBIDDEN_LAYERS.items():
@@ -690,13 +779,14 @@ class _Checker:
             self._check_pyqtgraph_import(node, target, text)
             if self.is_pure:
                 self._check_pure_import(node, target, text)
-            if self.in_plot and parts[-1] in PG_FORBIDDEN_NAMES and len(parts) >= 2:
+            if parts[-1] in self.r15_names and len(parts) >= 2:
                 self._add_forbidden_pg(node, parts[-1], text)
+            self._check_numpy_name(node, target, text)
 
     # -- pyqtgraph (R13) ------------------------------------------------------------------
 
     def _check_pyqtgraph_import(self, node: ast.AST, target: str, text: str) -> None:
-        """R13: who may import pyqtgraph and the five (pg) modules, and where."""
+        """R13: who may import pyqtgraph and the (pg) modules, and where."""
         if _under(target, PYQTGRAPH):
             if _under(target, PG_EXPORTERS):
                 self._add_exporters(node, text)
@@ -707,24 +797,23 @@ class _Checker:
                 self._add(
                     node,
                     "R13",
-                    f"pyqtgraph may be imported only by the (pg) modules {PLOT_PREFIX}"
-                    f"{{axes,items,viewbox,view,export}}.py, and inside functions by "
-                    f"{PG_RUNTIME_RELPATH}: `{text}`",
+                    f"pyqtgraph may be imported only by the (pg) modules {PG_MODULES_TEXT}, and "
+                    f"inside functions by {PG_RUNTIME_RELPATH}: `{text}`",
                 )
             return
         pg_module = next((m for m in sorted(PG_MODULES) if _under(target, m)), None)
         if pg_module is None or self.is_pg_module:
             return
-        if self.in_plot and id(node) in self.type_checking:
+        if self.in_pg_package and id(node) in self.type_checking:
             return  # never runs
-        if self.relpath == PG_PANEL_RELPATH and id(node) in self.in_function:
-            return  # the panel builds its view after PlotRuntime.ready
+        if self.relpath in PG_PANEL_RELPATHS and id(node) in self.in_function:
+            return  # the panel builds its view or canvas after PlotRuntime.ready
         self._add(
             node,
             "R13",
-            f"{pg_module} imports pyqtgraph: only the (pg) modules import it, "
-            f"{PG_PANEL_RELPATH} inside a function, and modules under {PLOT_PREFIX} under "
-            f"TYPE_CHECKING: `{text}`",
+            f"{pg_module} imports pyqtgraph: only the (pg) modules import it, {PG_PANELS_TEXT} "
+            f"inside a function, and modules under {PG_PACKAGES_TEXT} under TYPE_CHECKING: "
+            f"`{text}`",
         )
 
     def _add_exporters(self, node: ast.AST, text: str) -> None:
@@ -739,7 +828,7 @@ class _Checker:
     # -- the pure plot modules (R14) ------------------------------------------------------
 
     def _check_pure_import(self, node: ast.AST, target: str, text: str) -> None:
-        """R14: a pure plot module imports the standard library, numpy, ``tinyh5.core.errors``,
+        """R14: a pure module imports the standard library, numpy, ``tinyh5.core.errors``,
         ``tinyh5.core.util`` and the other pure modules only, and never memory-maps."""
         top = target.partition(".")[0]
         if top == MMAP_MODULE or (
@@ -754,7 +843,7 @@ class _Checker:
         self._add(
             node,
             "R14",
-            f"{self.relpath} is a pure plot module: it imports only the standard library, numpy, "
+            f"{self.relpath} is a pure module: it imports only the standard library, numpy, "
             f"tinyh5.core.errors, tinyh5.core.util and the other pure modules: `{text}`",
         )
 
@@ -778,18 +867,27 @@ class _Checker:
     # -- pyqtgraph usage (R15) ------------------------------------------------------------
 
     def _add_forbidden_pg(self, node: ast.AST, name: str, text: str) -> None:
-        self._add(
-            node,
-            "R15",
-            f"{name} is not used in the plot (rule 27: PlotCurveItem and FastScatter draw, the "
-            f"custom GridLines draws the grid, ranges are set explicitly): `{text}`",
-        )
+        if name in IMAGE_FORBIDDEN_NAMES:
+            message = (
+                f"{name} is not used in the image view (rule 49: ImageItems get uint8 indices "
+                f"with a 256-entry lookup table and levels=None, the color bar is a separate "
+                f"ramp item, pyqtgraph never rescales or downsamples an image): `{text}`"
+            )
+        else:
+            message = (
+                f"{name} is not used in the plot or the image view (rule 27: PlotCurveItem and "
+                f"FastScatter draw, the custom GridLines draws the grid, ranges are set "
+                f"explicitly): `{text}`"
+            )
+        self._add(node, "R15", message)
 
     def _check_plot_node(self, node: ast.AST) -> None:
-        """R15 on names, attributes, constant ``getattr`` and view-building calls."""
-        if isinstance(node, ast.Name) and node.id in PG_FORBIDDEN_NAMES:
+        """R15 on names, attributes, constant ``getattr``, view-building calls and (under
+        ``tinyh5/ui/image/``) an ``autoDownsample=`` keyword."""
+        names = self.r15_names
+        if isinstance(node, ast.Name) and node.id in names:
             self._add_forbidden_pg(node, node.id, node.id)
-        elif isinstance(node, ast.Attribute) and node.attr in PG_FORBIDDEN_NAMES:
+        elif isinstance(node, ast.Attribute) and node.attr in names:
             self._add_forbidden_pg(node, node.attr, _snippet(node))
         elif isinstance(node, ast.Call):
             name = (
@@ -799,8 +897,11 @@ class _Checker:
                 and len(node.args) >= 2
                 else None
             )
-            if name in PG_FORBIDDEN_NAMES:
+            if name in names:
                 self._add_forbidden_pg(node, str(name), _snippet(node))
+            for keyword in node.keywords:
+                if keyword.arg is not None and keyword.arg in names:
+                    self._add_forbidden_pg(node, keyword.arg, _snippet(node))
             callee = self._called_attr(node) or (
                 node.func.id if isinstance(node.func, ast.Name) else None
             )
@@ -814,6 +915,57 @@ class _Checker:
                     f"no name= for a view box or plot item (named views join class-level "
                     f"registries): `{_snippet(node)}`",
                 )
+
+    # -- whole-array numpy files (R16) -----------------------------------------------------
+
+    def _check_numpy_name(self, node: ast.AST, target: str, text: str) -> None:
+        """R16 on an imported or referenced dotted name: ``numpy.lib.format`` outside
+        ``export_jobs.py``; ``numpy.save``, ``numpy.load`` and the like anywhere."""
+        if target == NUMPY_FORMAT or target.startswith(NUMPY_FORMAT + "."):
+            if not self.may_use_npy_format:
+                self._add(
+                    node,
+                    "R16",
+                    f"{NUMPY_FORMAT} is used only by {NUMPY_FORMAT_RELPATH}, the data export's "
+                    f"NPY writer (rule 54): `{text}`",
+                )
+            return
+        module, _, name = target.rpartition(".")
+        if module == "numpy" and name in NUMPY_WHOLE_ARRAY_NAMES:
+            self._add_whole_array(node, f"numpy.{name}", text)
+
+    def _add_whole_array(self, node: ast.AST, what: str, text: str) -> None:
+        self._add(
+            node,
+            "R16",
+            f"{what} reads or writes a whole array at once; values leave TinyH5 only through "
+            f"the export's bounded steps in {NUMPY_FORMAT_RELPATH} (rule 54): `{text}`",
+        )
+
+    def _check_numpy_reference(self, node: ast.expr, owner: ast.expr, attr: str) -> None:
+        """R16 on ``owner.attr`` (an attribute, or a constant ``getattr``): ``.tofile`` on
+        anything, and the names :meth:`_check_numpy_name` refuses. Only the exact
+        ``numpy.lib.format`` is matched, so ``np.lib.format.x`` is reported once."""
+        text = _snippet(node)
+        if attr == TOFILE_ATTR:
+            self._add_whole_array(node, f".{TOFILE_ATTR}", text)
+            return
+        qualified = self._qualified(owner)
+        if qualified is None:
+            return
+        target = f"{qualified}.{attr}"
+        if target == NUMPY_FORMAT or target.rpartition(".")[0] == "numpy":
+            self._check_numpy_name(node, target, text)
+
+    def _check_numpy_getattr(self, call: ast.Call) -> None:
+        """``getattr(np, "save")``, ``getattr(np.lib, "format")``, ``getattr(a, "tofile")``."""
+        if not (isinstance(call.func, ast.Name) and call.func.id == "getattr"):
+            return
+        if len(call.args) < 2 or any(isinstance(a, ast.Starred) for a in call.args):
+            return
+        name = _const_str(call.args[1])
+        if name is not None:
+            self._check_numpy_reference(call, call.args[0], name)
 
     # -- UI and core (R5) -------------------------------------------------------------------
 
@@ -1028,9 +1180,12 @@ class _Checker:
                     self._add_exporters(node, _snippet(node))
             if isinstance(node, ast.Call):
                 self._check_exporters_getattr(node)
+                self._check_numpy_getattr(node)
+            if isinstance(node, ast.Attribute):
+                self._check_numpy_reference(node, node.value, node.attr)
             if self.is_pure:
                 self._check_pure_node(node)
-            if self.in_plot:
+            if self.in_pg_package:
                 self._check_plot_node(node)
             if self.is_slicer:
                 continue

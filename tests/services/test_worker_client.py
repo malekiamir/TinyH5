@@ -27,6 +27,7 @@ import threading
 import time
 import types
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from multiprocessing.process import BaseProcess
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,7 @@ from tinyh5.services.requests import Priority
 from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV, malloc_env
 from tinyh5.services.types import Kind
 from tinyh5.services.worker_client import WorkerClient
-from tinyh5.services.worker_main import CHILD_HOOK_ENV
+from tinyh5.services.worker_main import CANCELLED, CHILD_HOOK_ENV
 from tinyh5.services.worker_protocol import WOp, WProgress, WReply, WRequest
 
 pytestmark = pytest.mark.gui
@@ -1512,3 +1513,453 @@ def test_a_step_job_answered_before_a_restart_is_delivered(
     assert len(got.items) == 1
     assert got.last.ok, got.last.error
     assert isinstance(got.last.value, ScanResult)
+
+
+# ------------------------------------------------------------------ keep_reply and the export (M5a)
+def _export_spec(path: Path, out: Path, export_id: int = 1) -> Any:
+    from tests.fakes import export as export_fakes
+
+    return export_fakes.export_spec(path, "/col", out, export_id=export_id)
+
+
+def _export(
+    client: WorkerClient,
+    path: Path,
+    spec: Any,
+    got: Replies,
+    progress: Progress | None = None,
+) -> int:
+    return client.submit(
+        WOp.EXPORT,
+        file_path=str(path),
+        file_key=_key(path),
+        spec=spec,
+        priority=Priority.METADATA,
+        on_reply=got,
+        on_progress=progress,
+    )
+
+
+def _part_files(folder: Path) -> list[Path]:
+    return sorted(folder.glob("*.tinyh5-part"))
+
+
+def test_keep_reply_answers_a_request_not_sent_cancelled_on_a_later_pass(
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    wide: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Before the writer runs, a request is not sent: ``cancel(keep_reply=True)`` answers it
+    ``Cancelled`` on a later event-loop pass (never inside the call), progress dropped, and the
+    writer skips it; a plain cancel of another delivers nothing (unchanged)."""
+    client = make_client()
+    sends = _spy_on_sends(monkeypatch)
+    got = Replies()
+    progress = Progress(client._budget)
+    kept = client.submit(
+        WOp.COUNT,
+        file_path=str(wide),
+        file_key=_key(wide),
+        group="/wide",
+        on_reply=got,
+        on_progress=progress,
+    )
+    dropped_got = Replies()
+    dropped = _count(client, wide, dropped_got)
+    client.cancel(kept, keep_reply=True)
+    client.cancel(dropped)
+    assert got.items == []  # never inside the call
+    assert kept not in client._progress
+    qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    (reply,) = got.items
+    assert (reply.rid, reply.ok) == (kept, False)
+    assert reply.error is not None
+    assert reply.error.kind == "Cancelled"
+    assert kept not in client._callbacks
+    client.start()
+    _ready(qtbot, client)
+    probe = Replies()
+    _count(client, wide, probe)
+    qtbot.waitUntil(lambda: bool(probe.items), timeout=REPLY_MS)
+    assert kept not in sends
+    assert dropped not in sends
+    assert dropped_got.items == []
+    assert len(got.items) == 1
+    assert progress.items == []
+
+
+def test_keep_reply_of_a_request_in_flight_delivers_its_one_final_reply(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], wide: Path
+) -> None:
+    """A request the child has got keeps ``on_reply``: whichever the child answers (the COUNT's
+    value when it ran first, or ``Cancelled``), exactly one reply arrives. A reply that arrives
+    for it from the reader after the cancel is delivered as it is."""
+    client = make_client()
+    client.start()
+    pid = _ready(qtbot, client)
+    del pid
+    got = Replies()
+    rid = _count(client, wide, got)
+    qtbot.waitUntil(lambda: _sent(client, rid) or bool(got.items), timeout=REPLY_MS)
+    client.cancel(rid, keep_reply=True)
+    qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    qtbot.wait(50)
+    (reply,) = got.items
+    if reply.ok:
+        assert reply.value == WIDE_LINKS
+    else:
+        assert reply.error is not None
+        assert reply.error.kind == "Cancelled"
+    assert rid not in client._callbacks
+    assert rid not in client._kept
+
+    # The result won the race: a reply taken by the reader after the cancel is delivered.
+    raced = Replies()
+    other = client.submit(
+        WOp.COUNT,
+        file_path="/nowhere/at/all.h5",
+        file_key=(1, 2, 3, 4),
+        group="/",
+        on_reply=raced,
+    )
+    with client._shared.lock:
+        epoch = client._shared.epoch
+        client._shared.sent[other] = WRequest(other, WOp.COUNT)  # as if in flight
+    client.cancel(other, keep_reply=True)
+    assert other in client._kept
+    client._on_item(wc._Reply(epoch, WReply(other, True, 42)))
+    assert [r.value for r in raced.items] == [42]
+    client._on_item(wc._Reply(epoch, WReply(other, False, error=CANCELLED)))
+    assert len(raced.items) == 1
+    assert other not in client._kept
+
+
+def test_keep_reply_answers_worker_restarted_when_the_client_ends_the_process(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], wide: Path
+) -> None:
+    """A one-shot request cancelled with ``keep_reply`` and still in flight is answered
+    ``WORKER_RESTARTED`` by a restart, never re-sent; a crash would answer ``WorkerCrashed``."""
+    client = make_client()
+    client.start()
+    pid = _ready(qtbot, client)
+    got = Replies()
+    other = client.submit(
+        WOp.COUNT, file_path="/nowhere/at/all.h5", file_key=(1, 2, 3, 4), group="/", on_reply=got
+    )
+    with client._shared.lock:
+        client._shared.sent[other] = WRequest(other, WOp.COUNT)  # as if in flight
+    client.cancel(other, keep_reply=True)
+    client.restart()
+    assert [(r.rid, r.error) for r in got.items] == [(other, wc.WORKER_RESTARTED)]
+    _respawned(qtbot, client, pid)
+    qtbot.wait(50)
+    assert len(got.items) == 1
+
+
+def test_an_export_cancel_answers_within_200_ms_and_leaves_no_part_file(  # noqa: PLR0917
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    gzip_column: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+) -> None:
+    """A real child's export of the gzip column, cancelled with ``keep_reply`` once its part
+    file exists: the child answers ``Cancelled`` within ``limit(200, 1000)`` ms (median of 5,
+    from the cancel to the reader's receipt), the reply reaches ``on_reply``, no progress after
+    the cancel, and the part file is gone."""
+    budget = MemoryBudget(STEP_BUDGET)
+    client = make_client(budget=budget)
+    client.start()
+    _ready(qtbot, client)
+    answered: dict[int, float] = {}
+    real_emit = wc._emit
+
+    def spy(shared: Any, bridge_ref: Any, item: object) -> None:
+        if isinstance(item, wc._Reply) and item.reply.rid > 0:
+            answered.setdefault(item.reply.rid, time.perf_counter())
+        real_emit(shared, bridge_ref, item)
+
+    monkeypatch.setattr(wc, "_emit", spy)
+    latencies: list[float] = []
+    for i in range(CANCEL_REPEATS):
+        spec = _export_spec(gzip_column, tmp_path / f"cancel{i}.csv", export_id=i + 1)
+        got = Replies()
+        progress = Progress(budget)
+        rid = _export(client, gzip_column, spec, got, progress)
+        qtbot.waitUntil(lambda s=spec: os.path.exists(s.part_path), timeout=REPLY_MS)  # type: ignore[misc]
+        qtbot.waitUntil(lambda r=rid: _running(client) == r, timeout=REPLY_MS)  # type: ignore[misc]
+        t0 = time.perf_counter()
+        client.cancel(rid, keep_reply=True)
+        seen = len(progress.items)
+        qtbot.waitUntil(lambda g=got: bool(g.items), timeout=REPLY_MS)  # type: ignore[misc]
+        latencies.append((answered[rid] - t0) * 1e3)
+        (reply,) = got.items
+        assert reply.error is not None
+        assert reply.error.kind == "Cancelled"
+        assert len(progress.items) == seen
+        assert not os.path.exists(spec.part_path)
+        assert not os.path.exists(spec.out_path)
+    latencies.sort()
+    median = latencies[len(latencies) // 2]
+    record_property("export_cancel_to_reply_ms", {"median": median, "max": latencies[-1]})
+    assert median <= limit(200, 1000), latencies
+    assert _part_files(tmp_path) == []
+
+
+@FREEZE
+def test_restart_answers_an_export_in_flight_worker_restarted_and_never_resends_it(
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    gzip_column: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    budget = MemoryBudget(STEP_BUDGET)
+    client = make_client(budget=budget)
+    client.start()
+    pid = _ready(qtbot, client)
+    spec = _export_spec(gzip_column, tmp_path / "restart.csv")
+    got = Replies()
+    rid = _export(client, gzip_column, spec, got)
+    qtbot.waitUntil(lambda: os.path.exists(spec.part_path), timeout=REPLY_MS)
+    os.kill(pid, signal.SIGSTOP)
+    sends = _spy_on_sends(monkeypatch)
+    client.restart()
+    assert [(r.rid, r.error) for r in got.items] == [(rid, wc.WORKER_RESTARTED)]
+    _respawned(qtbot, client, pid)
+    qtbot.wait(100)
+    assert rid not in sends
+    assert len(got.items) == 1
+
+
+def _image_spec(path: Path, dataset: str) -> Any:
+    """The ``OverviewSpec`` ``ImageService`` sends for ``dataset`` (partials at every step)."""
+    from tinyh5.core.decimate import Selector
+    from tinyh5.core.imaging import OVERVIEW_MAX_PIXELS, SQUARE_MAX_ASPECT, overview_factors
+    from tinyh5.core.slicer import Slicer
+    from tinyh5.services.image_types import ImageShape, OverviewSpec, image_shape
+
+    budget = MemoryBudget(64 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(path, budget) as handle:
+            info = slicer.info(handle, dataset)
+    finally:
+        slicer.close()
+    shape = image_shape(info)
+    assert isinstance(shape, ImageShape)
+    dims = info.shape or ()
+    rows, cols = int(dims[shape.row_dim]), int(dims[shape.col_dim])
+    square = max(rows, cols) <= SQUARE_MAX_ASPECT * min(rows, cols)
+    factors = overview_factors(rows, cols, OVERVIEW_MAX_PIXELS, square=square)
+    return OverviewSpec(
+        ("image", 0), 1, 1, dataset, shape, tuple(0 for _ in dims), Selector.ABS, rows, cols, 0,
+        factors, 0.0,
+    )  # fmt: skip
+
+
+@FREEZE
+def test_restart_answers_an_image_overview_in_flight_worker_restarted_and_never_resends_it(
+    qtbot: QtBot,
+    make_client: Callable[..., WorkerClient],
+    fixtures: FixtureStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``restart()`` with an ``IMAGE_OVERVIEW`` in flight (``/sparse``, its first part
+    delivered, the child frozen): answered ``WORKER_RESTARTED`` inside the call, its progress
+    dropped, and never sent to the new process (the image service resubmits it itself)."""
+    from tinyh5.services.image_types import OverviewPart
+
+    sparse = fixtures.path("huge_sparse", "huge_sparse.h5")
+    budget = MemoryBudget(STEP_BUDGET)
+    client = make_client(budget=budget)
+    client.start()
+    pid = _ready(qtbot, client)
+    got = Replies()
+    progress = Progress(budget)
+    rid = client.submit(
+        WOp.IMAGE_OVERVIEW,
+        file_path=str(sparse),
+        file_key=_key(sparse),
+        spec=_image_spec(sparse, "/sparse"),
+        priority=Priority.METADATA,
+        on_reply=got,
+        on_progress=progress,
+    )
+    qtbot.waitUntil(lambda: bool(progress.items), timeout=REPLY_MS)
+    os.kill(pid, signal.SIGSTOP)
+    assert got.items == []
+    assert isinstance(progress.items[0].value, OverviewPart)
+    seen = len(progress.items)
+    sends = _spy_on_sends(monkeypatch)
+    client.restart()
+    assert [(r.rid, r.error) for r in got.items] == [(rid, wc.WORKER_RESTARTED)]
+    _respawned(qtbot, client, pid)
+    qtbot.wait(100)
+    assert rid not in sends
+    assert len(got.items) == 1
+    assert len(progress.items) == seen
+    assert _gone(pid)
+
+
+def test_a_region_streams_its_bands_through_the_client(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient], fixtures: FixtureStore
+) -> None:
+    """An ``IMAGE_REGION`` of ``/sparse`` (512 MiB budget): one ``RegionPart`` per band reaches
+    ``on_progress`` on the UI thread before the one reply, a ``RegionResult`` without values;
+    the worker's usage mirror returns to its idle value."""
+    from tinyh5.core.decimate import Selector
+    from tinyh5.services.image_types import RegionPart, RegionRequest, RegionResult
+
+    sparse = fixtures.path("huge_sparse", "huge_sparse.h5")
+    overview = _image_spec(sparse, "/sparse")
+    budget = MemoryBudget(STEP_BUDGET)
+    client = make_client(budget=budget)
+    client.start()
+    _ready(qtbot, client)
+    r0, c0 = 511 * 1024, 63 * 1024
+    region = RegionRequest(
+        ("image", 0), 1, 4, 1, "/sparse", overview.shape, overview.index, Selector.ABS, r0,
+        r0 + 4096, c0, c0 + 4096, 2, 2, None,
+    )  # fmt: skip
+    got = Replies()
+    progress = Progress(budget)
+    client.submit(
+        WOp.IMAGE_REGION,
+        file_path=str(sparse),
+        file_key=_key(sparse),
+        spec=region,
+        priority=Priority.VISIBLE,
+        on_reply=got,
+        on_progress=progress,
+    )
+    qtbot.waitUntil(lambda: bool(got.items), timeout=REPLY_MS)
+    reply = got.last
+    assert reply.ok, reply.error
+    assert isinstance(reply.value, RegionResult)
+    assert (reply.value.route, reply.value.values) == ("worker", None)
+    parts = [p.value for p in progress.items]
+    assert len(parts) == 4
+    assert all(isinstance(p, RegionPart) and p.values.shape[0] <= 512 for p in parts)
+    assert sorted(p.row0 for p in parts if isinstance(p, RegionPart)) == [0, 512, 1024, 1536]
+
+
+@dataclass
+class ExportRig:
+    export: Any
+    browse: Any
+    finished: list[Any] = dataclasses.field(default_factory=list)
+    failed: list[Any] = dataclasses.field(default_factory=list)
+
+
+@pytest.fixture
+def export_rig(
+    qtbot: QtBot, make_client: Callable[..., WorkerClient]
+) -> Iterator[Callable[..., tuple[ExportRig, WorkerClient]]]:
+    """``ExportService`` on a real client (``make_client``), a threaded ``IoService`` and the
+    real ``BrowseService``."""
+    from tinyh5.services.browse import BrowseService
+    from tinyh5.services.export_service import ExportService
+    from tinyh5.services.io_context import IoContext
+    from tinyh5.services.io_service import IoService
+    from tinyh5.services.statprobe import StatProbe
+    from tinyh5.services.tasks import TaskRegistry
+
+    made: list[tuple[ExportRig, Any, Any, Any]] = []
+
+    def make(**kw: Any) -> tuple[ExportRig, WorkerClient]:
+        budget = MemoryBudget(STEP_BUDGET)
+        client = make_client(budget=budget, **kw)
+        client.start()
+        probe = StatProbe(timeout_s=2.0)
+        io = IoService(lambda: IoContext(budget, stat_probe=probe), mode="thread")
+        tasks = TaskRegistry()
+        browse = BrowseService(io, client, tasks, budget, probe)
+        export = ExportService(client, io, browse, tasks)
+        rig = ExportRig(export, browse)
+        export.finished.connect(rig.finished.append)
+        export.failed.connect(rig.failed.append)
+        made.append((rig, probe, tasks, client))
+        _ready(qtbot, client)
+        return rig, client
+
+    yield make
+    for rig, probe, tasks, _client in made:
+        rig.export.shutdown()
+        assert rig.browse.shutdown(2.0) is True
+        probe.close()
+        assert len(tasks) == 0
+
+
+def _open(qtbot: QtBot, rig: ExportRig, path: Path) -> int:
+    with qtbot.waitSignal(rig.browse.fileOpened, timeout=REPLY_MS) as blocker:
+        file_id = rig.browse.open_file(str(path))
+    assert blocker.args[0].file_id == file_id
+    return int(file_id)
+
+
+def test_a_worker_killed_mid_export_leaves_no_part_file_after_the_cleanup(
+    qtbot: QtBot,
+    export_rig: Callable[..., tuple[ExportRig, WorkerClient]],
+    gzip_column: Path,
+    tmp_path: Path,
+) -> None:
+    """``os.kill`` of the child while it exports: the export fails with ``WorkerCrashed`` and
+    ``ExportService`` deletes the part file the dead process left (``job_export_cleanup``)."""
+    from tinyh5.services.export_service import task_label
+
+    rig, client = export_rig()
+    file_id = _open(qtbot, rig, gzip_column)
+    spec = _export_spec(gzip_column, tmp_path / "killed.csv")
+    rig.export.start(file_id, spec, label=task_label("col", "csv"))
+    qtbot.waitUntil(lambda: os.path.exists(spec.part_path), timeout=REPLY_MS)
+    pid = client.pid
+    assert pid is not None
+    _hard_kill(pid)
+    qtbot.waitUntil(lambda: bool(rig.failed), timeout=REPLY_MS)
+    (failed,) = rig.failed
+    assert failed.error.kind == "WorkerCrashed"
+    assert not failed.cancelled
+    assert rig.export.cleanups == [spec.part_path]
+    qtbot.waitUntil(lambda: not os.path.exists(spec.part_path), timeout=REPLY_MS)
+    assert _part_files(tmp_path) == []
+    assert not os.path.exists(spec.out_path)
+    assert rig.finished == []
+
+
+@FREEZE
+def test_a_cancelled_export_whose_step_overruns_the_kill_is_cleaned_up(
+    qtbot: QtBot,
+    export_rig: Callable[..., tuple[ExportRig, WorkerClient]],
+    gzip_column: Path,
+    tmp_path: Path,
+) -> None:
+    """The child is stuck in the export's step (frozen) when it is cancelled: after
+    ``kill_after_s`` the client kills it, the kept reply is ``WORKER_RESTARTED``, the export ends
+    ``cancelled`` and its part file is deleted by the cleanup; the worker is ready again and
+    the kill is not a crash."""
+    from tinyh5.services.export_service import task_label
+
+    rig, client = export_rig(kill_after_s=0.3)
+    states: list[object] = []
+    client.stateChanged.connect(states.append)
+    file_id = _open(qtbot, rig, gzip_column)
+    spec = _export_spec(gzip_column, tmp_path / "stuck.csv")
+    rig.export.start(file_id, spec, label=task_label("col", "csv"))
+    qtbot.waitUntil(lambda: os.path.exists(spec.part_path), timeout=REPLY_MS)
+    pid = client.pid
+    assert pid is not None
+    rid = next(iter(client._callbacks))
+    _freeze_while_running(qtbot, client, rid, pid)
+    rig.export.cancel(spec.export_id)
+    qtbot.waitUntil(lambda: bool(rig.failed), timeout=REPLY_MS)
+    (failed,) = rig.failed
+    assert failed.cancelled
+    assert failed.error.kind == "WorkerRestarted"
+    qtbot.waitUntil(lambda: not os.path.exists(spec.part_path), timeout=REPLY_MS)
+    _respawned(qtbot, client, pid)
+    assert "unavailable" not in states
+    assert _part_files(tmp_path) == []
+    assert rig.finished == []

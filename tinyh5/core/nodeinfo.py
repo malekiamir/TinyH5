@@ -324,7 +324,7 @@ _UNRESOLVED_MARKERS: Final = (
 )
 #: The attribute and value that mark a dataset as a dimension scale.
 _CLASS_ATTR: Final = b"CLASS"
-_SCALE_CLASS: Final = b"DIMENSION_SCALE"
+_SCALE_CLASS: Final = "DIMENSION_SCALE"
 #: Longest ``CLASS`` value read to decide whether a dataset is a scale.
 _MAX_CLASS_BYTES: Final = 64
 #: How HDF5 2.0 refuses an iteration start past the last link: "index out of bound" for
@@ -537,6 +537,11 @@ class NodeInfo:
     #: ``storage_bytes`` was not computed (``storage_size_max_chunks`` of
     #: :func:`inspect_node`) and reads 0; :func:`storage_size` gives it.
     storage_pending: bool = False
+    #: The ``CLASS`` attribute (HDF5 Image and Dimension Scale specs; PyTables), decoded as
+    #: UTF-8 with ``surrogateescape``, trailing NULs and spaces stripped, when it is a scalar
+    #: fixed-length string of at most 64 bytes; ``None`` otherwise (absent, variable-length,
+    #: longer, not a string, unreadable). ``"IMAGE"`` marks an image (Milestone 5a).
+    class_name: str | None = None
 
     # ------------------------------------------------------------------ properties
     @property
@@ -1261,11 +1266,17 @@ def _dataset_fields(
         }
         if num_attrs:
             ndim = len(shape) if shape is not None else 0
-            no_dims: _DimInfo = ((), (), False)
-            scales, labels, is_scale = _optional(
+            class_name = _optional(handle, fid, lambda: _class_name(dsid), None)
+            no_dims: _DimInfo = ((), ())
+            scales, labels = _optional(
                 handle, fid, lambda: _dimension_info(handle, fid, dsid, ndim, location), no_dims
             )
-            fields.update(dim_scales=scales, dim_labels=labels, is_scale=is_scale)
+            fields.update(
+                dim_scales=scales,
+                dim_labels=labels,
+                is_scale=class_name == _SCALE_CLASS,
+                class_name=class_name,
+            )
         if layout is Layout.VIRTUAL:
             fields.update(_virtual_sources(dcpl, _Holder(_file_path(handle, fid, dsid))))
         elif layout is Layout.CONTIGUOUS and int(dcpl.get_external_count()):
@@ -1339,13 +1350,12 @@ def _plain(value: Any) -> Any:
     return value
 
 
-type _DimInfo = tuple[tuple[tuple[ScaleRef, ...], ...], tuple[str, ...], bool]
+type _DimInfo = tuple[tuple[tuple[ScaleRef, ...], ...], tuple[str, ...]]
 
 
 def _dimension_info(
     handle: FileHandle, fid: Any, dsid: Any, ndim: int, location: str | None
 ) -> _DimInfo:
-    is_scale = _is_dimension_scale(dsid)
     scales: tuple[tuple[ScaleRef, ...], ...] = ()
     labels: tuple[str, ...] = ()
     if ndim and h5a.exists(dsid, b"DIMENSION_LIST"):
@@ -1360,18 +1370,21 @@ def _dimension_info(
         raw = tuple(_decode(h5ds.get_label(dsid, dim) or b"") for dim in range(ndim))
         if any(raw):
             labels = raw
-    return scales, labels, is_scale
+    return scales, labels
 
 
-def _is_dimension_scale(dsid: Any) -> bool:
-    """Whether the dataset's ``CLASS`` attribute is ``"DIMENSION_SCALE"`` (HDF5 Dimension
-    Scales spec: a scalar, fixed-length, null-terminated string). Replaces ``H5DSis_scale``,
-    which in HDF5 2.0 leaves the attribute and its datatype open whenever ``CLASS`` holds
-    something else (``IMAGE``, PyTables' ``TABLE``...): measured, every inspection of such a
-    dataset leaked one attribute and one datatype identifier, the datatype outliving the file.
-    Only values of at most :data:`_MAX_CLASS_BYTES` are read."""
+def _class_name(dsid: Any) -> str | None:
+    """The dataset's ``CLASS`` attribute as text (``"DIMENSION_SCALE"``, ``"IMAGE"``,
+    PyTables' ``"TABLE"``...) when it is a fixed-length string of one element and at most
+    :data:`_MAX_CLASS_BYTES` bytes (the specs write a scalar, null-terminated string; space- and
+    null-padded values are accepted too: trailing NULs and spaces are stripped); ``None``
+    otherwise. Decoded as UTF-8 with ``surrogateescape``. Replaces ``H5DSis_scale``, which in
+    HDF5 2.0 leaves the attribute and its datatype open whenever ``CLASS`` holds something other
+    than ``DIMENSION_SCALE``: measured, every inspection of such a dataset leaked one attribute
+    and one datatype identifier, the datatype outliving the file. Every identifier opened here
+    is closed. A variable-length ``CLASS`` is not read (unbounded on the I/O thread)."""
     if not h5a.exists(dsid, _CLASS_ATTR):
-        return False
+        return None
     aid = h5a.open(dsid, _CLASS_ATTR)
     try:
         tid = aid.get_type()
@@ -1385,14 +1398,15 @@ def _is_dimension_scale(dsid: Any) -> bool:
                 or shape is None
                 or iprod(shape) != 1
             ):
-                return False
+                return None
             value: np.ndarray[Any, Any] = np.zeros(shape, dtype=f"S{size}")
             aid.read(value, mtype=tid)
         finally:
             _close(tid)
     finally:
         _close(aid)
-    return bytes(value.reshape(-1)[0]).rstrip(b"\x00") == _SCALE_CLASS
+    raw = bytes(value.reshape(-1)[0]).rstrip(b"\x00 ")
+    return raw.decode("utf-8", errors="surrogateescape")
 
 
 def _scales_of(dsid: Any, dim: int, finder: _ScaleFinder) -> tuple[ScaleRef, ...]:

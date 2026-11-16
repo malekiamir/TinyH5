@@ -20,7 +20,18 @@ on a matrix's index only) and the plot's own context menu holds registry actions
 enablement table of 4.5.4 over a matrix of plot contexts; the radios' values, the cycles and
 the bins steps; the shortcut check of ``$M4/revise/rv03_shortcuts.py`` folded in (0 problems:
 no collision, no OS-reserved or later-reserved sequence, no Ctrl+Alt on Windows/Linux, no
-shifted digit, no plain key, no plot or series-list key bound to a window action) [RV3]."""
+shifted digit, no plain key, no plot or series-list key bound to a window action) [RV3].
+
+Milestone 5a (section 6, 8.2 "test_actions.py"): the EXPECTED table gains 6.1's 11 actions with
+shortcuts and 9 exempt ones (the Colormap and Contrast radios, ``IMAGE_RADIO_IDS``, and Square
+Pixels): 141 actions; the menu bar reads File, Edit, Go, View, Data, Plot, Image, Help, with Show
+Column Statistics and Show Image in View, Export Data… first in Data and in the grid's context
+menus, the Image menu's order and radio submenus, and the image's own context menu holding
+registry actions only; the 6.3 enablement table over a matrix of image contexts; the radios'
+values and checked states; the shortcut check of ``$M5/probes/sh1_shortcuts.py`` folded in (0
+problems on darwin, win32 and linux for the 11 new shortcuts, and no image key of 6.4 is a window
+sequence) [SH1], also on a real ``ImageCanvas``: a focused canvas takes the ``ShortcutOverride``
+of no window sequence, so every menu key reaches its action while it has focus."""
 
 from __future__ import annotations
 
@@ -45,12 +56,21 @@ from tinyh5.core.decimate import Selector
 from tinyh5.core.stats import BIN_CHOICES
 from tinyh5.core.util import MiB
 from tinyh5.services.cells import SEPARATORS, NumberFormat
-from tinyh5.services.settings import FLOAT_DECIMALS_MAX
+from tinyh5.services.settings import (
+    DEFAULT_IMAGE_COLORBAR,
+    DEFAULT_IMAGE_COLORMAP,
+    DEFAULT_IMAGE_CONTRAST,
+    DEFAULT_STATS_PANE,
+    FLOAT_DECIMALS_MAX,
+)
 from tinyh5.services.types import Kind
 from tinyh5.ui.actions import (
     ACTION_IDS,
     DATA_FORMAT_IDS,
     GRID_COLUMN_ACTION_IDS,
+    IMAGE_COLORMAP_IDS,
+    IMAGE_CONTRAST_IDS,
+    IMAGE_RADIO_IDS,
     LOG_X_HISTOGRAM_TIP,
     PLOT_COMPLEX_IDS,
     PLOT_RADIO_IDS,
@@ -60,6 +80,8 @@ from tinyh5.ui.actions import (
     ActionContext,
     ActionRegistry,
     chart_for_radio,
+    colormap_for_radio,
+    contrast_for_radio,
     cycled_chart,
     cycled_number_format,
     cycled_part,
@@ -72,6 +94,7 @@ from tinyh5.ui.actions import (
 from tinyh5.ui.grid.controller import GridController
 from tinyh5.ui.grid.painter import GridMetrics
 from tinyh5.ui.grid.view import DataGrid
+from tinyh5.ui.image.model import COLORMAP_NAMES, CONTRAST_MODES
 from tinyh5.ui.theme.fonts import data_font
 from tinyh5.ui.tree.model import RowRef, RowState
 
@@ -191,6 +214,28 @@ MAC: dict[str, tuple[str, ...]] = {
     "plot.complex_real": (),
     "plot.complex_imag": (),
     "plot.clear_cache": (),
+    # Milestone 5a, 6.1
+    "view.center_image": ("Ctrl+Alt+3",),
+    "view.column_stats": ("Ctrl+Alt+S",),
+    "data.export": ("Ctrl+E",),
+    "image.actual_pixels": ("Ctrl+Alt+Z",),
+    "image.cycle_colormap": ("Ctrl+Alt+Shift+K",),
+    "image.cycle_contrast": ("Ctrl+Alt+Shift+N",),
+    "image.auto_contrast_visible": ("Ctrl+Alt+Shift+V",),
+    "image.colorbar": ("Ctrl+Alt+Shift+G",),
+    "image.show_in_data": ("Ctrl+Alt+Shift+Return",),
+    "image.export_png": ("Ctrl+Alt+Shift+I",),
+    "image.cycle_complex": ("Ctrl+Alt+Shift+U",),
+    # the exempt ones: the Colormap and Contrast radios, Square Pixels
+    "image.cmap_viridis": (),
+    "image.cmap_magma": (),
+    "image.cmap_gray": (),
+    "image.cmap_diverging": (),
+    "image.contrast_auto": (),
+    "image.contrast_minmax": (),
+    "image.contrast_visible": (),
+    "image.contrast_custom": (),
+    "image.square_pixels": (),
 }
 OTHER: dict[str, tuple[str, ...]] = {
     **MAC,
@@ -242,6 +287,17 @@ OTHER: dict[str, tuple[str, ...]] = {
     "plot.export_svg": ("Alt+Shift+W",),
     "plot.export_csv": ("Alt+Shift+D",),
     "plot.add_dataset": ("Ctrl+Shift+A",),
+    # Milestone 5a, 6.1
+    "view.center_image": ("Alt+3",),
+    "view.column_stats": ("Ctrl+Shift+S",),
+    "image.actual_pixels": ("Alt+Shift+Z",),
+    "image.cycle_colormap": ("Ctrl+Shift+K",),
+    "image.cycle_contrast": ("Ctrl+Shift+N",),
+    "image.auto_contrast_visible": ("Ctrl+Shift+V",),
+    "image.colorbar": ("Ctrl+Shift+G",),
+    "image.show_in_data": ("Ctrl+Shift+Return",),
+    "image.export_png": ("Ctrl+Shift+I",),
+    "image.cycle_complex": ("Alt+Shift+Q",),
 }
 #: The 21 actions M3 adds with a shortcut (6.1, without the changed edit.copy/edit.copy_code,
 #: the renamed view.focus_center and the exempt radios): what shortcuts_rev.py checked [V7].
@@ -351,6 +407,57 @@ M4_CHECKABLE = (
     "plot.right_axis",
     *M4_EXEMPT[:-1],
 )
+#: The 11 actions M5a adds with a shortcut (6.1): what sh1_shortcuts.py checked [SH1].
+M5A_SHORTCUT_IDS = (
+    "view.center_image",
+    "view.column_stats",
+    "data.export",
+    "image.actual_pixels",
+    "image.cycle_colormap",
+    "image.cycle_contrast",
+    "image.auto_contrast_visible",
+    "image.colorbar",
+    "image.show_in_data",
+    "image.export_png",
+    "image.cycle_complex",
+)
+#: M5a's 9 exempt ids (6.1): the Colormap and Contrast radios, in menu order, and Square Pixels.
+M5A_EXEMPT = (
+    "image.cmap_viridis",
+    "image.cmap_magma",
+    "image.cmap_gray",
+    "image.cmap_diverging",
+    "image.contrast_auto",
+    "image.contrast_minmax",
+    "image.contrast_visible",
+    "image.contrast_custom",
+    "image.square_pixels",
+)
+#: 6.1's menu texts of the M5a actions.
+M5A_TEXTS = {
+    "view.center_image": "Show Image",
+    "view.column_stats": "Show Column Statistics",
+    "data.export": "Export Data…",
+    "image.actual_pixels": "Actual Pixels",
+    "image.cycle_colormap": "Cycle Colormap",
+    "image.cycle_contrast": "Cycle Contrast",
+    "image.auto_contrast_visible": "Fit Contrast to Visible Area",
+    "image.colorbar": "Show Color Bar",
+    "image.show_in_data": "Show Pixel in Data",
+    "image.export_png": "Export Image as PNG…",
+    "image.cycle_complex": "Cycle Complex Part",
+    "image.cmap_viridis": "Viridis",
+    "image.cmap_magma": "Magma",
+    "image.cmap_gray": "Gray",
+    "image.cmap_diverging": "Blue–White–Red",
+    "image.contrast_auto": "Auto (1–99 %)",
+    "image.contrast_minmax": "Min to Max",
+    "image.contrast_visible": "Visible Area",
+    "image.contrast_custom": "Custom",
+    "image.square_pixels": "Square Pixels",
+}
+#: The checkable M5a actions (6.1), radios and Square Pixels included.
+M5A_CHECKABLE = ("view.column_stats", "image.colorbar", *M5A_EXEMPT)
 #: The Number Format radio ids of 6.1, in menu order.
 FORMAT_IDS = (
     "data.float_auto",
@@ -504,10 +611,11 @@ def test_every_action_has_a_shortcut_unless_exempt(
         else:
             assert action.shortcuts(), action_id
     # M2's five, plus the Number Format radios (M3 6.1, 11.1 #11), plus M4's radios and Clear
-    # Plot Cache… (M4 6.1, 11.1 #19)
-    assert M2_EXEMPT | set(DATA_FORMAT_IDS) | set(M4_EXEMPT) == SHORTCUT_EXEMPT
+    # Plot Cache… (M4 6.1, 11.1 #19), plus M5a's radios and Square Pixels (M5a 6.1, 11.1 #11)
+    assert M2_EXEMPT | set(DATA_FORMAT_IDS) | set(M4_EXEMPT) | set(M5A_EXEMPT) == SHORTCUT_EXEMPT
     assert set(PLOT_RADIO_IDS) | {"plot.clear_cache"} == set(M4_EXEMPT)
     assert PLOT_RADIO_IDS == PLOT_TYPE_IDS + PLOT_COMPLEX_IDS == M4_EXEMPT[:-1]
+    assert IMAGE_RADIO_IDS == IMAGE_COLORMAP_IDS + IMAGE_CONTRAST_IDS == M5A_EXEMPT[:-1]
     assert DATA_FORMAT_IDS == FORMAT_IDS
     assert len(DATA_FORMAT_IDS) == 3 + (FLOAT_DECIMALS_MAX + 1) + 3 + len(SEPARATORS) == 29
 
@@ -575,6 +683,14 @@ def test_mac_menus_show_command_symbols(registry_for: Callable[[str], ActionRegi
     assert registry.action("plot.export_png").shortcut().toString(native) == "⇧⌘E"
     assert registry.action("plot.plot_selected").shortcut().toString(native) == "⌥⇧⌘L"
     assert registry.action("view.center_plot").toolTip() == "Show Plot (⌥⌘2)"
+    # the Image menu and M5a's View and Data entries (6.1)
+    assert registry.action("view.center_image").toolTip() == "Show Image (⌥⌘3)"
+    assert registry.action("view.column_stats").shortcut().toString(native) == "⌥⌘S"
+    assert registry.action("data.export").toolTip() == "Export Data… (⌘E)"
+    assert registry.action("image.actual_pixels").shortcut().toString(native) == "⌥⌘Z"
+    assert registry.action("image.cycle_colormap").shortcut().toString(native) == "⌥⇧⌘K"
+    assert registry.action("image.export_png").shortcut().toString(native) == "⌥⇧⌘I"
+    assert registry.action("image.square_pixels").toolTip() == "Square Pixels"  # exempt
 
 
 # ---------------------------------------------------------------------------------------------
@@ -593,7 +709,7 @@ def test_menu_bar_entries_are_registry_actions(
         assert bar is host.menuBar()
     assert registry.build_menu_bar(host) is bar
     titles = [a.text().replace("&", "") for a in bar.actions()]
-    assert titles == ["File", "Edit", "Go", "View", "Data", "Plot", "Help"]
+    assert titles == ["File", "Edit", "Go", "View", "Data", "Plot", "Image", "Help"]
     seen: set[str] = set()
     recent = 0
     for action in walk_menu(bar):
@@ -632,9 +748,12 @@ def test_theme_items_are_an_exclusive_radio_group(
         "data.time_as_number",
         *DATA_FORMAT_IDS,
         *M4_CHECKABLE,
+        *M5A_CHECKABLE,
     ):
         assert registry.action(action_id).isCheckable(), action_id
-    unchecked = set(M4_SHORTCUT_IDS) - set(M4_CHECKABLE)
+    unchecked = (set(M4_SHORTCUT_IDS) - set(M4_CHECKABLE)) | (
+        set(M5A_SHORTCUT_IDS) - set(M5A_CHECKABLE)
+    )
     assert not any(registry.action(i).isCheckable() for i in unchecked)
 
 
@@ -834,10 +953,37 @@ def expected_plot_enabled(action_id: str, ctx: ActionContext) -> bool | None:
         "plot.cycle_type",
     ):
         rules[action_id_ready] = ready
+    for zoom in ("plot.reset_zoom", "plot.zoom_in", "plot.zoom_out"):
+        rules[zoom] = ready or ctx.image_ready  # M5a 6.3: they act on a ready image too
     for export in ("plot.export_png", "plot.export_svg", "plot.export_csv"):
         rules[export] = ready and ctx.plot_exportable
     for radio in PLOT_COMPLEX_IDS:
         rules[radio] = ctx.plot_complex
+    return rules.get(action_id)
+
+
+def expected_image_enabled(action_id: str, ctx: ActionContext) -> bool | None:
+    """M5a 6.3's enablement table for the actions M5a adds, written out again; ``None`` for an
+    action it does not name (the shared zoom, slice and Copy rules are in the M4 and M3 parts
+    of :func:`expected_enabled`)."""
+    ready = ctx.image_ready
+    mapped = ready and not ctx.image_rgb
+    rules: dict[str, bool] = {
+        "view.center_image": ctx.image_available,
+        "view.column_stats": True,
+        "data.export": ctx.export_ready,
+        "image.actual_pixels": ready,
+        "image.square_pixels": ready,
+        "image.export_png": ready,
+        "image.cycle_colormap": mapped,
+        "image.colorbar": mapped,
+        "image.cycle_contrast": mapped,
+        "image.auto_contrast_visible": mapped,
+        "image.cycle_complex": ready and ctx.image_complex,
+        "image.show_in_data": ctx.image_pixel,
+    }
+    for radio in IMAGE_RADIO_IDS:
+        rules[radio] = mapped
     return rules.get(action_id)
 
 
@@ -848,6 +994,9 @@ def expected_enabled(action_id: str, ctx: ActionContext) -> bool:
     kind = sel.kind if sel is not None else None
     more = kind in (Kind.MORE_BEFORE, Kind.MORE_AFTER)
     row_of_open = sel is not None and ctx.file_open and not more
+    image = expected_image_enabled(action_id, ctx)
+    if image is not None:
+        return image
     plot = expected_plot_enabled(action_id, ctx)
     if plot is not None:
         return plot
@@ -870,8 +1019,8 @@ def expected_enabled(action_id: str, ctx: ActionContext) -> bool:
         return ctx.dataset_selected
     if action_id == "data.show_value":
         return ctx.grid_value
-    if action_id in ("data.prev_slice", "data.next_slice", "data.play"):
-        return ctx.grid_sliders
+    if action_id in ("data.prev_slice", "data.next_slice", "data.play"):  # or an image stack
+        return ctx.grid_sliders or (ctx.image_shown and ctx.image_stack)
     if action_id == "data.swap_dims":
         return ctx.grid_swappable
     if action_id == "data.hide_column":
@@ -880,12 +1029,15 @@ def expected_enabled(action_id: str, ctx: ActionContext) -> bool:
         return ctx.grid_columns_hidden >= 1
     if action_id == "data.time_as_number":
         return ctx.grid_time_column
-    if action_id == "edit.copy":  # M2 rule, or the grid has focus, or the plot's selection (M4)
+    if action_id == "edit.copy":  # M2 rule, or the grid has focus, or the plot's selection (M4),
+        # or the focused image's selected pixel, or the focused statistics pane (M5a 6.3)
         return (
             ctx.text_focus
             or sel is not None
             or ctx.grid_focus
             or (ctx.plot_focus and (ctx.plot_point or ctx.plot_bin))
+            or (ctx.image_focus and ctx.image_pixel)
+            or ctx.stats_focus
         )
     if action_id == "edit.copy_code":  # M2 rule or the Data tab shows a grid
         return row_of_open or ctx.grid_shown
@@ -1242,11 +1394,15 @@ def test_data_menu_follows_section_6_1(
 ) -> None:
     """Data after View: 6.1's entries in the table's order, the Number Format submenu last with
     Float, Decimals, Integers and Thousands Separator; Edit gains Copy with Headers and Select
-    All, Go gains Go to Row…, View gains Show Data / Show Summary; Focus Center is renamed."""
+    All, Go gains Go to Row…, View gains Show Data / Show Summary; Focus Center is renamed.
+    M5a 6.2: Export Data… first in Data, then a separator; Show Column Statistics after Show
+    Data Below Plot and Show Image after Show Summary in View."""
     registry = registry_for(platform)
     bar = registry.build_menu_bar(host)
     data = submenu(bar, "menuData")
     assert menu_ids(data) == [
+        "data.export",
+        "-",
         "data.show_value",
         "-",
         "data.prev_slice",
@@ -1292,14 +1448,16 @@ def test_data_menu_follows_section_6_1(
     ]
     assert menu_ids(submenu(bar, "menuGo"))[-2:] == ["-", "data.goto_row"]
     view = menu_ids(submenu(bar, "menuView"))
-    assert view[:9] == [  # M4 4.5.4: Show Plot after Show Data, Show Data Below Plot after it
+    assert view[:11] == [  # M4 4.5.4: Show Plot after Show Data, Show Data Below Plot after it
         "view.sidebar",
         "view.inspector",
         "-",
         "view.center_data",
         "view.center_plot",
         "view.data_below",
+        "view.column_stats",  # M5a 6.2: after Show Data Below Plot
         "view.center_summary",
+        "view.center_image",  # M5a 6.2: after Show Summary
         "-",
         "view.focus_tree",
     ]
@@ -1324,6 +1482,7 @@ def test_grid_context_menu_entries_are_registry_actions(
             "-",
             "plot.plot",  # M4 4.5.4
             "plot.plot_selected",
+            "data.export",  # M5a 6.2: after Plot Selected
             "-",
             "data.hide_column",
             "data.show_columns",
@@ -1338,11 +1497,13 @@ def test_grid_context_menu_entries_are_registry_actions(
         "header": [
             "plot.plot",  # M4 4.5.4
             "plot.plot_selected",
+            "data.export",  # M5a 6.2: after Plot Selected
             "plot.use_as_x",
             "-",
             *GRID_COLUMN_ACTION_IDS,
         ],
-        "index": ["data.select_all", "data.pin_index"],  # not a matrix: no Plot Row
+        # not a matrix: no Plot Row; M5a 6.2: Export Data… before Select All
+        "index": ["data.export", "data.select_all", "data.pin_index"],
         "corner": ["data.select_all", "data.pin_index"],
     }
     assert list(GRID_COLUMN_ACTION_IDS) == [
@@ -1370,7 +1531,7 @@ def test_grid_context_menu_entries_are_registry_actions(
     # a matrix's index menu starts with Plot Row (M4 4.5.4); the corner's is unchanged
     registry.update_state(context(grid_matrix=True))
     for area, want in (
-        ("index", ["plot.plot_row", "-", "data.select_all", "data.pin_index"]),
+        ("index", ["plot.plot_row", "-", "data.export", "data.select_all", "data.pin_index"]),
         ("corner", ["data.select_all", "data.pin_index"]),
     ):
         menu = registry.grid_context_menu(area, host)  # type: ignore[arg-type]
@@ -1741,16 +1902,21 @@ _NAV_KEYS = {
 }  # fmt: skip
 
 
-def _shortcut_problems(registry: ActionRegistry, platform: str) -> list[str]:
-    """rv03_shortcuts.py's checks of the 23 M4 actions with shortcuts, on the live table."""
+def _shortcut_problems(
+    registry: ActionRegistry, platform: str, ids: tuple[str, ...] = M4_SHORTCUT_IDS
+) -> list[str]:
+    """rv03_shortcuts.py's checks of the 23 M4 actions with shortcuts (and sh1_shortcuts.py's
+    of M5a's 11, ``ids``), on the live table: a sequence of ``ids`` that is a grid key is a
+    problem too (the grid takes over M2's override list only)."""
     reserved = {portable(r) for r in RESERVED[platform]}
     later = {portable(r) for r in RESERVED_LATER}
+    grid = grid_keys()
     owners: dict[str, list[str]] = {}
     for action_id, action in registry.all().items():
         for seq in shortcuts(action):
             owners.setdefault(seq, []).append(action_id)
     problems: list[str] = []
-    for action_id in M4_SHORTCUT_IDS:
+    for action_id in ids:
         seqs = shortcuts(registry.action(action_id))
         if not seqs:
             problems.append(f"{action_id} has no shortcut")
@@ -1773,6 +1939,8 @@ def _shortcut_problems(registry: ActionRegistry, platform: str) -> list[str]:
                 problems.append(f"{action_id} {seq} is a plain key (rule 0.20)")
             if platform == "darwin" and key in ("=", "-", "8", "\\") and mods == "Ctrl+Alt":
                 problems.append(f"{action_id} {seq} is a macOS Zoom key")
+            if seq in grid:
+                problems.append(f"{action_id} {seq} is a grid key")
     problems.extend(
         f"the plot key {portable(key)} is bound to {owner}"
         for key in PLOT_KEYS
@@ -1787,11 +1955,11 @@ def test_m4_shortcuts_pass_the_os_and_layout_checks(
     registry_for: Callable[[str], ActionRegistry], platform: str
 ) -> None:
     """rv03_shortcuts.py folded in [RV3]: the 23 M4 actions with shortcuts and the 9 exempt
-    ones against the live table (121 actions): 0 problems on darwin, win32 and linux; only
-    Zoom In and Zoom Out use layout-dependent punctuation (11.2); no menu sequence is a grid
-    key beyond M3's override list."""
+    ones against the live table (121 actions then, 141 with M5a's): 0 problems on darwin, win32
+    and linux; only Zoom In and Zoom Out use layout-dependent punctuation (11.2); no menu
+    sequence is a grid key beyond M3's override list."""
     registry = registry_for(platform)
-    assert len(ACTION_IDS) == 89 + len(M4_SHORTCUT_IDS) + len(M4_EXEMPT) == 121
+    assert len(ACTION_IDS) == 89 + len(M4_SHORTCUT_IDS) + len(M4_EXEMPT) + 20 == 141
     assert _shortcut_problems(registry, platform) == []
     punctuation = sorted(
         action_id
@@ -1828,6 +1996,462 @@ def test_the_shortcut_check_finds_planted_problems(
     for action_id in planted:
         assert any(p.startswith(action_id) for p in problems), (action_id, problems)
     assert any("bound to view.memory" in p for p in problems), problems
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5a: the Image menu, the image's context menu, the radios, the enablement of 6.3 and
+# the shortcut check of sh1_shortcuts.py [SH1]
+# ---------------------------------------------------------------------------------------------
+#: The image canvas's own keys (6.4): none may be a window sequence on any platform [SH1].
+IMAGE_KEYS = (
+    "R", "Home", "1", "+", "=", "-", "Left", "Right", "Up", "Down", "Shift+Left", "Shift+Right",
+    "Shift+Up", "Shift+Down", "Return", "Enter", "Escape", "Menu", "Shift+F10", "Tab",
+    "Shift+Tab", "PgUp", "PgDown",
+)  # fmt: skip
+
+
+def _image_key_problems(registry: ActionRegistry) -> list[str]:
+    """sh1_shortcuts.py's last check: an image key of 6.4 bound to a window action (``tree.*``
+    are the tree view's own widget shortcuts, not window sequences)."""
+    sequences = menu_sequences(registry)
+    return [
+        f"image key {key} is bound to {sequences[portable(key)]}"
+        for key in IMAGE_KEYS
+        if portable(key) in sequences
+    ]
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_m5a_shortcuts_pass_the_os_and_layout_checks(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """sh1_shortcuts.py folded in [SH1]: the 11 M5a actions with shortcuts against the live
+    table (141 actions): no collision, no OS-reserved or 5b-reserved sequence (⌘K, ⌘,), no
+    Ctrl+Alt on Windows/Linux, no shifted digit, no plain key, no macOS Zoom key, no grid or
+    plot key; no image key of 6.4 is a window sequence; 0 problems on each platform. The M5a
+    actions add no layout-dependent punctuation and nothing to the grid's override list."""
+    registry = registry_for(platform)
+    assert len(ACTION_IDS) == 121 + len(M5A_SHORTCUT_IDS) + len(M5A_EXEMPT) == 141
+    assert len([i for i in ACTION_IDS if i in SHORTCUT_EXEMPT]) == 9 + 29 + 9 + 5 == 52
+    assert _shortcut_problems(registry, platform, M5A_SHORTCUT_IDS) == []
+    assert _image_key_problems(registry) == []
+    for action_id in M5A_SHORTCUT_IDS:
+        seqs = shortcuts(registry.action(action_id))
+        assert len(seqs) == 1, (action_id, seqs)
+        last = seqs[0].split("+")[-1]
+        assert last not in ("=", "-", "[", "]", ".", "\\", ","), (action_id, seqs)
+    takeovers = {
+        seq: action_id for seq, action_id in menu_sequences(registry).items() if seq in grid_keys()
+    }
+    assert takeovers == {portable(k): v for k, v in GRID_OVERRIDES[platform].items()}
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_the_m5a_shortcut_check_finds_planted_problems(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """The folded SH1 check is not vacuous: a collision, an OS-reserved and a 5b-reserved
+    sequence, AltGr (a macOS Zoom key there), a shifted digit, a plain key, a grid key and an
+    image key bound to a window action are each reported."""
+    registry = registry_for(platform)
+    planted = {
+        "view.center_image": "Ctrl+O",  # collides with file.open
+        "view.column_stats": RESERVED[platform][0],
+        "data.export": "Ctrl+,",
+        "image.actual_pixels": "Ctrl+Alt+K" if platform != "darwin" else "Ctrl+Alt+-",
+        "image.cycle_colormap": "Ctrl+Shift+5" if platform != "darwin" else "Alt+Shift+5",
+        "image.cycle_contrast": "X",
+        "image.colorbar": "Shift+PgDown",  # the grid extends its selection with it
+    }
+    for action_id, seq in planted.items():
+        registry.action(action_id).setShortcuts([QKeySequence(seq)])
+    registry.action("view.memory").setShortcuts([QKeySequence("1")])
+    problems = _shortcut_problems(registry, platform, M5A_SHORTCUT_IDS)
+    for action_id in planted:
+        assert any(p.startswith(action_id) for p in problems), (action_id, problems)
+    assert any(p.endswith("is a grid key") for p in problems), problems
+    assert _image_key_problems(registry) == ["image key 1 is bound to view.memory"]
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_image_menu_follows_section_6_2(
+    registry_for: Callable[[str], ActionRegistry], host: QMainWindow, platform: str
+) -> None:
+    """Image between Plot and Help (6.2): Zoom In, Zoom Out, Reset Zoom (the plot's actions),
+    Actual Pixels, Square Pixels; the Colormap submenu and Cycle Colormap, the Contrast submenu
+    and Cycle Contrast, Fit Contrast to Visible Area, Show Color Bar, Cycle Complex Part; the
+    slice actions (Data's); Show Pixel in Data, Export Image as PNG…. 6.1's texts; ACTION_IDS
+    lists the image ids in menu order; the radios are exclusive groups."""
+    registry = registry_for(platform)
+    bar = registry.build_menu_bar(host)
+    image = submenu(bar, "menuImage")
+    assert menu_ids(image) == [
+        "plot.zoom_in",
+        "plot.zoom_out",
+        "plot.reset_zoom",
+        "image.actual_pixels",
+        "image.square_pixels",
+        "-",
+        "menu:menuColormap",
+        "image.cycle_colormap",
+        "menu:menuContrast",
+        "image.cycle_contrast",
+        "image.auto_contrast_visible",
+        "image.colorbar",
+        "image.cycle_complex",
+        "-",
+        "data.prev_slice",
+        "data.next_slice",
+        "data.play",
+        "-",
+        "image.show_in_data",
+        "image.export_png",
+    ]
+    assert menu_ids(submenu(image, "menuColormap")) == list(IMAGE_COLORMAP_IDS)
+    assert menu_ids(submenu(image, "menuContrast")) == list(IMAGE_CONTRAST_IDS)
+    assert [a.text().replace("&", "") for a in image.actions() if a.menu() is not None] == [
+        "Colormap",
+        "Contrast",
+    ]
+    order = [a.objectName() for a in walk_menu(image)]
+    assert [i for i in ACTION_IDS if i.startswith("image.")] == [
+        i for i in order if i.startswith("image.")
+    ]
+    assert set(order) - {"plot.zoom_in", "plot.zoom_out", "plot.reset_zoom"} - {
+        "data.prev_slice",
+        "data.next_slice",
+        "data.play",
+    } == set(M5A_SHORTCUT_IDS + M5A_EXEMPT) - {
+        "view.center_image",
+        "view.column_stats",
+        "data.export",
+    }
+    for action_id, text in M5A_TEXTS.items():
+        assert registry.action(action_id).text() == text, action_id
+    # Cycle Complex Part keeps the plot's text in the Image menu (6.1), with its own key
+    assert (
+        registry.action("image.cycle_complex").text()
+        == registry.action("plot.cycle_complex").text()
+    )
+    registry.update_state(context(image_ready=True))  # (a disabled radio stays checkable)
+    for group in (IMAGE_COLORMAP_IDS, IMAGE_CONTRAST_IDS):
+        assert [registry.action(i).isChecked() for i in group] == [True, False, False, False]
+        registry.action(group[3]).trigger()
+        assert [registry.action(i).isChecked() for i in group] == [False, False, False, True]
+        registry.action(group[3]).trigger()  # a radio stays checked when chosen again
+        assert registry.action(group[3]).isChecked()
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_image_context_menu_holds_registry_actions_only(
+    registry_for: Callable[[str], ActionRegistry], host: QMainWindow, platform: str
+) -> None:
+    """6.2's image menu (objectName ``imageContextMenu``): registry actions only, shared with
+    the menu bar (the radios in submenus of its own); every entry has a key unless exempt; it
+    deletes itself, its submenus with it (their ``destroyed`` is emitted). A submenu wrapper is
+    looked up when used and never held across ``QAction.menu()`` calls: in PySide6 6.9 a fresh
+    wrapper that ``menu()`` returns invalidates other submenu wrappers when it is collected (the
+    menus themselves stay alive)."""
+    registry = registry_for(platform)
+    bar = registry.build_menu_bar(host)
+    menu = registry.image_context_menu(host)
+    destroyed: list[str] = []
+    try:
+        assert menu_ids(menu) == [
+            "plot.reset_zoom",
+            "plot.zoom_in",
+            "plot.zoom_out",
+            "image.actual_pixels",
+            "image.square_pixels",
+            "-",
+            "menu:imageColormapMenu",
+            "menu:imageContrastMenu",
+            "image.auto_contrast_visible",
+            "image.colorbar",
+            "-",
+            "image.show_in_data",
+            "edit.copy",
+            "-",
+            "image.export_png",
+        ]
+        assert menu_ids(submenu(menu, "imageColormapMenu")) == list(IMAGE_COLORMAP_IDS)
+        assert menu_ids(submenu(menu, "imageContrastMenu")) == list(IMAGE_CONTRAST_IDS)
+        assert menu.objectName() == "imageContextMenu"
+        assert menu.accessibleName() == "Image actions"
+        assert menu.testAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        assert [a.text().replace("&", "") for a in menu.actions() if a.menu() is not None] == [
+            "Colormap",
+            "Contrast",
+        ]
+        for action in walk_menu(menu):
+            name = action.objectName()
+            assert registry.action(name) is action
+            if name not in SHORTCUT_EXEMPT:
+                assert action.shortcuts(), name
+        # a radio chosen in the context menu is the one checked in the menu bar
+        registry.update_state(context(image_ready=True))
+        registry.action("image.cmap_magma").trigger()
+        bar_colormaps = submenu(submenu(bar, "menuImage"), "menuColormap")
+        assert [a.isChecked() for a in bar_colormaps.actions()] == [False, True, False, False]
+        for name in ("imageColormapMenu", "imageContrastMenu"):
+            sub = submenu(menu, name)
+            assert sub.parent() is menu  # a child: deleted with the menu
+            sub.destroyed.connect(lambda *_a, n=name: destroyed.append(n))
+    finally:
+        shiboken6.delete(menu)
+    assert sorted(destroyed) == ["imageColormapMenu", "imageContrastMenu"]
+    assert registry.action("image.cmap_magma").isChecked()  # the actions outlive the menu
+    assert registry.action("image.cmap_magma").isEnabled()
+
+
+def test_image_radios_and_their_checked_states(
+    registry_for: Callable[[str], ActionRegistry],
+) -> None:
+    """The radios' values (the image model's names), their start states (the settings'
+    defaults, as Show Color Bar and Show Column Statistics) and the setters, which check without
+    running a handler and ignore unknown names; ``update_state`` leaves them alone."""
+    assert [colormap_for_radio(i) for i in IMAGE_COLORMAP_IDS] == list(COLORMAP_NAMES)
+    assert [contrast_for_radio(i) for i in IMAGE_CONTRAST_IDS] == list(CONTRAST_MODES)
+    assert list(COLORMAP_NAMES) == ["viridis", "magma", "gray", "diverging"]
+    assert list(CONTRAST_MODES) == ["auto", "minmax", "visible", "custom"]
+    for bad in ("image.cycle_colormap", "image.cmap_viridis ", "plot.type_line", ""):
+        with pytest.raises(KeyError):
+            colormap_for_radio(bad)
+        with pytest.raises(KeyError):
+            contrast_for_radio(bad)
+    with pytest.raises(KeyError):
+        colormap_for_radio("image.contrast_auto")
+    with pytest.raises(KeyError):
+        contrast_for_radio("image.cmap_gray")
+    registry = registry_for("linux")
+    a = registry.action
+
+    def checked(ids: tuple[str, ...]) -> list[str]:
+        return [i for i in ids if a(i).isChecked()]
+
+    assert checked(IMAGE_COLORMAP_IDS) == [f"image.cmap_{DEFAULT_IMAGE_COLORMAP}"]
+    assert checked(IMAGE_CONTRAST_IDS) == [f"image.contrast_{DEFAULT_IMAGE_CONTRAST}"]
+    assert a("image.colorbar").isChecked() is DEFAULT_IMAGE_COLORBAR is True
+    assert a("view.column_stats").isChecked() is DEFAULT_STATS_PANE is False
+    assert not a("image.square_pixels").isChecked()  # the window sets it per dataset
+    triggered: list[bool] = []
+    for radio_id in IMAGE_RADIO_IDS:
+        a(radio_id).triggered.connect(triggered.append)
+    for name in reversed(COLORMAP_NAMES):
+        registry.set_image_colormap(name)
+        assert checked(IMAGE_COLORMAP_IDS) == [f"image.cmap_{name}"]
+    for mode in reversed(CONTRAST_MODES):
+        registry.set_image_contrast(mode)
+        assert checked(IMAGE_CONTRAST_IDS) == [f"image.contrast_{mode}"]
+    registry.set_image_colormap("jet")  # no radio: unchanged
+    registry.set_image_contrast("histogram")
+    assert checked(IMAGE_COLORMAP_IDS) == ["image.cmap_viridis"]
+    assert checked(IMAGE_CONTRAST_IDS) == ["image.contrast_auto"]
+    registry.update_state(context(image_ready=True, image_rgb=True))  # disabled, still checked
+    registry.update_state(context())
+    assert checked(IMAGE_COLORMAP_IDS) == ["image.cmap_viridis"]
+    assert checked(IMAGE_CONTRAST_IDS) == ["image.contrast_auto"]
+    assert triggered == []  # neither the setters nor update_state run a handler
+
+
+IMAGE_FLAGS = (
+    "image_available",
+    "image_shown",
+    "image_ready",
+    "image_focus",
+    "image_rgb",
+    "image_complex",
+    "image_stack",
+    "image_pixel",
+    "stats_focus",
+    "export_ready",
+    # the shared rules' other inputs (zoom, slices, Copy)
+    "plot_ready",
+    "plot_focus",
+    "plot_point",
+    "grid_sliders",
+    "grid_focus",
+    "text_focus",
+    "dataset_selected",
+)
+
+
+def image_matrix() -> Iterator[ActionContext]:
+    """M5a's fields (6.3) over the tree selections: none, every flag alone, all of them, every
+    pair of the ten image fields, and 800 seeded random mixes (the full product is 2^17 x 2)."""
+    selections: list[RowRef | None] = [None, ref_of(Kind.DATASET)]
+    bases: list[dict[str, Any]] = [{}, dict.fromkeys(IMAGE_FLAGS, True)]
+    bases += [{flag: True} for flag in IMAGE_FLAGS]
+    bases += [
+        {first: True, second: True} for first, second in itertools.combinations(IMAGE_FLAGS[:10], 2)
+    ]
+    rng = random.Random(20261114)
+    for _ in range(800):
+        bases.append({flag: rng.random() < 0.5 for flag in IMAGE_FLAGS})
+    for i, fields in enumerate(bases):
+        sel = selections[i % len(selections)]
+        yield context(selected=sel, file_open=sel is not None, files=1, **fields)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_enablement_table_of_the_image_fields(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """M5a 6.3's table over the image matrix, every action checked against the full table
+    (M2, M3, M4 and M5a rules together), and the corners spelled out."""
+    registry = registry_for(platform)
+    checked = 0
+    for ctx in image_matrix():
+        registry.update_state(ctx)
+        for action_id, action in registry.all().items():
+            assert action.isEnabled() == expected_enabled(action_id, ctx), (action_id, ctx)
+            checked += 1
+    assert checked > 100_000
+    a = registry.action
+    defaults = ActionContext(None, False, None, 0, 0, 0, False, False, False, False)
+    assert all(getattr(defaults, flag) is False for flag in IMAGE_FLAGS[:10])
+    # nothing shown: every image action off, Show Column Statistics on (checkable, persisted)
+    registry.update_state(context())
+    assert a("view.column_stats").isEnabled()
+    for action_id in (*M5A_SHORTCUT_IDS, *M5A_EXEMPT):
+        if action_id != "view.column_stats":
+            assert not a(action_id).isEnabled(), action_id
+    registry.update_state(context(image_available=True))
+    assert a("view.center_image").isEnabled()
+    registry.update_state(context(export_ready=True))
+    assert a("data.export").isEnabled()
+    # a ready gray image: zoom, colormap, contrast, color bar; no complex part, no pixel
+    registry.update_state(context(image_shown=True, image_ready=True))
+    for action_id in (
+        "plot.zoom_in",
+        "plot.zoom_out",
+        "plot.reset_zoom",
+        "image.actual_pixels",
+        "image.square_pixels",
+        "image.export_png",
+        "image.cycle_colormap",
+        "image.cycle_contrast",
+        "image.auto_contrast_visible",
+        "image.colorbar",
+        *IMAGE_RADIO_IDS,
+    ):
+        assert a(action_id).isEnabled(), action_id
+    for action_id in ("image.cycle_complex", "image.show_in_data", "edit.copy", "data.next_slice"):
+        assert not a(action_id).isEnabled(), action_id
+    assert not a("plot.log_y").isEnabled()  # the plot's other ready actions stay the plot's
+    # an RGB image is shown as stored: no colormap, contrast or color bar (5.1)
+    registry.update_state(context(image_shown=True, image_ready=True, image_rgb=True))
+    for action_id in ("image.actual_pixels", "image.square_pixels", "image.export_png"):
+        assert a(action_id).isEnabled(), action_id
+    for action_id in (
+        "image.cycle_colormap",
+        "image.cycle_contrast",
+        "image.auto_contrast_visible",
+        "image.colorbar",
+        *IMAGE_RADIO_IDS,
+    ):
+        assert not a(action_id).isEnabled(), action_id
+    registry.update_state(context(image_ready=True, image_complex=True))
+    assert a("image.cycle_complex").isEnabled()
+    registry.update_state(context(image_complex=True))  # not ready: nothing to cycle yet
+    assert not a("image.cycle_complex").isEnabled()
+    # the slice actions act on a shown stack; a stack not shown leaves them to the grid
+    registry.update_state(context(image_shown=True, image_stack=True))
+    assert all(a(i).isEnabled() for i in ("data.prev_slice", "data.next_slice", "data.play"))
+    registry.update_state(context(image_stack=True))
+    assert not a("data.next_slice").isEnabled()
+    # Copy: the focused image's selected pixel, or the focused statistics pane
+    registry.update_state(context(image_focus=True, image_pixel=True))
+    assert a("edit.copy").isEnabled()
+    assert a("image.show_in_data").isEnabled()
+    registry.update_state(context(image_focus=True))
+    assert not a("edit.copy").isEnabled()
+    registry.update_state(context(image_pixel=True))
+    assert not a("edit.copy").isEnabled()
+    assert a("image.show_in_data").isEnabled()
+    registry.update_state(context(stats_focus=True))
+    assert a("edit.copy").isEnabled()
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5a: the window keys on a real image canvas (rule 0.20, 6.4) [SH1]
+# ---------------------------------------------------------------------------------------------
+@pytest.fixture
+def real_canvas(qtbot: QtBot) -> tuple[QWidget, Any]:
+    """A real ``ImageCanvas`` (pyqtgraph imported and warmed by a ready ``PlotRuntime``) of a
+    10^10 x 10^6 image in a host window, with a selected pixel (so Return, Enter and Escape are
+    the canvas's too, 6.4)."""
+    from tests.ui import plotdriver
+
+    host = QWidget()
+    qtbot.addWidget(host)  # the host, never the PlotWidget [PL27]
+    plotdriver.ensure_ready(host)
+    from tinyh5.ui.image.canvas import ImageCanvas
+    from tinyh5.ui.plot.theme import PlotTheme
+    from tinyh5.ui.theme.tokens import LIGHT
+
+    canvas = ImageCanvas(PlotTheme.from_tokens(LIGHT, dark=False), host)
+    layout = QVBoxLayout(host)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.addWidget(canvas)
+    host.resize(700, 500)
+    host.show()
+    qtbot.waitExposed(host)
+    canvas.set_image_size(10**10, 10**6)
+    canvas.set_selected((9_999_999_999, 999_999))
+    return host, canvas
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_no_window_sequence_is_an_image_key_on_a_real_canvas(
+    registry_for: Callable[[str], ActionRegistry],
+    real_canvas: tuple[QWidget, Any],
+    platform: str,
+) -> None:
+    """Rule 0.20 on the real canvas: it accepts the ``ShortcutOverride`` of no menu sequence of
+    the 141-action table (so every window key reaches its action while it has focus), and it
+    accepts it for its own keys of 6.4 (the check is not vacuous)."""
+    from tests.ui.imagedriver import override_taken
+
+    _host, canvas = real_canvas
+    registry = registry_for(platform)
+    sequences = menu_sequences(registry)
+    assert set(M5A_SHORTCUT_IDS) <= set(sequences.values())
+    taken = {seq: action_id for seq, action_id in sequences.items() if override_taken(canvas, seq)}
+    assert taken == {}
+    for key in IMAGE_KEYS:
+        if key not in ("Tab", "Shift+Tab"):  # Tab and Shift+Tab leave the canvas (focus chain)
+            assert override_taken(canvas, key), key
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_image_keys_of_the_menus_reach_their_actions_while_the_canvas_has_focus(
+    qtbot: QtBot,
+    registry_for: Callable[[str], ActionRegistry],
+    real_canvas: tuple[QWidget, Any],
+    platform: str,
+) -> None:
+    """With the canvas focused, each M5a shortcut fires its window action exactly once (the
+    keys pressed as key events on the canvas), and the canvas's own R and 1 fire none."""
+    host, canvas = real_canvas
+    registry = registry_for(platform)
+    fired: dict[str, int] = {}
+    for action_id in M5A_SHORTCUT_IDS:
+        action = registry.action(action_id)
+        action.setEnabled(True)
+        host.addAction(action)
+        action.triggered.connect(lambda *_a, i=action_id: fired.__setitem__(i, fired.get(i, 0) + 1))
+    host.activateWindow()
+    qtbot.waitUntil(host.isActiveWindow, timeout=WAIT_MS)
+    canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+    qtbot.waitUntil(canvas.hasFocus, timeout=WAIT_MS)
+    for action_id in M5A_SHORTCUT_IDS:
+        combo = cast(Any, registry.action(action_id).shortcut())[0]
+        qtbot.keyClick(canvas, combo.key(), combo.keyboardModifiers())
+    assert fired == dict.fromkeys(M5A_SHORTCUT_IDS, 1)
+    qtbot.keyClick(canvas, Qt.Key.Key_R)
+    qtbot.keyClick(canvas, Qt.Key.Key_1)
+    assert fired == dict.fromkeys(M5A_SHORTCUT_IDS, 1)
 
 
 class _NoBrowse:

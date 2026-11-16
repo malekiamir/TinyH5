@@ -1348,3 +1348,37 @@ def test_real_reference_cells_render(
         for text, ref in zip(bare, resolved, strict=True):
             if ref.kind != "null":
                 assert text.startswith(f"<{ref.obj_type} at address {ref.addr}>"), text
+
+
+def test_copy_texts_without_pacing_never_sleeps(monkeypatch: pytest.MonkeyPatch) -> None:
+    """M5a 4.2.7: ``pace=False`` (the worker's export) gives the same texts, keeps every
+    NumPy call within FORMAT_SLICE elements and never sleeps; ``pace=True`` still pauses."""
+    takes: list[int] = []
+    sleeps: list[float] = []
+    original = cells._Pacer.take
+
+    def take(self: Any, count: int) -> None:
+        takes.append(count)
+        original(self, count)
+
+    monkeypatch.setattr(cells._Pacer, "take", take)
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    rng = np.random.default_rng(11)
+    cases: list[tuple[np.ndarray[Any, Any], ColumnSpec]] = [
+        (rng.standard_normal(65_536), spec_of(F8)),
+        (rng.integers(-(2**62), 2**62, 40_000, dtype=np.int64), spec_of("<i8")),
+        (np.zeros((5000, 3, 4), dtype=np.float32), spec_of(np.dtype(("<f4", (3, 4))))),
+        (np.arange(10_000, dtype=np.int64), spec_of("<i8", {"units": "seconds since 2000-01-01"})),
+        (rng.standard_normal(9000) + 1j * rng.standard_normal(9000), spec_of("<c16")),
+    ]
+    for values, spec in cases:
+        sleeps.clear()
+        paced = copy_texts(values, spec)
+        assert sleeps  # the I/O thread's copy pauses between slices
+        sleeps.clear()
+        takes.clear()
+        quick = copy_texts(values, spec, pace=False)
+        assert quick == paced
+        assert sleeps == []
+        assert takes
+        assert max(takes) <= FORMAT_SLICE

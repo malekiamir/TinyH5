@@ -1,14 +1,17 @@
 # TinyH5
 
 A cross-platform, **read-only** HDF5 viewer. Open any HDF5 file, from 1 KB to hundreds of
-gigabytes, on a laptop with 4 GB of RAM; browse it, inspect it and plot its columns, and the
-application never freezes, never runs out of memory and never crashes.
+gigabytes, on a laptop with 4 GB of RAM; browse it, inspect it, plot its columns, view its images
+and export its data, and the application never freezes, never runs out of memory and never
+crashes.
 
-**Status: pre-alpha.** Milestone 4 (Plotting) is done: the window opens files, browses them
-in a lazy tree, shows each object's metadata, attributes and an h5py snippet, shows any
-dataset's values in a grid that scrolls through 10^10 rows and 10^6 columns, and plots columns
-of 10^9 points and more (a preview in well under a second, refined in the background). Data
-export and column statistics come in Milestone 5. The design is in
+**Status: pre-alpha.** Milestone 5a (image view, column statistics, data export) is done: the
+window opens files, browses them in a lazy tree, shows each object's metadata, attributes and an
+h5py snippet, shows any dataset's values in a grid that scrolls through 10^10 rows and 10^6
+columns, plots columns of 10^9 points and more (a preview in well under a second, refined in the
+background), shows images of any size, computes column statistics and exports selections, row
+ranges or whole datasets to CSV or NPY. Whole-file search, the command palette, the Settings
+dialog and the pandas, PyTables and NetCDF adapters come in Milestone 5b. The design is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), measurements in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md), and progress in [CHANGELOG.md](CHANGELOG.md).
 
@@ -49,10 +52,10 @@ What it shows:
   `-1`, `end-5` and an optional column; Home/End (or ⌘↑/⌘↓, Ctrl+Up/Down) go to the first or
   last row; arrows, Page keys and Shift extend the selection; columns can be moved, resized,
   hidden and fitted by mouse or keyboard (Data menu). Copy (⌘C / Ctrl+C) puts the selection on
-  the clipboard as tab-separated text with full precision (up to 100,000 cells; Copy with
-  Headers adds names and row numbers), and Copy as Code (⇧⌘P / Ctrl+Shift+P) gives the h5py
-  lines that read exactly that selection. Space, Return or a double-click shows a cell's full
-  value.
+  the clipboard as tab-separated text with full precision (up to 100,000 cells, beyond which the
+  banner offers Export Selection…; Copy with Headers adds names and row numbers), and Copy as
+  Code (⇧⌘P / Ctrl+Shift+P) gives the h5py lines that read exactly that selection. Space, Return
+  or a double-click shows a cell's full value.
 - **Plot** (center, ⌥⌘2 / Alt+2): line, scatter, density and histogram charts of a dataset's
   columns, fields, rows or N-D series, up to 8 series, against the row index, a dimension
   scale or another column (Plot ⌥⌘L / Alt+Shift+L from the grid; Plot Selected; Plot Row; Use
@@ -65,6 +68,29 @@ What it shows:
   keeps the grid under the plot). Log axes, grid lines, legend, a right axis, complex parts,
   histogram bins (exact re-binning) and export as PNG (2×), SVG or CSV of the plotted points
   are in the Plot menu, each with a shortcut.
+- **Image** (center, ⌥⌘3 / Alt+3): for datasets marked `CLASS=IMAGE`, 2-D numbers of at least
+  64 × 64, RGB or RGBA uint8 images and stacks whose last two dimensions are at least 64 (a
+  slider per other dimension, with Play). Wheel zooms about the pointer, drag pans, Shift+drag
+  zooms to a box, double-click or R fits, 1 shows actual pixels; the readout names the pixel
+  under the pointer, and a click selects a pixel and reads its stored value (Show Pixel in Data
+  finds it in the grid). Viridis, Magma, Gray and Blue–White–Red with a colour bar; Auto
+  (1-99 %), Min to Max, Visible Area or Custom contrast; Export Image as PNG… (all in the Image
+  menu). A large image shows at once from an overview built in the background with progress
+  (unwritten chunks are never read: a 10^10 × 10^6 dataset with scattered written chunks builds
+  in a quarter of a second), and the visible region is read at the screen's resolution as you
+  zoom. Images longer or wider than 16:1 are stretched to fit (Image > Square Pixels).
+- **Column Statistics** (View > Show Column Statistics, ⌥⌘S / Ctrl+Shift+S): a pane under the
+  grid with the count of finite values, NaN count, min, max, mean and std of the current column
+  or of up to 8 selected ones. Large columns are scanned in the background with live "Approximate ·
+  37% scanned" results, and the scan is kept in the plot cache, so a later plot or statistics of
+  that column is instant.
+- **Export** (Data > Export Data…, ⌘E / Ctrl+E; also the copy banner's Export Selection… and
+  the grid's menus): the selection, a range of rows or the whole dataset (or slice) as CSV
+  (Copy's full-precision texts, with optional row numbers and column names) or NPY (the stored
+  types; compounds as structured arrays). Exports stream from the background worker chunk by
+  chunk with progress and Cancel and hold bounded memory whatever their size (CSV at 30-84 MB/s
+  on an M1); each writes a part file that is renamed when complete, and the free disk is checked
+  first.
 - **Summary** (center) and **Inspector** (right): shape, type with compound fields expanded,
   logical and stored size, layout, chunks, filters (with an install hint when one is missing),
   fill value, dimension scales, virtual sources, attributes with "Show more" (previews of
@@ -72,7 +98,8 @@ What it shows:
   Code (on the Data tab, the grid selection's code).
 - **Navigation**: the breadcrumb, Go to Path (⌘L / Ctrl+L), Back and Forward (⌘[ ⌘] on macOS,
   Alt+← Alt+→ elsewhere). Menu entries show their shortcuts; About, the three Theme choices,
-  Restart Background Worker and the recent files have none.
+  the radio choices of the Data, Plot and Image menus, Square Pixels, Clear Plot Cache…, Restart
+  Background Worker and the recent files have none.
 - **Status bar**: background tasks (click to cancel) and the memory gauge (used vs budget).
 - Light and dark themes follow the OS (View > Theme overrides it). ⌘⇧D / Ctrl+Shift+D shows the
   responsiveness overlay.
@@ -87,9 +114,10 @@ library versions, the log folder and the third-party licences.
 - Every read is a bounded, chunk-aligned hyperslab whose memory cost is estimated before it
   runs. Reads that would not fit are split, downsampled or refused with a clear message.
 - One global memory budget (25 % of RAM by default, clamped to 256 MB-2 GB) covers the block
-  cache, HDF5 caches, the tree's names and badges, the grid's tiles and formatted cells and
-  decoded strings, and is shown live in the status bar. A chunk too large for the budget gets a
-  clear message and, when this computer can hold it, an offer to read it with a temporary raise.
+  cache, HDF5 caches, the tree's names and badges, the grid's tiles and formatted cells,
+  decoded strings, plot levels and image layers, and is shown live in the status bar. A chunk
+  too large for the budget gets a clear message and, when this computer can hold it, an offer to
+  read it with a temporary raise.
 - HDF5 is touched only from one I/O thread and from a separate worker process; the UI thread
   never waits on I/O. Calls that would hold Python's GIL long (counting or listing deep into
   huge groups, very large or variable-length attribute values, including the previews of
@@ -104,7 +132,7 @@ uv run pytest                                 # also regenerates stale ci fixtur
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-The whole suite (about 9,100 tests) peaks near 1 GB in one process; CI runs it as three
+The whole suite (about 10,600 tests) peaks near 1 GB in one process; CI runs it as three
 processes, which is also the way to run it on a small machine:
 
 ```sh
@@ -131,19 +159,24 @@ Generate them with `uv run python scripts/make_fixtures.py --profile full` befor
 `TINYH5_FIXTURE_PROFILE=full uv run pytest`: only ci fixtures are generated on demand. CI uses
 `--ci`. The large-fixture scenario test reads the 2,000,000-link file from `TINYH5_WIDE_2M`.
 
-The memory session (`pytest -m memory`, about 25 s) runs the window in a fresh process at a
-256 MiB budget and checks that the peak footprint of the app and its worker stays within
-PROMPT 7's formula; it is left out of the main CI matrix and has its own jobs.
+The memory session (`pytest -m memory`) runs the window in a fresh process at a 256 MiB budget
+and checks that the peak footprint of the app and its worker stays within PROMPT 7's formula;
+its "export 1 GB to CSV" step writes the file into the session's work folder and deletes it at
+once, and runs only when that disk has at least 3 GiB free (CI's memory jobs require it). It is
+left out of the main CI matrix and has its own jobs.
 
 Measurements: `uv run python scripts/measure_m1.py` (core),
 `uv run python scripts/measure_m2.py [--wide-2m PATH] [--native]` (browsing),
 `MallocLargeCache=0 uv run python scripts/measure_m3.py [--wide-2m PATH] [--native] [--cold]`
-(the data grid, about 30 minutes; `--only jump,copy` runs some parts) and
+(the data grid, about 30 minutes; `--only jump,copy` runs some parts),
 `MallocLargeCache=0 uv run python scripts/measure_m4.py [--native]` (plotting, about 25
 minutes; it writes measurement files of up to 1.4 GB into a temporary folder one part at a time,
-skips a file when the disk would keep less than 3 GiB free, and deletes them) rewrite their
-sections of `docs/PERFORMANCE.md`. Run them on a quiet machine: each part reports the swap and
-load around it and is flagged noisy when they moved.
+skips a file when the disk would keep less than 3 GiB free, and deletes them) and
+`MallocLargeCache=0 uv run python scripts/measure_m5a.py` (images, statistics and export, about
+3 minutes; it writes an 8192² image of about 160 MB and a 1 GB CSV only when the disk keeps at
+least 3 GiB free, and deletes them; `--render-only --results DIR` rewrites its section from an
+earlier run's results) rewrite their sections of `docs/PERFORMANCE.md`. Run them on a quiet
+machine: each part reports the swap and load around it and is flagged noisy when they moved.
 
 ## License
 

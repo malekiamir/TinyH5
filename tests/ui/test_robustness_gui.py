@@ -24,7 +24,20 @@ sources, ``zoo_external.h5`` and its raw file too), then walks the file under te
    tab again. It never waits for a plot's full refinement (``/grid_1e10x1e6``,
    ``/contig_200g``, ``/series_1e9``): the plot's scans are cancelled when the walk leaves
    the dataset.
-5. Close every file.
+5. Then (M5a 8.5) its Image tab when ``image_shape`` of the Inspector's ``NodeInfo`` gives one
+   (View > Show Image is enabled exactly then): the walk waits for the first canvas frame after
+   the overview was first drawn, the designed empty state or the error state, never for a
+   build to complete or for ``/grid_1e10x1e6``'s detail; then the Data tab again. For one
+   dataset with a grid in ten (the first, the 11th, ...) the Column Statistics pane is shown
+   until its rows (the grid's current column) settle, then hidden. For every dataset with a
+   grid (cells shown: no value card, no designed state, at least one row and column) the first
+   :data:`EXPORT_ROWS` rows × :data:`EXPORT_COLS` columns are selected and exported through
+   Data > Export Data… to CSV, and to NPY when the dialog allows it (``npy_refusal``), into the
+   test's temp folder: the CSV is read back with ``csv.reader`` (a header line and one record
+   per row, a row-number field and one per column), the NPY through
+   ``np.load(mmap_mode="r")`` (its shape or fields), the numeric columns of both compared value
+   by value, and both files are deleted at once.
+6. Close every file.
 
 Pass: the visited links equal a core walk's (``child_entries`` breadth first, pages of 1,000,
 hard-link cycles counted once and not entered, as the tree detects them from ancestor
@@ -40,8 +53,13 @@ the 2 GiB chunk is refused), each shown as that dataset's error state; one plot 
 state or an error state, and the plot meets exactly the refusals of ``EXPECTED_PLOT_REFUSALS``
 (``PlotService.failed`` and the error states while the walk waits for the plot), which no longer
 depend on how many files the worker holds (it closes idle files before a scan plans, M4 3.7);
-the worker's pid is the one it started with and its PING reports no Qt module loaded; after
-closing, every handle is closed and ``hdf5_caches`` is back to 0. The walk's runtime per file
+the Image tab is shown once per dataset ``image_shape`` names, each ending painted, empty or
+in the error state, and the image meets exactly the refusals of ``EXPECTED_IMAGE_REFUSALS``;
+the statistics and the exports meet exactly those of ``EXPECTED_STATS_REFUSALS`` and
+``EXPECTED_EXPORT_REFUSALS``, every other export finishing with its file in place; no
+``*.tinyh5-part`` file is left; the worker's pid is the one it started with and its PING
+reports no Qt module loaded; after closing, every handle is closed and ``hdf5_caches`` is back
+to 0. The walk's runtime per file
 is printed and attached to the JUnit XML (``robustness_walk_s``).
 
 The walk runs from a 1 ms ``PreciseTimer`` inside one ``qtbot.waitUntil``: each step starts as
@@ -51,6 +69,9 @@ soon as the previous one has loaded (a 10 ms poll per row would cost over a minu
 from __future__ import annotations
 
 import contextlib
+import csv
+import math
+import os
 import sys
 import time
 from collections import Counter, deque
@@ -59,12 +80,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+import numpy as np
 import pytest
 from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
-from tests.conftest import FixtureStore, _load_fixturegen_common
+from tests.conftest import FixtureStore, _load_fixturegen_common, require_free_disk
 from tests.ui.test_responsiveness import (
     CI_FILES,
     WAIT_MS,
@@ -80,6 +102,13 @@ from tinyh5.core.errors import TinyH5Error
 from tinyh5.core.filehandle import LocalH5File
 from tinyh5.core.nodeinfo import ENTRY_GROUP, child_entries, inspect_node
 from tinyh5.core.util import MiB
+from tinyh5.services.export_types import (
+    EXPORT_PART_SUFFIX,
+    DataExportDone,
+    DataExportFailed,
+    ExportFormat,
+)
+from tinyh5.services.image_types import image_shape
 from tinyh5.services.page_cost import PAGE_SIZE
 from tinyh5.services.requests import Priority
 from tinyh5.services.types import Kind
@@ -126,7 +155,8 @@ EXPECTED_REFUSALS: Final[dict[str, frozenset[tuple[str, str, str]]]] = {
 }
 #: The designed refusals the plot steps meet at the rig's 512 MiB (worker share 76.8 MiB), per
 #: file: (dataset, error kind), from ``PlotService.failed`` and the plot's error state while the
-#: walk waits for the first painted curve (M4 8.7). Nothing else may fail.
+#: walk waits for the first painted curve (M4 8.7). Nothing else may fail, apart from
+#: ``OPTIONAL_PLOT_REFUSALS``.
 EXPECTED_PLOT_REFUSALS: Final[dict[str, frozenset[tuple[str, str]]]] = {
     "bad_corrupt.h5": frozenset(
         {("/corrupt/fl", "CorruptFileError"), ("/corrupt/gz", "CorruptFileError")}
@@ -137,8 +167,65 @@ EXPECTED_PLOT_REFUSALS: Final[dict[str, frozenset[tuple[str, str]]]] = {
     "bad_filter.h5": frozenset({("/gz", "FilterUnavailableError")}),
     "huge_sparse.h5": frozenset({("/bigchunk_2g", "ChunkTooLargeError")}),
 }
+#: Designed refusals the walk may meet or not, per file: the worker's 76.8 MiB share refuses
+#: ``/bigchunk_128m``'s 128 MiB chunk (its scan and range jobs) within a few milliseconds of
+#: the coarse preview's view (M5a gate 2 traced 1 to 8 ms), so whether the walk sees the
+#: preview's first painted frame or the refusal first is a race; either way the plot ends in
+#: the error state with the raise offer.
+OPTIONAL_PLOT_REFUSALS: Final[dict[str, frozenset[tuple[str, str]]]] = {
+    "huge_sparse.h5": frozenset({("/bigchunk_128m", "ChunkTooLargeError")}),
+}
 #: The chart phases in which a plot draws (the content page).
 PLOT_ACTIVE: Final = frozenset({"coarse", "scanning", "ready"})
+#: M5a 8.5: the designed refusals the image steps meet at 512 MiB (worker share 76.8 MiB), per
+#: file: (dataset, error kind) from ``ImageService.failed`` and the error state while the walk
+#: waits for the first paint. Nothing else may fail. The worker's overview build cannot hold
+#: one 128 MiB or 2 GiB chunk (the error state with the raise offer, 5.1).
+EXPECTED_IMAGE_REFUSALS: Final[dict[str, frozenset[tuple[str, str]]]] = {
+    "huge_sparse.h5": frozenset(
+        {("/bigchunk_128m", "ChunkTooLargeError"), ("/bigchunk_2g", "ChunkTooLargeError")}
+    ),
+}
+#: M5a 8.5: the designed refusals of the statistics steps (failed rows), per file.
+EXPECTED_STATS_REFUSALS: Final[dict[str, frozenset[tuple[str, str]]]] = {}
+#: M5a 8.5: the designed refusals of the export steps (``ExportService.failed``), per file:
+#: (dataset, format, error kind). ``/bigchunk_128m``'s grid reads at 512 MiB, but the worker's
+#: share cannot decode its 128 MiB chunk (the failure box with the raise offer, 5.3);
+#: ``/bigchunk_2g`` has no grid to export from.
+EXPECTED_EXPORT_REFUSALS: Final[dict[str, frozenset[tuple[str, str, str]]]] = {
+    "huge_sparse.h5": frozenset(
+        {
+            ("/bigchunk_128m", "csv", "ChunkTooLargeError"),
+            ("/bigchunk_128m", "npy", "ChunkTooLargeError"),
+        }
+    ),
+}
+#: M5a 8.5: how many of each file's datasets the Export Data dialog refuses as NPY (5.3's
+#: "NPY cannot hold {kind} ('{column}'); ..."): variable-length strings, references, object
+#: columns. The walk's selections are rectangular, so the rectangle refusal never appears.
+EXPECTED_NPY_REFUSED: Final[dict[str, int]] = {
+    "big_table.h5": 1,
+    "pandas_store.h5": 4,
+    "wide_group.h5": 3,
+    "zoo.h5": 11,
+}
+NPY_REFUSAL_PREFIX: Final = "NPY cannot hold "
+#: The image phases in which a canvas draws.
+IMAGE_ACTIVE: Final = frozenset({"building", "ready", "stopped"})
+#: A statistics row has settled in these phases.
+STATS_DONE: Final = frozenset({"exact", "stopped", "failed", "unavailable", "not_numeric"})
+#: The statistics pane is shown for one dataset with a grid in this many (the first, ...).
+STATS_EVERY: Final = 10
+#: The exported selection: the first rows and columns of the grid (8.5: at most 100 × 64,
+#: 51 KB of int64 NPY), and the free disk the exports need (each export also wants the
+#: worker's 1 GiB margin, M5a rule 53).
+EXPORT_ROWS: Final = 100
+EXPORT_COLS: Final = 64
+EXPORT_WRITE_BYTES: Final = 1_000_000
+#: Column kinds whose CSV text and NPY value the walk compares value by value.
+NUMBER_KINDS: Final = frozenset({"int", "float"})
+#: The longest CSV field the walk reads back (``csv``'s default limit is 128 KiB).
+CSV_FIELD_MAX: Final = 1 << 30
 
 
 # ---------------------------------------------------------------------------------------------
@@ -198,7 +285,7 @@ def core_walk(path: Path) -> CoreWalk:
 class Walker(QObject):
     """Expands, then selects, from a 1 ms timer (UI thread); see the module docstring."""
 
-    def __init__(self, rig: Rig, fid: int, file_name: str) -> None:
+    def __init__(self, rig: Rig, fid: int, file_name: str, export_dir: Path) -> None:
         # a Qt child of the window: destroyed with it on the UI thread (rule [C3]), never left
         # to a cyclic GC pass that an I/O thread might run (the wave-3b deadlock)
         super().__init__(rig.window)
@@ -227,7 +314,37 @@ class Walker(QObject):
         self._plot_stage: str | None = None
         self._plot_kinds: set[str] = set()
         self._plot_data_ns: int | None = None
-        self._grid_done = False
+        #: The image, statistics and export steps (M5a 8.5).
+        self.image_shows: list[str] = []
+        self.image_outcomes: list[ImageOutcome] = []
+        self._image_stage: str | None = None
+        self._image_expected = False
+        self._image_kinds: set[str] = set()
+        self._image_drawn_ns: int | None = None
+        self.grids = 0  #: datasets with a grid (cells shown) so far
+        self._has_grid = False
+        self.stats_outcomes: list[StatsOutcome] = []
+        self._stats_stage: str | None = None
+        self.export_dir = export_dir
+        self.export_outcomes: list[ExportOutcome] = []
+        self.npy_refused: list[tuple[str, str]] = []  #: (dataset, the dialog's text)
+        self._export_stage: str | None = None
+        self._export_formats: list[ExportFormat] = []
+        self._export_shape = (0, 0)
+        self._export_out: Path | None = None
+        self._exported = 0
+        self._export_specs: dict[str, Any] = {}
+        self._export_ends: dict[str, tuple[str, str]] = {}  #: out path -> ("done" | kind, text)
+        self._last_csv: list[list[str]] | None = None  #: the dataset's CSV, read back
+        #: The steps of a DATASET row, in order, and the next one to run.
+        self._stages: tuple[Callable[[str], bool], ...] = (
+            self._grid_step,
+            self._plot_step,
+            self._image_step,
+            self._stats_step,
+            self._export_step,
+        )
+        self._stage_i = 0
         self._next = 0
         self._current: str | None = None
         self._attrs: list[str] | None = None
@@ -240,19 +357,36 @@ class Walker(QObject):
         self.timer.timeout.connect(self._tick)
         grid = rig.services.grid
         plot = rig.services.plot
+        image = rig.services.image
+        export = rig.services.export
         self._signals = (
             (grid.tilesReady, self._on_tiles),
             (grid.failed, self._on_failed),
             (plot.failed, self._on_plot_failed),
             (rig.window.plot_panel().controller.pointsChanged, self._on_plot_points),
+            (image.failed, self._on_image_failed),
+            # after the panel's slot, which hands the layers to the canvas
+            (rig.window.image_panel().controller.layersChanged, self._on_image_layers),
+            (export.finished, self._on_export_finished),
+            (export.failed, self._on_export_failed),
         )
         for signal, slot in self._signals:
             signal.connect(slot)
+        real_start = export.start
+
+        def start(file_id: int, spec: Any, *, label: str) -> int:
+            self._export_specs[_out_key(spec.out_path)] = spec
+            return int(real_start(file_id, spec, label=label))
+
+        export.start = start  # type: ignore[method-assign]
+        self._export = export
 
     def close(self) -> None:
         for signal, slot in self._signals:
             with contextlib.suppress(RuntimeError, TypeError):
                 signal.disconnect(slot)
+        with contextlib.suppress(AttributeError):
+            del self._export.start
 
     # The grid opens when the row is selected, while the walk still waits for the Inspector:
     # its failures are recorded from the selection on (the first viewport's kinds), and from
@@ -275,6 +409,27 @@ class Walker(QObject):
     def _on_plot_failed(self, failed: Any) -> None:
         if self._plot_stage == "show" and failed.error.kind != "Cancelled":
             self._plot_kinds.add(failed.error.kind)
+
+    def _on_image_failed(self, failed: Any) -> None:
+        if self._image_stage == "show" and failed.error.kind != "Cancelled":
+            self._image_kinds.add(failed.error.kind)
+
+    def _on_image_layers(self) -> None:
+        canvas = self.rig.window.image_panel().canvas()
+        if self._image_stage != "show" or self._image_drawn_ns is not None or canvas is None:
+            return
+        if canvas.drawn_pieces("overview"):  # a frame that starts from now on draws it
+            self._image_drawn_ns = time.perf_counter_ns()
+
+    def _on_export_finished(self, done: Any) -> None:
+        if isinstance(done, DataExportDone):
+            summary = f"{done.rows} rows, {done.nbytes} B"
+            self._export_ends[_out_key(done.out_path)] = ("done", summary)
+
+    def _on_export_failed(self, failed: Any) -> None:
+        if isinstance(failed, DataExportFailed):
+            error = failed.error
+            self._export_ends[_out_key(failed.out_path)] = (error.kind, error.user_message)
 
     @property
     def done(self) -> bool:
@@ -384,12 +539,10 @@ class Walker(QObject):
             if not self._show_more_step():
                 return
             if self.kinds.get(current) == Kind.DATASET:
-                if not self._grid_done:
-                    if not self._grid_step(current):
+                while self._stage_i < len(self._stages):
+                    if not self._stages[self._stage_i](current) or self.failure is not None:
                         return
-                    self._grid_done = True
-                if not self._plot_step(current):
-                    return
+                    self._stage_i += 1
             self.selected += 1
             self._current = None
         if self._next >= len(self.to_select):
@@ -402,7 +555,8 @@ class Walker(QObject):
             self._fail(f"{path} is not a visible row to select")
             return
         self._current = path
-        self._grid_done = False
+        self._stage_i = 0
+        self._has_grid = False
         self._stage_kinds = set()
         rig.view.select_flat(flat)
         self._attrs = None
@@ -458,6 +612,12 @@ class Walker(QObject):
                 return False
             self._note_stage(path, "first", c.phase)
             grid = panel.grid
+            self._has_grid = (
+                c.phase == "ready"
+                and not grid.isHidden()
+                and c.rows.count > 0
+                and c.layout.visual_count > 0
+            )
             if c.phase != "ready" or grid.isHidden() or c.rows.count == 0:
                 self._grid_stage = None
                 return True  # a designed state, a value card or no rows: no end to go to
@@ -564,6 +724,293 @@ class Walker(QObject):
         )
         return "curve" if painted else None
 
+    # -- M5a 8.5: the image -----------------------------------------------------------------
+    def _image_step(self, path: str) -> bool:
+        """The Image tab of the selected dataset when ``image_shape`` of its ``NodeInfo`` gives
+        one (View > Show Image enabled exactly then): wait for the first frame after the
+        overview was drawn, the empty state or the error state, then the Data tab again."""
+        window = self.rig.window
+        action = window.registry.action("view.center_image")
+        if self._image_stage is None:
+            info = window.inspector().info()  # None: its inspection failed (no Image tab)
+            self._image_expected = info is not None and image_shape(info) is not None
+            self._image_stage = "offer"
+            self._wait_for(f"View > Show Image of {path} enabled == {self._image_expected}")
+        if self._image_stage == "offer":
+            if action.isEnabled() != self._image_expected:
+                self._overdue()
+                return False
+            if not self._image_expected:
+                self._image_stage = None
+                return True
+            self._image_stage = "show"
+            self._image_kinds = set()
+            self._image_drawn_ns = None
+            self.image_shows.append(path)
+            action.trigger()
+            self._wait_for(f"the image of {path}")
+            return False
+        panel = window.image_panel()
+        if self._image_stage == "show":
+            outcome = self._image_outcome(path)
+            if outcome is None:
+                c = panel.controller
+                self._what = (
+                    f"the image of {path} (center {window.center().page()}; image "
+                    f"{panel.current()} phase {c.phase} status {c.status_text()!r})"
+                )
+                self._overdue()
+                return False
+            c = panel.controller
+            kinds = set(self._image_kinds)
+            if outcome == "error" and c.error is not None:
+                kinds.add(c.error.kind)
+            self.image_outcomes.append(ImageOutcome(path, outcome, str(c.phase), frozenset(kinds)))
+            self._image_stage = "back"
+            back = window.registry.action("view.center_data")
+            if not back.isEnabled():
+                self._fail(f"{path}: View > Show Data is disabled")
+                return False
+            back.trigger()
+            self._wait_for(f"the Data tab of {path} after its image")
+            return False
+        if not (
+            window.center().page() == "data" and window.grid_panel().current() == (self.fid, path)
+        ):
+            self._overdue()
+            return False
+        self._image_stage = None
+        return True
+
+    def _image_outcome(self, path: str) -> str | None:
+        """``"paint"`` (a canvas frame started after the overview was first drawn), ``"empty"``
+        or ``"error"`` once the Image tab shows ``path``; None while it is still loading."""
+        window = self.rig.window
+        panel = window.image_panel()
+        c = panel.controller
+        if window.center().page() != "image" or panel.current() != (self.fid, path):
+            return None
+        if c.phase in ("empty", "error"):
+            return str(c.phase)
+        since = self._image_drawn_ns
+        if c.phase not in IMAGE_ACTIVE or panel.canvas() is None or since is None:
+            return None
+        painted = any(
+            part == "image" and start >= since for part, start, _ms in panel.paint_trace.entries()
+        )
+        return "paint" if painted else None
+
+    def image_refusals(self) -> set[tuple[str, str]]:
+        return {(o.path, kind) for o in self.image_outcomes for kind in o.kinds}
+
+    # -- M5a 8.5: the statistics pane --------------------------------------------------------
+    def _stats_step(self, path: str) -> bool:
+        """For the first dataset with a grid and every :data:`STATS_EVERY`-th after it: View >
+        Show Column Statistics until the rows of the grid's target settle, then hidden."""
+        if not self._has_grid:
+            return True
+        window = self.rig.window
+        action = window.registry.action("view.column_stats")
+        ctl = window.stats_controller()
+        if self._stats_stage is None:
+            self.grids += 1
+            if (self.grids - 1) % STATS_EVERY != 0:
+                return True
+            if not action.isEnabled() or action.isChecked():
+                self._fail(f"{path}: View > Show Column Statistics is not available to show")
+                return False
+            action.trigger()
+            self._stats_stage = "shown"
+            self._wait_for(f"the statistics of {path}")
+            return False
+        if self._stats_stage == "shown":
+            target = window.grid_panel().controller.stats_selection()
+            refs = target.refs
+            rows = ctl.rows
+            if refs:
+                settled = [r.ref for r in rows] == list(refs) and all(
+                    r.phase in STATS_DONE for r in rows
+                )
+            else:
+                settled = ctl.empty_text is not None
+            if not (ctl.active and not ctl.pending() and settled):
+                self._what = (
+                    f"the statistics of {path} (active {ctl.active}, rows "
+                    f"{[(r.label, r.phase) for r in rows]}, empty {ctl.empty_text!r})"
+                )
+                self._overdue()
+                return False
+            kinds = frozenset(r.error.kind for r in rows if r.error is not None)
+            phases = tuple(str(r.phase) for r in rows) if refs else ("empty",)
+            self.stats_outcomes.append(StatsOutcome(path, phases, kinds))
+            action.trigger()
+            self._stats_stage = "hidden"
+            self._wait_for(f"the statistics pane of {path} hidden")
+            return False
+        if ctl.active or window.stats_pane().isVisible():
+            self._overdue()
+            return False
+        self._stats_stage = None
+        return True
+
+    def stats_refusals(self) -> set[tuple[str, str]]:
+        return {(o.path, kind) for o in self.stats_outcomes for kind in o.kinds}
+
+    # -- M5a 8.5: the exports ----------------------------------------------------------------
+    def _export_step(self, path: str) -> bool:
+        """The first :data:`EXPORT_ROWS` × :data:`EXPORT_COLS` cells of the grid selected and
+        exported to CSV, then to NPY unless the dialog refuses it; each file read back and
+        deleted (:meth:`_check_export`)."""
+        if not self._has_grid:
+            return True
+        window = self.rig.window
+        gc = window.grid_panel().controller
+        if self._export_stage is None:
+            rows = min(EXPORT_ROWS, int(gc.rows.count))
+            cols = min(EXPORT_COLS, int(gc.layout.visual_count))
+            self._export_shape = (rows, cols)
+            self._last_csv = None
+            gc.selection.click(0, 0)
+            if rows * cols > 1:
+                gc.selection.shift_click(rows - 1, cols - 1)
+            self._export_formats = ["csv", "npy"]
+            self._export_stage = "open"
+            self._wait_for(f"Data > Export Data… of {path}")
+        if self._export_stage == "open":
+            if not self._export_formats:
+                self._export_stage = None
+                return True
+            action = window.registry.action("data.export")
+            if not action.isEnabled():
+                self._overdue()
+                return False
+            action.trigger()
+            self._export_stage = "dialog"
+            self._wait_for(f"the Export Data dialog of {path}")
+            return False
+        if self._export_stage == "dialog":
+            dialog = window.export_dialog()
+            if dialog is None or not dialog.isVisible():
+                self._overdue()
+                return False
+            fmt = self._export_formats.pop(0)
+            rows, cols = self._export_shape
+            dialog.set_scope("selection" if rows * cols > 1 else "dataset")
+            dialog.format_buttons[fmt].click()
+            problem = dialog.problem()
+            if fmt == "npy" and problem is not None:
+                self.npy_refused.append((path, problem))
+                dialog.close()
+                self._export_stage = "closing"
+                self._wait_for(f"the Export Data dialog of {path} closed")
+                return False
+            self._exported += 1
+            out = self.export_dir / f"{self._exported}.{fmt}"
+            self._export_out = out
+            if not dialog.export_to(str(out)):
+                self._fail(f"{path}: {fmt} export refused: {problem} {dialog.refusal_text()}")
+                return False
+            self._export_stage = "running"
+            self._wait_for(f"the {fmt} export of {path}")
+            return False
+        if self._export_stage == "closing":
+            if window.export_dialog() is not None:
+                self._overdue()
+                return False
+            self._export_stage = "open"
+            return False
+        written = self._export_out
+        assert written is not None
+        end = self._export_ends.get(_out_key(written))
+        if end is None or window.export_dialog() is not None:
+            self._overdue()
+            return False
+        kind, text = end
+        for box in window.export_boxes():  # a failure's non-modal box
+            box.close()
+        if window.export_boxes():
+            self._overdue()
+            return False
+        suffix = written.suffix[1:]
+        if kind == "done":
+            problem = self._check_export(path, written, suffix)
+            if problem is not None:
+                self._fail(problem)
+                return False
+        self.export_outcomes.append(ExportOutcome(path, suffix, kind, text, self._export_shape))
+        with contextlib.suppress(FileNotFoundError):
+            written.unlink()  # at once (13 L-4)
+        self._export_out = None
+        self._export_stage = "open"
+        return False
+
+    def _check_export(self, path: str, out: Path, fmt: str) -> str | None:
+        """Read the exported file back; the problem found, or None. CSV: a header line and one
+        record per row, each a row number and one field per column; NPY (``mmap_mode="r"``):
+        the rows, and the columns as the second axis or the fields; the numeric columns of
+        the CSV written before equal to the NPY's values."""
+        rows, cols = self._export_shape
+        spec = self._export_specs.get(_out_key(out))
+        if spec is None:
+            return f"{path}: no ExportSpec was started for {out.name}"
+        if fmt == "csv":
+            limit = csv.field_size_limit()
+            csv.field_size_limit(max(limit, CSV_FIELD_MAX))  # zoo's long texts exceed 128 KiB
+            try:
+                with out.open(encoding="utf-8", newline="") as fh:
+                    records = list(csv.reader(fh))
+            finally:
+                csv.field_size_limit(limit)
+            if len(records) != rows + 1:
+                return f"{path}: {len(records)} CSV records for {rows} rows and a header"
+            bad = [len(r) for r in records if len(r) != cols + 1]
+            if bad:
+                return f"{path}: CSV records of {sorted(set(bad))} fields, not {cols + 1}"
+            self._last_csv = records
+            return None
+        arr = np.load(out, mmap_mode="r")
+        try:
+            return self._compare_npy(path, arr, spec, rows, cols)
+        finally:
+            mm = getattr(arr, "_mmap", None)
+            del arr
+            if mm is not None:
+                mm.close()
+
+    def _compare_npy(self, path: str, arr: Any, spec: Any, rows: int, cols: int) -> str | None:
+        names = arr.dtype.names
+        if arr.shape[:1] != (rows,):
+            return f"{path}: NPY shape {arr.shape} for {rows} rows"
+        if names is not None:
+            ok = arr.ndim == 1 and len(names) == cols
+        else:  # an array dtype's dimensions follow (a vector of 3 x 4 arrays: (rows, 3, 4))
+            ok = cols == 1 or (arr.ndim >= 2 and arr.shape[1] == cols)
+        if not ok:
+            return f"{path}: NPY shape {arr.shape}, fields {names} for {rows} x {cols}"
+        records = self._last_csv
+        if records is None:
+            return None
+        for j in range(cols):
+            column = spec.columns[j] if names is not None else spec.columns[0]
+            if column.kind not in NUMBER_KINDS:
+                continue
+            values = arr[names[j]] if names is not None else (arr[:, j] if arr.ndim == 2 else arr)
+            if values.dtype.kind not in "iuf" or values.ndim != 1:
+                continue
+            for i in range(rows):
+                text = records[i + 1][j + 1]
+                want = values[i]
+                got = values.dtype.type(text)
+                same = got == want or (
+                    values.dtype.kind == "f" and math.isnan(float(got)) and math.isnan(float(want))
+                )
+                if not same:
+                    return f"{path}: row {i} column {j}: CSV {text!r} but NPY {want!r}"
+        return None
+
+    def export_refusals(self) -> set[tuple[str, str, str]]:
+        return {(o.path, o.fmt, o.kind) for o in self.export_outcomes if o.kind != "done"}
+
     def plot_refusals(self) -> set[tuple[str, str]]:
         return {(o.path, kind) for o in self.plot_outcomes for kind in o.kinds}
 
@@ -573,6 +1020,44 @@ class Walker(QObject):
     def refusals(self) -> Counter[str]:
         """Error kinds over the viewports the walk reached (one per kind and viewport)."""
         return Counter(kind for o in self.grid_outcomes for kind in o.kinds)
+
+
+def _out_key(path: str | Path) -> str:
+    """An export target as the dialog and the service name it (``normcase(abspath)``)."""
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+@dataclass(frozen=True)
+class ImageOutcome:
+    """One dataset's Image tab in the walk: ``"paint"``, ``"empty"`` or ``"error"``, the
+    controller's phase then and the error kinds met while the walk waited."""
+
+    path: str
+    outcome: str
+    phase: str
+    kinds: frozenset[str]
+
+
+@dataclass(frozen=True)
+class StatsOutcome:
+    """One showing of the statistics pane: the rows' phases (``("empty",)`` for the pane's
+    empty text) and the error kinds of failed rows."""
+
+    path: str
+    phases: tuple[str, ...]
+    kinds: frozenset[str]
+
+
+@dataclass(frozen=True)
+class ExportOutcome:
+    """One export of the walk: ``"done"`` or the failure's error kind, its text or summary,
+    and the selection's (rows, columns)."""
+
+    path: str
+    fmt: str
+    kind: str
+    text: str
+    shape: tuple[int, int]
 
 
 @dataclass(frozen=True)
@@ -664,7 +1149,11 @@ def test_walk_every_object(
     fixtures: FixtureStore,
     file_name: str,
     record_property: Callable[[str, object], None],
+    tmp_path: Path,
 ) -> None:
+    export_dir = tmp_path / "exports"
+    export_dir.mkdir()
+    require_free_disk(export_dir, EXPORT_WRITE_BYTES, what="the walk's exports", export=True)
     paths = ci_files(fixtures)
     target = next(p for p in paths if p.name == file_name)
     expected = core_walk(target)  # before the window opens anything
@@ -696,7 +1185,7 @@ def test_walk_every_object(
     fid = fids[target]
     model = rig.model
     assert (model.file_kind(fid) == Kind.FILE) == expected.opens, model.file_kind(fid)
-    walker = Walker(rig, fid, file_name)
+    walker = Walker(rig, fid, file_name, export_dir)
     try:
         walker.run(rig.qtbot)
     finally:
@@ -704,14 +1193,20 @@ def test_walk_every_object(
     walked_s = time.perf_counter() - t0
     refusals = walker.refusals()
     plotted = Counter(o.outcome for o in walker.plot_outcomes)
+    imaged = Counter(o.outcome for o in walker.image_outcomes)
+    exported = Counter(f"{o.fmt}:{o.kind}" for o in walker.export_outcomes)
     summary = (
         f"{file_name}: {len(walker.visited):,} links visited, {walker.selected:,} rows "
         f"selected, {walker.shown_more:,} Show more ({len(walker.attr_errors)} refused or "
         f"failed), {len(walker.datasets_selected):,} datasets shown in the grid "
         f"({len(walker.grid_outcomes):,} viewports, refusals {dict(sorted(refusals.items()))}), "
         f"{len(walker.plot_outcomes):,} plots ({dict(sorted(plotted.items()))}, refusals "
-        f"{sorted(walker.plot_refusals())}), {len(rig.errors):,} errors delivered, "
-        f"{walked_s:.1f} s"
+        f"{sorted(walker.plot_refusals())}), {len(walker.image_outcomes):,} images "
+        f"({dict(sorted(imaged.items()))}, refusals {sorted(walker.image_refusals())}), "
+        f"{len(walker.stats_outcomes):,} statistics panes (refusals "
+        f"{sorted(walker.stats_refusals())}), {len(walker.export_outcomes):,} exports "
+        f"({dict(sorted(exported.items()))}; {len(walker.npy_refused):,} NPY refused by the "
+        f"dialog), {len(rig.errors):,} errors delivered, {walked_s:.1f} s"
     )
     record_property("robustness_walk_s", round(walked_s, 2))
     record_property("robustness_walk", summary)
@@ -743,12 +1238,37 @@ def test_walk_every_object(
     # refusals only, each shown as the plot's error state; the worker lived through the walk
     assert plot_shows == walker.datasets_selected
     assert [o.path for o in walker.plot_outcomes] == walker.datasets_selected
-    assert walker.plot_refusals() == EXPECTED_PLOT_REFUSALS.get(file_name, frozenset()), [
-        o for o in walker.plot_outcomes if o.kinds
-    ]
+    required = EXPECTED_PLOT_REFUSALS.get(file_name, frozenset())
+    optional = OPTIONAL_PLOT_REFUSALS.get(file_name, frozenset())
+    met_plot = walker.plot_refusals()
+    assert required <= met_plot <= required | optional, [o for o in walker.plot_outcomes if o.kinds]
     for plot_outcome in walker.plot_outcomes:  # a refusal is shown as the plot's error state
         if plot_outcome.kinds:
             assert plot_outcome.outcome == "error", plot_outcome
+
+    # M5a 8.5: the image of every dataset image_shape names, the designed refusals only, each
+    # shown as the image's error state; the statistics and the exports likewise
+    assert [o.path for o in walker.image_outcomes] == walker.image_shows
+    met_image = walker.image_refusals()
+    assert met_image == EXPECTED_IMAGE_REFUSALS.get(file_name, frozenset()), [
+        o for o in walker.image_outcomes if o.kinds or o.outcome == "error"
+    ]
+    for image_outcome in walker.image_outcomes:
+        assert (image_outcome.outcome == "error") == bool(image_outcome.kinds), image_outcome
+    met_stats = walker.stats_refusals()
+    assert met_stats == EXPECTED_STATS_REFUSALS.get(file_name, frozenset()), walker.stats_outcomes
+    met_export = walker.export_refusals()
+    assert met_export == EXPECTED_EXPORT_REFUSALS.get(file_name, frozenset()), [
+        o for o in walker.export_outcomes if o.kind != "done"
+    ]
+    assert len(walker.npy_refused) == EXPECTED_NPY_REFUSED.get(file_name, 0), walker.npy_refused
+    for _dataset, text in walker.npy_refused:
+        assert text.startswith(NPY_REFUSAL_PREFIX), text
+    csv_paths = [o.path for o in walker.export_outcomes if o.fmt == "csv"]
+    assert len(csv_paths) == walker.grids, (len(csv_paths), walker.grids)  # one per grid
+    assert len(walker.stats_outcomes) == math.ceil(walker.grids / STATS_EVERY)
+    assert not list(export_dir.iterdir()), sorted(p.name for p in export_dir.iterdir())
+    assert not list(export_dir.glob(f"*{EXPORT_PART_SUFFIX}"))
     assert worker.pid == pid, (pid, worker.pid)
     replies: list[Any] = []
     worker.submit(WOp.PING, file_path="", file_key=(0, 0, 0, 0), on_reply=replies.append)

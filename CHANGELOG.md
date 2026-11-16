@@ -6,6 +6,259 @@ cut, if anything, so nothing is left as a silent gap.
 
 ## [Unreleased]
 
+### Milestone 5a: Image view, column statistics and data export
+
+Milestone 5 ("Breadth") is built in two parts: 5a, below, and 5b (see *Deferred*).
+
+#### Added
+
+- An **Image** tab, the fourth after Data, Plot and Summary (View > Show Image ⌥⌘3 / Alt+3),
+  offered only for datasets that can be shown as an image: datasets marked `CLASS=IMAGE` (a
+  fixed-length string attribute of at most 64 bytes), 2-D numeric datasets whose sides are both at
+  least 64, 3-D uint8 datasets whose last dimension is 3 or 4 (RGB, RGBA), and stacks: numeric
+  datasets of three or more dimensions whose last two are at least 64, with a slider per other
+  dimension (step, Play, a typed index, Rows and Columns pickers; Page Up and Page Down step
+  through the slices). Booleans, enums, bitfields and complex numbers (Magnitude, Phase, Real
+  Part, Imaginary Part; Cycle Complex Part ⌥⇧⌘U / Alt+Shift+Q) count as numbers. A marked image
+  that cannot be shown (another rank, a null dataspace, a scalar, text, no pixels) gets the tab
+  with its reason and Show Data. 28 datasets of the ci fixtures qualify. When the Image tab was
+  the last tab chosen, other datasets show Data and the choice is kept.
+- **Pan and zoom:** the wheel zooms about the pointer, a drag pans, Shift+drag zooms to a box, a
+  double-click, R or Home fits the image, 1 shows actual pixels (Image > Actual Pixels ⌥⌘Z /
+  Alt+Shift+Z), + and − zoom, the arrow keys pan; Zoom In, Zoom Out and Reset Zoom of the Plot
+  menu act on the image too. Row 0 is at the top, with exact integer ticks up to 10^10 rows.
+  Pixels are square for images up to 16:1; longer or wider images are stretched to fit (Image >
+  Square Pixels, per dataset).
+- **The pixel value under the pointer** in a readout under the image ("Row 1,024 · Column 77 ·
+  0.25"; "≈ 0.25 (mean of 4 × 4 pixels)" when the view is reduced; R, G, B and A for colour
+  images). A click, or Shift+arrow from the keyboard, selects a pixel and reads its stored value;
+  Copy gives its row, column and value as tab-separated text, and Show Pixel in Data (⌥⇧⌘↩ /
+  Ctrl+Shift+Return, or Return on the image) makes it the grid's current cell, slice included.
+- **Colours:** Viridis, Magma, Gray and Blue–White–Red (diverging, centred at 0 when the range
+  spans 0), with a colour bar (Show Color Bar ⌥⇧⌘G / Ctrl+Shift+G) and Cycle Colormap (⌥⇧⌘K /
+  Ctrl+Shift+K). **Contrast:** Auto (the 1st to 99th percentile of the overview), Min to Max (the
+  image's exact minimum and maximum), Visible Area (Fit Contrast to Visible Area ⌥⇧⌘V /
+  Ctrl+Shift+V) and Custom (typed Low and High); Cycle Contrast ⌥⇧⌘N / Ctrl+Shift+N. NaN and
+  infinite pixels are transparent. `CLASS=IMAGE`, uint8 and uint16 images open in Gray, others in
+  the colormap chosen last (Viridis at first); colour images are drawn as stored.
+- **Large images:** an overview of at most 2,097,152 pixels, each the mean of the finite values of
+  its block, is built in the background (on the I/O thread when the image decodes at most 48 MiB,
+  else in the worker) with an "Approximate" chip, "Overview 37% built" and the task "Building
+  image overview of {name}". Its rows arrive spread over the whole image, so all of it shows
+  early; unwritten chunks are filled by arithmetic, never read, so the 10^10 × 10^6
+  `/grid_1e10x1e6` builds in 0.23 s. Cancel stops the build and keeps what is built; Build
+  Overview Again starts it anew. **Only the visible region is rendered at screen resolution:**
+  each view reads its pixels at the display's device resolution (up to 4,194,304 pixels): on the
+  I/O thread up to 24 MiB decoded, in the worker up to 256 MiB (streamed band by band), larger
+  views from the overview, which the status line says. One request is in flight per image and the
+  newest view wins. A worker crash during a build shows a banner with Retry, Details and Copy (the
+  build waits for Retry); without the worker, zoomed-in views are read directly and a banner
+  offers Restart Background Worker.
+- Export Image as PNG… (⌥⇧⌘I / Ctrl+Shift+I) at 2×. The Image menu (between Plot and Help) and the
+  image's context menu hold every image command; the image has an accessible name and a
+  description of its size, colormap, contrast and status.
+- **Column Statistics** (View > Show Column Statistics ⌥⌘S / Ctrl+Shift+S; remembered, off at
+  first): a pane under the data grid, also when the grid is below the plot, with the count of
+  finite values, the NaN count (+Inf and −Inf in its tooltip), min, max, mean and std of the
+  grid's current column, or of the selected columns (up to 8), 300 ms after the target changes and
+  only while the pane and the grid are shown. Results come from the plot cache file (at once),
+  from arithmetic for unwritten storage, from an I/O-thread scan (at most 48 MiB decoded) or from
+  a worker scan whose partial results show as "Approximate · 37% scanned" until they are exact
+  (Stop keeps them; Compute Again). A worker scan writes the same cache file a plot does, so a
+  later plot or statistics of that column is instant. Times show their mean as an instant and
+  their std as a duration; Copy copies the table as tab-separated text.
+- **Data export:** Data > Export Data… (⌘E / Ctrl+E), the grid's cell, header and index menus, and
+  the copy banner's new Export Selection… (above 100,000 cells) open a non-modal dialog: CSV or
+  NumPy (.npy); the selection, a range of rows ("from" and "to" in Go to Row's grammar, `1e9`,
+  `50%`, `-1`), or the whole dataset (an N-D dataset's slice, or with NPY all its dimensions; a
+  scalar exports its value, null and zero-size datasets a header line or an empty array); CSV row
+  numbers and column names. The export follows the grid: its orientation, slice and visible
+  columns (hidden columns are left out, and the dialog says how many), and a selection keeps empty
+  fields for unselected cells inside its rows and columns, as Copy does. CSV is UTF-8 without a
+  BOM, comma-separated with LF line ends and quoted only where needed, holding Copy's
+  full-precision texts (times as ISO text, enums by label, references as
+  `<dataset at address N>`); NPY keeps the stored types (a structured array named by dotted field
+  names for compounds, in native byte order).
+- **Exports run in the background worker** on the dataset's chunk grid (one read per band of chunk
+  rows, formatted in small steps; unwritten chunks are written from the fill value without a read)
+  with a task ("Exporting 'name' to CSV") showing progress and Cancel, and use bounded memory
+  whatever the output size: a 1 GB CSV grew the worker by 10 MB. An export writes
+  `<target>.<pid>-<id>.tinyh5-part` next to its target and renames it when complete; Cancel, a
+  failure or a worker crash deletes it. It stops with a message when its size plus 1 GiB does not
+  fit the disk (NPY before writing, CSV after its first band, both again every 256 MiB written),
+  and it refuses an open HDF5 file as its target and a target another export writes. When done, a
+  notice gives the rows, the file and its size, with Show in Finder (Explorer, File Manager); a
+  failure opens a non-modal box with the reason, Copy, and an "Export with a temporary … raise"
+  button when memory was the cause. Exports keep running while you browse; closing, refreshing or
+  changing their file cancels them, and quitting cancels them without asking.
+- Settings: `image/colormap`, `image/contrast` (Auto or Min to Max), `image/colorbar`,
+  `image/controls_width`, `image/controls_collapsed`, `grid/stats_pane`, `grid/stats_sizes`,
+  `export/dir`, `export/format`, `export/row_numbers` and `export/header`. Per-dataset image views
+  (colormap, contrast, levels, view, slice, square pixels) are kept for the session (32 datasets).
+- 20 new actions (141 in all), 11 of them with shortcuts, checked conflict-free on macOS, Windows
+  and Linux; the image's keys (R, Home, 1, +, −, arrows, Shift+arrows, Page Up, Page Down, Return,
+  Escape, Menu) belong to the image itself and are not window shortcuts.
+- Core: `core.imaging` (overview and reduction factors, exact block means kept as float32
+  differences from an offset, so int64 times and large float64 values keep their variation;
+  percentiles; the mapping to 8-bit colour indices), `Slicer.plane_tiles` (a plane's written
+  chunks from the chunk index, no value read) and `NodeInfo.class_name`. Services: the image,
+  statistics and export services and their Qt-free jobs; the worker runs three new step jobs
+  (image overview, image region, export), interleaved with the others as Milestone 4's scans.
+- The memory session gains "export 1 GB to CSV" (run when the disk has at least 3 GiB free, and
+  required in CI's memory jobs), "image overview and zoom" and "column statistics"; the
+  responsiveness scenarios gain I1 (overview and zoom), I2 (stack and contrast), S1 (statistics
+  walk) and E1 (export while browsing); the robustness walk also shows each dataset's Image tab
+  and statistics and exports a small selection of it. At the final integration (macOS arm64,
+  offscreen) I1, I2, S1 and E1 met their strict limits three times in a row: the largest UI gap
+  38.5 ms, the first overview frame 45-75 ms after the tab was shown, the detail after the last
+  wheel event 2.3-11.4 ms, a colormap change painted within 7.8 ms, the first `/series_1e9`
+  statistics 110-119 ms after the scan started, an export's cancel done in 10.7-22.6 ms. The walk
+  showed 28 Image tabs (26 drawn, 2 designed refusals), 50 statistics panes and 749 exports. Three
+  memory sessions with all seven steps peaked at 0.707-0.729 × the budget above their baselines
+  (allowed 1.15; Milestone 4's four steps alone gave 0.594-0.598 that evening); their 1 GB CSV
+  took 10.1-12.5 s with the worker at most 20.9 MB above its start (64 MB allowed).
+- Tests: 10,610 in CI's selection (10,602 passed, 6 skipped on this OS, 2 strict xfails), run as
+  CI's three steps in 5.7 min (core, services, fixtures, system), 10.7 min (ui) and 2.9 min
+  (slow), peaking at 747, 699 and 667 MB. New: block means equal brute force for every dtype and
+  factor, with exact offsets for int64 times and uint64 near 2^63; overviews and views on the real fixtures read only written chunks (spied);
+  every zoo dataset's CSV equals Copy's text; NPY round trips through `numpy.load` (compounds,
+  field names beyond Latin-1, headers over 64 KiB, all dimensions); exports, image builds and
+  statistics in the real worker, with cancel, restart and kill (no part file left); the canvas
+  paints the brute-force colours of real overviews; the panels' states with their exact texts; the
+  window wiring. Architecture rule R16 keeps `numpy.lib.format` in one module and bans whole-array
+  `numpy.save` / `load` / `tofile`; R13 and R15 cover the image canvas.
+- CI: the memory jobs require the export step and print the free disk first; an optional
+  `perf-m5a` job runs `measure_m5a.py`.
+- `scripts/measure_m5a.py` and the Milestone 5a section of `docs/PERFORMANCE.md`, measured on the
+  real services and panels (macOS arm64, offscreen): the first overview frame of a 2048² image
+  38.9 ms after the tab is shown (target 400 ms); the worker overview of `/sparse` complete in
+  192 ms (1.5 s) and of an 8192² float32 gzip image in 1.48 s; a view's detail painted 13.0 ms
+  (median) after the zoom on the 2048² image and within 106 ms on `/sparse` (250 ms); mapping 2^20
+  pixels in 2.09 ms (6 ms); frames at 1200 × 800 in 1.66 ms and, on a 2× display, 5.71 ms (16 ms);
+  statistics from the cache in 1.41 ms, an I/O scan of three columns in 87.6 ms and the first
+  worker result in 112 ms (300 ms); Cancel of an export in 42.7 ms, of a build in 2.40 ms, of
+  statistics in 0.66 ms (200 ms); CSV at 29.8 MB/s (mixed fields) and 83.5 MB/s (mostly fill), NPY
+  at 71.0 MB/s; the 1 GB CSV in 9.9 s with the worker 10.3 MB above its start (64 MB allowed).
+  Every strict target measured is met; three memory sessions with Milestone 4's steps peaked at
+  0.536-0.538 × the budget above their baselines (allowed 1.15) at the run before the last wave.
+
+#### Changed from the specification
+
+- **Stacks qualify by shape:** datasets of three or more numeric dimensions whose last two are at
+  least 64 get the Image tab with a slider per other dimension (PROMPT 4.6 names `CLASS=IMAGE`,
+  2-D ≥ 64 and 3-D RGB): most detector and microscopy stacks, like the zoo's `/images/stack`,
+  carry no `CLASS`.
+- **The Image tab is the fourth tab, after Summary, and appears only for image datasets** (PROMPT
+  5 lists Data, Plot and Image), so it never moves the other three.
+- **One overview level instead of several.** The overview holds at most 2^21 block means in
+  memory; closer views are read from the stored pixels at screen resolution (the I/O thread up to
+  24 MiB decoded, the worker up to 256 MiB); views between the two are drawn from the overview and
+  look soft until zoomed in further.
+- **Overview pixels are block means** of the finite values, and **Auto contrast uses the 1st and
+  99th percentiles of the overview**, not of the stored pixels; the percentiles are fixed (there
+  is no histogram or levels control).
+- **"Screen resolution" is the view's device pixels up to 4,194,304** and within the display
+  budget; larger windows (2560 × 1440 on a 2× display is 14.7 million) are drawn at a coarser
+  stride.
+- **Long or wide images (beyond 16:1) are stretched to fit** with separate row and column
+  reductions, and the status line says " · stretched to fit"; Image > Square Pixels restores
+  square pixels. Square, `/grid_1e10x1e6` would fit 0.07 px wide and need about 31 wheel notches
+  before a square region showed, and a 10^8 × 128 matrix would get a 781,250 × 1 overview.
+- **The readout of a reduced view is a block mean** ("≈ … (mean of 4 × 4 pixels)"); the stored
+  value appears when the pixel is clicked, or at 1:1.
+- **Column statistics appear in a pane under the grid for at most 8 columns,** computed
+  automatically while the pane is shown; the partial label is "Approximate · 37% scanned"
+  (Milestone 4's capitalisation); std is the population standard deviation, and there is no median
+  or percentile.
+- **Statistics are cached only through the plot cache**, one column per scanned dataset: the
+  columns found in the cache are exact at once, so repeating a multi-column request scans one
+  column fewer each time.
+- **Export follows the data grid** (it needs the dataset's grid to have been opened): its
+  orientation, slice and visible columns; a selection exports Copy's rows and columns with empty
+  unselected cells.
+- **Export needs the background worker and 1 GiB of free disk beyond its size.**
+- **NPY refuses variable-length strings, sequences, references and pandas object columns** (they
+  would need pickled object arrays; hide them or export CSV), and a selection that is not
+  rectangular.
+- **Cancelling an image build, a view's read or an export takes longer than 200 ms** (PROMPT 3)
+  when one chunk decodes longer, or while the export's single `fsync` runs: a cancel that arrives
+  during the `fsync` waits for it, and one that overruns the worker's 3 s kill limit ends the
+  worker, whose part file the I/O thread then deletes.
+- **Nine image commands have no shortcut:** the four colormap and four contrast choices (reached
+  through Cycle Colormap and Cycle Contrast) and Square Pixels.
+
+#### Deferred
+
+- Milestone 5b: whole-file search, the command palette (⌘K / Ctrl+K stays reserved), the Settings
+  dialog (⌘, stays reserved: memory budget, cache folder and cap, density threshold, image
+  defaults) and the pandas, PyTables and NetCDF adapters.
+- Recycling an idle worker (moved from Milestone 4): still no measured need (the worker's
+  footprint stayed at 67-68 MB through Milestone 4's memory session); Milestone 5b decides.
+- Installers, file associations, the PyInstaller spec and signing: Milestone 6.
+- The Milestone 3 and 4 reviews, shortening `docs/ARCHITECTURE.md` to two pages, the one-time CJK
+  fallback-font pause, the 100,000-column copy pause, P2's strict miss and the overlapping plot X
+  ticks wait for the user's decision.
+
+#### Known limitations
+
+- **Sharper views through the worker at the smallest budget (256 MB):** views of images with 8 MiB
+  gzip chunks (`/sparse`) that decode more than 24 MiB do not fit the worker's 38.4 MB share (its
+  open file, a chunk read priced at 24 MiB because the chunk is larger than the worker's chunk
+  cache, and a band); they are refused twice and drawn from the overview with the status "drawn
+  from the overview (not enough memory for a sharper view)". They stream at a 384 MB budget. Views
+  that decode at most 24 MiB are read on the I/O thread and are unaffected.
+- Views between the overview and a direct read are soft on images that decode more than 256 MiB
+  per view. **Overviews are not cached on disk:** leaving a dataset discards its overview and a
+  revisit builds it again (1.5 s for an 8192² float32 gzip image).
+- **Pixels more than 3.4 × 10^38 from the image's offset are drawn in the colormap's end colour.**
+  Layers hold float32 differences from an offset (the first finite value an image meets, or 0 for
+  types that float32 holds exactly), and differences beyond the float32 range are clipped; their
+  readout is "≈" until the pixel is clicked. Only images that mix such values with ordinary ones
+  are affected.
+- Auto contrast of mostly-unwritten images shows the fill value: `/grid_1e10x1e6` is one colour
+  (Low = High) and `/sparse`'s written chunks are dots until Min to Max is chosen or the view
+  zooms in. Without its overview (no worker), an image's Auto contrast follows each view.
+- Chunks that span several planes of a stack are decoded again for each plane shown.
+- Not interpreted: `CLASS` stored as a variable-length string (such datasets still get the tab by
+  their shape), `IMAGE_INDEXED` palettes (shown with the chosen colormap), plane-interlaced
+  truecolor (3, H, W) (shown as a 3-slice stack) and non-uint8 (H, W, 3 or 4) `CLASS=IMAGE` data
+  (a plane with a channel slider); 4-D colour stacks (N, H, W, 3 or 4) get no Image tab. The image
+  exports as PNG only (no SVG of a raster).
+- At 2560 × 1440 on a 2× display a canvas frame takes 16.6 ms median and up to 24.8 ms, so pans
+  there do not hold 60 fps on every frame. The column axis's labels can overlap on a narrow
+  canvas, and at 1200 × 800 with the tree and the Inspector shown a stack's controls leave about
+  140 px of canvas.
+- An int64 pixel holding exactly −2^63 counts as missing (NumPy's NaT) in the image's statistics
+  but as a value in its block means.
+- CSV is written at 29.8 MB/s for a mixed table and 83.5 MB/s for a mostly-fill column (floats
+  format at about 2.9 million values per second), so a whole 10^9-value float column, about a
+  20 GB CSV, takes about 4-11 minutes.
+- Exports of matrices whose chunk rows do not fit 8 MiB (or one chunk) across the exported columns
+  decode each chunk once per band; above 16 times the data and 1 GiB the export is refused with
+  its estimate ("Exporting these rows would decode about …"). The rule also counts every chunk a
+  single column of a large dense matrix with wide chunks touches, so such a column can be refused;
+  a smaller range of rows passes.
+- Exports of variable-length text shrink their steps to what memory allows; a single row too large
+  for the budget fails with the offer of a temporary raise.
+- A worker killed after the **shutdown** timeout (quitting while an export's last chunk decode or
+  `fsync` runs) can leave a `<target>.<pid>-<id>.tinyh5-part` file next to the export's target; a
+  worker that crashes or is killed while the app runs has its part files deleted.
+- A matrix whose columns mix "Show Times as Numbers" exports all of them as times unless every
+  exported column shows numbers, so its CSV can differ from Copy in those columns.
+- NPY files whose header exceeds 10,000 bytes (wide compounds, whose headers list every field)
+  load only with `numpy.load(path, max_header_size=...)`, NumPy's own limit.
+- CSV has one dialect (comma, LF line ends, UTF-8 without a BOM); a dialect for Excel on Windows
+  (CRLF, a BOM) is not offered.
+- Statistics of a column of a 2-D dataset decode whole chunk columns (Milestone 4's limitation);
+  the mean of nanosecond times carries float64 precision (about 256 ns near 2020).
+- Texts with a count of one read in the plural ("1 hidden columns are left out.", "Whole dataset
+  (1 values)", "1 selected columns hold …").
+- Not verified: the shortcut keys as key events from the operating system through the macOS menu
+  bar (the native check typed them as Qt key sequences on the active window, and all 12 fired),
+  and VoiceOver on the image and the statistics table.
+- Every timing is from macOS arm64 (an 8 GB Apple M1), offscreen; the Linux `memory-cap` and
+  Windows `memory` CI jobs, now with the 1 GB export, have still never run (no remote).
+
 ### Milestone 4: Plotting
 
 #### Added

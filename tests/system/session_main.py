@@ -37,6 +37,19 @@ thread.
   worker's ``files_open`` (from its progress messages), every budget refusal in this process
   (per account) and every ``PlotService.failed``. pyqtgraph is imported
   (``PlotRuntime.ensure_ready()``) before the baseline: its +24 MB belong to it [TS7].
+* **Milestone 5a steps** (M5a contract 8.6, :data:`M5A_STEPS`, recorded in the same ``plot``
+  list with the same budget, refusal and failure records, the image's, statistics' and export's
+  failures included): "export 1 GB to CSV" (the Data tab of :data:`SERIES_1E9`, Data > Export
+  Data…, CSV, rows 0 to ``--export-rows`` − 1 (default :data:`EXPORT_ROWS`: 1,037,615,190
+  bytes [EX2]) with row numbers and column names into the work folder; the done notice waited
+  for, the file's size and header recorded and the file deleted at once, also in a
+  ``finally``; it runs only when the work folder's volume has :func:`export_free_needed` free,
+  else the step records ``skipped`` with the free space; the worker's footprint is sampled
+  through the export), "image overview and zoom" (the Image tab of :data:`IMAGE_SPARSE` built
+  complete, then the view at :data:`IMAGE_ZOOM` data pixels per device pixel around written
+  chunk :data:`IMAGE_CHUNK`, waiting for the detail) and "column statistics" (big_table
+  ``/table``, the columns :data:`PLOT_COLUMNS` selected, View > Show Column Statistics,
+  waiting until every row is exact).
 * **Peaks**, read from the OS per process at the end while both live: macOS
   ``ri_lifetime_max_phys_footprint``, Linux ``VmHWM``, Windows ``peak_wset`` [TS3]. No sampling
   thread (a third GIL-active thread raised UI stalls [G13]).
@@ -54,6 +67,7 @@ NumPy or h5py stays inside :func:`main` (the worker must load no Qt).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import json
 import logging
@@ -64,7 +78,7 @@ import statistics
 import sys
 import time
 import traceback
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Final
@@ -72,14 +86,23 @@ from typing import Any, Final
 __all__ = [
     "BUDGET_MIB",
     "DATASETS",
+    "EXPORT_BYTES",
+    "EXPORT_ROWS",
+    "EXPORT_WORKER_GROWTH_MAX",
     "HIST_FIELD",
+    "IMAGE_CHUNK",
+    "IMAGE_SPARSE",
+    "IMAGE_ZOOM",
     "JUMPS",
     "LIMIT_FACTOR",
+    "M5A_STEPS",
     "PLOT_COLUMNS",
     "PLOT_STEPS",
+    "REQUIRE_EXPORT_ENV",
     "SEED",
     "SERIES_1E9",
     "STEPS",
+    "export_free_needed",
     "main",
     "session_argv",
     "session_env",
@@ -147,7 +170,67 @@ PLOT_COLUMN_STEP: Final = "plot a column scanned in the worker"
 #: The plot phases in which a plot has settled (its scans ended, or its designed state).
 PLOT_SETTLED: Final = ("ready", "empty", "error")
 
+# ---- the Milestone 5a steps (M5a contract 8.6)
+M5A_STEPS: Final = ("export 1 GB to CSV", "image overview and zoom", "column statistics")
+#: Step 5: rows 0..79,999,999 of /series_1e9 with row numbers and column names make
+#: 1,037,615,190 bytes of CSV [EX2].
+EXPORT_ROWS: Final = 80_000_000
+EXPORT_BYTES: Final = 1_037_615_190
+#: The 1 GB export runs only with this much free on the work folder's volume (13 L-4).
+EXPORT_FREE_BYTES: Final = 3 * 2**30
+#: A shorter export (``--export-rows``, the command test) needs its size, the export's own
+#: margin (``EXPORT_FREE_MARGIN``, 1 GiB, M5a rule 53) and this headroom free.
+EXPORT_HEADROOM_BYTES: Final = 64 * 2**20
+#: Upper bound of one exported row's CSV bytes for the free-space check of a shorter export
+#: (the 1 GB file averages 13 B per row).
+EXPORT_ROW_BYTES_MAX: Final = 32
+#: Lines are counted (read back) up to this many rows; the 1 GB file is checked by its size.
+EXPORT_LINES_MAX: Final = 5_000_000
+#: The worker's footprint while it exports stays within its value before plus this (M5a 8.4).
+EXPORT_WORKER_GROWTH_MAX: Final = 64 * 1000 * 1000
+#: The worker's footprint is sampled this often while the export runs.
+EXPORT_SAMPLE_S: Final = 0.2
+#: The 1 GB export may take a while on a slow runner (12.3 s here [EX2]).
+EXPORT_TIMEOUT_S: Final = 300.0
+#: Step 6: the Image tab of /sparse (a worker build at 256 MiB: 96 MiB of written chunks), then
+#: the view at 8 data pixels per device pixel around its written chunk (512, 64) (1024² chunks):
+#: the region decodes the written chunks (511, 63), (512, 64) and (513, 65), 24 MiB, on the I/O
+#: thread (M5a_WAVE_3 W5-A note).
+IMAGE_SPARSE: Final = ("huge_sparse.h5", "/sparse")
+IMAGE_CHUNK: Final = (512, 64)
+IMAGE_CHUNK_SIDE: Final = 1024
+IMAGE_ZOOM: Final = 8
+#: Device pixels a view of factor k leaves out on each axis, so that the controller's outward
+#: snapping keeps ``ceil(rows / target) = k`` (``measure_m5a.VIEW_MARGIN_PX``).
+IMAGE_VIEW_MARGIN_PX: Final = 4
+#: The image phases in which an image has settled (its designed states included).
+IMAGE_SETTLED: Final = ("ready", "stopped", "empty", "error")
+#: Step 7's statistics rows have settled in one of these phases.
+STATS_SETTLED: Final = ("exact", "stopped", "failed", "unavailable", "not_numeric")
+#: The variable the CI memory jobs set: a skipped export step fails the session there (8.6).
+REQUIRE_EXPORT_ENV: Final = "TINYH5_REQUIRE_EXPORT_STEP"
+
 type Wait = Callable[[], bool]
+
+
+@dataclass(frozen=True)
+class LongWait:
+    """A step's wait predicate allowed ``timeout_s`` instead of :data:`STEP_TIMEOUT_S`."""
+
+    pred: Callable[[], bool]
+    timeout_s: float
+
+    def __call__(self) -> bool:
+        return self.pred()
+
+
+def export_free_needed(rows: int) -> int:
+    """Free bytes step 5 needs on the work folder's volume to export ``rows`` rows: 3 GiB for
+    the 1 GB export (13 L-4), else an upper bound of the file plus the export's own 1 GiB
+    margin and some headroom."""
+    if rows >= EXPORT_ROWS:
+        return EXPORT_FREE_BYTES
+    return rows * EXPORT_ROW_BYTES_MAX + 2**30 + EXPORT_HEADROOM_BYTES
 
 
 def viewport_filled(controller: Any, grid: Any) -> bool:
@@ -173,10 +256,14 @@ def session_argv(
     seed: int = SEED,
     budget_mib: int = BUDGET_MIB,
     plot_column: str | None = None,
+    export_rows: int = EXPORT_ROWS,
 ) -> list[str]:
     """The child's command line (run it with the repository as the working directory);
-    ``plot_column`` (``FILE:PATH``) appends the step "plot a column scanned in the worker"."""
+    ``plot_column`` (``FILE:PATH``) appends the step "plot a column scanned in the worker";
+    ``export_rows`` is the row count of step 5's CSV (the command test exports fewer)."""
     extra = [] if plot_column is None else ["--plot-column", str(plot_column)]
+    if int(export_rows) != EXPORT_ROWS:
+        extra += ["--export-rows", str(int(export_rows))]
     return [
         sys.executable,
         "-m",
@@ -240,13 +327,17 @@ class Session:
     #: The plot steps' recorder (:class:`PlotTrack`) and ``--plot-column``'s (file, path).
     track: PlotTrack | None = None
     plot_column: tuple[str, str] | None = None
+    #: The work folder (step 5 writes its CSV there) and step 5's row count.
+    work: Path | None = None
+    export_rows: int = EXPORT_ROWS
 
     def count(self, name: str, what: str) -> None:
         bucket = self.outcomes.setdefault(name, {})
         bucket[what] = bucket.get(what, 0) + 1
 
-    def show(self, key: tuple[str, str]) -> Iterator[Wait]:
-        """Select a dataset in the tree (Data tab) and wait for its viewport or its state."""
+    def show(self, key: tuple[str, str], *, record: bool = True) -> Iterator[Wait]:
+        """Select a dataset in the tree (Data tab) and wait for its viewport or its state;
+        ``record``: count its outcome and open latency (the M3 steps' records)."""
         file_name, path = key
         fid = self.file_ids[file_name]
         window, panel, c = self.window, self.panel, self.controller
@@ -260,12 +351,14 @@ class Session:
             )
         )
         yield lambda: viewport_filled(c, panel.grid)
+        self.shown = key
+        if not record:
+            return
         name = f"{file_name}:{path}"
         self.open_latency.setdefault(name, []).append((time.perf_counter() - t0) * 1e3)
         self.count(name, f"open:{c.phase}")
         if c.phase == "ready":
             self.dims[name] = [int(c.rows.count), int(c.layout.count)]
-        self.shown = key
 
     def jump(self, key: tuple[str, str], *, end: bool) -> Iterator[Wait]:
         """A jump to a random cell (or to the last cell) of ``key``'s dataset, shown first."""
@@ -374,6 +467,22 @@ class PlotTrack:
         worker.submit = submit_spy
         plot = self.services.plot
         plot.failed.connect(self._on_failed)
+        # the M5a services' failures count in every tracked step (8.6: none in steps 5-7)
+        self.services.image.failed.connect(self._on_failed)
+        self.services.export.failed.connect(self._on_failed)
+        self.services.stats.updated.connect(self._on_stats)
+
+    def _on_stats(self, update: Any) -> None:
+        step = self.active
+        if step is None:
+            return
+        for column in getattr(update, "columns", ()):
+            if column.phase == "failed":
+                error = column.error
+                step["failures"].append(
+                    f"stats {column.label}: {getattr(error, 'kind', '?')}: "
+                    f"{getattr(error, 'user_message', '')}"[:300]
+                )
 
     def _note(self, account: str, ok: bool) -> None:
         step = self.active
@@ -673,8 +782,286 @@ def plot_column_step() -> tuple[str, Callable[[Session], Iterator[Wait]]]:
     return (PLOT_COLUMN_STEP, _plot_tracked(PLOT_COLUMN_STEP, _plot_column))
 
 
-#: The session's steps in order (8.6): Milestone 3's three, then Milestone 4's plot steps.
-#: Milestone 5 appends "export 1 GB to CSV".
+# =============================================================================================
+# the Milestone 5a steps (M5a contract 8.6)
+# =============================================================================================
+def _show_on_data_tab(s: Session, key: tuple[str, str]) -> Iterator[Wait]:
+    """Select ``key``'s dataset in the tree with the Data tab shown (the plot steps leave the
+    Plot tab chosen) and wait for its viewport or its designed state."""
+    w = s.window
+    fid = s.file_ids[key[0]]
+    w.navigation().go(fid, key[1])
+    action = w.registry.action("view.center_data")
+    yield action.isEnabled
+    if w.center().page() != "data":
+        action.trigger()
+    yield from s.show(key, record=False)
+
+
+def _select_columns(s: Session, names: tuple[str, ...]) -> None:
+    """The headers of the fields ``names`` of the shown table selected as Ctrl/⌘-clicks select
+    them (the first click selects its column, each Ctrl-click adds a whole-column range)."""
+    from tinyh5.services.gridgeom import CellRange
+
+    gc = s.controller
+    visual: list[int] = []
+    for name in names:
+        logical = next(i for i, col in enumerate(gc.columns) if col.member_path == (name,))
+        at = gc.layout.visual(logical)
+        assert at is not None, f"{name} is hidden"
+        visual.append(int(at))
+    sel = gc.selection
+    rows = int(gc.rows.count)
+    r = sel.current[0]
+    sel.select_cols(visual[0], visual[0])
+    sel.anchor = sel.current = (r, visual[0])
+    for at in visual[1:]:
+        sel.ranges = [*sel.ranges, CellRange(0, rows, at, at + 1)]
+        sel.anchor = sel.current = (r, at)
+
+
+def _count_lines(path: Path) -> tuple[int, str]:
+    """The number of lines of ``path`` and its first line (read in 8 MiB blocks)."""
+    lines = 0
+    first = b""
+    with path.open("rb") as fh:
+        while block := fh.read(8 * 2**20):
+            if not first:
+                first = block.split(b"\n", 1)[0]
+            lines += block.count(b"\n")
+    return lines, first.decode("utf-8", "replace")
+
+
+def _export_csv(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """Step 5 (see the module docstring); every outcome is recorded, the checks are the
+    parent's (``test_memory_session.check_m5a``)."""
+    import shutil
+    import threading
+
+    from tests.system.peakmem import sample
+    from tinyh5.core.util import fmt_bytes
+
+    work = s.work
+    assert work is not None, "the export step needs the work folder"
+    rows = int(s.export_rows)
+    out = work / f"{SERIES_1E9[1].rsplit('/', 1)[-1]}.csv"
+    need = export_free_needed(rows)
+    free = int(shutil.disk_usage(work).free)
+    record.update(rows=rows, free_before=free, free_needed=need, skipped=None, started=False)
+    if free < need:
+        record["skipped"] = (
+            f"{free / 2**30:.2f} GiB free on the work folder's volume, {need / 2**30:.2f} GiB "
+            "needed"
+        )
+        return
+    w = s.window
+    worker = s.services.worker
+    try:
+        yield from _show_on_data_tab(s, SERIES_1E9)
+        action = w.registry.action("data.export")
+        yield action.isEnabled
+        action.trigger()
+        yield lambda: w.export_dialog() is not None
+        dialog = w.export_dialog()
+        assert dialog is not None
+        dialog.set_scope("rows")
+        dialog.format_buttons["csv"].click()
+        dialog.row_numbers_box.setChecked(True)
+        dialog.column_names_box.setChecked(True)
+        dialog.from_field.setText("0")
+        dialog.to_field.setText(str(rows - 1))
+        yield lambda: dialog.row_range() == (0, rows - 1)
+        pid = getattr(worker, "pid", None)
+        before = sample(pid) if pid else None
+        record["worker_before"] = before
+        samples: list[int] = []
+        last = [0.0]
+
+        def note_worker() -> None:
+            now = time.perf_counter()
+            if pid and now - last[0] >= EXPORT_SAMPLE_S:
+                last[0] = now
+                samples.append(int(sample(pid)["current"]))
+
+        t0 = time.perf_counter()
+        record["started"] = bool(dialog.export_to(str(out)))
+        if not record["started"]:
+            record["problem"] = dialog.problem() or dialog.refusal_text()
+            dialog.close()
+            return
+        status = w.status()
+        prefix = f"Exported {rows:,} rows to '{out.name}' ("
+        deadline = t0 + EXPORT_TIMEOUT_S
+
+        def ended() -> bool:
+            note_worker()
+            text = status.notice_text() or ""
+            return (
+                text.startswith((prefix, "Export of "))
+                or bool(w.export_boxes())
+                or time.perf_counter() > deadline
+            )
+
+        yield LongWait(ended, EXPORT_TIMEOUT_S)
+        seconds = time.perf_counter() - t0
+        note_worker()
+        size = out.stat().st_size if out.exists() else None
+        record["seconds"] = round(seconds, 3)
+        record["notice"] = status.notice_text()
+        record["failure_boxes"] = [box.text() for box in w.export_boxes()]
+        record["bytes"] = size
+        record["notice_expected"] = None if size is None else f"{prefix[:-2]} ({fmt_bytes(size)})."
+        record["mb_per_s"] = round(size / 1e6 / seconds, 1) if size and seconds > 0 else None
+        record["worker_samples"] = len(samples)
+        record["worker_current_max"] = max(samples, default=None)
+        record["worker_after"] = sample(pid) if pid else None
+        record["part_files"] = sorted(p.name for p in work.glob("*.tinyh5-part"))
+        if size is not None and rows <= EXPORT_LINES_MAX:
+            record["lines"], record["header"] = _count_lines(out)
+        elif size is not None:
+            with out.open("rb") as fh:
+                record["header"] = fh.readline().decode("utf-8", "replace").rstrip("\n")
+        for box in w.export_boxes():
+            box.close()
+        # deleted at once (13 L-4) on a helper thread: unlinking 1 GB takes about 176 ms here,
+        # which on the UI thread would be the harness's stall, not the application's
+        deleter = threading.Thread(
+            target=out.unlink, kwargs={"missing_ok": True}, name="session-delete", daemon=True
+        )
+        t_delete = time.perf_counter()
+        deleter.start()
+        yield lambda: not deleter.is_alive()
+        record["delete_ms"] = round((time.perf_counter() - t_delete) * 1e3, 1)
+    finally:
+        out.unlink(missing_ok=True)  # a step cut short: deleted here, whatever happened
+        record["deleted"] = not out.exists()
+        record["free_after"] = int(shutil.disk_usage(work).free)
+
+
+def _image_zoom(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """Step 6 (see the module docstring)."""
+    from tinyh5.ui.image.controller import LOADING_SUFFIX
+    from tinyh5.ui.image.model import ViewRect
+
+    w = s.window
+    fid = s.file_ids[IMAGE_SPARSE[0]]
+    path = IMAGE_SPARSE[1]
+    image = s.services.image
+    routes: list[tuple[str, int]] = []
+
+    def on_ready(result: Any) -> None:
+        routes.append((str(result.route), int(result.decode_bytes)))
+
+    image.regionReady.connect(on_ready)
+    try:
+        yield from _show_on_data_tab(s, IMAGE_SPARSE)
+        action = w.registry.action("view.center_image")
+        yield action.isEnabled
+        t0 = time.perf_counter()
+        action.trigger()
+        panel = w.image_panel()
+        c = panel.controller
+        yield lambda: w.center().page() == "image" and panel.current() == (fid, path)
+
+        def complete() -> bool:
+            if c.phase not in IMAGE_SETTLED:
+                return False
+            return c.phase != "ready" or (
+                not c.approximate and not c.mapping_pending() and panel.canvas() is not None
+            )
+
+        yield complete
+        opened = c.opened
+        record.update(
+            phase=str(c.phase),
+            flow=None if opened is None else str(opened.flow),
+            factors=None if opened is None else list(opened.factors),
+            complete_s=round(time.perf_counter() - t0, 3),
+            status_complete=c.status_text(),
+        )
+        canvas = panel.canvas()
+        if c.phase != "ready" or canvas is None or opened is None:
+            return
+        rows, cols = int(opened.rows), int(opened.cols)
+        th, tw = canvas.device_target()
+        h = float(IMAGE_ZOOM * max(1, th - IMAGE_VIEW_MARGIN_PX))
+        wd = float(IMAGE_ZOOM * max(1, tw - IMAGE_VIEW_MARGIN_PX))
+        side = IMAGE_CHUNK_SIDE
+        centre = (IMAGE_CHUNK[0] * side + side // 2, IMAGE_CHUNK[1] * side + side // 2)
+
+        def start(mid: int, span: float, extent: int) -> float:
+            if span >= extent:
+                return (extent - span) / 2.0
+            return float(min(max(0, math.floor(mid - span / 2.0)), math.floor(extent - span)))
+
+        r0, c0 = start(centre[0], h, rows), start(centre[1], wd, cols)
+        routes.clear()
+        t1 = time.perf_counter()
+        canvas.set_view_rect(ViewRect(r0, r0 + h, c0, c0 + wd))
+        yield _elapsed(20)  # the controller hears of the range and asks for its region
+        yield lambda: not c.mapping_pending() and LOADING_SUFFIX not in c.status_text()
+        d = c.detail
+        record.update(
+            device_target=[int(th), int(tw)],
+            view=[r0, r0 + h, c0, c0 + wd],
+            detail_s=round(time.perf_counter() - t1, 3),
+            detail=None
+            if d is None
+            else {
+                "r0": int(d.r0),
+                "c0": int(d.c0),
+                "kr": int(d.kr),
+                "kc": int(d.kc),
+                "shape": [int(n) for n in d.values.shape],
+            },
+            routes=[list(r) for r in routes],
+            no_room=bool(c.no_room),
+            status=c.status_text(),
+        )
+    finally:
+        with contextlib.suppress(RuntimeError, TypeError):
+            image.regionReady.disconnect(on_ready)
+
+
+def _column_stats(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """Step 7 (see the module docstring)."""
+    w = s.window
+    t0 = time.perf_counter()
+    yield from _show_on_data_tab(s, PLOT_TABLE)
+    _select_columns(s, PLOT_COLUMNS)
+    action = w.registry.action("view.column_stats")
+    yield action.isEnabled
+    if not action.isChecked():
+        action.trigger()
+    ctl = w.stats_controller()
+    names = list(PLOT_COLUMNS)
+
+    def settled() -> bool:
+        rows = ctl.rows
+        return (
+            ctl.active
+            and not ctl.pending()
+            and [r.label for r in rows] == names
+            and all(r.phase in STATS_SETTLED for r in rows)
+        )
+
+    yield settled
+    record["stats_s"] = round(time.perf_counter() - t0, 3)
+    record["rows"] = [
+        {
+            "label": r.label,
+            "phase": str(r.phase),
+            "rows_done": int(r.rows_done),
+            "rows_total": int(r.rows_total),
+            "count": None if r.stats is None else int(r.stats.n_finite),
+        }
+        for r in ctl.rows
+    ]
+    record["pane_visible"] = bool(w.stats_pane().isVisible())
+
+
+#: The session's steps in order (8.6): Milestone 3's three, Milestone 4's plot steps, then
+#: Milestone 5a's export, image and statistics steps.
 STEPS: list[tuple[str, Callable[[Session], Iterator[Wait]]]] = [
     ("show the six datasets", step_show_datasets),
     ("jumps", step_jumps),
@@ -683,6 +1070,9 @@ STEPS: list[tuple[str, Callable[[Session], Iterator[Wait]]]] = [
     (PLOT_STEPS[1], _plot_tracked(PLOT_STEPS[1], _zoom_table)),
     (PLOT_STEPS[2], _plot_tracked(PLOT_STEPS[2], _histogram)),
     (PLOT_STEPS[3], _plot_tracked(PLOT_STEPS[3], _series_1e9)),
+    (M5A_STEPS[0], _plot_tracked(M5A_STEPS[0], _export_csv)),
+    (M5A_STEPS[1], _plot_tracked(M5A_STEPS[1], _image_zoom)),
+    (M5A_STEPS[2], _plot_tracked(M5A_STEPS[2], _column_stats)),
 ]
 
 
@@ -753,7 +1143,15 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="FILE:PATH: append the step 'plot a column scanned in the worker' (measure_m4)",
     )
+    parser.add_argument(
+        "--export-rows",
+        type=int,
+        default=EXPORT_ROWS,
+        help="rows of step 5's CSV export of /series_1e9 (default: the 1 GB file of 8.6)",
+    )
     args = parser.parse_args(argv)
+    if not 1 <= args.export_rows <= 1_000_000_000:
+        parser.error("--export-rows takes 1 to 1,000,000,000 rows")
     column_file: Path | None = None
     column_key: tuple[str, str] | None = None
     if args.plot_column:
@@ -848,6 +1246,7 @@ def main(argv: list[str] | None = None) -> int:
         "datasets": [f"{f}:{p}" for f, p in datasets],
         "steps": [name for name, _ in steps],
         "plot_column": args.plot_column,
+        "export_rows": args.export_rows,
         "env": {k: os.environ.get(k) for k in (*MALLOC_KEYS, CHILD_HOOK_ENV)},
         "errors": [],
     }
@@ -865,7 +1264,7 @@ def main(argv: list[str] | None = None) -> int:
     def elapsed_since(t0: float) -> Callable[[], bool]:
         return lambda: time.perf_counter() - t0 >= WARMUP_S
 
-    def script() -> Iterator[Wait]:
+    def script() -> Generator[Wait]:
         # 1. the worker ready, a warm-up with both fonts painted, then the baseline
         yield lambda: services.worker.state == "ready"
         labels = []
@@ -917,6 +1316,8 @@ def main(argv: list[str] | None = None) -> int:
             mem,
             track=track,
             plot_column=column_key,
+            work=work,
+            export_rows=args.export_rows,
         )
         # 3. the steps, under the watchdog (each stall is named by the step it fell in)
         dog.start()
@@ -973,6 +1374,10 @@ def main(argv: list[str] | None = None) -> int:
 
     def finish() -> None:
         timer.stop()
+        try:  # a step cut short (a timeout) runs its finally now: step 5 deletes its file
+            gen.close()
+        except Exception:
+            result["errors"].append(traceback.format_exc()[-3000:])
         try:
             result["worker_states"] = list(worker_states)  # before shutdown stops the worker
             window.release()
@@ -980,6 +1385,12 @@ def main(argv: list[str] | None = None) -> int:
             result["clean_shutdown"] = bool(services.shutdown(2.0))
         except Exception:
             result["errors"].append(traceback.format_exc()[-3000:])
+        # an export cut short may have been renamed into place after its step gave up (13 L-4:
+        # nothing large stays); the quit cancels running exports and deletes their part files
+        left = [*work.glob("*.csv"), *work.glob("*.tinyh5-part")]
+        for path in left:
+            path.unlink(missing_ok=True)
+        result["work_left"] = sorted(path.name for path in left)
         try:
             result["logged_errors"] = errors.records[:20]
             result["logged_error_count"] = len(errors.records)
@@ -993,7 +1404,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             if waiting[0]():
                 waiting[0] = next(gen)
-                deadline[0] = time.perf_counter() + STEP_TIMEOUT_S
+                allowed = getattr(waiting[0], "timeout_s", STEP_TIMEOUT_S)
+                deadline[0] = time.perf_counter() + float(allowed)
             elif time.perf_counter() > deadline[0]:
                 result["errors"].append(
                     f"a step waited more than {STEP_TIMEOUT_S:.0f} s: phase {controller.phase}, "
@@ -1001,6 +1413,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"{len(controller.in_flight)}; plot {plot_panel.current()} phase "
                     f"{plot_panel.controller.phase} status {plot_panel.controller.status_text()!r}"
                     f"; last I/O jobs {[t.label for t in services.io.trace()[-8:]]}"
+                    f"; tracked step {json.dumps(track.active, default=str)[:2000]}"
                 )
                 finish()
         except StopIteration:

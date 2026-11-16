@@ -89,6 +89,40 @@ The plot's step jobs (M4 contract 3.7, 4.2.6):
   a time or duration series is placed relative to its first finite value
   (:func:`series_origin`), the origin its ``SeriesInfo.axis`` has.
 
+The data export (Milestone 5a contract 3.6, 3.7):
+
+* ``EXPORT`` (``WRequest.spec`` an ``export_types.ExportSpec``, METADATA) is a step job of the
+  same shape: ``export_jobs.plan_export`` (a step; a matrix gets the written tiles of the
+  grid's plane, ``Slicer.plane_tiles`` along ``(row_dim, col_dim)``, as its ``TileMap``, so
+  unwritten tiles are never read), then one ``export_jobs.export_step`` per step (a header
+  piece, a read, a format or write step, the flush, the ``fsync``), a ``DataExportProgress``
+  yielded when its cadence is due, then ``finish_export`` as a step of its own (the part file
+  is closed and renamed onto the target there with ``os.replace``, so a CANCEL read between
+  the sync and the finish leaves the target untouched); the reply is the ``DataExportDone``. The
+  generator's ``finally`` calls ``abort_export``, which deletes the part file unless the export
+  finished: a cancelled, failed or closed export (``CLOSE_FILE``, ``close_all`` at SHUTDOWN)
+  leaves no part file. Only a process killed in the middle of an export leaves one, which the
+  UI process's ``ExportService`` deletes (``job_export_cleanup``).
+
+The Image tab's step jobs (Milestone 5a contract 3.3, 3.4, 3.7), both on ``image_scan``:
+
+* ``IMAGE_OVERVIEW`` (``WRequest.spec`` an ``image_types.OverviewSpec``, METADATA): the plan (a
+  step: the dataset's column spec and the plane's written tiles, ``Slicer.plane_tiles`` along
+  ``(row_dim, col_dim)`` with the colour dimension of an RGB image, so unwritten tiles are never
+  read and bands without a written tile are finished by arithmetic), then one
+  ``image_scan.overview_step`` per step (one read of one tile, batch or window), each yielding
+  the ``OverviewPart`` when its cadence is due (``None`` otherwise); the reply is the
+  ``OverviewDone`` with the rows not yet sent and the plane's exact statistics.
+* ``IMAGE_REGION`` (``WRequest.spec`` an ``image_types.RegionRequest``, VISIBLE): the same plan
+  for the region's box at ``(kr, kc)``, then one ``image_scan.region_step`` per step; after
+  every step the band it finished leaves at once as a ``WProgress(RegionPart)`` (never
+  throttled), and after the last step the rows still waiting go out one band per step, so the
+  child never holds a whole region, only one band accumulator and that band's rows (3.4 #4).
+  The reply is the ``RegionResult`` with ``values=None`` and ``route="worker"``.
+* Both close their state (and its ``read_scratch`` reservation) in the generator's ``finally``;
+  a plan or step refused for memory is retried once after making room, as a scan's is, and a
+  refusal that stands is the job's ``BudgetExceededError`` (with ``required_raise``).
+
 Every exception is converted to an :class:`ErrorInfo` here, where it was raised; the reply
 holds only plain values.
 """
@@ -137,8 +171,8 @@ from tinyh5.core.nodeinfo import (
 )
 from tinyh5.core.pyramidfile import PyramidWriter
 from tinyh5.core.refs import locate_addresses
-from tinyh5.core.slicer import ReadRequest, Slicer
-from tinyh5.services import plot_scan
+from tinyh5.core.slicer import PlaneTiles, ReadRequest, Slicer
+from tinyh5.services import export_jobs, image_scan, plot_scan
 from tinyh5.services.badges import BadgeRows, compute_badges
 from tinyh5.services.colspec import (
     CONVENTION_NAMES,
@@ -148,6 +182,14 @@ from tinyh5.services.colspec import (
 )
 from tinyh5.services.describe import PREVIEW_CHARS, decode_bytes, display_text, format_value
 from tinyh5.services.errorinfo import ErrorInfo, error_info, plain_error, strip_exception
+from tinyh5.services.export_types import DataExportDone, ExportSpec
+from tinyh5.services.image_types import (
+    ImageShape,
+    OverviewDone,
+    OverviewSpec,
+    RegionRequest,
+    RegionResult,
+)
 from tinyh5.services.io_context import (
     ATTR_TEXT_MAX,
     ROOT_ATTR_VALUE_LIMIT,
@@ -1152,7 +1194,13 @@ class WorkerLoop:
             return self._scan_job(job)
         if op is WOp.M4_RANGE:
             return self._range_job(job)
-        raise ValueError(f"{op} is not a step job")  # pragma: no cover  (STEP_OPS is closed)
+        if op is WOp.EXPORT:
+            return self._export_job(job)
+        if op is WOp.IMAGE_OVERVIEW:
+            return self._overview_job(job)
+        if op is WOp.IMAGE_REGION:
+            return self._region_job(job)
+        raise ValueError(f"{op} is not a step job this worker runs")
 
     def _step_slicer(self) -> Slicer:
         """The child Slicer (READ_CELL's), created on first use."""
@@ -1280,6 +1328,207 @@ class WorkerLoop:
             if spec.allow_temporary_budget > 0:
                 self._release_raised(job.path, refs)
 
+    def _export_job(self, job: _Job) -> Generator[object, None, object]:
+        """``EXPORT``: the plan (a step), then one ``export_step`` per step, each yielding the
+        progress when its cadence is due (``None`` otherwise), then the finish as a step of its
+        own; returns the ``DataExportDone``. The ``finally`` deletes the part file of an export
+        that did not finish (module docstring)."""
+        req = job.request
+        spec = req.spec
+        if not isinstance(spec, ExportSpec):
+            raise ValueError("an EXPORT request carries an export_types.ExportSpec")
+        self.check()
+        slicer = self._step_slicer()
+        handle = self._handle_for(req)
+        self._make_room(job.path)
+        state: export_jobs.ExportState | None = None
+        try:
+            state = self._with_room(
+                job.path, functools.partial(self._plan_export, slicer, handle, spec)
+            )
+            del handle  # each step takes the handle afresh (no handle held between steps)
+            yield None
+            while True:
+                step = functools.partial(
+                    export_jobs.export_step,
+                    state,
+                    slicer,
+                    self._handle_for(req),
+                    check=self.check,
+                )
+                more = self._with_room(job.path, step)
+                del step
+                if not more:
+                    break
+                yield export_jobs.export_progress(state, now=time.monotonic())
+            yield None  # the sync step ended; the finish (os.replace) is a step of its own
+            done: DataExportDone = export_jobs.finish_export(state)
+            return done
+        finally:
+            if state is not None:
+                export_jobs.abort_export(state)
+            if spec.allow_temporary_budget > 0:
+                self._release_raised_paths(job.path, (spec.path,))
+
+    @staticmethod
+    def _plan_export(
+        slicer: Slicer, handle: FileHandle, spec: ExportSpec
+    ) -> export_jobs.ExportState:
+        """``export_jobs.plan_export`` with the written tiles of the grid's plane of a matrix
+        (``Slicer.plane_tiles`` along ``(row_dim, col_dim)`` at the grid's slice; no channel
+        dimension) as its ``TileMap``. Records, vectors, scalars and an NPY of every dimension
+        get none, and so does a matrix whose listing fails (every tile then counts as written,
+        which reads more but writes the same bytes); a changed or gone file and a memory
+        refusal still raise (the latter is retried after making room)."""
+        ss = spec.slice_spec
+        tiles: export_jobs.TileMap | None = None
+        if ss.row_dim >= 0 and ss.col_dim is not None and not (spec.all_dims and spec.fmt == "npy"):
+            try:
+                tiles = slicer.plane_tiles(
+                    handle, spec.path, dims=(ss.row_dim, ss.col_dim), index=ss.index
+                )
+            except (FileChangedError, FileGoneError, BudgetExceededError):
+                raise
+            except TinyH5Error as exc:
+                log.debug("the written tiles of %s are not listed", spec.path, exc_info=True)
+                strip_exception(exc)
+                tiles = None
+        return export_jobs.plan_export(slicer, handle, spec, tiles=tiles)
+
+    def _overview_job(self, job: _Job) -> Generator[object, None, object]:
+        """``IMAGE_OVERVIEW``: the plan (a step, which hands out the rows of the bands it
+        finished by arithmetic when they are due), then one ``overview_step`` per step, each
+        yielding the ``OverviewPart`` when its cadence is due (``None`` otherwise); returns the
+        ``OverviewDone`` (module docstring)."""
+        req = job.request
+        spec = req.spec
+        if not isinstance(spec, OverviewSpec):
+            raise ValueError("an IMAGE_OVERVIEW request carries an image_types.OverviewSpec")
+        self.check()
+        slicer = self._step_slicer()
+        handle = self._handle_for(req)
+        self._make_room(job.path)
+        state: image_scan.OverviewState | None = None
+        try:
+            state = self._with_room(
+                job.path,
+                functools.partial(self._plan_overview, slicer, handle, job.path, spec),
+            )
+            del handle  # each step takes the handle afresh (no handle held between steps)
+            yield image_scan.overview_part(state, now=time.monotonic())
+            while True:
+                step = functools.partial(
+                    image_scan.overview_step, state, slicer, self._handle_for(req), check=self.check
+                )
+                more = self._with_room(job.path, step)
+                del step
+                if not more:
+                    break
+                yield image_scan.overview_part(state, now=time.monotonic())
+            done: OverviewDone = image_scan.overview_done(state)
+            return done
+        finally:
+            if state is not None:
+                image_scan.close_overview(state)
+            if spec.allow_temporary_budget > 0:
+                self._release_raised_paths(job.path, (spec.path,))
+
+    def _region_job(self, job: _Job) -> Generator[object, None, object]:
+        """``IMAGE_REGION``: the plan (a step), then one ``region_step`` per step, each yielding
+        the band it finished as a ``RegionPart`` (``None`` when none finished), then the rows
+        still waiting one band per step; returns the ``RegionResult`` (``values=None``,
+        ``route="worker"``). The child holds one band at most (module docstring)."""
+        req = job.request
+        spec = req.spec
+        if not isinstance(spec, RegionRequest):
+            raise ValueError("an IMAGE_REGION request carries an image_types.RegionRequest")
+        self.check()
+        slicer = self._step_slicer()
+        handle = self._handle_for(req)
+        self._make_room(job.path)
+        state: image_scan.RegionState | None = None
+        try:
+            state = self._with_room(
+                job.path,
+                functools.partial(self._plan_region, slicer, handle, job.path, spec),
+            )
+            del handle  # each step takes the handle afresh (no handle held between steps)
+            yield image_scan.region_part(state)
+            while True:
+                step = functools.partial(
+                    image_scan.region_step, state, slicer, self._handle_for(req), check=self.check
+                )
+                more = self._with_room(job.path, step)
+                del step
+                if not more:
+                    break
+                yield image_scan.region_part(state)
+            while (part := image_scan.region_part(state)) is not None:
+                yield part
+                del part
+            result: RegionResult = image_scan.region_result(state, route="worker")
+            return result
+        finally:
+            if state is not None:
+                image_scan.close_region(state)
+            if spec.allow_temporary_budget > 0:
+                self._release_raised_paths(job.path, (spec.path,))
+
+    def _plan_overview(
+        self, slicer: Slicer, handle: FileHandle, file: str, spec: OverviewSpec
+    ) -> image_scan.OverviewState:
+        """``image_scan.plan_overview`` with the dataset's column spec and the plane's written
+        tiles (:meth:`_image_inputs`)."""
+        column, tiles = self._image_inputs(slicer, handle, file, spec.path, spec.shape, spec.index)
+        return image_scan.plan_overview(slicer, handle, spec, column=column, tiles=tiles)
+
+    def _plan_region(
+        self, slicer: Slicer, handle: FileHandle, file: str, spec: RegionRequest
+    ) -> image_scan.RegionState:
+        """``image_scan.plan_region`` on the worker route (finished rows handed out band by
+        band, never kept), with the inputs of :meth:`_image_inputs`."""
+        column, tiles = self._image_inputs(slicer, handle, file, spec.path, spec.shape, spec.index)
+        return image_scan.plan_region(
+            slicer, handle, spec, column=column, tiles=tiles, keep_rows=False
+        )
+
+    def _image_inputs(  # noqa: PLR0917  (the job's context)
+        self,
+        slicer: Slicer,
+        handle: FileHandle,
+        file: str,
+        path: str,
+        shape: ImageShape,
+        index: tuple[int, ...],
+    ) -> tuple[ColumnSpec, PlaneTiles | None]:
+        """The image dataset's one column spec (built once per open file, as the grid builds it)
+        and the written tiles of its plane at ``index`` (the colour dimension read whole for
+        RGB). A listing that fails for another reason than a changed or gone file or a memory
+        refusal counts every tile as written (more reads, the same pixels)."""
+        key = (file, path)
+        columns = self._columns.get(key)
+        if columns is None:
+            columns = dataset_columns(slicer, handle, path, self.budget, check=self.check)
+            self._columns[key] = columns
+        if not columns:
+            raise ObjectNotFoundError(path, detail=f"'{path}' has no values to show as an image")
+        tiles: PlaneTiles | None
+        try:
+            tiles = slicer.plane_tiles(
+                handle,
+                path,
+                dims=(shape.row_dim, shape.col_dim),
+                index=index,
+                channel_dim=shape.channel_dim,
+            )
+        except (FileChangedError, FileGoneError, BudgetExceededError):
+            raise
+        except TinyH5Error as exc:
+            log.debug("the written tiles of %s are not listed", path, exc_info=True)
+            strip_exception(exc)
+            tiles = None
+        return columns[0], tiles
+
     def _columns_of(
         self, slicer: Slicer, handle: FileHandle, file: str, refs: Sequence[ColumnRef]
     ) -> list[ColumnSpec]:
@@ -1353,10 +1602,14 @@ class WorkerLoop:
     def _release_raised(self, file: str, refs: Iterable[ColumnRef]) -> None:
         """Give back a chunk cache an approved raise made for these datasets (READ_CELL's
         rule: the raise was for this job only)."""
+        self._release_raised_paths(file, {ref.path for ref in refs})
+
+    def _release_raised_paths(self, file: str, paths: Iterable[str]) -> None:
+        """:meth:`_release_raised` for dataset paths."""
         entry = self._files.get(file)
         if entry is None or not entry.handle.is_open:
             return
-        for path in {ref.path for ref in refs}:
+        for path in dict.fromkeys(paths):
             try:
                 entry.handle.release_raised_cache(path)
             except Exception as exc:

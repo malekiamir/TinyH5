@@ -3,6 +3,9 @@
 (``add_ui_trace``), and the overlay's grid paint line (last and p95 paint times). Milestone 4
 (4.5.6): the plot panel's ``PaintTrace`` beside the grid's, so stalls read "UI plot … ms", and
 the overlay's plot paint line (``DebugOverlay.set_plot_trace``; export renders are not frames).
+Milestone 5a (4.5 #6-#7, 8.2): the image panel's ``PaintTrace`` beside them, so stalls read
+"UI image … ms", and the overlay's "Image paint" line before the plot's
+(``DebugOverlay.set_image_trace``; the canvas's PNG export renders are not frames).
 
 The self-test busy-waits 120 ms inside a slot (the stall it must see); ``qtbot.wait`` is used
 only as the watchdog's measuring window (8 General). Limits come from ``tests/timing.py``:
@@ -33,6 +36,7 @@ from tinyh5.services.io_service import IoService
 from tinyh5.services.requests import CancelToken, Priority, TaskTrace
 from tinyh5.ui import watchdog as watchdog_module
 from tinyh5.ui.debug_overlay import (
+    IMAGE_NOT_PAINTS,
     NOT_PAINTS,
     PLOT_NOT_PAINTS,
     REFRESH_MS,
@@ -556,3 +560,127 @@ def test_overlay_shows_the_plots_paint_times_beside_the_grids(
     overlay.set_active(True)
     assert overlay.text().splitlines()[-2].startswith("Plot paint last 12.2 ms (plot)")
     overlay.set_active(False)
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5a: the image's paint trace (4.5 #6-#7)
+# ---------------------------------------------------------------------------------------------
+def test_stalls_are_attributed_to_the_images_paint_trace(qtbot: QtBot) -> None:
+    """M5a 4.5 #6: the window registers the image panel's PaintTrace next to the grid's and the
+    plot's; a stall during an image frame reads "UI image … ms" (a PNG export's render "UI image
+    export … ms"), after the labels of the sources added before it; removing it leaves the
+    others."""
+    grid = PaintTrace()
+    plot = PaintTrace()
+    image = PaintTrace()
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS, stall_ms=50.0)
+    wd.add_ui_trace(grid.entries)
+    wd.add_ui_trace(plot.entries)
+    wd.add_ui_trace(image.entries)
+
+    def slot() -> None:
+        t0 = time.perf_counter_ns()
+        image.record("image", t0 - 10**10, 30.0)  # an old frame: not attributed
+        plot.record("plot", t0, 3.0)
+        image.record("image", t0, 61.0)
+        image.record("image", t0 + 62_000_000, 41.5)
+        image.record("image export", t0 + 1_000_000, 70.0)
+        _busy(BUSY_MS)
+
+    report = _measure_busy_slot(qtbot, wd, slot)
+    attributed = [s for s in report.stalls if s.tasks]  # a loaded machine may add an empty one
+    assert len(attributed) == 1, _describe(report)
+    assert attributed[0].tasks == (
+        "UI plot 3.0 ms",
+        "UI image 2× 102.5 ms",
+        "UI image export 70.0 ms",
+    )
+    wd.remove_ui_trace(image.entries)
+
+    def without_image() -> None:
+        t0 = time.perf_counter_ns()
+        grid.record("cells", t0, 2.0)
+        image.record("image", t0, 70.0)  # no longer read
+        _busy(BUSY_MS)
+
+    report = _measure_busy_slot(qtbot, wd, without_image)
+    attributed = [s for s in report.stalls if s.tasks]
+    assert len(attributed) == 1, _describe(report)
+    assert attributed[0].tasks == ("UI cells 2.0 ms",)
+
+
+def test_paint_summary_of_the_images_frames() -> None:
+    """The image canvas records frames as "image" and PNG export renders as "image export"
+    (M5a 4.4.2): only frames count."""
+    from tinyh5.ui.image.canvas import TRACE_EXPORT, TRACE_PART
+
+    assert (TRACE_PART, TRACE_EXPORT) == ("image", "image export")
+    assert frozenset({TRACE_EXPORT}) == IMAGE_NOT_PAINTS
+    assert IMAGE_NOT_PAINTS.isdisjoint(NOT_PAINTS | PLOT_NOT_PAINTS)
+    entries = [("image", i, float(i)) for i in range(1, 41)]
+    entries.append(("image export", 100, 900.0))
+    assert (
+        paint_summary(entries, not_paints=IMAGE_NOT_PAINTS)
+        == "last 40.0 ms (image) · p95 38.0 ms · 40 paints"
+    )
+    assert paint_summary([("image export", 1, 5.0)], not_paints=IMAGE_NOT_PAINTS) == (
+        "no paints yet"
+    )
+
+
+def test_overlay_shows_the_images_paint_times_before_the_plots(
+    qtbot: QtBot, icons_theme: IconsTheme, caplog: pytest.LogCaptureFixture
+) -> None:
+    """M5a 4.5 #7: an "Image paint …" line before "Plot paint …" (the grid's stays last), from
+    ``set_image_trace`` or the constructor's ``image_trace``; a failing source is dropped with
+    a warning, ``None`` disconnects it."""
+    parent = QWidget()
+    qtbot.addWidget(parent)
+    parent.resize(800, 400)
+    parent.show()
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS)
+    grid = PaintTrace()
+    plot = PaintTrace()
+    image = PaintTrace()
+    overlay = DebugOverlay(
+        parent, wd, theme=icons_theme.theme, paint_trace=grid.entries, plot_trace=plot.entries
+    )
+    overlay.set_active(True)
+    assert overlay.text().splitlines()[-3:] == [
+        "Image paint not connected",
+        "Plot paint no paints yet",
+        "Grid paint no paints yet",
+    ]
+    overlay.set_image_trace(image.entries)  # an active overlay shows it at once
+    assert overlay.text().splitlines()[-3] == "Image paint no paints yet"
+    image.record("image", time.perf_counter_ns(), 9.75)
+    image.record("image export", time.perf_counter_ns(), 260.0)
+    plot.record("plot", time.perf_counter_ns(), 12.25)
+    qtbot.waitUntil(lambda: "last 9.8 ms (image)" in overlay.text(), timeout=5 * REFRESH_MS)
+    assert overlay.text().splitlines()[-3:] == [
+        "Image paint last 9.8 ms (image) · p95 9.8 ms · 1 paint",
+        "Plot paint last 12.2 ms (plot) · p95 12.2 ms · 1 paint",
+        "Grid paint no paints yet",
+    ]
+    assert overlay.accessibleDescription() == overlay.text()
+
+    def broken() -> list[tuple[str, int, float]]:
+        raise RuntimeError("the image panel is gone")
+
+    with caplog.at_level(logging.WARNING, logger="tinyh5.ui.debug_overlay"):
+        overlay.set_image_trace(broken)
+    assert overlay.text().splitlines()[-3] == "Image paint not connected"
+    assert overlay.text().splitlines()[-2].startswith("Plot paint last 12.2 ms")
+    assert [r.getMessage() for r in caplog.records] == ["reading the image's paint trace failed"]
+    overlay.set_image_trace(image.entries)
+    overlay.set_image_trace(None)  # the window released the panel
+    assert overlay.text().splitlines()[-3] == "Image paint not connected"
+    overlay.set_active(False)
+    overlay.set_image_trace(image.entries)  # a hidden overlay reads it on its next refresh
+    overlay.set_active(True)
+    assert overlay.text().splitlines()[-3].startswith("Image paint last 9.8 ms (image)")
+    overlay.set_active(False)
+    wired = DebugOverlay(parent, wd, theme=icons_theme.theme, image_trace=image.entries)
+    wired.set_active(True)
+    assert "Image paint last 9.8 ms (image)" in wired.text()
+    wired.set_active(False)

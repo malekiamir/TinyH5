@@ -24,6 +24,16 @@ each) with the command and environment of :func:`~tests.system.session_main.sess
   to ``/contig_200g`` the worker's step jobs gone within 3 s with its pid unchanged. The wave-3b
   gate measured Σ peaks − Σ baselines = 0.597-0.621 × budget with these steps (M3's three alone:
   0.276-0.283 ×).
+* The Milestone 5a steps (M5a 8.6, :func:`check_m5a`), with the same rule (no budget refusal,
+  no failure of the plot, image, statistics or export service, the worker's pid unchanged):
+  "export 1 GB to CSV" wrote exactly 1,037,615,190 bytes [EX2] (a shorter ``export_rows`` run:
+  one line per row plus the header), announced them with 5.3's done notice, left no part file,
+  deleted the file and kept the worker's footprint within its value before the export + 64 MB
+  (8.4); it may be skipped for want of free disk (3 GiB on the work folder's volume, 13 L-4),
+  which fails the session only when ``TINYH5_REQUIRE_EXPORT_STEP=1`` (the CI memory jobs);
+  "image overview and zoom" built ``/sparse``'s overview in the worker and drew the detail of
+  its written chunk (512, 64) at 8 data pixels per device pixel from the I/O thread; "column
+  statistics" ended with ``id``, ``value`` and ``ts`` exact.
 * With ``TINYH5_EXPECT_MEMORY_CAP`` set (the CI ``memory-cap`` job runs pytest inside a
   ``systemd-run --scope -p MemoryMax=768M -p MemorySwapMax=0`` scope), the cgroup's
   ``memory.max`` equals it and ``memory.events`` reports no OOM kill.
@@ -32,8 +42,8 @@ each) with the command and environment of :func:`~tests.system.session_main.sess
 job runs the session both ways to record Linux ``VmHWM`` and ``memory.peak`` with and without
 the glibc variables, 11.3 #2); ``TINYH5_SESSION_SEED`` changes the seed. The JSON is copied to
 ``memory-session-{platform}-{malloc|nomalloc}.json`` in ``TINYH5_SESSION_JSON_DIR`` (CI uploads
-it; default: the test's temp folder) with the parent's swap and load before and after.
-Wall time about 25 s per session [TS4].
+it; default: the test's temp folder) with the parent's swap, load and free disk before and
+after. Wall time about 40 s per session with the 1 GB export (25 s for M4's steps [TS4]).
 """
 
 from __future__ import annotations
@@ -49,19 +59,25 @@ from typing import Any, Final
 
 import pytest
 
-from tests.conftest import FixtureStore
+from tests.conftest import FixtureStore, free_disk_bytes
 from tests.system.session_main import (
     BUDGET_MIB,
     DATASETS,
+    EXPORT_BYTES,
+    EXPORT_ROWS,
+    EXPORT_WORKER_GROWTH_MAX,
     HIST_BINS,
     HIST_COUNT,
     HIST_FIELD,
+    IMAGE_ZOOM,
     JUMPS,
     LEAVE_TO,
     LEAVE_WAIT_S,
     LIMIT_FACTOR,
+    M5A_STEPS,
     PLOT_COLUMNS,
     PLOT_STEPS,
+    REQUIRE_EXPORT_ENV,
     SEED,
     session_argv,
     session_env,
@@ -96,9 +112,18 @@ def fixtures_root(fixtures: FixtureStore) -> Path:
     return roots.pop()
 
 
-def machine() -> dict[str, Any]:
-    """Swap in use and the load average (8.4: reported with every timed run)."""
+#: The header line of step 5's CSV (row numbers and the column's name).
+EXPORT_HEADER: Final = "row,series_1e9"
+#: The routes of a detail region that read the stored pixels (step 6: the I/O thread's).
+IO_ROUTE: Final = "io"
+
+
+def machine(folder: Path | None = None) -> dict[str, Any]:
+    """Swap in use, the load average and the free disk of ``folder``'s volume (8.4: reported
+    with every timed run; 8.6: the export step's disk check)."""
     out: dict[str, Any] = {"time": time.strftime("%H:%M:%S")}
+    if folder is not None:
+        out["free_disk_gb"] = round(free_disk_bytes(folder) / 2**30, 2)
     try:
         import psutil
 
@@ -113,12 +138,25 @@ def machine() -> dict[str, Any]:
 
 
 def run_session(
-    fixtures: FixtureStore, tmp_path: Path, *, jumps: int, malloc: bool, seed: int = SEED
+    fixtures: FixtureStore,
+    tmp_path: Path,
+    *,
+    jumps: int,
+    malloc: bool,
+    seed: int = SEED,
+    export_rows: int = EXPORT_ROWS,
 ) -> tuple[dict[str, Any], subprocess.CompletedProcess[str]]:
     """Run the child with the CI command and environment; returns its JSON and the process."""
     out = tmp_path / "session.json"
-    argv = session_argv(out, fixtures_root(fixtures), tmp_path / "work", jumps=jumps, seed=seed)
-    before = machine()
+    argv = session_argv(
+        out,
+        fixtures_root(fixtures),
+        tmp_path / "work",
+        jumps=jumps,
+        seed=seed,
+        export_rows=export_rows,
+    )
+    before = machine(tmp_path)
     t0 = time.perf_counter()
     proc = subprocess.run(
         argv,
@@ -140,7 +178,7 @@ def run_session(
         "rc": proc.returncode,
         "wall_s": round(wall, 2),
         "before": before,
-        "after": machine(),
+        "after": machine(tmp_path),
         "malloc_env": malloc,
         "strict": strict(),
         "parent_cgroup": _parent_cgroup(),
@@ -185,7 +223,22 @@ def summary(result: dict[str, Any]) -> str:
         f"stalls; steps {result.get('steps_wall_s')} s, child {result.get('wall_s')} s; swap "
         f"{run.get('before', {}).get('swap_used_mb')} -> {run.get('after', {}).get('swap_used_mb')}"
         f" MB, load {run.get('before', {}).get('load')} -> {run.get('after', {}).get('load')}; "
+        f"free disk {run.get('before', {}).get('free_disk_gb')} -> "
+        f"{run.get('after', {}).get('free_disk_gb')} GiB; {_export_brief(result)}; "
         f"cgroup {result.get('cgroup')}"
+    )
+
+
+def _export_brief(result: dict[str, Any]) -> str:
+    """Step 5 in a few words (the summary line)."""
+    step = next((s for s in result.get("plot", ()) if s.get("step") == M5A_STEPS[0]), None)
+    if step is None:
+        return "no export step"
+    if step.get("skipped"):
+        return f"export skipped ({step['skipped']})"
+    return (
+        f"export {step.get('rows', 0):,} rows: {step.get('bytes')} B in {step.get('seconds')} s "
+        f"({step.get('mb_per_s')} MB/s)"
     )
 
 
@@ -195,6 +248,7 @@ def check_session(result: dict[str, Any], *, jumps: int) -> None:
     assert result["errors"] == [], f"{text}\n{result['errors']}"
     assert result.get("logged_error_count") == 0, result.get("logged_errors")
     assert result["clean_shutdown"] is True, text
+    assert result.get("work_left") == [], result.get("work_left")  # 13 L-4
     # every dataset shown, every jump "filled" or the designed error state
     outcomes: dict[str, dict[str, int]] = result["outcomes"]
     assert set(outcomes) == {f"{f}:{p}" for f, p in DATASETS}, outcomes
@@ -223,6 +277,7 @@ def check_session(result: dict[str, Any], *, jumps: int) -> None:
         assert w["max_gap_ms"] <= scenario_max_gap_ms(), text
         assert w["p99_corrected_ms"] <= scenario_p99_ms(), text
     check_plot(result)
+    check_m5a(result)
     # a hard cap (CI memory-cap): the scope is capped as expected and nothing was OOM-killed
     cap = os.environ.get(EXPECT_CAP_ENV, "").strip()
     if cap:
@@ -277,6 +332,59 @@ def check_plot(result: dict[str, Any]) -> None:
     assert series["worker_steps_after_leave"] == 0, series
     assert series["leave_s"] <= LEAVE_WAIT_S, series
     assert series["pid_unchanged"] is True, series
+
+
+def check_m5a(result: dict[str, Any]) -> None:
+    """The Milestone 5a steps' rule (8.6) on one session's JSON: steps 5-7 ran after M4's, each
+    without a budget refusal or a service failure (:func:`check_plot`'s loop covers every
+    recorded step) and each with its own outcome as listed in the module docstring."""
+    names = [name for name in result["steps"] if name in M5A_STEPS]
+    assert names == list(M5A_STEPS), result["steps"]
+    steps = {step["step"]: step for step in result["plot"]}
+    for name in M5A_STEPS:
+        assert name in steps, (name, list(steps))
+    export, image, stats = (steps[name] for name in M5A_STEPS)
+    brief = {k: v for k, v in export.items() if k not in ("ui_footprint", "worker_footprint")}
+    # 5. the export (or its recorded skip for want of free disk)
+    rows = int(result.get("export_rows", EXPORT_ROWS))
+    assert export["rows"] == rows, brief
+    if export["skipped"]:
+        required = os.environ.get(REQUIRE_EXPORT_ENV, "").strip() == "1"
+        assert not required, f"{REQUIRE_EXPORT_ENV}=1 and the export was skipped: {brief}"
+    else:
+        assert export["started"] is True, brief
+        assert export["failure_boxes"] == [], brief
+        assert export["notice"] == export["notice_expected"], brief
+        assert export["header"] == EXPORT_HEADER, brief
+        if rows == EXPORT_ROWS:
+            assert export["bytes"] == EXPORT_BYTES, brief
+        if "lines" in export:
+            assert export["lines"] == rows + 1, brief
+        assert export["part_files"] == [], brief
+        assert export["deleted"] is True, brief
+        before = export["worker_before"]["current"]
+        assert export["worker_samples"] >= 1, brief
+        assert export["worker_current_max"] <= before + EXPORT_WORKER_GROWTH_MAX, brief
+        peak_before = export["worker_before"]["peak"]
+        peak_after = export["worker_after"]["peak"]
+        assert peak_after <= max(peak_before, before + EXPORT_WORKER_GROWTH_MAX), brief
+    # 6. /sparse: the worker's overview, then the I/O thread's detail of its written chunks
+    assert image["phase"] == "ready", image
+    assert image["flow"] == "worker_build", image
+    assert "Overview" not in image["status_complete"], image
+    detail = image["detail"]
+    assert detail is not None, image
+    assert detail["kr"] <= IMAGE_ZOOM, image
+    assert detail["kc"] <= IMAGE_ZOOM, image
+    assert image["routes"], image
+    assert all(route == IO_ROUTE for route, _bytes in image["routes"]), image
+    assert image["no_room"] is False, image
+    assert "(mean)" in image["status"] or "every pixel drawn" in image["status"], image
+    # 7. three columns of big_table, exact
+    assert [r["label"] for r in stats["rows"]] == list(PLOT_COLUMNS), stats
+    assert all(r["phase"] == "exact" for r in stats["rows"]), stats
+    assert all(r["rows_done"] == r["rows_total"] == HIST_COUNT for r in stats["rows"]), stats
+    assert stats["pane_visible"] is True, stats
 
 
 def save_artifact(result_path: Path, *, malloc: bool) -> Path | None:

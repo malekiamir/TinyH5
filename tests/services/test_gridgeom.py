@@ -5,6 +5,7 @@ ci shape, ``TileGeometry`` on the 3.4 table (ci fixtures and synthetic NodeInfos
 
 from __future__ import annotations
 
+import gc
 import itertools
 import math
 import random
@@ -420,6 +421,106 @@ def test_column_layout_against_brute_force(count: int) -> None:
             assert fresh.logical(v) == layout.logical(v)
             assert fresh.x(v) == layout.x(v)
         assert fresh.total_px == layout.total_px
+
+
+def _join(logicals: list[int]) -> tuple[tuple[int, int], ...]:
+    """Consecutive logical columns as ``(start, length)`` runs."""
+    out: list[list[int]] = []
+    for lg in logicals:
+        if out and out[-1][0] + out[-1][1] == lg:
+            out[-1][1] += 1
+        else:
+            out.append([lg, 1])
+    return tuple((a, n) for a, n in out)
+
+
+def _model_runs(model: _Model, v0: int, v1: int) -> tuple[tuple[int, int], ...]:
+    """Brute force of ``ColumnLayout.logical_runs``: the visible columns ``[v0, v1)`` (clamped
+    as a slice) listed one by one (the list model) or clipped segment by segment (the
+    segment model), consecutive ones joined."""
+    n = model.vcount()
+    v0, v1 = min(max(v0, 0), n), min(max(v1, 0), n)
+    if isinstance(model, _ListModel):
+        return _join(model.order[v0:v1])
+    runs: list[list[int]] = []
+    acc = 0
+    for a, b in model.segs:
+        lo, hi = max(v0, acc), min(v1, acc + (b - a))
+        if lo < hi:
+            first, length = a + lo - acc, hi - lo
+            if runs and runs[-1][0] + runs[-1][1] == first:
+                runs[-1][1] += length
+            else:
+                runs.append([first, length])
+        acc += b - a
+    return tuple((a, k) for a, k in runs)
+
+
+@pytest.mark.parametrize("count", [100, 10**6, 2**40])
+def test_logical_runs_against_brute_force(count: int) -> None:
+    """M5a 8.1.2: ``logical_runs(v0, v1)`` equals brute force after random moves, hides,
+    resizes and show-all (the list model at 100 columns, the segment model above), for random,
+    empty, single-column, whole and out-of-range ranges; runs are Python ints, consecutive
+    logical columns are one run and every run is non-empty."""
+    rnd = random.Random(31 + count % 89)
+    for _ in range(200):
+        model: _Model = _ListModel(count, 96) if count <= 100 else _SegmentModel(count, 96)
+        layout = ColumnLayout(count, 96)
+        for _ in range(rnd.randint(0, 20)):
+            _apply_random_op(rnd, layout, model, set())
+        vc = model.vcount()
+        assert layout.visual_count == vc
+        cases = [(0, vc), (0, 0), (vc, vc), (-5, vc + 5), (vc - 1, vc), (3, 1)]
+        for _ in range(6):
+            a, b = sorted((_pick_visual(rnd, vc), _pick_visual(rnd, vc)))
+            cases.append((a, b + 1))
+        for v0, v1 in cases:
+            runs = layout.logical_runs(v0, v1)
+            assert runs == _model_runs(model, v0, v1), (v0, v1)
+            assert all(type(a) is int and type(n) is int and n > 0 for a, n in runs)
+            assert all(a + n != b for (a, n), (b, _) in itertools.pairwise(runs))
+            lo, hi = min(max(v0, 0), vc), min(max(v1, 0), vc)
+            assert sum(n for _, n in runs) == max(0, hi - lo)
+            if runs:
+                assert runs[0][0] == layout.logical(lo)
+                assert runs[-1][0] + runs[-1][1] - 1 == layout.logical(hi - 1)
+
+
+def test_logical_runs_cost_is_per_run_not_per_column() -> None:
+    """M5a 8.1.2 (O(runs)): a million columns after 3 moves and a hide give at most 9 runs,
+    the whole width in well under a millisecond (median of 7 with the collector frozen, rule
+    44); a fresh layout of 2**40 columns is one run."""
+    lay = ColumnLayout(M6, 96)
+    lay.move(10, 999_000)
+    lay.move(500_000, 3)
+    lay.move(M6 - 1, 0)
+    lay.hide(250_000)
+    runs = lay.logical_runs(0, lay.visual_count)
+    assert len(runs) <= 9
+    assert sum(n for _, n in runs) == M6 - 1
+    # move(10, 999_000) shifted later columns left, so visual 500,000 was logical 500,001
+    assert [lay.logical(v) for v in range(6)] == [M6 - 1, 0, 1, 2, 500_001, 3]
+    assert runs[:4] == ((M6 - 1, 1), (0, 3), (500_001, 1), (3, 7))
+    assert lay.visual(10) is not None
+    assert lay.visual(250_000) is None
+    gc_was = gc.isenabled()
+    gc.collect()
+    gc.freeze()
+    try:
+        times = []
+        for _ in range(7):
+            t0 = time.perf_counter()
+            lay.logical_runs(0, lay.visual_count)
+            times.append((time.perf_counter() - t0) * 1e3)
+    finally:
+        gc.unfreeze()
+        if not gc_was:  # pragma: no cover - the collector is on in tests
+            gc.disable()
+    assert statistics.median(times) < ui_limit(1.0), times
+    huge = ColumnLayout(2**40, 96)
+    assert huge.logical_runs(0, 2**40) == ((0, 2**40),)
+    assert huge.logical_runs(2**40 - 3, 2**41) == ((2**40 - 3, 3),)
+    assert ColumnLayout(0, 96).logical_runs(0, 10) == ()
 
 
 def test_layout_basics() -> None:

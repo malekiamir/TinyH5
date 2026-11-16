@@ -6,7 +6,7 @@ shape the design: every read is a bounded hyperslab whose cost is estimated firs
 memory budget covers every byte TinyH5 holds; the UI thread never touches HDF5; files open
 read-only; features are identical on Windows, macOS and Linux; and no file, however broken,
 takes the app down. Milestones 1 (core), 2 (browse), 3 (data grid) and 4 (plots) are built;
-Milestone 5's exports and column statistics are not yet code.
+so are Milestone 5a's image view, column statistics and data export (section 6).
 
 ## 1. Module map
 
@@ -246,3 +246,22 @@ the grid, and a whole-dataset failure as the Data tab's error state with Details
    file's finer levels, and once settled the worker's exact M4 up to 256 MiB; a result is
    applied only to the range and pixel grid it was made for. Histograms and densities are
    worker scans; leaving a dataset cancels its scans.
+
+## 6. Images, statistics and export (Milestone 5a)
+
+They add no thread. New: pure `core.imaging` (block means as float32 differences from an offset,
+the uint8 mapping) and `Slicer.plane_tiles` (a plane's written chunks, no value read); QF
+`image_types`, `image_scan`, `image_jobs`, `stats_types`, `export_types` and `export_jobs` (the
+one user of `numpy.lib.format`); `ImageService`, `StatsService`, `ExportService`; `ui/image/`
+(only `canvas` touches pyqtgraph), `ui/stats/`, `ui/export/`. *Image:* `job_image_open` (I/O)
+lists the written tiles and picks a constant overview, an I/O build (≤ 48 MiB decoded) or the
+worker step job `IMAGE_OVERVIEW`: bands of whole chunk rows in spread order, one read (≤ 8 MiB or
+a chunk) per step, ≤ 2^21 block means, unwritten tiles by arithmetic. Each view asks (single
+flight) for detail at device resolution: I/O ≤ 24 MiB, else `IMAGE_REGION` ≤ 256 MiB streamed per
+band, else the overview. The UI maps values to uint8 in 2^20-pixel slices (a 256-colour table)
+and reserves both layers in `plot_buffers` through a swap. *Statistics* are M4's open, I/O scan
+and worker `SCAN` (writing the plot cache). *Export* is the worker step job `EXPORT` on the chunk
+grid: bands of chunk rows (≤ max(8 MiB, one chunk) of values), groups of whole chunk columns
+(unwritten: fill, no read); a read step decodes one group, format steps emit ≤ 2^16 cells, then
+an `fsync` step and `os.replace` of the part file (the I/O thread deletes it if the worker dies).
+Free disk is checked first and every 256 MiB; decoding over 16× the values and 1 GiB is refused.

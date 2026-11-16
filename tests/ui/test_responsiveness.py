@@ -1,5 +1,5 @@
-"""Responsiveness scenarios R1-R13 (M2 contract 8.3), G1-G7 (M3 contract 8.4) and P1-P6 (M4
-contract 8.4) on the real application.
+"""Responsiveness scenarios R1-R13 (M2 contract 8.3), G1-G7 (M3 contract 8.4), P1-P6 (M4
+contract 8.4) and I1, I2, S1, E1 (M5a contract 8.3) on the real application.
 
 Every scenario runs the real window (``MainWindow`` on ``app.build_services``: the thread-mode
 I/O service with payload checks, the real worker process, the stat probe) on the offscreen
@@ -77,6 +77,28 @@ ready, a 1200 × 800 window, 512 MiB:
 * **P6 export**: the ``value`` line and a density as PNG, SVG and CSV: written on
   ``tinyh5-export``, the density SVG merged to at most ``SVG_DENSITY_MAX_BINS`` bins.
 
+The Milestone 5a scenarios (M5a contract 8.3) drive the window's Image tab (``Rig.image()``, an
+:class:`ImageDriver` with an :class:`ImageLog` of the region requests, answers and the layers
+the canvas draws, and a :class:`PaintClock` of the canvas' ``"image"`` frames) on a rig built
+with ``make_rig(image=True)`` (pyqtgraph ready before the show, 1200 × 800), and the Column
+Statistics pane and Data > Export Data… on the default rig, all at 512 MiB:
+
+* **I1 overview and zoom**: ``/images/large`` (the I/O thread's build), ``/sparse`` (the
+  worker's) and ``/grid_1e10x1e6`` (the worker's, stretched): ``PlotRuntime.ready`` before the
+  tab is shown; the first overview frame within ``ui_limit(1000)`` ms of the tab shown
+  (``/images/large``: ``ui_limit(400)``, 8.4); a wheel notch every 10 ms for 2 s, then a drag,
+  each followed by the detail of its final view (at most 24 MiB, the I/O thread's) painted
+  within ``ui_limit(250)`` ms of its last event; the stretched overview lit in every quarter of
+  the view box; no UI turn maps more than 2^20 pixels (rule 50).
+* **I2 stack and contrast**: ``/images/stack`` played through its 16 planes (each painted),
+  Cycle Colormap × 8 (each painted within ``ui_limit(16)`` ms), Cycle Contrast × 8 and Fit
+  Contrast to Visible Area.
+* **S1 statistics walk**: big_table with the pane shown, five runs of 8 arrow keys 100 ms
+  apart (one request per settled target, exact), then ``/series_1e9`` (its first values within
+  ``ui_limit(300)`` ms of the worker's ``SCAN``).
+* **E1 export while browsing**: big_table's whole CSV and NPY with PageDown every 50 ms in the
+  grid, then a cancel: task, part file and notice within ``ui_limit(200)`` ms plus one step.
+
 This module also holds the harness the other system tests use (``Rig``, ``make_rig``,
 ``CI_FILES``, ``core_opens``, ``GridDriver``, ``FillClock``): ``tests/ui/test_scenarios.py``
 (8.4 targets, L1, M3's cold jumps) and ``tests/ui/test_robustness_gui.py`` (8.5, M3 8.7, M4
@@ -86,6 +108,7 @@ This module also holds the harness the other system tests use (``Rig``, ``make_r
 from __future__ import annotations
 
 import contextlib
+import csv
 import dataclasses
 import functools
 import gc
@@ -103,7 +126,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 import numpy as np
 import psutil
@@ -436,6 +459,9 @@ class Rig:
     #: The plot scenarios' recorder (``make_rig(plot=...)``), connected to the plot service
     #: before the window's panel, so its slots run before the controller's.
     plot_log: PlotLog | None = None
+    #: The image scenarios' recorder (``make_rig(image=True)``), connected after the window's
+    #: image panel, so its ``layersChanged`` slot sees what the canvas draws.
+    image_log: ImageLog | None = None
 
     # -- parts -------------------------------------------------------------------------------
     @property
@@ -476,6 +502,11 @@ class Rig:
         assert self.plot_log is not None, "make_rig(plot=...) builds the plot scenarios' rig"
         return PlotDriver(self.window, self.services, self.wait, self.plot_log)
 
+    def image(self) -> ImageDriver:
+        """The Image tab's driver (M5a scenarios; ``make_rig(image=True)``)."""
+        assert self.image_log is not None, "make_rig(image=True) builds the image scenarios' rig"
+        return ImageDriver(self.window, self.services, self.wait, self.image_log)
+
     # -- errors the window was sent ----------------------------------------------------------
     def collect_errors(self) -> None:
         browse = self.browse
@@ -500,6 +531,16 @@ class Rig:
         grid.tilesReady.connect(from_tiles)
         plot = self.services.plot  # PlotFailed (open, scan, view, points, value, export, ...)
         plot.failed.connect(from_event)
+        # M5a: ImageFailed (open, overview, region, pixel), DataExportFailed, failed statistics
+        self.services.image.failed.connect(from_event)
+        self.services.export.failed.connect(from_event)
+
+        def from_stats(update: Any) -> None:
+            self.errors.extend(
+                c.error for c in update.columns if isinstance(getattr(c, "error", None), ErrorInfo)
+            )
+
+        self.services.stats.updated.connect(from_stats)
 
     def internal_errors(self) -> list[ErrorInfo]:
         return [e for e in self.errors if e.internal]
@@ -658,6 +699,10 @@ class Rig:
             self.plot_log.close()
             dispose(self.plot_log)
             self.plot_log = None
+        if self.image_log is not None:
+            self.image_log.close()
+            dispose(self.image_log)
+            self.image_log = None
         if shiboken6.isValid(window):
             window.release()
             window.close()
@@ -718,14 +763,18 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
     app_runtime: None,
     record_property: Callable[[str, object], None],
 ) -> Iterator[Callable[..., Rig]]:
-    """``make_rig(*, io_context=None, router=None, budget_mib=512, plot=None)``: a shown
-    window on the real services (worker ready), warmed up, with error collection on.
+    """``make_rig(*, io_context=None, router=None, budget_mib=512, plot=None, image=False)``:
+    a shown window on the real services (worker ready), warmed up, with error collection on.
 
     ``plot`` (the M4 scenarios): the ``PlotService`` keywords for tests (``partial_ms``,
     ``min_cache_s``, ...); the service ``build_services`` made is replaced by one built with
     them (its disk cache is the default context's, under the test's ``app_paths``), a
     :class:`PlotLog` is connected before the window exists, pyqtgraph is made ready before the
-    show (``PlotRuntime.ensure_ready``) and the window is 1200 × 800 (``PLOT_WINDOW``)."""
+    show (``PlotRuntime.ensure_ready``) and the window is 1200 × 800 (``PLOT_WINDOW``).
+
+    ``image`` (the M5a image scenarios): an :class:`ImageLog` connected after the window's
+    image panel, pyqtgraph ready before the show (I1: ``PlotRuntime.ready`` before the tab is
+    shown) and the window 1200 × 800, as for ``plot``."""
     from tinyh5.app import build_services
     from tinyh5.services.plot_service import PlotService
 
@@ -737,6 +786,7 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
         router: Any = None,
         budget_mib: int = BUDGET_MIB,
         plot: Mapping[str, float] | None = None,
+        image: bool = False,
     ) -> Rig:
         budget = MemoryBudget(budget_mib * MiB)
         services = build_services(
@@ -773,16 +823,20 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
         # the window's own watchdog has them
         rig.watch.dog.add_ui_trace(window.grid_panel().controller.paint_trace.entries)
         rig.watch.dog.add_ui_trace(window.plot_panel().paint_trace.entries)
+        rig.watch.dog.add_ui_trace(window.image_panel().paint_trace.entries)
         made.append(rig)
         rig.collect_errors()
         window.restore_layout()
         if log is not None:
             log.attach(window.plot_panel().controller)
             window.plot_runtime().ensure_ready()  # pyqtgraph on this thread now
+        if image:
+            rig.image_log = ImageLog(services, window.image_panel())
+            window.plot_runtime().ensure_ready()  # pyqtgraph ready before any tab is shown
         window.resize(*WINDOW_SIZE)
         window.show()
         qtbot.waitExposed(window)
-        if plot is not None:  # after the show: a larger window is clamped to the screen there
+        if plot is not None or image:  # after the show: a larger window is clamped there
             window.resize(*PLOT_WINDOW)
             qtbot.waitUntil(lambda: window.splitter().width() == PLOT_WINDOW[0], timeout=WAIT_MS)
             window.activateWindow()
@@ -3113,11 +3167,13 @@ class PlotLog(QObject):
 
 class PaintClock(QObject):
     """The plot's frames: every ``"plot"`` entry of the panel's ``PaintTrace`` (a 512-entry
-    ring), collected every 20 ms and on every query, as ``(start_ns, end_ns)``."""
+    ring; ``part="image"``: the image canvas' frames), collected every 20 ms and on every
+    query, as ``(start_ns, end_ns)``."""
 
-    def __init__(self, panel: Any, parent: QObject) -> None:
+    def __init__(self, panel: Any, parent: QObject, part: str = "plot") -> None:
         super().__init__(parent)
         self._trace = panel.paint_trace
+        self._part = part
         self._seen: dict[int, float] = {}
         self._timer = QTimer(self)
         self._timer.setInterval(20)
@@ -3127,7 +3183,7 @@ class PaintClock(QObject):
 
     def collect(self) -> None:
         for part, start, ms in self._trace.entries():
-            if part == "plot":
+            if part == self._part:
                 self._seen[start] = ms
 
     def frames(self) -> list[tuple[int, int]]:
@@ -4456,3 +4512,864 @@ def density_sized(p: PlotDriver) -> bool:
     width, height = p.view.plot_size_px()
     want = (min(1024, max(64, height // 2)), min(1024, max(64, width // 2)))
     return snap is not None and tuple(snap.counts.shape) == want
+
+
+# =============================================================================================
+# M5a: the image, the statistics pane and data export (contract 8.3 I1, I2, S1, E1)
+# =============================================================================================
+#: The image phases in which an image has settled (its designed states included).
+IMAGE_SETTLED: Final = ("ready", "stopped", "empty", "error")
+#: 8.3 / 8.4 targets: strict local values, ``ui_limit`` gives 5x outside strict mode.
+IMAGE_FIRST_PAINT_MS: Final = 1_000.0  #: I1: first overview paint after the tab is shown
+IMAGE_FIRST_PAINT_IO_MS: Final = 400.0  #: 8.4: /images/large (I/O build), runtime ready first
+IMAGE_DETAIL_MS: Final = 250.0  #: I1: a detail of at most 24 MiB painted after the last event
+COLORMAP_PAINTED_MS: Final = 16.0  #: I2: a colormap change painted
+STATS_FIRST_PARTIAL_MS: Final = 300.0  #: S1: /series_1e9's first values after its scan starts
+EXPORT_CANCEL_MS: Final = 200.0  #: E1: a cancelled export's task and part file gone ...
+#: ... plus one export step: the longest measured step is a read step of one 65,536-row gzip
+#: chunk of big_table, 71-83 ms [EX3] (format steps 34-52 ms, the sync step about 2 ms).
+EXPORT_STEP_MS: Final = 83.0
+#: I1's storm: a wheel notch every 10 ms for 2 s, 10 in then 10 out about a pointer moving
+#: across the view (``measure_m5a``'s storm), then a drag of 25 moves 12 ms apart (8 px each,
+#: right and back) as P2's.
+I1_WHEEL_MS: Final = 10
+I1_WHEEL_EVENTS: Final = 200
+I1_WHEEL_GROUP: Final = 10
+I1_DRAG_MS: Final = 12
+I1_DRAG_MOVES: Final = 25
+I1_DRAG_PX: Final = 8
+#: The storm starts from the view of 1 data pixel per device pixel (``measure_m5a.view_at``)
+#: around a data point: ``/images/large``'s centre and ``/sparse``'s written chunk (512, 64)
+#: (1024² chunks), whose detail regions decode at most 24 MiB on the I/O thread.
+I1_START_K: Final = 1.0
+I1_VIEW_MARGIN_PX: Final = 4
+SPARSE_CHUNK_SIDE: Final = 1024
+SPARSE_WRITTEN_CHUNK: Final = (512, 64)
+#: I2: the stack's planes, then 8 colormap and 8 contrast changes.
+STACK_PLANES: Final = 16
+I2_CHANGES: Final = 8
+#: S1: 8 arrow keys 100 ms apart, five times (alternately Right and Left: big_table has 7
+#: columns, so a second run of Right keys from the last column would change nothing).
+S1_KEYS: Final = 8
+S1_KEY_MS: Final = 100
+S1_ROUNDS: Final = 5
+STATS_DONE: Final = ("exact", "stopped", "failed", "unavailable", "not_numeric")
+#: E1: PageDown every 50 ms in the grid while the exports run.
+E1_PAGE_MS: Final = 50
+E1_CSV_LINES: Final = 262_145  #: big_table's 262,144 rows and the header line
+E1_TASK: Final = "Exporting 'table' to CSV"
+#: E1 writes about 70 MB (a 30 MB CSV, a 9 MB NPY and a cancelled CSV's part file).
+E1_WRITE_BYTES: Final = 100 * 1000 * 1000
+
+
+class ImageLog(QObject):
+    """What the image service answers and what the canvas draws (UI thread). Built after the
+    window (``make_rig(image=True)``), so its ``layersChanged`` slot runs after the panel's,
+    which hands the controller's layers to the canvas. ``requests``: every
+    ``ImageService.request_region`` (spied) with its time; ``ready``: every ``regionReady``
+    as ``(t_ns, seq, route, decode_bytes)``; ``layers``: per ``layersChanged``, ``(t_ns,
+    overview drawn, detail drawn as (r0, c0, kr, kc) or None)``; ``planes``: per
+    ``planeShown``, ``(t_ns, index)``; ``failures``: every ``ImageService.failed``."""
+
+    def __init__(self, services: AppServices, panel: Any) -> None:
+        super().__init__()  # deleted by Rig.close on the UI thread (rule 25)
+        self.panel = panel
+        self.requests: list[tuple[int, Any]] = []
+        self.ready: list[tuple[int, int, str, int]] = []
+        self.layers: list[tuple[int, bool, tuple[int, int, int, int] | None]] = []
+        self.planes: list[tuple[int, tuple[int, ...]]] = []
+        self.failures: list[str] = []
+        image = services.image
+        self._image = image
+        real = image.request_region
+
+        def request_region(request: Any) -> None:
+            self.requests.append((time.perf_counter_ns(), request))
+            real(request)
+
+        image.request_region = request_region  # type: ignore[method-assign]
+        c = panel.controller
+        self._signals: list[tuple[Any, Callable[..., None]]] = [
+            (image.regionReady, self._on_ready),
+            (image.failed, self._on_failed),
+            (c.layersChanged, self._on_layers),
+            (c.planeShown, self._on_plane),
+        ]
+        for signal, slot in self._signals:
+            signal.connect(slot)
+
+    def close(self) -> None:
+        for signal, slot in self._signals:
+            with contextlib.suppress(RuntimeError, TypeError):
+                signal.disconnect(slot)
+        self._signals.clear()
+        with contextlib.suppress(AttributeError):
+            del self._image.request_region
+
+    def clear(self) -> None:
+        for records in (self.requests, self.ready, self.layers, self.planes, self.failures):
+            records.clear()
+
+    def _on_ready(self, result: Any) -> None:
+        self.ready.append(
+            (time.perf_counter_ns(), int(result.seq), str(result.route), int(result.decode_bytes))
+        )
+
+    def _on_failed(self, failed: Any) -> None:
+        error = getattr(failed, "error", None)
+        self.failures.append(
+            f"{getattr(failed, 'op', '?')}: {getattr(error, 'kind', '?')}: "
+            f"{getattr(error, 'user_message', failed)}"
+        )
+
+    def _on_layers(self) -> None:
+        canvas = self.panel.canvas()
+        if canvas is None:
+            return
+        overview = bool(canvas.drawn_pieces("overview"))
+        d = canvas.detail_layer()
+        key = None
+        if d is not None and canvas.drawn_pieces("detail"):
+            key = (int(d.r0), int(d.c0), int(d.kr), int(d.kc))
+        self.layers.append((time.perf_counter_ns(), overview, key))
+
+    def _on_plane(self) -> None:
+        self.planes.append((time.perf_counter_ns(), tuple(self.panel.controller.index)))
+
+
+@dataclass
+class ImageDriver:
+    """The main window's Image tab, driven from a test (``Rig.image()``); ``wait(pred,
+    timeout_ms)`` waits on the event loop. Input goes to the canvas as explicit events
+    (``tests.ui.imagedriver``, M4 rule 34)."""
+
+    window: MainWindow
+    services: AppServices
+    wait: WaitFn
+    log: ImageLog
+
+    @property
+    def panel(self) -> Any:
+        return self.window.image_panel()
+
+    @property
+    def controller(self) -> Any:
+        return self.panel.controller
+
+    @property
+    def canvas(self) -> Any:
+        return self.panel.canvas()
+
+    def shown(self, fid: int, path: str) -> Pred:
+        window, panel = self.window, self.panel
+        return lambda: window.center().page() == "image" and panel.current() == (fid, path)
+
+    def settled(self) -> bool:
+        """In a settled phase; a ready image has nothing left to map and no sharper view in
+        flight, and its canvas exists."""
+        from tinyh5.ui.image.controller import LOADING_SUFFIX
+
+        c = self.controller
+        if c.phase not in IMAGE_SETTLED:
+            return False
+        return c.phase != "ready" or (
+            not c.mapping_pending()
+            and LOADING_SUFFIX not in c.status_text()
+            and self.canvas is not None
+        )
+
+    def complete(self) -> bool:
+        """Ready with the overview complete (no "Approximate" chip) and settled."""
+        c = self.controller
+        return c.phase == "ready" and not c.approximate and self.settled()
+
+    def action(self, action_id: str) -> int:
+        """Trigger a registry action once it is enabled; ``perf_counter_ns()`` before it."""
+        action = self.window.registry.action(action_id)
+        self.wait(action.isEnabled, WAIT_MS)
+        t0 = time.perf_counter_ns()
+        action.trigger()
+        return t0
+
+    def show(self, fid: int, path: str) -> int:
+        """Select ``path`` with the Data tab shown (its grid behind), wait until View > Show
+        Image is offered (the selection's ``NodeInfo`` said image), then choose it; returns
+        ``perf_counter_ns()`` taken just before the tab was shown."""
+        window = self.window
+        if window.center().page() == "image":
+            self.action("view.center_data")
+            self.wait(lambda: window.center().page() == "data", WAIT_MS)
+        window.navigation().go(fid, path)
+        self.wait(
+            lambda: (
+                (ref := window.tree_view().current_ref()) is not None
+                and (ref.file_id, ref.path) == (fid, path)
+            ),
+            WAIT_MS,
+        )
+        t0 = self.action("view.center_image")
+        self.wait(self.shown(fid, path), WAIT_MS)
+        return t0
+
+    def clock(self) -> PaintClock:
+        return PaintClock(self.panel, self.window, part="image")
+
+    def first_overview_painted(self, clock: PaintClock, since_ns: int) -> int | None:
+        """End of the first canvas frame after the overview was first drawn at or after
+        ``since_ns``."""
+        drawn = next((t for t, ov, _d in self.log.layers if ov and t >= since_ns), None)
+        return None if drawn is None else clock.first_after(drawn)
+
+    def view_at(self, centre: tuple[int, int], k: float) -> Any:
+        """The data rectangle of ``k`` data pixels per device pixel around ``centre``, inside
+        the image where it fits (``measure_m5a.ImageSession.view_at``)."""
+        from tinyh5.ui.image.model import ViewRect
+
+        th, tw = self.canvas.device_target()
+        opened = self.controller.opened
+        rows, cols = int(opened.rows), int(opened.cols)
+        h = max(1.0, k * (th - I1_VIEW_MARGIN_PX))
+        w = max(1.0, k * (tw - I1_VIEW_MARGIN_PX))
+
+        def start(mid: int, span: float, extent: int) -> float:
+            if span >= extent:
+                return (extent - span) / 2.0
+            return float(min(max(0, math.floor(mid - span / 2.0)), math.floor(extent - span)))
+
+        r0, c0 = start(centre[0], h, rows), start(centre[1], w, cols)
+        return ViewRect(r0, r0 + h, c0, c0 + w)
+
+
+@dataclass
+class DetailOutcome:
+    """What the view after an input's last event got (I1): ``"detail"`` (the detail of the
+    last region request drawn), ``"overview"`` (no request: the overview or a drawn detail
+    serves the view), ``"no room"`` or ``"failed"``; ``latency_ms`` from the last event to the
+    end of the first frame that drew it."""
+
+    outcome: str
+    latency_ms: float
+    requests: int
+    route: str | None = None
+    decode_bytes: int | None = None
+    factors: tuple[int, int] | None = None
+
+    def note(self) -> str:
+        where = "" if self.route is None else f", {self.route} {self.decode_bytes or 0:,} B"
+        kk = "" if self.factors is None else f" at {self.factors[0]} x {self.factors[1]}"
+        return (
+            f"{self.outcome}{kk} painted {self.latency_ms:.1f} ms after the last event "
+            f"({self.requests} requests{where})"
+        )
+
+
+def detail_outcome(im: ImageDriver, clock: PaintClock, t_last: int, since: int) -> DetailOutcome:
+    """The outcome of the view left at ``t_last`` (``measure_m5a._detail_outcome``): the last
+    region request from ``since`` on, its answer and the first frame that drew its detail."""
+    log = im.log
+    c = im.controller
+    requests = [r for t, r in log.requests if t >= since]
+    if not requests:
+        return DetailOutcome("overview", _ms(clock.first_after(t_last), t_last), 0)
+    req = requests[-1]
+    answers = [(route, nbytes) for t, seq, route, nbytes in log.ready if seq == req.seq]
+    route, nbytes = answers[-1] if answers else (None, None)
+    key = (int(req.r0), int(req.c0), int(req.kr), int(req.kc))
+    installed = next((t for t, _ov, d in log.layers if t >= since and d == key), None)
+    factors = (int(req.kr), int(req.kc))
+    if installed is None:
+        outcome = "no room" if c.no_room else "failed" if log.failures else "not drawn"
+        return DetailOutcome(outcome, math.inf, len(requests), route, nbytes, factors)
+    painted = clock.first_after(max(installed, t_last))
+    return DetailOutcome("detail", _ms(painted, t_last), len(requests), route, nbytes, factors)
+
+
+class MapTurns:
+    """``imaging.map_to_index`` spied (rule 50): pixels mapped per call and per mapping turn
+    (the controller's ``_map_slice`` frame that made the calls)."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from tinyh5.core import imaging
+
+        self.turns: list[tuple[object, int]] = []
+        real = imaging.map_to_index
+
+        def spy(  # noqa: PLR0917  (map_to_index's own signature)
+            values: Any, lo: float, hi: float, out: Any, start: int, stop: int
+        ) -> None:
+            frame = sys._getframe(1)
+            n = int(stop) - int(start)
+            if self.turns and self.turns[-1][0] is frame:
+                self.turns[-1] = (frame, self.turns[-1][1] + n)
+            else:
+                self.turns.append((frame, n))
+            real(values, lo, hi, out, start, stop)
+
+        monkeypatch.setattr(imaging, "map_to_index", spy)
+
+    def max_turn(self) -> int:
+        return max((n for _f, n in self.turns), default=0)
+
+
+def _wheel_storm(im: ImageDriver, qtbot: QtBot) -> tuple[int, int]:
+    """I1's storm on the canvas; returns (first event, last event) as ``perf_counter_ns``."""
+    from tests.ui import imagedriver
+
+    canvas = im.canvas
+    vp = canvas.viewport()
+    w, h = float(vp.width()), float(vp.height())
+    times: list[int] = []
+
+    def notch(i: int) -> None:
+        f = i / I1_WHEEL_EVENTS
+        pos = QPointF(w * (0.25 + 0.5 * f), h * (0.3 + 0.4 * (1.0 - f)))
+        delta = 120 if (i // I1_WHEEL_GROUP) % 2 == 0 else -120
+        times.append(time.perf_counter_ns())
+        imagedriver.send_wheel(canvas, pos, delta)
+
+    ticker = Ticker(I1_WHEEL_MS, I1_WHEEL_EVENTS, notch)
+    try:
+        ticker.start()
+        ticker.wait(qtbot)
+    finally:
+        dispose(ticker)
+    return times[0], times[-1]
+
+
+def _drag(im: ImageDriver, qtbot: QtBot) -> tuple[int, int]:
+    """I1's drag (press, 25 moves of 8 px right and back 12 ms apart, release) from the view's
+    centre; returns (first move, last move) as ``perf_counter_ns``: the moves change the view,
+    the release does not."""
+    canvas = im.canvas
+    vp = canvas.viewport()
+    centre = QPointF(vp.width() / 2, vp.height() / 2)
+    moves = [I1_DRAG_PX * (k if k <= 13 else 26 - k) for k in range(1, I1_DRAG_MOVES + 1)]
+    times: list[int] = []
+
+    def step(i: int) -> None:
+        if i == 0:
+            _plot_mouse(canvas, "press", centre)
+        elif i <= len(moves):
+            times.append(time.perf_counter_ns())
+            _plot_mouse(canvas, "move", QPointF(centre.x() + moves[i - 1], centre.y()))
+        else:
+            _plot_mouse(canvas, "release", QPointF(centre.x() + moves[-1], centre.y()))
+
+    ticker = Ticker(I1_DRAG_MS, len(moves) + 2, step)
+    try:
+        ticker.start()
+        ticker.wait(qtbot)
+    finally:
+        dispose(ticker)
+    return times[0], times[-1]
+
+
+def _after_input(im: ImageDriver, clock: PaintClock, first: int, last: int) -> DetailOutcome:
+    """Wait until the image settled after an input that ran from ``first`` to ``last``, then
+    its outcome. The final view's region is asked for at or after the last event (single
+    flight); when the last event changed nothing, the last request since the first counts."""
+    im.wait(lambda: clock.first_after(last) is not None, WAIT_MS)
+    im.wait(im.settled, WAIT_MS)
+    since = last if any(t >= last for t, _r in im.log.requests) else first
+
+    def known() -> bool:  # the frame that draws the outcome has ended
+        out = detail_outcome(im, clock, last, since)
+        return out.outcome not in ("detail", "overview") or not math.isinf(out.latency_ms)
+
+    im.wait(known, WAIT_MS)
+    return detail_outcome(im, clock, last, since)
+
+
+def _quarters_lit(im: ImageDriver) -> list[tuple[int, int, int, tuple[int, int, int]]]:
+    """For each quarter of the view box, the data pixel at its centre: ``(row, col, overview
+    index drawn there, colour drawn there)``. A lit pixel has an index of 1..255 (0 is the
+    transparent NaN slot) and is drawn in that index's LUT colour."""
+    from tests.ui import imagedriver
+
+    canvas = im.canvas
+    rect = canvas.view_rect()
+    rows, cols = canvas.image_size()
+    index = imagedriver.drawn_index(canvas, "overview")
+    layer = canvas.overview_layer()
+    assert index is not None
+    assert layer is not None
+    rgb = imagedriver.grab_rgb(canvas)
+    out = []
+    for fy in (0.25, 0.75):
+        for fx in (0.25, 0.75):
+            row = min(rows - 1, max(0, int(rect.r0 + (rect.r1 - rect.r0) * fy)))
+            col = min(cols - 1, max(0, int(rect.c0 + (rect.c1 - rect.c0) * fx)))
+            i = int(index[(row - layer.r0) // layer.kr, (col - layer.c0) // layer.kc])
+            out.append((row, col, i, imagedriver.lit_rgb(canvas, row, col, rgb=rgb)))
+    return out
+
+
+def test_i1_image_overview_and_zoom(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``/images/large`` (the I/O thread's build), ``/sparse`` (the worker's) and
+    ``/grid_1e10x1e6`` (the worker's, stretched): pyqtgraph is ready before each tab is shown;
+    the first overview frame is painted within 1 s of the tab shown (``/images/large``: 400 ms,
+    8.4); then a wheel notch every 10 ms for 2 s and a drag, each followed by the detail of its
+    final view (at most 24 MiB decoded, the I/O thread's) painted within 250 ms of its last
+    event (``/grid_1e10x1e6``: the overview's frame where no detail is needed); the stretched
+    overview fills the view: a lit pixel in every quarter of the view box; no UI turn maps
+    more than 2^20 pixels (rule 50); every window within the scenario limits."""
+    from tinyh5.core.imaging import MAP_SLICE_PIXELS
+    from tinyh5.services.image_jobs import IMAGE_IO_REGION_MAX_BYTES
+
+    turns = MapTurns(monkeypatch)
+    rig = make_rig(image=True)
+    im = rig.image()
+    zoo = rig.open(ci_file(fixtures, "zoo.h5"))
+    hs = rig.open(ci_file(fixtures, "huge_sparse.h5"))
+    side = SPARSE_CHUNK_SIDE
+    sparse_centre = tuple(n * side + side // 2 for n in SPARSE_WRITTEN_CHUNK)
+    cases: list[tuple[int, str, tuple[int, int] | None, str]] = [
+        (zoo, "/images/large", (1024, 1024), "io_build"),
+        (hs, "/sparse", (int(sparse_centre[0]), int(sparse_centre[1])), "worker_build"),
+        (hs, "/grid_1e10x1e6", None, "worker_build"),
+    ]
+    clock = im.clock()
+    results: dict[str, dict[str, object]] = {}
+    try:
+        for fid, path, centre, flow in cases:
+            assert rig.window.plot_runtime().is_ready, "pyqtgraph is ready before the tab"
+            im.log.clear()
+            with rig.measure(f"I1 overview and zoom {path}") as m:
+                t0 = im.show(fid, path)
+
+                def first_frame(t0: int = t0) -> bool:
+                    return im.first_overview_painted(clock, t0) is not None
+
+                rig.wait(first_frame)
+                first_ms = _ms(im.first_overview_painted(clock, t0), t0)
+                rig.wait(im.complete)
+                c = im.controller
+                opened = c.opened
+                m.notes["flow"] = opened.flow
+                m.notes["first overview frame"] = f"{first_ms:.1f} ms after the tab was shown"
+                m.notes["complete"] = f"{_ms(time.perf_counter_ns(), t0):.1f} ms"
+                m.notes["status"] = c.status_text()
+                quarters = None
+                if centre is None:  # stretched: the fitted overview fills the view box
+                    quarters = _quarters_lit(im)
+                    m.notes["quarters (row, col, index, colour)"] = quarters
+                else:
+                    t_view = time.perf_counter_ns()
+                    im.canvas.set_view_rect(im.view_at(centre, I1_START_K))
+
+                    def framed(t: int = t_view) -> bool:
+                        return clock.first_after(t) is not None
+
+                    rig.wait(framed)
+                    rig.wait(im.settled)
+                with plotdriver_events():
+                    first, last = _wheel_storm(im, rig.qtbot)
+                    storm = _after_input(im, clock, first, last)
+                    first, last = _drag(im, rig.qtbot)
+                    drag = _after_input(im, clock, first, last)
+                m.notes["storm"] = storm.note()
+                m.notes["drag"] = drag.note()
+                m.notes["requests"] = len(im.log.requests)
+                m.notes["largest mapping turn"] = f"{turns.max_turn():,} pixels"
+            rig.check(m)
+            results[path] = dict(m.notes)
+            assert opened.flow == flow, m.notes
+            assert first_ms <= ui_limit(IMAGE_FIRST_PAINT_MS), m.notes
+            if flow == "io_build":
+                assert first_ms <= ui_limit(IMAGE_FIRST_PAINT_IO_MS), m.notes
+            for out in (storm, drag):
+                if centre is not None:
+                    assert out.outcome == "detail", m.notes
+                else:
+                    assert out.outcome in ("detail", "overview"), m.notes
+                if out.outcome == "detail":
+                    assert out.route == "io", m.notes
+                    assert 0 <= (out.decode_bytes or 0) <= IMAGE_IO_REGION_MAX_BYTES, m.notes
+                assert out.latency_ms <= ui_limit(IMAGE_DETAIL_MS), m.notes
+            if quarters is not None:
+                lut = im.canvas.lut()
+                assert not c.square, m.notes  # 10^10 x 10^6: stretched (7 #18)
+                for row, col, index, colour in quarters:
+                    assert index != 0, (row, col, m.notes)
+                    want = tuple(int(v) for v in lut[index][:3])
+                    assert max(abs(a - b) for a, b in zip(colour, want, strict=True)) <= 2, (
+                        row,
+                        col,
+                        colour,
+                        want,
+                    )
+    finally:
+        clock.close()
+    rig.watch.record("i1", json.dumps(results, default=str))
+    assert turns.max_turn() <= MAP_SLICE_PIXELS, turns.max_turn()
+    assert im.log.failures == []
+    assert rig.internal_errors() == []
+
+
+@contextlib.contextmanager
+def plotdriver_events() -> Iterator[None]:
+    """``tests.ui.plotdriver.plot_events()`` (every mouse move delivered, M4 rule 34)."""
+    from tests.ui import plotdriver
+
+    with plotdriver.plot_events():
+        yield
+
+
+def _painted_ms(im: ImageDriver, clock: PaintClock, t0: int) -> float:
+    """Wait for the first canvas frame that started at or after ``t0``; ms to its end."""
+    im.canvas.viewport().update()
+    im.wait(lambda: clock.first_after(t0) is not None, WAIT_MS)
+    return _ms(clock.first_after(t0), t0)
+
+
+def test_i2_stack_and_contrast(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
+    """``/images/stack`` (16 × 256 × 256 int16) played through its 16 planes with Play Slices
+    (each plane drawn: a canvas frame after its ``planeShown`` and before the next plane's),
+    then Cycle Colormap × 8 (each change painted within 16 ms), Cycle Contrast × 8 and Fit
+    Contrast to Visible Area, every window within the scenario limits."""
+    rig = make_rig(image=True)
+    im = rig.image()
+    zoo = rig.open(ci_file(fixtures, "zoo.h5"))
+    clock = im.clock()
+    try:
+        with rig.measure("I2 stack and contrast /images/stack") as m:
+            im.show(zoo, "/images/stack")
+            rig.wait(im.complete)
+            c = im.controller
+            assert c.index[0] == 0, c.index
+            im.log.clear()
+            im.action("data.play")
+            bar = im.panel.controls.slice_bar
+            assert bar is not None
+            rig.wait(lambda: c.index[0] == STACK_PLANES - 1 and not bar.playing)
+            rig.wait(im.complete)
+            planes = list(im.log.planes)
+            ends = [t for t, _i in planes[1:]] + [math.inf]
+            unpainted = [
+                index
+                for (t, index), end in zip(planes, ends, strict=True)
+                if not any(t <= start < end for start, _end in clock.frames())
+            ]
+            m.notes["planes shown"] = [index[0] for _t, index in planes]
+            m.notes["planes not painted before the next"] = unpainted
+            colormaps: list[float] = []
+            names: list[str] = []
+            for _ in range(I2_CHANGES):
+                t0 = im.action("image.cycle_colormap")
+                colormaps.append(round(_painted_ms(im, clock, t0), 2))
+                names.append(str(c.colormap))
+                rig.wait(im.settled)
+            contrasts: list[float] = []
+            modes: list[str] = []
+            for _ in range(I2_CHANGES):
+                t0 = im.action("image.cycle_contrast")
+                rig.wait(im.settled)
+                contrasts.append(round(_painted_ms(im, clock, t0), 2))
+                modes.append(str(c.contrast))
+            t0 = im.action("image.auto_contrast_visible")
+            rig.wait(im.settled)
+            visible_ms = _painted_ms(im, clock, t0)
+            m.notes["colormaps"] = names
+            m.notes["colormap change painted"] = _note_ms(colormaps) + f" {colormaps}"
+            m.notes["contrasts"] = modes
+            m.notes["contrast change painted (after its mapping)"] = _note_ms(contrasts)
+            m.notes["Fit Contrast to Visible Area painted"] = f"{visible_ms:.1f} ms"
+            m.notes["status"] = c.status_text()
+    finally:
+        clock.close()
+    rig.check(m)
+    rig.watch.record("i2", json.dumps(m.notes, default=str))
+    assert [index[0] for _t, index in planes] == list(range(1, STACK_PLANES)), m.notes
+    assert unpainted == [], m.notes
+    assert len(set(names)) == 4, m.notes  # the four colormaps, twice
+    assert max(colormaps) <= ui_limit(COLORMAP_PAINTED_MS), m.notes
+    assert c.contrast == "visible", m.notes
+    assert im.log.failures == []
+    assert rig.internal_errors() == []
+
+
+def test_s1_statistics_walk(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
+    """The Column Statistics pane shown on big_table ``/table``; five times 8 arrow keys 100 ms
+    apart in the grid (Right, then Left, ...): one request per settled target (the 300 ms
+    debounce outlasts the keys), its rows exact; then ``/series_1e9`` (a worker scan): its
+    first values within 300 ms of the scan's start and exact at the end; the windows within
+    the scenario limits."""
+    rig = make_rig()
+    g = rig.grid()
+    window = rig.window
+    services = rig.services
+    fid = rig.open(ci_file(fixtures, "big_table.h5"))
+    hs = rig.open(ci_file(fixtures, "huge_sparse.h5"))
+    requests: list[tuple[int, Any]] = []
+    stats = services.stats
+    real_request = stats.request
+
+    def request(req: Any) -> None:
+        requests.append((time.perf_counter_ns(), req))
+        real_request(req)
+
+    stats.request = request  # type: ignore[method-assign,assignment]
+    scans: list[int] = []
+    worker = services.worker
+    submit = worker.submit
+
+    def submit_spy(op: WOp, **kwargs: Any) -> int:
+        if op == WOp.SCAN:
+            scans.append(time.perf_counter_ns())
+        return int(submit(op, **kwargs))
+
+    worker.submit = submit_spy  # type: ignore[method-assign]
+    updates: list[tuple[int, Any]] = []
+
+    def on_update(update: Any) -> None:
+        updates.append((time.perf_counter_ns(), update))
+
+    stats.updated.connect(on_update)
+    ctl = window.stats_controller()
+    g.show(fid, "/table")
+    g.grid.cells.setFocus()
+    rig.wait(g.panel.has_focus_within)
+    action = window.registry.action("view.column_stats")
+    rig.wait(action.isEnabled)
+    action.trigger()
+    rig.wait(lambda: ctl.active and window.stats_pane().isVisible())
+    gc = g.controller
+    names = [col.member_path[0] for col in gc.columns]
+
+    def exact_for(col: int) -> Pred:
+        want = [names[gc.layout.logical(col)]]
+        return lambda: (
+            not ctl.pending()
+            and [r.label for r in ctl.rows] == want
+            and all(r.phase == "exact" for r in ctl.rows)
+        )
+
+    rig.wait(exact_for(gc.selection.current[1]))
+    # Every column painted once before the window, as the walk will show them: the first paint
+    # of `note`'s CJK, Hangul and emoji texts looks up fallback fonts once per process (54-138
+    # ms in QPainter.drawText, PERFORMANCE.md "The one stall of a fresh process"), the start-up
+    # item that waits for the user (13 L-6); S1 measures the statistics walk.
+    for col in [*range(1, gc.layout.visual_count), 0]:
+        gc.goto(GotoTarget(0, col))
+
+        def there(col: int = col) -> bool:
+            return bool(gc.selection.current[1] == col and g.filled())
+
+        rig.wait(there)
+        t_paint = time.perf_counter_ns()
+        g.grid.cells.viewport().update()
+
+        def painted(t: int = t_paint) -> bool:
+            return painted_after(gc, t) is not None
+
+        rig.wait(painted)
+    rig.wait(exact_for(0))
+    rounds: list[dict[str, object]] = []
+    try:
+        with rig.measure("S1 statistics walk /table") as m:
+            for k in range(S1_ROUNDS):
+                key = Qt.Key.Key_Right if k % 2 == 0 else Qt.Key.Key_Left
+                before = len(requests)
+                targets: list[int] = []
+
+                def press(_i: int, key: Qt.Key = key, targets: list[int] = targets) -> None:
+                    g.key(key)
+                    targets.append(gc.selection.current[1])
+
+                ticker = Ticker(S1_KEY_MS, S1_KEYS, press)
+                try:
+                    ticker.start()
+                    ticker.wait(rig.qtbot)
+                finally:
+                    dispose(ticker)
+                col = gc.selection.current[1]
+                t_settle = time.perf_counter_ns()
+                rig.wait(exact_for(col))
+                made = requests[before:]
+                rounds.append(
+                    {
+                        "key": "Right" if k % 2 == 0 else "Left",
+                        "targets": targets,
+                        "requests": [list(r.labels) for _t, r in made],
+                        "settled": names[gc.layout.logical(col)],
+                        "exact after the last key": f"{_ms(time.perf_counter_ns(), t_settle):.0f}"
+                        " ms",
+                    }
+                )
+            m.notes["rounds"] = rounds
+        rig.check(m)
+        # /series_1e9: a worker scan (flow D)
+        scans.clear()
+        updates.clear()
+        with rig.measure("S1 statistics /series_1e9") as m2:
+            g.show(hs, "/series_1e9")
+            rig.wait(lambda: bool(scans))
+            t_scan = scans[0]
+
+            def has_values() -> bool:
+                return any(
+                    t >= t_scan and any(col.stats is not None for col in u.columns)
+                    for t, u in updates
+                )
+
+            rig.wait(has_values)
+            t_first = next(
+                t
+                for t, u in updates
+                if t >= t_scan and any(col.stats is not None for col in u.columns)
+            )
+            rig.wait(
+                lambda: (
+                    [r.label for r in ctl.rows] == ["series_1e9"]
+                    and all(r.phase in STATS_DONE for r in ctl.rows)
+                )
+            )
+            first_ms = _ms(t_first, t_scan)
+            partials = sum(
+                1
+                for t, u in updates
+                if t >= t_scan and any(col.phase == "scanning" and col.stats for col in u.columns)
+            )
+            m2.notes["first values after the SCAN"] = f"{first_ms:.1f} ms"
+            m2.notes["partials"] = partials
+            m2.notes["rows"] = [(r.label, r.phase, r.rows_done, r.rows_total) for r in ctl.rows]
+        rig.check(m2)
+    finally:
+        with contextlib.suppress(RuntimeError, TypeError):
+            stats.updated.disconnect(on_update)
+        with contextlib.suppress(AttributeError):
+            del stats.request
+        with contextlib.suppress(AttributeError):
+            del worker.submit
+    rig.watch.record("s1", json.dumps({"walk": m.notes, "series": m2.notes}, default=str))
+    for info in rounds:  # one request per settled target, for that target only
+        assert info["requests"] == [[info["settled"]]], rounds
+    assert first_ms <= ui_limit(STATS_FIRST_PARTIAL_MS), m2.notes
+    assert [r.phase for r in ctl.rows] == ["exact"], m2.notes
+    assert ctl.rows[0].rows_done == ctl.rows[0].rows_total == 1_000_000_000, m2.notes
+    assert rig.internal_errors() == []
+
+
+def test_e1_export_while_browsing(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, tmp_path: Path
+) -> None:
+    """big_table ``/table`` exported whole to CSV, then to NPY (its six fixed fields: the
+    variable-length ``note`` hidden), through Data > Export Data… while PageDown is pressed in
+    the grid every 50 ms; then a third export cancelled from the task list once it shows: the
+    task gone, the part file deleted and the cancelled notice within 200 ms plus one export
+    step. The window within the scenario limits; the CSV holds every row, the NPY every field
+    (read with ``np.load(mmap_mode="r")``)."""
+    from tests.conftest import require_free_disk
+
+    require_free_disk(tmp_path, E1_WRITE_BYTES, what="E1's exports", export=True)
+    rig = make_rig()
+    g = rig.grid()
+    window = rig.window
+    services = rig.services
+    fid = rig.open(ci_file(fixtures, "big_table.h5"))
+    g.show(fid, "/table")
+    gc = g.controller
+    started: list[Any] = []
+    export = services.export
+    real_start = export.start
+
+    def start(file_id: int, spec: Any, *, label: str) -> int:
+        started.append(spec)
+        return int(real_start(file_id, spec, label=label))
+
+    export.start = start  # type: ignore[method-assign]
+    status = window.status()
+
+    def export_to(path: Path, fmt: Literal["csv", "npy"]) -> None:
+        action = window.registry.action("data.export")
+        rig.wait(action.isEnabled)
+        action.trigger()
+        rig.wait(lambda: (d := window.export_dialog()) is not None and d.isVisible())
+        dialog = window.export_dialog()
+        assert dialog is not None
+        dialog.set_scope("dataset")
+        dialog.format_buttons[fmt].click()
+        assert dialog.export_to(str(path)), (dialog.problem(), dialog.refusal_text())
+        rig.wait(lambda: window.export_dialog() is None)
+
+    def done(path: Path) -> Pred:
+        prefix = f"Exported 262,144 rows to '{path.name}'"
+        return lambda: (status.notice_text() or "").startswith(prefix)
+
+    def page(_i: int) -> None:
+        if window.export_dialog() is None:  # no key into a window a dialog blocks
+            g.key(Qt.Key.Key_PageDown)
+
+    csv_path, npy_path, cut_path = tmp_path / "t.csv", tmp_path / "t.npy", tmp_path / "cut.csv"
+    pager = Ticker(E1_PAGE_MS, 10**6, page)
+    try:
+        with rig.measure("E1 export while browsing /table") as m:
+            pager.start()
+            t0 = time.perf_counter_ns()
+            export_to(csv_path, "csv")
+            rig.wait(done(csv_path))
+            m.notes["CSV"] = (
+                f"{_ms(time.perf_counter_ns(), t0):.0f} ms, {csv_path.stat().st_size:,} B"
+            )
+            # NPY needs fixed-size fields: hide `note` (variable-length strings, cut 1.3 #8)
+            note = next(i for i, col in enumerate(gc.columns) if col.member_path == ("note",))
+            g.controller.goto(GotoTarget(0, note))
+            rig.wait(lambda: gc.layout.logical(gc.selection.current[1]) == note)
+            g.grid.hide_current_column()
+            rig.wait(lambda: gc.layout.visual(note) is None)
+            t0 = time.perf_counter_ns()
+            export_to(npy_path, "npy")
+            rig.wait(done(npy_path))
+            m.notes["NPY"] = (
+                f"{_ms(time.perf_counter_ns(), t0):.0f} ms, {npy_path.stat().st_size:,} B"
+            )
+            # a third export, cancelled once its task is listed and its part file exists
+            export_to(cut_path, "csv")
+            spec = started[-1]
+            part = Path(spec.part_path)
+            tasks = services.tasks
+
+            def listed() -> int | None:
+                return next((t.task_id for t in tasks.tasks() if t.label == E1_TASK), None)
+
+            rig.wait(lambda: listed() is not None and part.exists())
+            task = listed()
+            assert task is not None
+            t_cancel = time.perf_counter_ns()
+            tasks.cancel(task)
+            gone = f"Export of '{cut_path.name}' cancelled."
+            rig.wait(
+                lambda: listed() is None and not part.exists() and status.notice_text() == gone
+            )
+            cancel_ms = _ms(time.perf_counter_ns(), t_cancel)
+            m.notes["cancel: task gone, part file deleted, notice"] = f"{cancel_ms:.1f} ms"
+            m.notes["pages"] = pager.i
+            pager.timer.stop()
+    finally:
+        pager.timer.stop()
+        dispose(pager)
+        with contextlib.suppress(AttributeError):
+            del export.start
+    rig.check(m)
+    rig.watch.record("e1", json.dumps(m.notes, default=str))
+    assert cancel_ms <= ui_limit(EXPORT_CANCEL_MS) + EXPORT_STEP_MS, m.notes
+    assert not cut_path.exists()
+    assert not list(tmp_path.glob("*.tinyh5-part"))
+    with csv_path.open(encoding="utf-8", newline="") as fh:
+        lines = sum(1 for _row in csv.reader(fh))
+    assert lines == E1_CSV_LINES, lines
+    arr = np.load(npy_path, mmap_mode="r")
+    try:
+        assert arr.shape == (262_144,), arr.shape
+        assert arr.dtype.names == ("id", "value", "flag", "kind", "code", "ts"), arr.dtype
+        assert int(arr["id"][-1]) == int(arr["id"][0]) + 262_143
+    finally:
+        mm = getattr(arr, "_mmap", None)
+        del arr
+        if mm is not None:
+            mm.close()
+    for path in (csv_path, npy_path):
+        path.unlink()
+    assert rig.internal_errors() == []

@@ -28,6 +28,15 @@ stored as plain numbers, booleans and text (``below_sizes`` as a two-item list).
 validates and falls back to its default; the setters of the value keys refuse values outside
 their range with ``ValueError``, and the layout setters (series panel, the splitter under the
 plot) clamp widget sizes into range, since a splitter reports 0 for a collapsed pane.
+
+Milestone 5a (contract 4.6): ``center/dataset_tab`` gains ``image``, and the keys are
+``image/colormap``, ``image/contrast``, ``image/colorbar``, ``image/controls_width``,
+``image/controls_collapsed``, ``grid/stats_pane``, ``grid/stats_sizes`` (a two-item list, as
+``plot/below_sizes``), ``export/dir``, ``export/format``, ``export/row_numbers`` and
+``export/header``, validated in the same way (value setters refuse, layout setters clamp).
+``export/dir``, the data export's folder, is read by :meth:`Settings.data_export_dir`:
+:meth:`Settings.export_dir` stays Milestone 4's ``plot/export_dir``, the folder of the PNG
+exports of plots and images.
 """
 
 from __future__ import annotations
@@ -55,26 +64,40 @@ __all__ = [
     "DEFAULT_DATASET_TAB",
     "DEFAULT_DATA_BELOW",
     "DEFAULT_DENSITY_THRESHOLD",
+    "DEFAULT_EXPORT_FORMAT",
+    "DEFAULT_EXPORT_HEADER",
+    "DEFAULT_EXPORT_ROW_NUMBERS",
     "DEFAULT_FLOAT_DECIMALS",
     "DEFAULT_FLOAT_FORMAT",
     "DEFAULT_HIST_BINS",
     "DEFAULT_HIST_LOG_Y",
+    "DEFAULT_IMAGE_COLORBAR",
+    "DEFAULT_IMAGE_COLORMAP",
+    "DEFAULT_IMAGE_CONTRAST",
+    "DEFAULT_IMAGE_CONTROLS",
     "DEFAULT_INT_FORMAT",
     "DEFAULT_LAST_WIDTHS",
     "DEFAULT_PIN_INDEX",
     "DEFAULT_PLOT_GRID_LINES",
     "DEFAULT_PLOT_LEGEND",
     "DEFAULT_SERIES_PANEL",
+    "DEFAULT_STATS_PANE",
+    "DEFAULT_STATS_SIZES",
     "DEFAULT_THOUSANDS_SEPARATOR",
     "DENSITY_THRESHOLD_MAX",
     "DENSITY_THRESHOLD_MIN",
     "FLOAT_DECIMALS_MAX",
     "HIST_BIN_CHOICES",
+    "IMAGE_CONTROLS_WIDTH_MAX",
+    "IMAGE_CONTROLS_WIDTH_MIN",
     "SERIES_PANEL_WIDTH_MAX",
     "SERIES_PANEL_WIDTH_MIN",
     "SETTINGS_VERSION",
     "DatasetTab",
+    "ExportFileFormat",
     "FloatFormat",
+    "ImageColormap",
+    "ImageContrast",
     "IntFormat",
     "Preference",
     "Settings",
@@ -102,12 +125,23 @@ FloatFormat = Literal["auto", "fixed", "scientific"]
 IntFormat = Literal["plain", "grouped", "hex"]
 #: Names of the thousands separators (``cells.SEPARATORS`` maps them to the characters).
 ThousandsSeparator = Literal["comma", "underscore", "space", "apostrophe", "thin_space"]
-#: The center tab shown for a dataset row (Milestone 4 adds the Plot tab between the two).
-DatasetTab = Literal["data", "plot", "summary"]
+#: The center tab shown for a dataset row (Milestone 4 adds the Plot tab between the two,
+#: Milestone 5a the Image tab after Summary, M5a contract 4.6).
+DatasetTab = Literal["data", "plot", "summary", "image"]
+#: The Image tab's colormaps, as stored (the names of ``ui.image.model.ColormapName``; services
+#: cannot import the UI layer).
+ImageColormap = Literal["viridis", "magma", "gray", "diverging"]
+#: The contrast modes that persist: Visible Area and Custom belong to one view (M5a 4.6).
+ImageContrast = Literal["auto", "minmax"]
+#: The data export's file formats (the values of ``export_types.ExportFormat``).
+ExportFileFormat = Literal["csv", "npy"]
 _FLOAT_FORMATS: Final[tuple[str, ...]] = get_args(FloatFormat)
 _INT_FORMATS: Final[tuple[str, ...]] = get_args(IntFormat)
 _SEPARATORS: Final[tuple[str, ...]] = get_args(ThousandsSeparator)
 _DATASET_TABS: Final[tuple[str, ...]] = get_args(DatasetTab)
+_IMAGE_COLORMAPS: Final[tuple[str, ...]] = get_args(ImageColormap)
+_IMAGE_CONTRASTS: Final[tuple[str, ...]] = get_args(ImageContrast)
+_EXPORT_FORMATS: Final[tuple[str, ...]] = get_args(ExportFileFormat)
 #: Separator character -> its stored name (``cells.SEPARATORS`` inverted).
 _SEPARATOR_NAMES: Final[dict[str, str]] = {char: name for name, char in SEPARATORS.items()}
 DEFAULT_FLOAT_FORMAT: Final[FloatFormat] = "auto"
@@ -144,8 +178,27 @@ SERIES_PANEL_WIDTH_MAX: Final = 640
 #: The splitter of Show Data Below Plot: (plot height, grid height) in pixels.
 DEFAULT_BELOW_SIZES: Final[tuple[int, int]] = (600, 300)
 #: Plausible pane heights: as for widths, one of the largest screens; a larger stored value is
-#: damage (and ``QSplitter.setSizes`` takes C ints).
+#: damage (and ``QSplitter.setSizes`` takes C ints). The statistics pane's splitter (5a) uses the
+#: same limit.
 BELOW_SIZE_MAX: Final = _MAX_WIDTH
+
+# -- image, statistics and export (Milestone 5a, contract 4.6) ------------------------------------
+#: The colormap of data images: Viridis (PROMPT's first); ``CLASS="IMAGE"`` and uint8/uint16 data
+#: show in Gray whatever this says (M5a 7 #4).
+DEFAULT_IMAGE_COLORMAP: Final[ImageColormap] = "viridis"
+DEFAULT_IMAGE_CONTRAST: Final[ImageContrast] = "auto"
+DEFAULT_IMAGE_COLORBAR: Final = True
+#: The Image tab's side panel: (width in pixels, collapsed).
+DEFAULT_IMAGE_CONTROLS: Final[tuple[int, bool]] = (220, False)
+IMAGE_CONTROLS_WIDTH_MIN: Final = 160
+IMAGE_CONTROLS_WIDTH_MAX: Final = 640
+#: View > Show Column Statistics.
+DEFAULT_STATS_PANE: Final = False
+#: The splitter of the statistics pane under the grid: (grid height, pane height) in pixels.
+DEFAULT_STATS_SIZES: Final[tuple[int, int]] = (600, 160)
+DEFAULT_EXPORT_FORMAT: Final[ExportFileFormat] = "csv"
+DEFAULT_EXPORT_ROW_NUMBERS: Final = True
+DEFAULT_EXPORT_HEADER: Final = True
 
 _K_GEOMETRY: Final = "window/geometry"
 _K_STATE: Final = "window/state"
@@ -171,6 +224,17 @@ _K_CACHE_CAP: Final = "plot/cache_cap_bytes"
 _K_PANEL_WIDTH: Final = "plot/series_panel_width"
 _K_PANEL_COLLAPSED: Final = "plot/series_panel_collapsed"
 _K_BELOW_SIZES: Final = "plot/below_sizes"
+_K_IMAGE_COLORMAP: Final = "image/colormap"
+_K_IMAGE_CONTRAST: Final = "image/contrast"
+_K_IMAGE_COLORBAR: Final = "image/colorbar"
+_K_IMAGE_CONTROLS_WIDTH: Final = "image/controls_width"
+_K_IMAGE_CONTROLS_COLLAPSED: Final = "image/controls_collapsed"
+_K_STATS_PANE: Final = "grid/stats_pane"
+_K_STATS_SIZES: Final = "grid/stats_sizes"
+_K_DATA_EXPORT_DIR: Final = "export/dir"
+_K_EXPORT_FORMAT: Final = "export/format"
+_K_EXPORT_ROW_NUMBERS: Final = "export/row_numbers"
+_K_EXPORT_HEADER: Final = "export/header"
 
 
 def _panel_key(name: str) -> str:
@@ -236,8 +300,8 @@ def _clamp(n: int, lo: int, hi: int) -> int:
 
 
 def _export_dir_text(value: object) -> str:
-    """``value`` as the stored text of ``plot/export_dir``: ``""`` (no folder) or an absolute
-    path without NUL characters; ``ValueError`` otherwise."""
+    """``value`` as the stored text of ``plot/export_dir`` or ``export/dir``: ``""`` (no folder)
+    or an absolute path without NUL characters; ``ValueError`` otherwise."""
     if not isinstance(value, str):
         raise ValueError(f"invalid export folder {value!r}")
     text = str(value)  # a plain str, also for str subclasses such as numpy.str_
@@ -502,13 +566,16 @@ class Settings:
         self._qs.setValue(_K_PIN_INDEX, bool(v))
 
     def dataset_tab(self) -> DatasetTab:
-        """The center tab shown when a dataset is selected: ``data`` (default), ``plot`` or
-        ``summary`` (the last one chosen)."""
+        """The center tab shown when a dataset is selected: ``data`` (default), ``plot``,
+        ``summary`` or ``image`` (the last one chosen; the window shows Data for a dataset
+        without an Image tab and keeps this value, M5a 4.5 #6)."""
         value = self._name(_K_DATASET_TAB, _DATASET_TABS)
         if value == "plot":
             return "plot"
         if value == "summary":
             return "summary"
+        if value == "image":
+            return "image"
         return DEFAULT_DATASET_TAB
 
     def set_dataset_tab(self, v: DatasetTab) -> None:
@@ -582,11 +649,10 @@ class Settings:
     def set_data_below(self, v: bool) -> None:
         self._qs.setValue(_K_DATA_BELOW, bool(v))
 
-    def export_dir(self) -> str:
-        """The folder of the last plot export when it still is an existing folder (an
-        absolute path); ``""`` otherwise (the export dialog then starts in Documents). One
-        ``stat`` of that folder, when an export dialog opens."""
-        value = self._read(_K_EXPORT_DIR, str)
+    def _existing_dir(self, key: str) -> str:
+        """The folder stored under ``key`` when it is an absolute path of an existing folder,
+        else ``""`` (one ``stat``)."""
+        value = self._read(key, str)
         try:
             text = _export_dir_text(value)
         except ValueError:
@@ -597,6 +663,12 @@ class Settings:
             return text if os.path.isdir(text) else ""
         except (OSError, ValueError):  # an unusable path on this platform
             return ""
+
+    def export_dir(self) -> str:
+        """The folder of the last plot (or image) PNG export when it still is an existing
+        folder (an absolute path); ``""`` otherwise (the export dialog then starts in
+        Documents). One ``stat`` of that folder, when an export dialog opens."""
+        return self._existing_dir(_K_EXPORT_DIR)
 
     def set_export_dir(self, v: str) -> None:
         """Store the export folder: an absolute path, or ``""`` to forget it; ``ValueError``
@@ -648,6 +720,124 @@ class Settings:
             _clamp(_integer(grid, "grid height"), 1, BELOW_SIZE_MAX),
         ]
         self._qs.setValue(_K_BELOW_SIZES, heights)
+
+    # -- image, statistics and export (Milestone 5a) ---------------------------------------
+
+    def image_colormap(self) -> ImageColormap:
+        """The colormap of data images: ``viridis`` (default), ``magma``, ``gray`` or
+        ``diverging`` (Blue-White-Red); the last one chosen."""
+        value = self._name(_K_IMAGE_COLORMAP, _IMAGE_COLORMAPS)
+        if value == "magma":
+            return "magma"
+        if value == "gray":
+            return "gray"
+        if value == "diverging":
+            return "diverging"
+        return DEFAULT_IMAGE_COLORMAP
+
+    def set_image_colormap(self, v: ImageColormap) -> None:
+        self._qs.setValue(_K_IMAGE_COLORMAP, _choice(v, _IMAGE_COLORMAPS, "image colormap"))
+
+    def image_contrast(self) -> ImageContrast:
+        """The contrast an image opens with: ``auto`` (1st-99th percentile, default) or
+        ``minmax``."""
+        value = self._name(_K_IMAGE_CONTRAST, _IMAGE_CONTRASTS)
+        if value == "minmax":
+            return "minmax"
+        return DEFAULT_IMAGE_CONTRAST
+
+    def set_image_contrast(self, v: ImageContrast) -> None:
+        """Store ``auto`` or ``minmax``; ``ValueError`` for anything else (Visible Area and
+        Custom are not remembered)."""
+        self._qs.setValue(_K_IMAGE_CONTRAST, _choice(v, _IMAGE_CONTRASTS, "image contrast"))
+
+    def image_colorbar(self) -> bool:
+        """Whether the Image tab shows its color bar; True by default."""
+        return self._bool(_K_IMAGE_COLORBAR, DEFAULT_IMAGE_COLORBAR)
+
+    def set_image_colorbar(self, v: bool) -> None:
+        self._qs.setValue(_K_IMAGE_COLORBAR, bool(v))
+
+    def image_controls(self) -> tuple[int, bool]:
+        """The Image tab's side panel: (width in pixels, 160..640, default 220; collapsed,
+        default False), each validated on its own."""
+        width = self._int(
+            _K_IMAGE_CONTROLS_WIDTH,
+            IMAGE_CONTROLS_WIDTH_MIN,
+            IMAGE_CONTROLS_WIDTH_MAX,
+            DEFAULT_IMAGE_CONTROLS[0],
+        )
+        return width, self._bool(_K_IMAGE_CONTROLS_COLLAPSED, DEFAULT_IMAGE_CONTROLS[1])
+
+    def set_image_controls(self, width: int, collapsed: bool) -> None:
+        """Store the side panel's width (clamped to 160..640) and collapsed state;
+        ``ValueError`` when ``width`` is not an integer."""
+        n = _clamp(
+            _integer(width, "image controls width"),
+            IMAGE_CONTROLS_WIDTH_MIN,
+            IMAGE_CONTROLS_WIDTH_MAX,
+        )
+        self._qs.setValue(_K_IMAGE_CONTROLS_WIDTH, n)
+        self._qs.setValue(_K_IMAGE_CONTROLS_COLLAPSED, bool(collapsed))
+
+    def stats_pane(self) -> bool:
+        """View > Show Column Statistics; False by default."""
+        return self._bool(_K_STATS_PANE, DEFAULT_STATS_PANE)
+
+    def set_stats_pane(self, v: bool) -> None:
+        self._qs.setValue(_K_STATS_PANE, bool(v))
+
+    def stats_sizes(self) -> tuple[int, int]:
+        """Heights of the data grid and of the statistics pane under it: two plausible
+        positive ints, (600, 160) by default."""
+        sizes = _widths(self._list(_K_STATS_SIZES), 2)
+        if sizes is None:
+            return DEFAULT_STATS_SIZES
+        return sizes[0], sizes[1]
+
+    def set_stats_sizes(self, grid: int, pane: int) -> None:
+        """Store the two heights, each clamped to 1..:data:`BELOW_SIZE_MAX` (a collapsed pane
+        is kept as 1 px); ``ValueError`` when either is not an integer."""
+        heights = [
+            _clamp(_integer(grid, "grid height"), 1, BELOW_SIZE_MAX),
+            _clamp(_integer(pane, "statistics pane height"), 1, BELOW_SIZE_MAX),
+        ]
+        self._qs.setValue(_K_STATS_SIZES, heights)
+
+    def data_export_dir(self) -> str:
+        """The folder of the last data export (``export/dir``) when it still is an existing
+        folder (an absolute path); ``""`` otherwise (the save dialog then starts in
+        Documents). One ``stat``, when the save dialog opens."""
+        return self._existing_dir(_K_DATA_EXPORT_DIR)
+
+    def set_data_export_dir(self, v: str) -> None:
+        """Store the data export folder: an absolute path, or ``""`` to forget it;
+        ``ValueError`` for anything else. Whether it exists is checked when it is read."""
+        self._qs.setValue(_K_DATA_EXPORT_DIR, _export_dir_text(v))
+
+    def export_format(self) -> ExportFileFormat:
+        """The data export's format: ``csv`` (default) or ``npy``; the last one chosen."""
+        value = self._name(_K_EXPORT_FORMAT, _EXPORT_FORMATS)
+        if value == "npy":
+            return "npy"
+        return DEFAULT_EXPORT_FORMAT
+
+    def set_export_format(self, v: ExportFileFormat) -> None:
+        self._qs.setValue(_K_EXPORT_FORMAT, _choice(v, _EXPORT_FORMATS, "export format"))
+
+    def export_row_numbers(self) -> bool:
+        """Whether a CSV export writes the row-number column; True by default."""
+        return self._bool(_K_EXPORT_ROW_NUMBERS, DEFAULT_EXPORT_ROW_NUMBERS)
+
+    def set_export_row_numbers(self, v: bool) -> None:
+        self._qs.setValue(_K_EXPORT_ROW_NUMBERS, bool(v))
+
+    def export_header(self) -> bool:
+        """Whether a CSV export writes the column names as its first line; True by default."""
+        return self._bool(_K_EXPORT_HEADER, DEFAULT_EXPORT_HEADER)
+
+    def set_export_header(self, v: bool) -> None:
+        self._qs.setValue(_K_EXPORT_HEADER, bool(v))
 
     def sync(self) -> None:
         """Write pending changes to disk now (also done by Qt on its own schedule)."""

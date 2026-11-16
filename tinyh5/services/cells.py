@@ -29,7 +29,9 @@ address absent from the mapping is still being located; ``paths=None`` in
 
 Bounded work (contract rule 0.16): :func:`copy_texts` runs on the I/O thread; every NumPy call
 in it covers at most :data:`FORMAT_SLICE` elements and ``time.sleep(FORMAT_PAUSE_S)`` runs
-whenever the elements formatted since the last pause would exceed :data:`FORMAT_SLICE`.
+whenever the elements formatted since the last pause would exceed :data:`FORMAT_SLICE`. The
+worker's data export (M5a contract 4.2.7) passes ``pace=False``: the slices stay bounded, the
+pauses are skipped (the worker holds no UI thread's GIL share).
 """
 
 from __future__ import annotations
@@ -186,16 +188,19 @@ class _Ctx:
 class _Pacer:
     """Counts elements formatted by NumPy calls on the copy path and sleeps
     :data:`FORMAT_PAUSE_S` whenever the next call would bring the count since the last pause
-    above :data:`FORMAT_SLICE` (rule 0.16)."""
+    above :data:`FORMAT_SLICE` (rule 0.16). With ``pace`` False (the worker's export) it counts
+    but never sleeps."""
 
-    __slots__ = ("used",)
+    __slots__ = ("pace", "used")
 
-    def __init__(self) -> None:
+    def __init__(self, pace: bool = True) -> None:
+        self.pace = pace
         self.used = 0
 
     def take(self, count: int) -> None:
         if self.used and self.used + count > FORMAT_SLICE:
-            time.sleep(FORMAT_PAUSE_S)
+            if self.pace:
+                time.sleep(FORMAT_PAUSE_S)
             self.used = 0
         self.used += count
 
@@ -1583,11 +1588,14 @@ def copy_texts(
     refs: Sequence[RefLike] | None = None,
     paths: Mapping[int, str] | None = None,
     precision: str | None = None,
+    pace: bool = True,
 ) -> list[str]:
     """Canonical full-precision texts of a column block for Copy (any thread; the I/O thread's
     copy job), whatever the display format (contract 5.1.1); not yet TSV-quoted
     (:func:`tsv_field`). ``paths`` is the address → path snapshot the copy request carries: a
-    reference whose address it lacks copies as ``<dataset at address N>``."""
+    reference whose address it lacks copies as ``<dataset at address N>``. ``pace`` False skips
+    the :data:`FORMAT_PAUSE_S` pauses between slices (the worker's export, M5a 4.2.7); the
+    slices themselves stay at most :data:`FORMAT_SLICE` elements, and the texts are the same."""
     rows = _column(values, spec)
     n = int(rows.shape[0])
     if n == 0:
@@ -1596,7 +1604,7 @@ def copy_texts(
     if spec.kind == "array":
         per_row = max(1, math.prod(int(d) for d in rows.shape[1:]))
     step = max(1, FORMAT_SLICE // per_row)
-    pacer = _Pacer()
+    pacer = _Pacer(pace)
     out: list[str] = []
     for start in range(0, n, step):
         part = rows[start : start + step]

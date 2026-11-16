@@ -28,6 +28,9 @@ grid); cache files through ``IoContext.pyramid_reader`` with positioned reads.
 * :func:`job_plot_points` (scatter), :func:`job_plot_value` (one row's stored values),
   :func:`job_plot_csv` (5.4, rule 16), :func:`job_plot_siblings` [UX4], :func:`job_plot_cache`,
   :func:`job_plot_close`.
+* :func:`scan_specs` (Milestone 5a contract 4.2.7, extracted from ``PlotService``): the
+  ``ScanSpec`` of each source dataset of a ``PlotOpened``, for the plot's scans and the column
+  statistics' (``StatsService``).
 * Additions to 4.2.4: :func:`job_plot_specs` rebuilds the column specs once the worker read
   the variable-length conventions (``PlotUpdate.conventions``) and makes the later views use
   them; :func:`job_plot_csv_discard` removes the part file of a cancelled export;
@@ -66,7 +69,7 @@ import posixpath
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 
@@ -106,6 +109,8 @@ from tinyh5.services.plot_axes import (
 )
 from tinyh5.services.plot_cache import CacheKey, PlotCache
 from tinyh5.services.plot_types import (
+    DENSITY_SNAPSHOT_MS,
+    HIST_SNAPSHOT_MS,
     CacheInfo,
     CoarseDone,
     CoarsePart,
@@ -130,7 +135,7 @@ from tinyh5.services.plot_types import (
     ViewRequest,
     ViewResult,
 )
-from tinyh5.services.requests import CancelToken, Continue
+from tinyh5.services.requests import CancelToken, Continue, ViewKey
 
 __all__ = [
     "COARSE_BOX_MS",
@@ -161,6 +166,7 @@ __all__ = [
     "kind_text",
     "length_text",
     "no_fields_text",
+    "scan_specs",
     "vds_missing_text",
     "zero_size_text",
 ]
@@ -609,6 +615,7 @@ def job_plot_open(
     request: PlotRequest,
     state: object = None,
     io_scan_max_bytes: int = IO_SCAN_MAX_BYTES,
+    fresh: bool = True,
 ) -> object:
     """Everything a plot needs before its first draw (4.2.4, 3.3): ``Continue(None, next)``
     once per distinct dataset (and once per column for flow A's levels), then the
@@ -616,24 +623,34 @@ def job_plot_open(
     keyword). The flow is ``"worker_scan"`` whenever a worker scan is needed: whether the
     worker can take it (flow E) is ``PlotService``'s to decide. A path that is not a dataset
     raises :class:`ObjectNotFoundError`, an unknown member or index too, and unequal lengths
-    :class:`TinyH5Error` with 4.2.4's message."""
+    :class:`TinyH5Error` with 4.2.4's message.
+
+    ``fresh`` (an addition of Milestone 5a, default the plot's behaviour) describes each
+    dataset again and forgets the worker's convention values, as a plot's open does;
+    ``False`` reuses the description this context holds for the file's current version, so
+    the column statistics' lookups neither re-read the attributes and a time series' origin
+    nor undo the convention values a plot's view still uses (``StatsService``)."""
     handle = ctx.handle(request.file_id)
     refs = _all_refs(request)
     if not isinstance(state, _OpenState):
         state = _OpenState(list(dict.fromkeys(normalize_path(r.path) for r in refs)))
+    follow = functools.partial(
+        job_plot_open,
+        request=request,
+        state=state,
+        io_scan_max_bytes=io_scan_max_bytes,
+        fresh=fresh,
+    )
     if state.next_path < len(state.paths):
         path = state.paths[state.next_path]
         state.next_path += 1
         token.check()
-        entry = _described(ctx, handle, path, token, fresh=True)
+        entry = _described(ctx, handle, path, token, fresh=fresh)
         state.datasets.append(entry.columns)
         for i, ref in enumerate(refs):
             if normalize_path(ref.path) == path:
                 token.check()
                 state.cols[i] = _column(ctx, handle, entry, ref)
-        follow = functools.partial(
-            job_plot_open, request=request, state=state, io_scan_max_bytes=io_scan_max_bytes
-        )
         return Continue(None, follow)
     if state.flow is None:
         _decide(ctx, handle, request, state, io_scan_max_bytes)
@@ -642,9 +659,6 @@ def job_plot_open(
         state.next_level += 1
         token.check()
         _load_cached(ctx, request, state, k, io_scan_max_bytes)
-        follow = functools.partial(
-            job_plot_open, request=request, state=state, io_scan_max_bytes=io_scan_max_bytes
-        )
         return Continue(None, follow)
     return _opened(ctx, request, state)
 
@@ -879,6 +893,69 @@ def _opened(ctx: IoContext, request: PlotRequest, state: _OpenState) -> PlotOpen
         cache.min_free if cache is not None else 0,
         nbytes,
     )
+
+
+# ---------------------------------------------------------------------------------- scans
+def scan_specs(
+    opened: PlotOpened,
+    *,
+    view: ViewKey,
+    gen: int,
+    next_id: Callable[[], int],
+    route: Literal["io", "worker"],
+    min_cache_s: float,
+    partial_ms: float,
+    allowance: int,
+) -> list[ScanSpec]:
+    """One ``ScanSpec`` per source dataset of ``opened`` (Milestone 5a contract 4.2.7,
+    extracted from ``PlotService`` without a change of behaviour): its plottable columns in
+    the open's order (ys, then x; consumers map the deltas and statistics by it), each with a
+    fresh ``scan_id`` from ``next_id``, and on the worker route the cache fields of the one
+    column a cache file is written for (``plot_scan`` finds it by ``cache_key``). The I/O
+    route writes no cache file and gives a partial per slice (``partial_ms`` 0); the worker
+    route gives one every ``partial_ms``. ``allowance`` is the temporary memory raise.
+    Thread: any (pure)."""
+    infos = [*opened.ys, *([opened.x] if opened.x is not None else [])]
+    ny = len(opened.ys)
+    by_path: dict[str, list[int]] = {}
+    for i, info in enumerate(infos):
+        if info.reason is None:
+            by_path.setdefault(normalize_path(info.ref.path), []).append(i)
+    specs: list[ScanSpec] = []
+    for path, idx in by_path.items():
+        first = next((infos[i] for i in idx if infos[i].file_levels), infos[idx[0]])
+        ui_from = min(infos[i].ui_from for i in idx)
+        file_levels = first.file_levels if route == "worker" else ()
+        emit_from = min(ui_from, file_levels[0]) if file_levels else ui_from
+        specs.append(
+            ScanSpec(
+                view=view,
+                gen=gen,
+                scan_id=next_id(),
+                path=path,
+                refs=tuple(infos[i].ref for i in idx),
+                roles=tuple("x" if i == ny else "y" for i in idx),
+                n=opened.n,
+                pyramid=True,
+                emit_from=emit_from,
+                ui_from=ui_from,
+                file_levels=file_levels,
+                cache_dir=opened.cache_dir if file_levels else None,
+                cache_cap=opened.cache_cap if file_levels else 0,
+                cache_min_free=opened.cache_min_free if file_levels else 0,
+                cache_final=first.cache_final if file_levels else None,
+                cache_key=first.cache_key if file_levels else None,
+                min_cache_s=min_cache_s,
+                hist=None,
+                density=None,
+                known_stats=(),
+                partial_ms=0.0 if route == "io" else partial_ms,
+                hist_ms=HIST_SNAPSHOT_MS,
+                density_ms=DENSITY_SNAPSHOT_MS,
+                allow_temporary_budget=allowance,
+            )
+        )
+    return specs
 
 
 # ---------------------------------------------------------------------------------- specs

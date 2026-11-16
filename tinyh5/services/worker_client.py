@@ -47,6 +47,15 @@ A step job's ``WProgress`` messages reach the UI thread as ``_Progress(epoch, me
 a process that is no longer the current one are dropped; the others mirror the child's
 ``worker_used`` and go to the request's ``on_progress`` while it still has its reply callback.
 
+A cancel normally drops the request's callbacks at once. ``cancel(rid, keep_reply=True)`` (an
+export's cancel, Milestone 5a contract 3.6 #5) drops only ``on_progress``: a request not sent yet
+is answered ``Cancelled`` on a later event-loop pass (it is never sent); one the process has got
+keeps ``on_reply`` for its one final reply (``Cancelled``, or its result when it finished
+first), and when the client ends that process (a restart, or the kill of an overdue cancel) it
+is answered ``WORKER_RESTARTED`` like a step job and never re-sent; a crash answers it
+``WorkerCrashed``. So its owner always learns how it ended (an export deletes its part file
+after a restart or crash). A request whose reply the reader already took gets that reply.
+
 Allocator policy (M3 contract 3.7): a spawned child inherits the environment when it starts,
 and libmalloc reads ``MallocLargeCache`` only then, so the writer thread sets
 ``runtime.malloc_env()`` in ``os.environ`` right before each ``Process.start()`` and restores the
@@ -79,7 +88,7 @@ from tinyh5.services.errorinfo import ErrorInfo, plain_error
 from tinyh5.services.ports import WorkerState
 from tinyh5.services.requests import Priority
 from tinyh5.services.runtime import malloc_env
-from tinyh5.services.worker_main import worker_main
+from tinyh5.services.worker_main import CANCELLED, worker_main
 from tinyh5.services.worker_protocol import (
     JOB_OPS,
     STEP_OPS,
@@ -536,6 +545,9 @@ class WorkerClient(QObject):
         #: rids of outstanding step jobs (``STEP_OPS``): never re-sent to a process the client
         #: starts after ending the old one itself (M4 contract 3.7).
         self._steps: set[int] = set()
+        #: rids cancelled with ``keep_reply`` while in flight: they keep ``on_reply`` for their
+        #: final reply and, like step jobs, are never re-sent to a new process.
+        self._kept: set[int] = set()
         self._rids = itertools.count(1)
         self._state: WorkerState = "starting"
         self._crashes: collections.deque[float] = collections.deque()
@@ -641,15 +653,21 @@ class WorkerClient(QObject):
         self._shared.queue.put(("send", request))
         return rid
 
-    def cancel(self, rid: int) -> None:
-        """Drop the callbacks at once (nothing more is delivered, progress included) and stop
-        the job: the child sees the shared cancel slot and a CANCEL message at its next check.
-        A cancelled job that is still running ``kill_after_s`` after the cancel gets the
+    def cancel(self, rid: int, *, keep_reply: bool = False) -> None:
+        """Stop the job: the child sees the shared cancel slot and a CANCEL message at its next
+        check. A cancelled job that is still running ``kill_after_s`` after the cancel gets the
         process killed and respawned; one that waits behind another job is answered when the
-        child next reads the pipe. Thread: UI."""
+        child next reads the pipe. By default the callbacks are dropped at once (nothing more
+        is delivered, progress included). With ``keep_reply`` only ``on_progress`` is dropped
+        (module docstring): a request not sent yet is answered ``Cancelled`` on a later
+        event-loop pass, one in flight keeps ``on_reply`` for its final reply. Thread: UI."""
+        if keep_reply:
+            self._cancel_keeping_reply(rid)
+            return
         self._callbacks.pop(rid, None)
         self._progress.pop(rid, None)
         self._steps.discard(rid)
+        self._kept.discard(rid)
         if self._closed:
             return
         shared = self._shared
@@ -663,6 +681,41 @@ class WorkerClient(QObject):
                 slot.value = rid
         if not in_flight:
             return  # never sent: the writer skips it
+        shared.queue.put(("control", WRequest(rid, WOp.CANCEL)))
+        self._deadlines[rid] = (epoch, time.monotonic() + self._kill_after_s)
+        self._arm_kill_timer()
+
+    def _cancel_keeping_reply(self, rid: int) -> None:
+        """``cancel(rid, keep_reply=True)``: drop ``on_progress``; answer a request that was
+        never sent ``Cancelled`` on the next event-loop pass (the writer skips it); send a CANCEL
+        for one in flight and keep its ``on_reply``. Nothing is done for a request without a
+        callback (answered, cancelled, unknown) or one whose reply or failure is already on its
+        way (the reader took it, or the worker was unavailable at submit)."""
+        if rid not in self._callbacks:
+            return
+        self._progress.pop(rid, None)
+        if self._closed:
+            return
+        shared = self._shared
+        with shared.lock:
+            live = rid in shared.live
+            in_flight = rid in shared.sent
+            if live and not in_flight:
+                shared.live.discard(rid)  # never sent: the writer skips it
+                shared.backlog.pop(rid, None)
+            epoch = shared.epoch
+            slot = shared.cancel_slot
+            if in_flight and slot is not None:
+                slot.value = rid
+        if not live:
+            return  # its reply (or its failure) is already on its way: delivered as it comes
+        if not in_flight:
+            self._steps.discard(rid)
+            QTimer.singleShot(0, self, functools.partial(self._fail_one, rid, CANCELLED))
+            return
+        if rid in self._kept:
+            return  # cancelled before: its CANCEL is on its way
+        self._kept.add(rid)
         shared.queue.put(("control", WRequest(rid, WOp.CANCEL)))
         self._deadlines[rid] = (epoch, time.monotonic() + self._kill_after_s)
         self._arm_kill_timer()
@@ -746,6 +799,7 @@ class WorkerClient(QObject):
         self._callbacks.clear()
         self._progress.clear()
         self._steps.clear()
+        self._kept.clear()
         self._deadlines.clear()
         self._lease.release()
         phase = max(0.0, float(timeout)) / 2
@@ -786,11 +840,12 @@ class WorkerClient(QObject):
             self._lease.resize(max(0, int(nbytes)), force=True)
 
     def _take_steps_locked(self) -> list[int]:
-        """Under ``shared.lock``: take the outstanding step jobs out of the requests a new
-        process would get (``live``, ``sent``, ``backlog``); their rids, in order. A step job
-        whose reply the reader already took is not outstanding (that reply is delivered)."""
+        """Under ``shared.lock``: take the outstanding step jobs and the requests cancelled
+        with ``keep_reply`` out of the requests a new process would get (``live``, ``sent``,
+        ``backlog``); their rids, in order. A request whose reply the reader already took is
+        not outstanding (that reply is delivered)."""
         shared = self._shared
-        taken = sorted(rid for rid in self._steps if rid in shared.live)
+        taken = sorted(rid for rid in self._steps | self._kept if rid in shared.live)
         for rid in taken:
             shared.live.discard(rid)
             shared.sent.pop(rid, None)
@@ -810,6 +865,7 @@ class WorkerClient(QObject):
         callback = self._callbacks.pop(rid, None)
         self._progress.pop(rid, None)
         self._steps.discard(rid)
+        self._kept.discard(rid)
         if callback is None or self._closed:
             return
         try:
@@ -940,6 +996,7 @@ class WorkerClient(QObject):
         callback = self._callbacks.pop(rid, None)
         self._progress.pop(rid, None)
         self._steps.discard(rid)
+        self._kept.discard(rid)
         self._deadlines.pop(rid, None)
         with self._shared.lock:
             self._shared.live.discard(rid)
@@ -982,6 +1039,7 @@ class WorkerClient(QObject):
         self._callbacks.clear()
         self._progress.clear()
         self._steps.clear()
+        self._kept.clear()
         self._deadlines.clear()
         self._mirror(0)
         now = time.monotonic()

@@ -21,11 +21,13 @@ the child re-imports the main module (``__mp_main__``). The ``tinyh5`` console s
 this module at its top, so a module-level Qt import would load PySide6 into every worker child.
 
 Shutdown (``aboutToQuit``): the window saves its layout and releases what it holds, then
-:meth:`~tinyh5.ui.main_window.AppServices.shutdown` stops the plot service, the grid service, the
-browse service (its I/O thread closes every HDF5 handle), the worker process and the stat
-probe. If the I/O thread does not end within 1 s (a long HDF5 call holds h5py's lock),
-interpreter finalization would hang on that lock [Q10b], so the settings are written, logging is
-flushed and the process ends with ``os._exit``.
+:meth:`~tinyh5.ui.main_window.AppServices.shutdown` stops the image, statistics and export
+services (Milestone 5a: running exports are cancelled without asking, their part files deleted
+by the worker), the plot service, the grid service, the browse service (its I/O thread closes
+every HDF5 handle), the worker process and the stat probe. If the I/O thread does not end
+within 1 s (a long HDF5 call holds h5py's lock), interpreter finalization would hang on that
+lock [Q10b], so the settings are written, logging is flushed and the process ends with
+``os._exit``.
 
 ``TINYH5_TEST_QUIT_AFTER_MS`` (tests only): quit that many milliseconds after the first file
 opened or failed to open (after start-up when the command line names no file).
@@ -233,14 +235,16 @@ def build_services(
     """Every service of the window, built on the UI thread: the stat probe, the I/O service
     (thread mode; its ``IoContext`` is created on the I/O thread), the worker client, the
     task registry, the browse service, the data grid's service (M3 4.3), the plot service
-    (M4 4.3), the budget bridge, the recent list and the sample file.
+    (M4 4.3), the image, statistics and export services (M5a 4.3, 4.5 #6), the budget bridge,
+    the recent list and the sample file.
 
-    ``settings``: the plot service's settings (``app.main`` passes its own instance); ``None``
-    reads ``Settings(paths.settings_file)``. The default I/O context owns the plot's disk cache
-    in ``paths.cache_dir / "pyramids"`` with the cap ``Settings.cache_cap_bytes()`` (M4 3.9,
-    4.5.5); its first use in the session removes temporary cache files older than an hour
-    (``IoContext.plot_cache``). A custom ``io_context`` factory passes no cache folder: no disk
-    cache (13 L-4: tests never write under the user's cache folder).
+    ``settings``: the plot, image and statistics services' settings (``app.main`` passes its
+    own instance); ``None`` reads ``Settings(paths.settings_file)``. The default I/O context
+    owns the plot's disk cache in ``paths.cache_dir / "pyramids"`` with the cap
+    ``Settings.cache_cap_bytes()`` (M4 3.9, 4.5.5); its first use in the session removes
+    temporary cache files older than an hour (``IoContext.plot_cache``). A custom
+    ``io_context`` factory passes no cache folder: no disk cache (13 L-4: tests never write
+    under the user's cache folder).
 
     ``start_worker``: start the worker process on the next event-loop pass
     (``QTimer.singleShot(0, ...)``), i.e. once the window is shown; the spawn itself runs on the
@@ -254,7 +258,9 @@ def build_services(
 
     from tinyh5.services.browse import BrowseService  # noqa: PLC0415
     from tinyh5.services.budget_bridge import BudgetBridge  # noqa: PLC0415
+    from tinyh5.services.export_service import ExportService  # noqa: PLC0415
     from tinyh5.services.grid_service import GridService  # noqa: PLC0415
+    from tinyh5.services.image_service import ImageService  # noqa: PLC0415
     from tinyh5.services.io_service import IoService  # noqa: PLC0415
     from tinyh5.services.plot_cache import CACHE_SUBDIR  # noqa: PLC0415
     from tinyh5.services.plot_service import PlotService  # noqa: PLC0415
@@ -262,6 +268,7 @@ def build_services(
     from tinyh5.services.sample import SampleFile  # noqa: PLC0415
     from tinyh5.services.settings import Settings  # noqa: PLC0415
     from tinyh5.services.statprobe import StatProbe  # noqa: PLC0415
+    from tinyh5.services.stats_service import StatsService  # noqa: PLC0415
     from tinyh5.services.tasks import TaskRegistry  # noqa: PLC0415
     from tinyh5.services.worker_client import WorkerClient  # noqa: PLC0415
     from tinyh5.ui.main_window import AppServices  # noqa: PLC0415
@@ -281,6 +288,10 @@ def build_services(
     browse = BrowseService(io, worker, tasks, budget, stat, router)
     grid = GridService(io, worker, browse, tasks, budget)
     plot = PlotService(io, worker, browse, tasks, budget, settings)
+    # Milestone 5a (4.5 #6): stopped before the plot service, in this order (3.9)
+    image = ImageService(io, worker, browse, tasks, budget, settings)
+    stats = StatsService(io, worker, browse, tasks, budget, settings)
+    export = ExportService(worker, io, browse, tasks)
     bridge = BudgetBridge(budget)
     sample = SampleFile()
     services = AppServices(
@@ -296,6 +307,9 @@ def build_services(
         paths=paths,
         grid=grid,
         plot=plot,
+        image=image,
+        stats=stats,
+        export=export,
     )
     if start_worker:
         QTimer.singleShot(0, worker.start)

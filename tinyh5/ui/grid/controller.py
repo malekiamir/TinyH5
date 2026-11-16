@@ -34,6 +34,14 @@ only; reference addresses they hold go to ``GridPort.locate`` in one call.
 (:class:`PlotSelection`, M4 contract 4.5.3): counted from the ranges and the layout's runs before
 any column is listed, so a selection of 10^6 columns costs microseconds [UX5].
 
+Milestone 5a (contract 4.5 #3) adds what the statistics pane and the export dialog read, built
+the same way: :meth:`GridController.column_ref` (a column as a plot ``ColumnRef``),
+:meth:`GridController.stats_selection` (:class:`StatsSelection`: the selected columns or the
+current one, counted before listed) and :meth:`GridController.export_selection` /
+:meth:`GridController.export_rows` (:class:`ExportSelection`: Copy's merged spans with the
+columns as ``ColumnLayout.logical_runs`` runs and one shared spec for a matrix), so 10^6 matrix
+columns cost O(runs), never a per-column tuple on the UI thread.
+
 The controller never touches HDF5 and never formats more than a chunk per column per paint.
 
 Thread: UI only.
@@ -58,6 +66,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
+from tinyh5.core.decimate import Selector
 from tinyh5.core.errors import BudgetExceededError
 from tinyh5.core.nodeinfo import NodeInfo, NodeKind
 from tinyh5.core.refs import RefCell
@@ -104,9 +113,10 @@ from tinyh5.services.gridgeom import (
 )
 from tinyh5.services.io_context import attr_text_nbytes
 from tinyh5.services.plot_axes import plottable
-from tinyh5.services.plot_types import MAX_SERIES
+from tinyh5.services.plot_types import MAX_SERIES, ColumnRef
 from tinyh5.services.ports import BrowsePort, GridPort
 from tinyh5.services.requests import Priority, ViewKey
+from tinyh5.services.stats_types import STATS_MAX_COLUMNS
 from tinyh5.ui.errors import guarded
 from tinyh5.ui.grid.textcache import (
     TEXT_CHUNK_ROWS,
@@ -121,11 +131,13 @@ __all__ = [
     "DATASET_ERROR_KINDS",
     "PAINT_TRACE_ENTRIES",
     "CopyDecision",
+    "ExportSelection",
     "GridController",
     "GridPhase",
     "GridViewState",
     "PaintTrace",
     "PlotSelection",
+    "StatsSelection",
 ]
 
 log = logging.getLogger(__name__)
@@ -216,6 +228,52 @@ class PlotSelection:
 
 #: Plot Selected with nothing to plot (no dataset open, a scalar, an empty grid).
 _NO_PLOT_SELECTION: Final = PlotSelection((), 0, 0, None)
+
+
+@dataclass(frozen=True, slots=True)
+class StatsSelection:
+    """What the Column Statistics pane computes (M5a contract 4.5 #3): the selected columns
+    when the selection spans two or more columns, else the current column, in visible order.
+    ``refs`` are the numeric ones (complex columns through ``Selector.ABS``), ``None`` when
+    there are more than the limit (so the pane says "at most 8" without a list) and ``()`` when
+    none is numeric; ``labels`` the grid's header names, one per ref; ``count`` the numeric
+    columns, counted before any is listed; ``skipped`` the target's columns without statistics
+    (text, opaque, references, ...). Positions are Python ints."""
+
+    refs: tuple[ColumnRef, ...] | None
+    labels: tuple[str, ...]
+    count: int
+    skipped: int
+
+
+#: Statistics of nothing (no dataset open, a scalar, an empty grid).
+_NO_STATS_SELECTION: Final = StatsSelection((), (), 0, 0)
+
+
+@dataclass(frozen=True, slots=True)
+class ExportSelection:
+    """What an export of the grid writes (M5a contract 4.5 #3, ``ExportSpec``'s fields), in
+    O(spans + runs + leaves): never one entry per matrix column on the UI thread.
+
+    ``row_spans`` and ``col_spans`` are Copy's merged spans (grid rows, visible column
+    positions; M3 7 #4); ``ranges`` the selected ranges in visible positions (``()`` for a row
+    export); ``col_runs`` the exported columns as ``(logical start, length)`` runs in visible
+    order (``ColumnLayout.logical_runs``); ``columns`` one spec per exported leaf of a compound,
+    else exactly one (a matrix's columns share it); ``header_texts`` Copy with Headers' names
+    (compounds and vectors; ``()`` for a matrix, whose header line the worker reads from the
+    column scale); ``precisions`` the datetime precision shown, one per entry of ``columns``;
+    ``cells`` the exported cells (Σ row spans × Σ column spans); ``rectangular`` whether the
+    ranges cover that whole product (NPY needs it)."""
+
+    row_spans: tuple[tuple[int, int], ...]
+    ranges: tuple[CellRange, ...]
+    col_spans: tuple[tuple[int, int], ...]
+    col_runs: tuple[tuple[int, int], ...]
+    columns: tuple[ColumnSpec, ...]
+    header_texts: tuple[str, ...]
+    precisions: tuple[str | None, ...]
+    cells: int
+    rectangular: bool
 
 
 class PaintTrace:
@@ -910,6 +968,196 @@ class GridController(QObject):
         if total <= limit:
             listed = tuple(c for a, b in spans for c in range(a, b))
         return PlotSelection(listed, total, 0, rows)
+
+    # =============================================================================== statistics
+    def column_ref(self, logical: int, path: str) -> ColumnRef | None:
+        """The series of logical column ``logical`` along the grid's row dimension at the
+        grid's slice, as a :class:`ColumnRef` of the dataset at ``path`` (the window's
+        ``_grid_ref`` rule, M4 7 #6): a compound's field, a matrix column or a 1-D dataset.
+        None without an open dataset, for a scalar or a column outside the grid."""
+        spec, columns = self._spec, self._columns
+        if spec is None or self._info is None or not columns or not path or spec.row_dim < 0:
+            return None
+        logical = operator.index(logical)
+        if not 0 <= logical < self.layout.count:
+            return None
+        if len(columns) > 1:
+            if logical >= len(columns):  # pragma: no cover - a compound's count is its leaves
+                return None
+            column = columns[logical]
+        else:
+            column = columns[0]
+        index = list(spec.index)
+        if not column.member_path and spec.col_dim is not None:
+            if not 0 <= logical < spec.shape[spec.col_dim]:
+                return None
+            index[spec.col_dim] = logical
+        return ColumnRef(path, column.member_path, spec.row_dim, tuple(index))
+
+    def stats_selection(self, limit: int = STATS_MAX_COLUMNS) -> StatsSelection:
+        """The columns the statistics pane computes (:class:`StatsSelection`, M5a 4.5 #3): the
+        selected columns in visible order when the selection spans two or more columns, else
+        the current column. They are counted from the layout's runs before any is listed, so a
+        selection of 10^6 matrix columns costs O(ranges + runs); only numeric columns (the
+        plot's ``plottable`` rule) count against ``limit``. No dataset, a scalar or an empty
+        grid select nothing."""
+        limit = operator.index(limit)
+        if limit < 0:
+            raise ValueError(f"limit must be >= 0, got {limit}")
+        geometry, path = self._geometry, self._path
+        if self._phase != "ready" or geometry is None or self._spec is None or path is None:
+            return _NO_STATS_SELECTION
+        visual_count = self.layout.visual_count
+        if geometry.kind == "scalar" or self.rows.count == 0 or visual_count == 0:
+            return _NO_STATS_SELECTION
+        if not self._plain_columns:
+            return _NO_STATS_SELECTION
+        _, col_spans = self.selection.spans()
+        runs: list[tuple[int, int]] = []
+        if sum(b - a for a, b in col_spans) >= 2:
+            for a, b in col_spans:
+                runs.extend(self.layout.logical_runs(a, b))
+        else:
+            current = self.selection.current[1]
+            if not 0 <= current < visual_count:
+                return _NO_STATS_SELECTION
+            runs.append((self.layout.logical(current), 1))
+        total = sum(n for _, n in runs)
+        if self._multi():
+            ok, running = self._plottable_columns()
+            count = sum(int(running[a + n]) - int(running[a]) for a, n in runs)
+            if count > limit:
+                return StatsSelection(None, (), count, total - count)
+            logicals = [a + int(i) for a, n in runs for i in np.flatnonzero(ok[a : a + n])]
+        else:
+            if plottable(self._plain_columns[0]) is not None:
+                return StatsSelection((), (), 0, total)
+            count = total
+            if count > limit:
+                return StatsSelection(None, (), count, 0)
+            logicals = [c for a, n in runs for c in range(a, a + n)]
+        refs: list[ColumnRef] = []
+        labels: list[str] = []
+        for logical in logicals:
+            ref = self.column_ref(logical, path)
+            if ref is None:  # pragma: no cover - every listed column is inside the grid
+                continue
+            if self._base_spec_of(logical).kind == "complex":
+                ref = replace(ref, part=Selector.ABS)
+            refs.append(ref)
+            labels.append(self._stats_label(logical))
+        return StatsSelection(tuple(refs), tuple(labels), count, total - count)
+
+    def _stats_label(self, logical: int) -> str:
+        """A column's name in the statistics pane: its header's first line (a matrix column
+        whose column-scale value is still loading: its index)."""
+        line1, _ = self.header(logical)
+        return line1 if line1 is not None else f"{logical:,}"
+
+    # =============================================================================== export
+    def export_selection(self) -> ExportSelection | None:
+        """What Export Selection writes (:class:`ExportSelection`, M5a 4.5 #3): Copy's merged
+        row and column spans of the selection's ranges (M3 7 #4), the columns as runs. None
+        without a ready dataset, for a scalar, an empty grid or no selected cell."""
+        geometry = self._geometry
+        if self._phase != "ready" or geometry is None or self._spec is None:
+            return None
+        if geometry.kind == "scalar" or self.rows.count == 0 or self.layout.visual_count == 0:
+            return None
+        nrows, visual_count = self.rows.count, self.layout.visual_count
+        clipped = (g.clip(0, nrows, 0, visual_count) for g in self.selection.ranges)
+        ranges = tuple(g for g in clipped if g is not None)
+        if not ranges:
+            return None
+        box = Selection64(nrows, visual_count)
+        box.ranges = list(ranges)
+        row_spans, col_spans = box.spans()
+        runs: list[tuple[int, int]] = []
+        for a, b in col_spans:
+            runs.extend(self.layout.logical_runs(a, b))
+        cells_n = box.copy_cells()
+        rectangular = len(ranges) == 1 or box.count() == cells_n
+        return self._export(row_spans, ranges, col_spans, _join_runs(runs), cells_n, rectangular)
+
+    def export_rows(self, r0: int, r1: int) -> ExportSelection:
+        """Rows ``[r0, r1)`` (clamped to the grid) of every visible column (hidden columns are
+        left out), for the export dialog's Rows and Whole-dataset scopes and its context
+        (O(runs + leaves)). Works on a ready dataset, a scalar (one row) and an empty one;
+        raises ``RuntimeError`` when no dataset is open or it failed to open."""
+        geometry = self._geometry
+        if self._phase not in ("ready", "empty") or geometry is None or self._spec is None:
+            raise RuntimeError("the grid has no open dataset to export")
+        nrows = self.rows.count
+        a = min(max(operator.index(r0), 0), nrows)
+        b = min(max(operator.index(r1), 0), nrows)
+        row_spans = ((a, b),) if b > a else ()
+        visual_count = self.layout.visual_count
+        col_spans = ((0, visual_count),) if visual_count else ()
+        runs = self.layout.logical_runs(0, visual_count)
+        cells_n = (b - a) * visual_count if b > a else 0
+        return self._export(row_spans, (), col_spans, runs, cells_n, True)
+
+    def _export(  # noqa: PLR0917  (the ExportSelection fields)
+        self,
+        row_spans: tuple[tuple[int, int], ...],
+        ranges: tuple[CellRange, ...],
+        col_spans: tuple[tuple[int, int], ...],
+        runs: tuple[tuple[int, int], ...],
+        cells_n: int,
+        rectangular: bool,
+    ) -> ExportSelection:
+        """The :class:`ExportSelection` of these spans and runs, with the columns, header
+        texts and precisions they need (one shared spec for a matrix)."""
+        geometry, _ = self._open_state()
+        if geometry.kind == "matrix":
+            spec = self._matrix_export_spec(runs)
+            precision = self._runs_precision(runs) if spec.kind in _TIME_TEXT_KINDS else None
+            columns: tuple[ColumnSpec, ...] = (spec,)
+            texts: tuple[str, ...] = ()
+            precisions: tuple[str | None, ...] = (precision,)
+        else:
+            plain = self._plain_columns
+            if len(plain) > 1 or (plain and plain[0].member is not None):
+                logicals = [a + k for a, n in runs for k in range(n)]  # one per leaf
+            else:
+                logicals = [runs[0][0] if runs else 0]  # a vector's (or a scalar's) one column
+            columns = tuple(self._spec_of(c) for c in logicals)
+            texts = tuple(self._copy_header(c) for c in logicals)
+            precisions = tuple(self._precision.get((0, c)) for c in logicals)
+        return ExportSelection(
+            row_spans=tuple(row_spans),
+            ranges=tuple(ranges),
+            col_spans=tuple(col_spans),
+            col_runs=tuple(runs),
+            columns=columns,
+            header_texts=texts,
+            precisions=precisions,
+            cells=cells_n,
+            rectangular=rectangular,
+        )
+
+    def _matrix_export_spec(self, runs: Sequence[tuple[int, int]]) -> ColumnSpec:
+        """The one spec a matrix exports with: the dataset's, or its numbers spec when every
+        exported column is shown with "Show Times as Numbers" (O(times × log runs))."""
+        plain = self._plain_columns[0]
+        times = self._times
+        if not times:
+            return plain
+        index = _RunIndex(runs)
+        inside = sum(1 for c in times if c in index)
+        if inside and inside == index.count:
+            return self._spec_of(next(iter(times)))
+        return plain
+
+    def _runs_precision(self, runs: Sequence[tuple[int, int]]) -> str | None:
+        """The finest datetime precision shown in the exported matrix columns (Copy's
+        precision per column, shared by the one spec), or None when none is known."""
+        index = _RunIndex(runs)
+        found: str | None = None
+        for (source, logical), precision in self._precision.items():
+            if source == 0 and logical in index:
+                found = timefmt.finer(found, precision)
+        return found
 
     # =============================================================================== CellSource
     def column_cells(self, visual: int, logical: int, r0: int, r1: int) -> ColumnCells:
@@ -2665,6 +2913,39 @@ def _merge(spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
         else:
             out.append((a, b))
     return out
+
+
+def _join_runs(runs: Iterable[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """``(logical start, length)`` runs in order with consecutive ones joined (the runs of
+    neighbouring column spans may continue each other) and empty ones dropped."""
+    out: list[tuple[int, int]] = []
+    for a, n in runs:
+        if n <= 0:
+            continue
+        if out and out[-1][0] + out[-1][1] == a:
+            out[-1] = (out[-1][0], out[-1][1] + n)
+        else:
+            out.append((a, n))
+    return tuple(out)
+
+
+class _RunIndex:
+    """Membership of logical columns in ``(start, length)`` runs: the runs' merged intervals,
+    sorted, answered by bisection (O(runs log runs) to build, O(log runs) per column)."""
+
+    __slots__ = ("count", "ends", "starts")
+
+    def __init__(self, runs: Iterable[tuple[int, int]]) -> None:
+        merged = _merge((a, a + n) for a, n in runs)
+        self.starts = [a for a, _ in merged]
+        self.ends = [b for _, b in merged]
+        self.count = sum(b - a for a, b in merged)
+
+    def __contains__(self, logical: object) -> bool:
+        if not isinstance(logical, int):
+            return False
+        i = bisect.bisect_right(self.starts, logical) - 1
+        return i >= 0 and logical < self.ends[i]
 
 
 def _cut(spans: Sequence[tuple[int, int]], count: int) -> int:

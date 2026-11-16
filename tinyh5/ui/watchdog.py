@@ -15,9 +15,11 @@ raw gap since the previous tick; its *lateness* is ``gap - interval``.
   ``[previous tick, this tick]`` (``io.trace()`` plus the running ``io.busy()``), followed by
   the UI work that overlaps it: each source given to :meth:`EventLoopWatchdog.add_ui_trace`
   (the data grid's ``PaintTrace``: paints and tile applications, M3 4.7 [TS5]; the plot panel's
-  ``PaintTrace``: frames as ``"plot"``, export renders as ``"plot export"``, M4 4.5.6) contributes
-  one label per part, ``"UI cells 31.2 ms"``, ``"UI plot 44.0 ms"`` or ``"UI cells 3× 31.2 ms"``
-  (the summed durations of that part's overlapping entries). GIL-held stalls cannot be
+  ``PaintTrace``: frames as ``"plot"``, export renders as ``"plot export"``, M4 4.5.6; the image
+  panel's ``PaintTrace``: canvas frames as ``"image"``, PNG export renders as ``"image export"``,
+  M5a 4.5 #6-#7) contributes one label per part, ``"UI cells 31.2 ms"``, ``"UI plot 44.0 ms"``,
+  ``"UI image 12.5 ms"`` or ``"UI cells 3× 31.2 ms"`` (the summed durations of that part's
+  overlapping entries). GIL-held stalls cannot be
   attributed by stack sampling [S5][G1]; the I/O and paint traces can (the grid probe's stalls
   had UI-side causes only).
 
@@ -72,7 +74,8 @@ _LOG_INTERVAL_S: Final = 1.0
 
 
 #: A UI trace: ``(part, started_ns, duration_ms)`` entries on the ``time.perf_counter_ns()``
-#: clock, oldest first (``GridController.paint_trace.entries``, ``PlotPanel.paint_trace.entries``).
+#: clock, oldest first (``GridController.paint_trace.entries``, ``PlotPanel.paint_trace.entries``,
+#: ``ImagePanel.paint_trace.entries``).
 type UiTraceSource = Callable[[], Sequence[tuple[str, int, float]]]
 
 
@@ -221,7 +224,7 @@ class EventLoopWatchdog(QObject):
             self._ui_traces.append(source)
 
     def remove_ui_trace(self, source: UiTraceSource) -> None:
-        """Stop reading ``source`` (a released grid or plot panel); unknown sources are
+        """Stop reading ``source`` (a released grid, plot or image panel); unknown sources are
         ignored."""
         if source in self._ui_traces:
             self._ui_traces.remove(source)

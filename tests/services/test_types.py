@@ -22,7 +22,7 @@ from tinyh5.core.filehandle import LocalH5File
 from tinyh5.core.nodeinfo import NodeInfo, NodeKind, inspect_node
 from tinyh5.services import types as services_types
 from tinyh5.services.errorinfo import plain_error
-from tinyh5.services.ports import BrowsePort, WorkerPort
+from tinyh5.services.ports import BrowsePort, ExportPort, ImagePort, StatsPort, WorkerPort
 from tinyh5.services.types import (
     AttrList,
     AttrRow,
@@ -265,6 +265,61 @@ def test_fakes_satisfy_the_ports(qtbot: QtBot) -> None:
             assert hasattr(impl, name), f"{type(impl).__name__} lacks {name}"
     assert worker.available
     assert browse.worker_available()
+
+
+@pytest.mark.gui
+def test_m5a_fakes_and_services_satisfy_their_ports(qtbot: QtBot) -> None:
+    """``FakeImage``, ``FakeStats`` and ``FakeExport`` are usable wherever ``ImagePort``,
+    ``StatsPort`` and ``ExportPort`` are expected, and so are ``StatsService`` and
+    ``ExportService`` (the annotated assignments are checked by mypy, the names here)."""
+    from typing import cast
+
+    from tests.fakes.export import FakeExport
+    from tests.fakes.image import FakeImage
+    from tests.fakes.stats import FakeStats
+    from tests.fakes.worker import FakeWorker
+    from tinyh5.services.export_service import ExportService
+    from tinyh5.services.io_context import IoContext
+    from tinyh5.services.io_service import IoService
+    from tinyh5.services.tasks import TaskRegistry
+
+    del qtbot
+    image: ImagePort = FakeImage()
+    stats: StatsPort = FakeStats()
+    export: ExportPort = FakeExport()
+    budget = MemoryBudget(64 * 1024 * 1024)
+    io = IoService(lambda: IoContext(budget), mode="manual")
+    worker = FakeWorker()
+    tasks = TaskRegistry()
+    service: ExportPort = ExportService(
+        cast(WorkerPort, worker), io, cast(BrowsePort, object()), tasks
+    )
+    for proto, impl in (
+        (ImagePort, image),
+        (StatsPort, stats),
+        (ExportPort, export),
+        (ExportPort, service),
+    ):
+        names = [n for n in vars(proto) if not n.startswith("_")]
+        assert names
+        for name in names:
+            assert callable(getattr(impl, name)), f"{type(impl).__name__} lacks {name}"
+    holders: tuple[tuple[object, tuple[str, ...]], ...] = (
+        (image, ("opened", "updated", "regionPart", "regionReady", "pixelReady", "failed")),
+        (stats, ("updated",)),
+        (export, ("progress", "finished", "failed")),
+        (service, ("progress", "finished", "failed")),
+    )
+    for holder, signals in holders:
+        for signal in signals:
+            assert hasattr(holder, signal), f"{type(holder).__name__} lacks {signal}"
+    assert image.worker_available()
+    assert stats.worker_available()
+    assert export.worker_available()
+    for obj in (image, stats, export, service):
+        cast(Any, obj).deleteLater()
+    io.close()
+    tasks.deleteLater()
 
 
 def test_nodekind_is_core_enum(root_info: NodeInfo) -> None:

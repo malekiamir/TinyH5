@@ -18,7 +18,10 @@ Every value goes through the I/O context's one :class:`~tinyh5.core.slicer.Slice
 * :func:`job_grid_cell`: the full text of one cell for its popover (values up to
   :data:`CELL_TEXT_IO_MAX` stored bytes; larger ones are read by the worker's ``READ_CELL``).
 * :func:`job_grid_copy`: the canonical TSV of a selection (contract 7 #4), built in row chunks
-  with bounded formatting (rule 0.16) and delivered progress every :data:`GRID_SLICE_MS`.
+  with bounded formatting (rule 0.16) and delivered progress every :data:`GRID_SLICE_MS`. Its
+  value reads and row labels are :func:`copy_column_values` and :func:`row_label_texts`, which
+  the worker's data export calls too with its own Slicer (M5a contract 4.2.7), together with
+  :func:`column_header_texts` (a matrix's header line from its column scale).
 * :func:`job_grid_end_raise`, :func:`job_grid_clear_caches`: drop a raised one-chunk cache, or
   the file's cached blocks and chunk caches (tests and ``measure_m3`` only).
 
@@ -42,7 +45,9 @@ tiles of its current slice before :class:`~tinyh5.services.requests.Cancelled` p
 (``IoService`` delivers nothing for a cancelled job, so only the garbage collector would free
 them otherwise).
 
-Thread: I/O (every function), except :func:`copy_refusal` and :func:`merged_spans` (any).
+Thread: I/O (every function), except :func:`copy_refusal` and :func:`merged_spans` (any), and
+:func:`copy_column_values`, :func:`row_label_texts` and :func:`column_header_texts` (the I/O
+thread or the worker, each with its own Slicer).
 """
 
 from __future__ import annotations
@@ -51,11 +56,12 @@ import dataclasses
 import functools
 import logging
 import math
+import operator
 import sys
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 import numpy as np
 
@@ -77,6 +83,7 @@ from tinyh5.services import cells
 from tinyh5.services.colspec import (
     CONVENTION_NAMES,
     CONVENTION_SUFFIXES,
+    TIME_KINDS,
     ColumnSpec,
     column_specs,
 )
@@ -123,10 +130,13 @@ __all__ = [
     "TILE_SEQ_ITEMS",
     "TILE_TEXT_BYTES",
     "TOO_MANY_CHARS",
+    "CopyLike",
     "CopyState",
     "DatasetColumns",
     "cell_text",
+    "column_header_texts",
     "convention_attrs",
+    "copy_column_values",
     "copy_refusal",
     "describe_columns",
     "job_grid_cell",
@@ -137,6 +147,7 @@ __all__ = [
     "job_grid_tiles",
     "merged_spans",
     "read_tile",
+    "row_label_texts",
 ]
 
 log = logging.getLogger(__name__)
@@ -171,6 +182,9 @@ TOO_MANY_CHARS: Final = (
 _NESTED_REFS_NOTE: Final = "References inside arrays or sequences are not shown."
 #: Rows of one copy chunk: at most this many cells (and at most ``TILE_ROWS_1D`` rows).
 _COPY_CHUNK_CELLS: Final = 65_536
+#: :func:`column_header_texts` reads a sparse set of columns' scale values as their bounding
+#: range when that range is at most this long (or twice the number of columns).
+_HEADER_SPAN_MIN: Final = 4_096
 
 type _Selection = tuple[int | slice, ...]
 
@@ -1027,7 +1041,17 @@ def _copy_chunk(
 ) -> list[str]:
     """The TSV lines of rows ``[start, stop)``."""
     texts = _copy_columns(ctx, handle, request, paths=paths, start=start, stop=stop)
-    labels = _row_labels(ctx, handle, request, start, stop) if request.headers else None
+    labels = None
+    if request.headers:
+        labels = row_label_texts(
+            ctx.slicer,
+            handle,
+            request.path,
+            request.selection.spec,
+            request.row_label,
+            start,
+            stop,
+        )
     ranges = request.ranges
     visual = plan.visual
     single = len(ranges) == 1
@@ -1071,7 +1095,16 @@ def _copy_columns(
     100,000 Columns") a single 32 s I/O task (0.32 ms per column, W3-B)."""
     leases: list[BudgetLease] = []
     try:
-        groups = _copy_values(ctx, handle, request, start=start, stop=stop, leases=leases)
+        groups = copy_column_values(
+            ctx.slicer,
+            handle,
+            request,
+            request.selection.spec,
+            start=start,
+            stop=stop,
+            allowance=request.allowance,
+            leases=leases,
+        )
         out: list[list[str]] = []
         columns = request.columns
         k = 0  # copied column of the group's first
@@ -1126,23 +1159,48 @@ def _leaf(data: np.ndarray[Any, Any], names: Sequence[str]) -> np.ndarray[Any, A
     return out
 
 
-def _copy_values(
-    ctx: IoContext,
+class CopyLike(Protocol):
+    """What :func:`copy_column_values` reads (M5a contract 4.2.7): the dataset's path, one
+    :class:`~tinyh5.services.colspec.ColumnSpec` per copied column in copy order, and each
+    column's logical index (matrices: the column along the grid's column dimension; records:
+    its leaf). :class:`~tinyh5.services.grid_types.CopyRequest` has these; the worker's export
+    builds one per column group, so at most one group's columns are materialised there."""
+
+    @property
+    def path(self) -> str: ...
+
+    @property
+    def columns(self) -> tuple[ColumnSpec, ...]: ...
+
+    @property
+    def column_index(self) -> tuple[int, ...]: ...
+
+
+def copy_column_values(
+    slicer: Slicer,
     handle: FileHandle,
-    request: CopyRequest,
+    request: CopyLike,
+    spec: SliceSpec,
     *,
     start: int,
     stop: int,
+    allowance: int,
     leases: list[BudgetLease],
+    use_cache: bool = True,
 ) -> list[tuple[int, np.ndarray[Any, Any], bool]]:
-    """The values of the copied columns for rows ``[start, stop)``, in copy order, as groups
-    ``(columns, values, block)``: one column's values (``block`` False), or a matrix's run of
-    consecutive logical columns as one ``(rows, columns, *sub)`` array (``block`` True). The
-    leases of the reads are appended to ``leases`` (the caller releases them)."""
-    slicer = ctx.slicer
+    """The values of ``request``'s columns for grid rows ``[start, stop)`` of the slice
+    ``spec``, in copy order, as groups ``(columns, values, block)``: one column's values
+    (``block`` False), or a matrix's run of consecutive logical columns as one
+    ``(rows, columns, *sub)`` array (``block`` True; one read per run). Records read only the
+    top-level members holding the requested leaves, in one read; a scalar reads its one value.
+    The leases of the reads (``read_scratch``) are appended to ``leases``; the caller releases
+    them once the values are formatted. ``allowance`` is an approved temporary raise for the
+    reads; ``use_cache`` False reads around the BlockCache (the worker's export: nothing it
+    reads is kept, M5a 3.6 #3). Raises the reads' :class:`TinyH5Error`. Thread: I/O or worker
+    (``slicer`` is that thread's own)."""
     info = slicer.info(handle, request.path)
-    spec = request.selection.spec
     record = _is_record(info.dtype_info)
+    columns = request.columns
 
     def read(cols: tuple[int, int] | None, fields: tuple[str, ...] | None) -> Any:
         selection: _Selection | None = None
@@ -1162,7 +1220,8 @@ def _copy_values(
                 selection=selection,
                 fields=fields,
                 block_axis=max(0, spec.row_dim),
-                allow_temporary_budget=request.allowance,
+                allow_temporary_budget=allowance,
+                use_cache=use_cache,
             ),
         )
         leases.append(result.lease)
@@ -1171,17 +1230,17 @@ def _copy_values(
     if spec.row_dim < 0:  # a scalar
         data = read(None, None)[np.newaxis]
         if record:
-            return [(1, _leaf(data, c.member_path), False) for c in request.columns]
-        return [(1, data, False) for _ in request.columns]
+            return [(1, _leaf(data, c.member_path), False) for c in columns]
+        return [(1, data, False) for _ in columns]
     if record:
-        members = tuple(dict.fromkeys(c.member for c in request.columns if c.member))
+        members = tuple(dict.fromkeys(c.member for c in columns if c.member))
         block = read(None, members or None)
-        return [(1, _leaf(block, c.member_path), False) for c in request.columns]
+        return [(1, _leaf(block, c.member_path), False) for c in columns]
     if spec.col_dim is None:
         block = read(None, None)
-        return [(1, block, False) for _ in request.columns]
+        return [(1, block, False) for _ in columns]
     out: list[tuple[int, np.ndarray[Any, Any], bool]] = []
-    logical = list(request.column_index)
+    logical = request.column_index
     k = 0
     while k < len(logical):  # one read per run of consecutive logical columns
         end = k + 1
@@ -1195,36 +1254,156 @@ def _copy_values(
     return out
 
 
-def _row_labels(
-    ctx: IoContext, handle: FileHandle, request: CopyRequest, start: int, stop: int
-) -> list[str]:
-    """The first column of Copy with Headers: the row scale's canonical values when the row
-    dimension has one (``row_label`` names it), else the row numbers."""
-    spec = request.selection.spec
-    numbers = [str(r) for r in range(start, stop)]
-    if request.row_label in (None, "row") or spec.row_dim < 0:
-        return numbers
-    slicer = ctx.slicer
-    info = slicer.info(handle, request.path)
-    scales = info.dim_scales[spec.row_dim] if spec.row_dim < len(info.dim_scales) else ()
+def _scale_of(
+    slicer: Slicer, handle: FileHandle, info: NodeInfo, dim: int, length: int
+) -> tuple[NodeInfo, str] | None:
+    """``(snapshot, attached name)`` of the one 1-D scale of dimension ``dim`` whose path the
+    bounded lookup found and whose length is ``length`` (the rule of :func:`_scales`), or
+    ``None``; a scale that cannot be described is ``None`` too (the file changing or going
+    raises)."""
+    scales = info.dim_scales[dim] if 0 <= dim < len(info.dim_scales) else ()
     if len(scales) != 1 or scales[0].path is None:
-        return numbers
+        return None
     try:
         sinfo = slicer.info(handle, scales[0].path)
-        if sinfo.dtype_info is None or sinfo.shape != (spec.shape[spec.row_dim],):
-            return numbers
-        result = slicer.read(handle, ReadRequest(sinfo.path, selection=(slice(start, stop),)))
     except (FileChangedError, FileGoneError):
         raise
     except TinyH5Error:
-        return numbers
+        return None
+    if not sinfo.is_dataset or sinfo.dtype_info is None or sinfo.shape != (length,):
+        return None
+    return sinfo, scales[0].name
+
+
+def _scale_texts(
+    slicer: Slicer,
+    handle: FileHandle,
+    sinfo: NodeInfo,
+    column: ColumnSpec,
+    selection: slice,
+    *,
+    pace: bool,
+    one_by_one: bool = False,
+) -> list[str] | None:
+    """Canonical texts of the scale values ``selection`` selects (``None`` when the read is
+    refused or fails; the file changing or going raises). ``one_by_one`` formats each value
+    alone, as the grid's Copy with Headers formats a header cell (time texts take their
+    precision from the values formatted together)."""
+    try:
+        result = slicer.read(handle, ReadRequest(sinfo.path, selection=(selection,)))
+    except (FileChangedError, FileGoneError):
+        raise
+    except TinyH5Error:
+        return None
     with result:
-        column = column_specs(sinfo, {}, {})[0]
+        values = result.array
         refs = None
         if column.kind in ("object_ref", "region_ref"):
-            refs = resolve_refs(handle, result.array)
-        time.sleep(FORMAT_PAUSE_S)  # rule 0.16, as before every copy_texts call
-        return cells.copy_texts(result.array, column, refs=refs)
+            refs = resolve_refs(handle, values)
+        if pace:
+            time.sleep(FORMAT_PAUSE_S)  # rule 0.16, as before every copy_texts call
+        if not one_by_one:
+            return cells.copy_texts(values, column, refs=refs, pace=pace)
+        out: list[str] = []
+        for i in range(int(values.shape[0])):
+            if pace and i and i % FORMAT_SLICE == 0:
+                time.sleep(FORMAT_PAUSE_S)
+            one = None if refs is None else refs[i : i + 1]
+            out.extend(cells.copy_texts(values[i : i + 1], column, refs=one, pace=False))
+        return out
+
+
+def row_label_texts(  # noqa: PLR0917  (contract 4.2.7's signature)
+    slicer: Slicer,
+    handle: FileHandle,
+    path: str,
+    spec: SliceSpec,
+    row_label: str | None,
+    start: int,
+    stop: int,
+    *,
+    pace: bool = True,
+) -> list[str]:
+    """The first column of Copy with Headers for grid rows ``[start, stop)``: the canonical
+    values of the row dimension's scale when it has one (``row_label`` names it), else the row
+    numbers (``row_label`` ``None`` or ``"row"``, a scalar, or a scale that cannot be read).
+    ``pace`` False skips the rule-0.16 pauses (the worker's export). Thread: I/O or worker."""
+    numbers = list(map(str, range(start, stop)))
+    if row_label in (None, "row") or spec.row_dim < 0:
+        return numbers
+    info = slicer.info(handle, path)
+    found = _scale_of(slicer, handle, info, spec.row_dim, spec.shape[spec.row_dim])
+    if found is None:
+        return numbers
+    sinfo, _ = found
+    column = column_specs(sinfo, {}, {})[0]
+    texts = _scale_texts(slicer, handle, sinfo, column, slice(start, stop), pace=pace)
+    return numbers if texts is None else texts
+
+
+def column_header_texts(
+    slicer: Slicer,
+    handle: FileHandle,
+    path: str,
+    spec: SliceSpec,
+    logicals: Sequence[int],
+    *,
+    pace: bool = True,
+) -> list[str]:
+    """A matrix's header texts for the logical columns ``logicals`` (in that order): the
+    canonical texts of the column dimension's scale, rendered with the scale's own column spec
+    and fixed-size conventions exactly as the grid's Copy with Headers renders a header cell of
+    a loaded column-scale tile (one value at a time for time scales, whose texts take their
+    precision from the values formatted together: about 26 µs per CF time, so callers keep
+    their batches small), else ``str(logical)`` for every column (no column dimension, no
+    single attached scale of the right length, a phantom scale, or a scale read that is
+    refused). Consecutive logical columns are read as one range; a sparse set as runs, or as
+    their bounding range when that is at most twice as long. ``pace`` False skips the
+    rule-0.16 pauses (the worker's export). Thread: I/O or worker."""
+    wanted = [operator.index(i) for i in logicals]
+    numbers = [str(i) for i in wanted]
+    if not wanted or spec.col_dim is None:
+        return numbers
+    info = slicer.info(handle, path)
+    found = _scale_of(slicer, handle, info, spec.col_dim, spec.shape[spec.col_dim])
+    if found is None:
+        return numbers
+    sinfo, name = found
+    if name.startswith(PHANTOM_SCALE_PREFIX):
+        return numbers
+    fixed, vlen = _conventions_of(handle, sinfo)
+    column = column_specs(sinfo, fixed, {}, pending=vlen)[0]
+    alone = column.kind in TIME_KINDS
+    lo, hi = min(wanted), max(wanted) + 1
+    # one read of the bounding range when it is short (time scales format each value read)
+    span = 2 * len(wanted) if alone else max(2 * len(wanted), _HEADER_SPAN_MIN)
+    if hi - lo <= span:
+        texts = _scale_texts(
+            slicer, handle, sinfo, column, slice(lo, hi), pace=pace, one_by_one=alone
+        )
+        if texts is None:
+            return numbers
+        return [texts[i - lo] for i in wanted]
+    out: list[str] = []
+    k = 0
+    while k < len(wanted):  # one read per run of consecutive logical columns
+        end = k + 1
+        while end < len(wanted) and wanted[end] == wanted[end - 1] + 1:
+            end += 1
+        texts = _scale_texts(
+            slicer,
+            handle,
+            sinfo,
+            column,
+            slice(wanted[k], wanted[end - 1] + 1),
+            pace=pace,
+            one_by_one=alone,
+        )
+        if texts is None:
+            return numbers
+        out.extend(texts)
+        k = end
+    return out
 
 
 # ---------------------------------------------------------------------------------- caches

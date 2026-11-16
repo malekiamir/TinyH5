@@ -6,9 +6,12 @@ So this test, not marked ``memory``, runs :mod:`tests.system.session_main` with 
 command and environment those jobs give it (:func:`~tests.system.session_main.session_argv`,
 :func:`~tests.system.session_main.session_env`, without ``systemd-run``) on a 3-jump step list
 followed by the plot steps of M4 8.6 (plot 3 columns full-range, zoom 20x, build a histogram,
-plot a 10^9-point column), and checks the session's pass rule, the plot checks included, on
-its JSON; ``test_memory_session.py`` runs the 500 jumps. macOS only: the local test suite runs
-here.
+plot a 10^9-point column) and the Milestone 5a steps of M5a 8.6 (export to CSV, image overview
+and zoom, column statistics), and checks the session's pass rule, the plot and M5a checks
+included, on its JSON; ``test_memory_session.py`` runs the 500 jumps and the 1 GB export. Here
+the export step writes :data:`SHORT_EXPORT_ROWS` rows (about 13 MB, read back line by line in
+the child) instead of the 1 GB file, so every local suite run exercises the step's whole path
+without its gigabyte. macOS only: the local test suite runs here.
 """
 
 from __future__ import annotations
@@ -19,8 +22,15 @@ from typing import Final
 
 import pytest
 
-from tests.conftest import FixtureStore
-from tests.system.session_main import DATASETS, MODULE, PLOT_STEPS, SEED
+from tests.conftest import FixtureStore, require_free_disk
+from tests.system.session_main import (
+    DATASETS,
+    M5A_STEPS,
+    MODULE,
+    PLOT_STEPS,
+    SEED,
+    export_free_needed,
+)
 from tests.system.test_memory_session import check_session, run_session, summary
 
 pytestmark = [
@@ -30,12 +40,24 @@ pytestmark = [
 
 #: Jumps of the short run (the step list's other steps stay as they are).
 SHORT_JUMPS: Final = 3
+#: Rows of the short run's CSV export of ``/series_1e9`` (about 13 MB).
+SHORT_EXPORT_ROWS: Final = 1_000_000
 
 
 def test_the_session_command_runs_end_to_end(fixtures: FixtureStore, tmp_path: Path) -> None:
     """The CI jobs' child command (``python -m tests.system.session_main ...``) in the CI
     environment runs every step, writes a complete JSON and passes the session's rule."""
-    result, proc = run_session(fixtures, tmp_path, jumps=SHORT_JUMPS, malloc=True, seed=SEED)
+    require_free_disk(
+        tmp_path, export_free_needed(SHORT_EXPORT_ROWS), what="the session's CSV export step"
+    )
+    result, proc = run_session(
+        fixtures,
+        tmp_path,
+        jumps=SHORT_JUMPS,
+        malloc=True,
+        seed=SEED,
+        export_rows=SHORT_EXPORT_ROWS,
+    )
     text = summary(result)
     sys.stdout.write(text + "\n")
     assert proc.returncode == 0, f"{text}\n{proc.stderr[-4000:]}"
@@ -48,11 +70,16 @@ def test_the_session_command_runs_end_to_end(fixtures: FixtureStore, tmp_path: P
         "jumps",
         "jump to the end of each dataset",
         *PLOT_STEPS,
+        *M5A_STEPS,
     ]
+    assert result["export_rows"] == SHORT_EXPORT_ROWS
     assert result["datasets"] == [f"{f}:{p}" for f, p in DATASETS]
     for key in ("baseline", "files_open", "end", "watchdog", "budget", "latency_ms", "plot"):
         assert key in result, key
-    assert [step["step"] for step in result["plot"]] == list(PLOT_STEPS)
+    assert [step["step"] for step in result["plot"]] == [*PLOT_STEPS, *M5A_STEPS]
+    export = next(step for step in result["plot"] if step["step"] == M5A_STEPS[0])
+    assert export["skipped"] is None, export  # the free disk was checked above
+    assert export["lines"] == SHORT_EXPORT_ROWS + 1, export
     assert result["watchdog"]["stalls_longest"] == sorted(
         result["watchdog"]["stalls_longest"], key=lambda stall: -stall[0]
     )

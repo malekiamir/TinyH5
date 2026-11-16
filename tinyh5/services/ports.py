@@ -2,16 +2,21 @@
 
 :class:`WorkerPort` is implemented by ``WorkerClient`` and ``tests.fakes.worker.FakeWorker``
 (Milestone 4 adds the step jobs' ``spec`` and ``on_progress`` and the process id, M4 contract
-4.2.6); :class:`BrowsePort` by ``BrowseService`` and ``tests.fakes.browse.FakeBrowse``;
-:class:`GridPort` (M3 contract 4.3) by ``GridService`` and ``tests.fakes.grid.FakeGrid``;
-:class:`PlotPort` (M4 contract 4.3) by ``PlotService`` and ``tests.fakes.plot.FakePlot``. Every
-method is called on the UI thread. The result signals of a BrowsePort implementation are
-documented on ``BrowseService`` (contract 4.4) and those of a GridPort on ``GridService``, each
-a ``Signal(object)`` carrying a ``grid_types`` record: ``opened`` (``GridOpened``),
+4.2.6; Milestone 5a the ``keep_reply`` cancel, contract 3.6 #5); :class:`BrowsePort` by
+``BrowseService`` and ``tests.fakes.browse.FakeBrowse``; :class:`GridPort` (M3 contract 4.3) by
+``GridService`` and ``tests.fakes.grid.FakeGrid``; :class:`PlotPort` (M4 contract 4.3) by
+``PlotService`` and ``tests.fakes.plot.FakePlot``; :class:`ImagePort`, :class:`StatsPort` and
+:class:`ExportPort` (Milestone 5a contract 4.3) by ``ImageService``, ``StatsService`` and
+``ExportService`` and by ``tests.fakes.image.FakeImage``, ``tests.fakes.stats.FakeStats`` and
+``tests.fakes.export.FakeExport``. Every method is called on the UI thread. The result signals
+of a BrowsePort implementation are documented on ``BrowseService`` (contract 4.4) and those of
+a GridPort on ``GridService``, each a ``Signal(object)`` carrying a ``grid_types`` record:
+``opened`` (``GridOpened``),
 ``tilesReady`` (``GridTiles``), ``conventionsReady`` (``Conventions``), ``pathsReady``
 (``LocatedAddrs``), ``cellReady`` (``CellValue``), ``copyProgress`` (``CopyProgress``),
 ``copyReady`` (``CopyText``) and ``failed`` (``GridFailed``); those of a PlotPort are listed on
-:class:`PlotPort`. Protocols cannot declare Qt signals.
+:class:`PlotPort`, those of the Milestone 5a ports on each Protocol. Protocols cannot declare Qt
+signals.
 """
 
 from __future__ import annotations
@@ -19,7 +24,9 @@ from __future__ import annotations
 from collections.abc import Callable, Collection, Hashable, Iterable, Sequence
 from typing import Literal, Protocol
 
+from tinyh5.services.export_types import ExportSpec
 from tinyh5.services.grid_types import CellRequest, CopyRequest, TileRequest
+from tinyh5.services.image_types import ImageRequest, PixelRequest, RegionRequest
 from tinyh5.services.plot_types import (
     ColumnRef,
     CsvRequest,
@@ -32,10 +39,20 @@ from tinyh5.services.plot_types import (
     ViewRequest,
 )
 from tinyh5.services.requests import Priority, ViewKey
+from tinyh5.services.stats_types import StatsRequest
 from tinyh5.services.types import FileOpened, GroupHint
 from tinyh5.services.worker_protocol import WOp, WProgress, WReply
 
-__all__ = ["BrowsePort", "GridPort", "PlotPort", "WorkerPort", "WorkerState"]
+__all__ = [
+    "BrowsePort",
+    "ExportPort",
+    "GridPort",
+    "ImagePort",
+    "PlotPort",
+    "StatsPort",
+    "WorkerPort",
+    "WorkerState",
+]
 
 type WorkerState = Literal["starting", "ready", "restarting", "unavailable", "stopped"]
 
@@ -71,9 +88,15 @@ class WorkerPort(Protocol):
         results) until its reply or its cancel; it is never called after either."""
         ...
 
-    def cancel(self, rid: int) -> None:
-        """Drop the callbacks at once (nothing more is delivered, progress included) and stop
-        the job."""
+    def cancel(self, rid: int, *, keep_reply: bool = False) -> None:
+        """Stop the job. By default the callbacks are dropped at once (nothing more is
+        delivered, progress included). With ``keep_reply`` (an export's cancel, Milestone 5a
+        contract 3.6 #5) only ``on_progress`` is dropped: a request not sent yet is answered
+        ``Cancelled`` on a later event-loop pass (never inside this call), and one the worker
+        has already got keeps ``on_reply`` for its one final reply, whichever it is: ``Cancelled``,
+        its result when it finished first, ``WORKER_RESTARTED`` when its process was ended
+        (the kill of an overdue cancel, a restart) or ``WorkerCrashed``. A request whose reply
+        is already on its way gets that reply."""
         ...
 
     def close_file(self, file_path: str) -> None: ...
@@ -358,4 +381,132 @@ class PlotPort(Protocol):
     def worker_available(self) -> bool:
         """Whether the background worker can take scans (flow E and the histogram and density
         state of 4.6 otherwise)."""
+        ...
+
+
+class ImagePort(Protocol):
+    """What ``tinyh5/ui/image`` needs from the image service (Milestone 5a contract 4.3, 3.3,
+    3.4). Results arrive through the implementation's signals, each a ``Signal(object)`` carrying
+    an ``image_types`` record: ``opened`` (``ImageOpened``), ``updated`` (``ImageUpdate``: the
+    overview's partials and its end, phases ``"building"``, ``"complete"``, ``"stopped"``),
+    ``regionPart`` (``RegionPart``: the bands of a worker region, current request only),
+    ``regionReady`` (``RegionResult``), ``pixelReady`` (``PixelValue``) and ``failed``
+    (``ImageFailed``). A view has one generation: :meth:`bump` changes it on a new dataset,
+    plane, complex part or dimensions, a file refresh, close or change and an approved raise,
+    never on zoom or pan; results of an older generation are dropped and never emitted.
+    Thread: UI (every method)."""
+
+    def bump(self, view: ViewKey) -> int:
+        """Make every earlier request of ``view`` stale and stop its jobs; the new
+        generation."""
+        ...
+
+    def open(self, request: ImageRequest) -> None:
+        """Open one plane (``job_image_open``) and build its overview by the flow
+        ``ImageOpened.flow`` names: ``opened``, then ``updated``; ``failed(op="open")`` or
+        ``failed(op="overview")``. Earlier work of the view is stopped."""
+        ...
+
+    def request_region(self, request: RegionRequest) -> None:
+        """The block means of a region at the view's resolution (3.4 #4): ``regionPart`` per
+        band of a worker read, then ``regionReady`` (route ``"io"`` with values, ``"worker"``
+        without, ``"overview"`` when too large to read); ``failed(op="region")``. A newer
+        request of the view replaces a pending one and cancels the previous worker region."""
+        ...
+
+    def request_pixel(self, request: PixelRequest) -> None:
+        """One pixel's stored value: ``pixelReady`` (``PixelValue``) or
+        ``failed(op="pixel")``."""
+        ...
+
+    def stop_overview(self, view: ViewKey) -> None:
+        """The user's stop of a running build: its built bands stay, ``updated`` with phase
+        ``"stopped"``."""
+        ...
+
+    def rebuild_overview(self, view: ViewKey) -> None:
+        """Build Overview Again: a new build of the view's current plane (a new
+        ``build_id``)."""
+        ...
+
+    def cancel(self, view: ViewKey) -> None:
+        """Stop every request and job of ``view``; nothing more is delivered for them."""
+        ...
+
+    def end_raise(self, view: ViewKey) -> None:
+        """Drop the temporary memory raise held for ``view`` (Stop Raise)."""
+        ...
+
+    def worker_available(self) -> bool:
+        """Whether the background worker can build overviews and read large regions (flow
+        ``"detail_only"`` otherwise)."""
+        ...
+
+
+class StatsPort(Protocol):
+    """What the column statistics pane needs from the statistics service (Milestone 5a contract
+    4.3, 3.5). Results arrive through the implementation's ``updated`` signal
+    (``Signal(object)``: a ``stats_types.StatsUpdate`` holding every requested column in request
+    order). Thread: UI (every method)."""
+
+    def bump(self, view: ViewKey) -> int:
+        """Make every earlier request of ``view`` stale and stop its work; the new
+        generation."""
+        ...
+
+    def request(self, request: StatsRequest) -> None:
+        """The statistics of ``request.refs``: ``updated`` after the lookups and the open, per
+        scan partial (``"scanning"``) and per result (``"exact"``), on stop and failure."""
+        ...
+
+    def stop(self, view: ViewKey) -> None:
+        """The user's stop: the waiting columns become ``"stopped"`` keeping their last
+        partial."""
+        ...
+
+    def cancel(self, view: ViewKey) -> None:
+        """Stop every request and job of ``view``; nothing more is delivered for them."""
+        ...
+
+    def end_raise(self, view: ViewKey) -> None:
+        """Drop the temporary memory raise held for ``view`` (Stop Raise)."""
+        ...
+
+    def worker_available(self) -> bool:
+        """Whether the background worker can take scans (``"unavailable"`` otherwise)."""
+        ...
+
+
+class ExportPort(Protocol):
+    """What the export dialog and the window need from the export service (Milestone 5a
+    contract 4.3, 3.6). Results arrive through the implementation's signals, each a
+    ``Signal(object)`` carrying an ``export_types`` record: ``progress``
+    (``DataExportProgress``), ``finished`` (``DataExportDone``) and ``failed``
+    (``DataExportFailed``, ``cancelled=True`` after :meth:`cancel`). Each started export ends
+    with exactly one ``finished`` or ``failed``. Exports are not bound to a view: navigating
+    away keeps them running; closing, refreshing or changing their file ends them. Thread: UI
+    (every method)."""
+
+    def start(self, file_id: int, spec: ExportSpec, *, label: str) -> int:
+        """Run the export of ``spec`` in the worker as a task named ``label``; returns
+        ``spec.export_id``. Raises ``ValueError`` when ``spec.out_path`` is the target of a
+        running export (5.3) or the id is already running."""
+        ...
+
+    def cancel(self, export_id: int) -> None:
+        """Stop the export (a ``keep_reply`` cancel, 3.6 #5): its task ends at once; ``failed``
+        with ``cancelled=True`` follows, or ``finished`` when the export completed first."""
+        ...
+
+    def is_target(self, out_path: str) -> bool:
+        """Whether a running export writes ``out_path`` (paths compared normalized)."""
+        ...
+
+    def running(self) -> tuple[int, ...]:
+        """The ids of the exports that have not ended yet, in start order."""
+        ...
+
+    def worker_available(self) -> bool:
+        """Whether the background worker can take exports (the dialog's Export… otherwise
+        disabled)."""
         ...

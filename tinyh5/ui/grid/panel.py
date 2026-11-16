@@ -50,9 +50,17 @@ import posixpath
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final, cast
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QChildEvent, QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QFont, QGuiApplication, QPalette
-from PySide6.QtWidgets import QApplication, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QLabel,
+    QSizePolicy,
+    QSplitter,
+    QSplitterHandle,
+    QVBoxLayout,
+    QWidget,
+)
 
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
 from tinyh5.core.errors import BudgetExceededError
@@ -71,6 +79,7 @@ from tinyh5.ui.grid.scrollbar import SCROLLBAR_PX
 from tinyh5.ui.grid.slicebar import SliceBar
 from tinyh5.ui.grid.valuecard import ValueCard
 from tinyh5.ui.grid.view import DataGrid
+from tinyh5.ui.theme import log_override_error
 from tinyh5.ui.theme.tokens import Space
 from tinyh5.ui.widgets.banner import Banner, Severity
 from tinyh5.ui.widgets.focus import chain_after
@@ -90,6 +99,7 @@ __all__ = [
     "COPY_FIRST_COLUMNS",
     "COPY_FIRST_ROWS",
     "COPY_LIMIT_TEXT",
+    "EXPORT_SELECTION_TEXT",
     "GRID_STATE_ENTRIES",
     "GRID_STATE_ENTRY_MAX",
     "NULL_MESSAGE",
@@ -119,6 +129,10 @@ COPY_FIRST_COLUMNS: Final = "Copy First {k:,} Columns"
 RAISE_HELD_TEXT: Final = "Reading with a temporary {size} memory raise."
 COPIED_NOTICE: Final = "Copied {rows:,} × {cols:,} cells."
 COPY_CANCELLED_NOTICE: Final = "Copy cancelled."
+#: The copy-limit banner's export button (M5a contract 5.3): ``exportRequested("selection")``.
+EXPORT_SELECTION_TEXT: Final = "Export Selection…"
+#: The stats pane's smallest height while shown (its title and one table row).
+_STATS_MIN_PX: Final = 80
 
 #: Banner action ids (the panel's own; the error state's ids are ``ui.errors``').
 _SHOW_SOURCES: Final = "show_sources"
@@ -126,6 +140,7 @@ _DETAILS: Final = "details"
 _COPY: Final = "copy"
 _RETRY: Final = "retry"
 _COPY_FIRST: Final = "copy_first"
+_EXPORT_SELECTION: Final = "export_selection"
 _STOP_RAISE: Final = "stop_raise"
 #: Late banners, in their order in the strip.
 _LATE_ORDER: Final = ("raise", "partial", "copy", "warnings")
@@ -291,13 +306,20 @@ class GridPanel(QWidget):
     tab); ``referenceActivated`` ``(file_id, path, bbox | None)`` (a reference cell followed,
     or the error state's "Go to Enclosing Group"); ``selectionChanged``
     (``GridSelection | None``, for the Inspector's code view); ``noticeRequested`` (a status
-    notice for the window: "Copied 2,000 × 50 cells.", "Copy cancelled.").
+    notice for the window: "Copied 2,000 × 50 cells.", "Copy cancelled."); ``exportRequested``
+    (an export scope, M5a 4.5 #4: ``"selection"`` from the copy-limit banner's Export
+    Selection…).
+
+    The panel's content sits in the top of :meth:`stats_host`, a vertical splitter whose lower
+    part holds the window's Column Statistics pane (:meth:`set_stats_visible`; sizes
+    ``grid/stats_sizes``): the pane travels with the grid, also below the plot (M5a 7 #17).
     """
 
     showSummaryRequested = Signal()  # noqa: N815
     referenceActivated = Signal(object)  # noqa: N815
     selectionChanged = Signal(object)  # noqa: N815
     noticeRequested = Signal(str)  # noqa: N815
+    exportRequested = Signal(str)  # noqa: N815
 
     def __init__(  # noqa: PLR0917  (the signature is contract 4.5.4's)
         self,
@@ -417,14 +439,31 @@ class GridPanel(QWidget):
             accessible_name="Cell value",
         )
 
+        #: Everything above the statistics pane (M5a 4.5 #4).
+        self.grid_area = QWidget(self)
+        self.grid_area.setObjectName("gridArea")
+        area = QVBoxLayout(self.grid_area)
+        area.setContentsMargins(0, 0, 0, 0)
+        area.setSpacing(0)
+        area.addWidget(self.open_box)
+        area.addWidget(self.state, 1)
+        area.addWidget(self.late_strip)
+        area.addWidget(self.gobar)
+        area.addWidget(self.position)
+
+        #: The grid above, the window's Column Statistics pane below (:meth:`stats_host`).
+        self.stats_splitter = QSplitter(Qt.Orientation.Vertical, self)
+        self.stats_splitter.setObjectName("gridStatsSplitter")
+        self.stats_splitter.setChildrenCollapsible(False)
+        self.stats_splitter.addWidget(self.grid_area)
+        self.stats_splitter.setStretchFactor(0, 1)
+        self._stats_visible = False
+        self._stats_sized = False
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addWidget(self.open_box)
-        layout.addWidget(self.state, 1)
-        layout.addWidget(self.late_strip)
-        layout.addWidget(self.gobar)
-        layout.addWidget(self.position)
+        layout.addWidget(self.stats_splitter, 1)
 
         c = self.controller
         c.opened.connect(self._on_opened)
@@ -451,6 +490,8 @@ class GridPanel(QWidget):
         self.state.actionTriggered.connect(self._on_error_action)
         self.popup.actionTriggered.connect(self._on_popup_action)
         self.popup.closed.connect(self._on_popup_closed)
+        self.stats_splitter.splitterMoved.connect(self._on_stats_moved)
+        self.stats_splitter.installEventFilter(self)
         for source, name, slot in (
             (browse, "fileClosed", self._on_file_closed),
             (browse, "fileRefreshed", self._on_file_refreshed),
@@ -580,7 +621,7 @@ class GridPanel(QWidget):
                 self._banner(
                     "info",
                     COPY_LIMIT_TEXT.format(n=decision.cells),
-                    ((_COPY_FIRST, label),),
+                    ((_COPY_FIRST, label), (_EXPORT_SELECTION, EXPORT_SELECTION_TEXT)),
                     closable=True,
                     on_action=self._on_copy_banner,
                 ),
@@ -651,6 +692,42 @@ class GridPanel(QWidget):
     @property
     def playing(self) -> bool:
         return self.slicebar is not None and self.slicebar.playing
+
+    # -- the statistics pane's place (M5a 4.5 #4) -------------------------------------------
+    def stats_host(self) -> QSplitter:
+        """The vertical splitter holding the grid (its first widget) and, added by the
+        window, the Column Statistics pane below it. Moving the handle saves
+        ``grid/stats_sizes`` while the pane is shown."""
+        return self.stats_splitter
+
+    def set_stats_visible(self, on: bool) -> None:
+        """Show or hide the widgets below the grid (the statistics pane); shown, the
+        splitter takes the sizes of ``grid/stats_sizes`` the first time and keeps what the
+        user dragged afterwards."""
+        on = bool(on)
+        self._stats_visible = on
+        splitter = self.stats_splitter
+        for i in range(1, splitter.count()):
+            widget = splitter.widget(i)
+            if widget is not None:
+                widget.setMinimumHeight(_STATS_MIN_PX)
+                widget.setVisible(on)
+        if on and splitter.count() > 1 and not self._stats_sized:
+            grid, pane = self._settings.stats_sizes()
+            splitter.setSizes([grid, pane, *([0] * (splitter.count() - 2))])
+            self._stats_sized = True
+
+    def stats_visible(self) -> bool:
+        """The statistics pane is shown below the grid."""
+        return self._stats_visible and self.stats_splitter.count() > 1
+
+    def stats_sizes(self) -> tuple[int, int]:
+        """``(grid, pane)`` heights now (what the window saves with its layout); the saved
+        ones while the pane is hidden."""
+        sizes = self.stats_splitter.sizes()
+        if self.stats_visible() and len(sizes) >= 2 and sizes[0] > 0 and sizes[1] > 0:
+            return sizes[0], sizes[1]
+        return self._settings.stats_sizes()
 
     def swap_dims(self) -> None:
         """Swap Row and Column Dimensions (non-compound datasets of 2 or more dimensions)."""
@@ -1304,6 +1381,42 @@ class GridPanel(QWidget):
             self._set_late("copy", None)
             self._copy_first = True
             self.controller.copy_first_rows(headers=self._copy_headers)
+        elif action_id == _EXPORT_SELECTION:
+            self._set_late("copy", None)
+            self.exportRequested.emit("selection")
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        """A widget the window adds below the grid takes the state :meth:`set_stats_visible`
+        left (hidden by default) on the next event-loop pass: ``QSplitter.addWidget`` shows
+        it after reparenting, so it cannot be hidden here."""
+        try:
+            if (
+                watched is self.stats_splitter
+                and event.type() == QEvent.Type.ChildAdded
+                and isinstance(event, QChildEvent)
+            ):
+                child = event.child()
+                if (
+                    isinstance(child, QWidget)
+                    and child is not self.grid_area
+                    and not isinstance(child, QSplitterHandle)
+                ):
+                    QTimer.singleShot(0, self, self._apply_stats_visible)
+        except Exception:
+            log_override_error(self, "eventFilter")
+        return super().eventFilter(watched, event)
+
+    @guarded
+    def _apply_stats_visible(self) -> None:
+        self.set_stats_visible(self._stats_visible)
+
+    @guarded
+    def _on_stats_moved(self, _pos: int, _index: int) -> None:
+        if not self.stats_visible():
+            return
+        sizes = self.stats_splitter.sizes()
+        if len(sizes) >= 2 and sizes[0] > 0 and sizes[1] > 0:
+            self._settings.set_stats_sizes(sizes[0], sizes[1])
 
     @guarded
     def _on_raise_action(self, action_id: str) -> None:

@@ -19,7 +19,10 @@ failing datasets; keyboard column commands, go-to, select-all, state snapshots.
 
 from __future__ import annotations
 
+import csv
 import gc
+import io
+import os
 import statistics
 import time
 from collections.abc import Callable, Iterator
@@ -41,6 +44,7 @@ from tests.fakes.worker import FakeWorker
 from tests.guard import allow_direct_reads
 from tests.timing import ui_limit
 from tinyh5.core.budget import DECODED_STRINGS, HDF5_CACHES, READ_SCRATCH, MemoryBudget
+from tinyh5.core.decimate import Selector
 from tinyh5.core.errors import FileChangedError
 from tinyh5.core.util import GiB, MiB
 from tinyh5.services import cells
@@ -48,6 +52,7 @@ from tinyh5.services.browse import BrowseService
 from tinyh5.services.cells import NumberFormat
 from tinyh5.services.colspec import UNREAD_CONVENTION_NOTE
 from tinyh5.services.errorinfo import ErrorInfo, plain_error
+from tinyh5.services.export_types import ExportSpec, part_path
 from tinyh5.services.goto import GotoTarget
 from tinyh5.services.grid_types import (
     CellValue,
@@ -67,10 +72,11 @@ from tinyh5.services.gridgeom import (
 )
 from tinyh5.services.io_context import IoContext
 from tinyh5.services.io_service import IoService
-from tinyh5.services.plot_types import MAX_SERIES
+from tinyh5.services.plot_types import MAX_SERIES, ColumnRef
 from tinyh5.services.ports import GridPort, WorkerPort
 from tinyh5.services.requests import Priority, ViewKey
 from tinyh5.services.statprobe import StatProbe
+from tinyh5.services.stats_types import STATS_MAX_COLUMNS
 from tinyh5.services.tasks import TaskRegistry
 from tinyh5.services.types import TaskInfo
 from tinyh5.services.worker_protocol import WOp
@@ -81,6 +87,7 @@ from tinyh5.ui.grid.controller import (
     GridViewState,
     PaintTrace,
     PlotSelection,
+    StatsSelection,
 )
 from tinyh5.ui.grid.tilestore import TILE_STORE_MAX_TILES
 from tinyh5.ui.widgets.tasks import DISCARD_RESULT, cancel_text
@@ -1875,3 +1882,483 @@ def test_plot_selection_of_values_that_cannot_be_plotted(
     assert c.plot_selection() == PlotSelection((0,), 1, 0, None)
     c.close()
     assert c.plot_selection() == PlotSelection((), 0, 0, None)
+
+
+# =================================================================== M5a: statistics and export
+def _expand(runs: tuple[tuple[int, int], ...]) -> list[int]:
+    """The logical columns of ``(start, length)`` runs, in order."""
+    return [a + k for a, n in runs for k in range(n)]
+
+
+def _fit_extent(c: GridController) -> None:
+    """What the view does after it hides or shows columns: the selection follows the layout."""
+    c.selection.set_extent(c.rows.count, c.layout.visual_count)
+
+
+def test_column_ref_follows_the_window_rule(make_rig: Callable[..., Rig], zoo: Path) -> None:
+    """M5a 4.5 #3 (M4 7 #6): a matrix column along the row dimension at the grid's slice, a
+    compound's leaf by its member path, a 1-D dataset's one column; None for a scalar, a column
+    outside the grid, an empty path or no dataset."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    c = rig.controller
+    assert c.column_ref(0, "/m") is None  # nothing open
+    rig.fake.add_synthetic(SYN, "/m", "float64", (1_000, 10), chunks=(100, 10))
+    rig.show(SYN, "/m")
+    assert c.column_ref(3, "/m") == ColumnRef("/m", (), 0, (0, 3))
+    assert c.column_ref(np.int64(9), "/m") == ColumnRef("/m", (), 0, (0, 9))  # type: ignore[arg-type]
+    for outside in (-1, 10, 10**12):
+        assert c.column_ref(outside, "/m") is None
+    assert c.column_ref(0, "") is None
+    spec = c.spec
+    assert spec is not None
+    c.set_slice(spec.swapped())  # the dataset's columns are the grid's rows now
+    assert c.column_ref(7, "/m") == ColumnRef("/m", (), 1, (7, 0))
+    assert c.column_ref(999, "/m") == ColumnRef("/m", (), 1, (999, 0))
+    fid = rig.file(zoo)
+    rig.show(fid, "/dtypes/compound_nested")
+    for i, column in enumerate(c.columns):
+        ref = c.column_ref(i, "/dtypes/compound_nested")
+        assert ref == ColumnRef("/dtypes/compound_nested", column.member_path, 0, (0,))
+    assert c.column_ref(1, "/dtypes/compound_nested") == ColumnRef(
+        "/dtypes/compound_nested", ("pos", "x")
+    )
+    rig.show(fid, "/dtypes/float64")
+    assert c.column_ref(0, "/dtypes/float64") == ColumnRef("/dtypes/float64")
+    assert c.column_ref(1, "/dtypes/float64") is None
+    rig.show(fid, "/shapes/scalar_f8")
+    assert c.column_ref(0, "/shapes/scalar_f8") is None
+    rig.show(fid, "/netcdf/temperature")  # sliders: the ref carries their indices
+    spec = c.spec
+    assert spec is not None
+    assert spec.sliders
+    assert spec.col_dim is not None
+    slider = spec.sliders[0]
+    c.set_slice(spec.with_index(slider, 2))
+    ref = c.column_ref(1, "/netcdf/temperature")
+    assert ref is not None
+    assert (ref.axis, ref.index[slider], ref.index[spec.col_dim]) == (spec.row_dim, 2, 1)
+    c.close()
+    assert c.column_ref(0, "/netcdf/temperature") is None
+
+
+def test_stats_selection_is_the_current_column_or_the_selected_columns(
+    make_rig: Callable[..., Rig],
+) -> None:
+    """M5a 4.5 #3, 7 #10: the current column alone unless the selection spans two or more
+    columns; the selected columns in visible order (a moved column where it is shown, a hidden
+    one never); more than the limit are counted, not listed; labels are the header names."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "float64", (1_000, 10), chunks=(100, 10))
+    c = rig.show(SYN, "/m")
+
+    def ref(logical: int) -> ColumnRef:
+        return ColumnRef("/m", (), 0, (0, logical))
+
+    c.selection.click(5, 2)
+    assert c.stats_selection() == StatsSelection((ref(2),), ("2",), 1, 0)
+    c.selection.shift_click(40, 2)  # one column over many rows: still the current column
+    assert c.stats_selection() == StatsSelection((ref(2),), ("2",), 1, 0)
+    c.selection.select_cols(1, 3)
+    assert c.stats_selection() == StatsSelection((ref(1), ref(2), ref(3)), ("1", "2", "3"), 3, 0)
+    c.layout.move(1, 6)  # visual order 0, 2, 3, 4, 5, 6, 1, 7, 8, 9
+    _fit_extent(c)
+    c.selection.select_cols(5, 6)
+    assert c.stats_selection() == StatsSelection((ref(6), ref(1)), ("6", "1"), 2, 0)
+    c.selection.select_cols(0, 9)
+    assert c.stats_selection() == StatsSelection(None, (), 10, 0)
+    assert STATS_MAX_COLUMNS == 8
+    every = c.stats_selection(limit=10)
+    assert every.refs is not None
+    assert [r.index[1] for r in every.refs] == [0, 2, 3, 4, 5, 6, 1, 7, 8, 9]
+    c.layout.hide(4)
+    _fit_extent(c)
+    c.select_all()
+    nine = c.stats_selection(limit=9)
+    assert nine.refs is not None
+    assert [r.index[1] for r in nine.refs] == [0, 2, 3, 5, 6, 1, 7, 8, 9]
+    assert nine.count == 9
+    with pytest.raises(ValueError, match="limit"):
+        c.stats_selection(limit=-1)
+
+
+def test_stats_selection_skips_text_and_reads_complex_magnitudes(
+    make_rig: Callable[..., Rig], zoo: Path
+) -> None:
+    """Only numeric columns are listed (``plottable``'s rule: numbers, booleans, enums,
+    times, complex); complex ones through ``Selector.ABS``; text columns are counted as
+    skipped; nothing for a scalar, an empty dataset or no dataset."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    c = rig.controller
+    assert c.stats_selection() == StatsSelection((), (), 0, 0)
+    dtype = np.dtype([("a", "<f8"), ("t", "S8"), ("z", "<c16"), ("b", "<i4"), ("s", "S4")])
+    rig.fake.add_synthetic(SYN, "/c", dtype, (200,), chunks=(50,), values=_structured_values(dtype))
+    rig.show(SYN, "/c")
+    c.select_all()
+    selected = c.stats_selection()
+    assert selected.refs == (
+        ColumnRef("/c", ("a",)),
+        ColumnRef("/c", ("z",), part=Selector.ABS),
+        ColumnRef("/c", ("b",)),
+    )
+    assert (selected.labels, selected.count, selected.skipped) == (("a", "z", "b"), 3, 2)
+    c.selection.click(3, 1)  # the text field alone
+    assert c.stats_selection() == StatsSelection((), (), 0, 1)
+    assert c.stats_selection(limit=0) == StatsSelection((), (), 0, 1)
+    c.select_all()
+    assert c.stats_selection(limit=2) == StatsSelection(None, (), 3, 2)
+    rig.fake.add_synthetic(SYN, "/z", "complex64", (50, 3), chunks=(50, 3))
+    rig.show(SYN, "/z")
+    c.selection.click(0, 1)
+    assert c.stats_selection().refs == (ColumnRef("/z", (), 0, (0, 1), Selector.ABS),)
+    fid = rig.file(zoo)
+    for empty in ("/shapes/scalar_f8", "/shapes/zero_2d", "/shapes/null_f4"):
+        rig.show(fid, empty)
+        assert c.stats_selection() == StatsSelection((), (), 0, 0), empty
+    rig.show(fid, "/dtypes/compound_simple")  # id, x, y, ok, label
+    c.select_all()
+    simple = c.stats_selection()
+    assert simple.labels == ("id", "x", "y", "ok")
+    assert simple.skipped == 1
+
+
+def test_stats_selection_of_a_million_columns_is_counted_not_listed(
+    make_rig: Callable[..., Rig],
+) -> None:
+    """10^10 × 10^6 with a moved and a hidden column, Select All: ``refs`` None and the count
+    from the layout's runs, in well under 5 ms (median of 7, rule 44)."""
+    rig = make_rig("fake", delay_ms=None)
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "int64", (10**10, 10**6), chunks=(1024, 1024))
+    c = rig.show(SYN, "/m")
+    c.layout.move(10, 999_000)
+    c.layout.hide(500_000)
+    _fit_extent(c)
+    c.select_all()
+    assert c.stats_selection() == StatsSelection(None, (), 10**6 - 1, 0)
+    median, worst = _timed(c.stats_selection)
+    assert median <= ui_limit(5), (median, worst)
+
+
+def test_export_selection_equals_copy(make_rig: Callable[..., Rig], zoo: Path) -> None:
+    """M5a 4.5 #3: ``export_selection`` holds the spans, ranges, columns, header texts and
+    precisions Copy sends for the same selection (Copy with Headers), the columns as runs:
+    a matrix with a moved and a hidden column and a two-range selection (one shared spec,
+    no header texts), a compound with moved leaves, a 1-D dataset."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "float64", (1_000, 12), chunks=(100, 12))
+    c = rig.show(SYN, "/m")
+    c.layout.move(1, 6)
+    c.layout.hide(9)
+    _fit_extent(c)
+    c.selection.click(2, 1)
+    c.selection.shift_click(5, 3)
+    c.selection.ctrl_click(40, 6)
+    c.selection.shift_click(42, 8)
+    fid = rig.file(zoo)
+
+    def moved_leaves(g: GridController) -> None:
+        g.layout.move(0, 3)
+        g.select_all()
+
+    def some_rows(g: GridController) -> None:
+        g.selection.click(2, 0)
+        g.selection.shift_click(9, 0)
+
+    cases: list[tuple[int, str, Callable[[GridController], None] | None]] = [
+        (SYN, "/m", None),
+        (fid, "/dtypes/compound_simple", moved_leaves),
+        (fid, "/dtypes/float64", some_rows),
+    ]
+    for file_id, path, edit in cases:
+        if edit is not None:
+            rig.show(file_id, path)
+            edit(c)
+        selected = c.export_selection()
+        assert selected is not None
+        decision = c.copy(headers=True)
+        assert decision.action == "started"
+        request = rig.port.calls("copy")[-1]["request"]
+        rows, cols = c.selection.spans()
+        assert (selected.row_spans, selected.col_spans) == (rows, cols)
+        assert selected.ranges == tuple(request.ranges)
+        assert _expand(selected.col_runs) == list(request.column_index), path
+        assert selected.cells == decision.cells
+        if path == "/m":
+            assert all(spec == selected.columns[0] for spec in request.columns)
+            assert len(selected.columns) == 1
+            assert selected.header_texts == ()
+            assert selected.precisions == (None,)
+            # visual order 0, 2, 3, 4, 5, 6, 1, 7, 8, 10, 11: visual 1-3 and 6-8 selected
+            assert selected.col_runs == ((2, 3), (1, 1), (7, 2))
+            assert not selected.rectangular
+        else:
+            assert selected.columns == tuple(request.columns)
+            assert selected.header_texts == tuple(request.header_texts)
+            assert selected.precisions == tuple(request.precisions)
+        rig.qtbot.waitUntil(lambda: not c._copy_active, timeout=WAIT_MS)
+
+
+def test_export_selection_says_whether_the_cells_form_a_rectangle(
+    make_rig: Callable[..., Rig],
+) -> None:
+    """``rectangular``: the ranges cover the whole product of their merged spans (NPY needs
+    it): one range, two ranges side by side, or overlapping ones do; an L shape or two
+    diagonal cells do not."""
+    rig = make_rig("fake")
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "int32", (100, 8), chunks=(50, 8))
+    c = rig.show(SYN, "/m")
+    sel = c.selection
+
+    def rect() -> bool:
+        selected = c.export_selection()
+        assert selected is not None
+        return selected.rectangular
+
+    sel.click(0, 0)
+    sel.shift_click(9, 1)
+    assert rect()
+    sel.ctrl_click(0, 2)
+    sel.shift_click(9, 3)  # side by side: a 10 × 4 rectangle
+    assert rect()
+    sel.ctrl_click(3, 1)  # inside it
+    assert rect()
+    sel.click(0, 0)
+    sel.shift_click(9, 0)
+    sel.ctrl_click(9, 1)  # an L
+    assert not rect()
+    sel.click(0, 0)
+    sel.ctrl_click(1, 1)  # diagonal
+    assert not rect()
+    selected = c.export_selection()
+    assert selected is not None
+    assert selected.cells == 4  # Copy's rule: rows {0, 1} × columns {0, 1}
+    sel.ranges = []
+    assert c.export_selection() is None
+
+
+def test_export_rows_of_a_million_columns_is_runs_not_tuples(
+    make_rig: Callable[..., Rig],
+) -> None:
+    """M5a 4.5 #3, 8.2 (review M7): 10^10 × 10^6 with moved and hidden columns: every visible
+    column as at most a handful of runs, one shared spec, no header texts, in under 5 ms
+    (median of 7, rule 44); Select All's ``export_selection`` is the same and as cheap; an
+    ``ExportSpec`` accepts it."""
+    rig = make_rig("fake", delay_ms=None)
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "int64", (10**10, 10**6), chunks=(1024, 1024))
+    c = rig.show(SYN, "/m")
+    c.layout.move(10, 999_000)
+    c.layout.move(500_000, 3)
+    c.layout.hide(250_000)
+    _fit_extent(c)
+    rows = c.export_rows(0, 10**10)
+    assert rows.row_spans == ((0, 10**10),)
+    assert rows.col_spans == ((0, 10**6 - 1),)
+    assert rows.col_runs == c.layout.logical_runs(0, c.layout.visual_count)
+    assert len(rows.col_runs) <= 8
+    assert sum(n for _, n in rows.col_runs) == 10**6 - 1
+    assert rows.columns == (c.columns[0],)
+    assert (rows.header_texts, rows.precisions, rows.ranges) == ((), (None,), ())
+    assert rows.cells == 10**10 * (10**6 - 1)
+    assert rows.rectangular
+    pos = 0
+    for a, n in rows.col_runs:  # every run starts and ends where the layout says
+        assert (c.layout.logical(pos), c.layout.logical(pos + n - 1)) == (a, a + n - 1)
+        pos += n
+    median, worst = _timed(lambda: c.export_rows(0, 10**10))
+    assert median <= ui_limit(5), (median, worst)
+    c.select_all()
+    selected = c.export_selection()
+    assert selected is not None
+    assert (selected.col_runs, selected.cells) == (rows.col_runs, rows.cells)
+    median, worst = _timed(c.export_selection)
+    assert median <= ui_limit(5), (median, worst)
+    spec = ExportSpec(
+        export_id=1,
+        path="/m",
+        out_path="/tmp/m.npy",
+        part_path=part_path("/tmp/m.npy", 1, 1),
+        open_paths=(),
+        fmt="npy",
+        scope="dataset",
+        slice_spec=c.spec,  # type: ignore[arg-type]
+        row_spans=rows.row_spans,
+        col_spans=rows.col_spans,
+        col_runs=rows.col_runs,
+        ranges=rows.ranges,
+        columns=rows.columns,
+        header_texts=rows.header_texts,
+        row_label=None,
+        header=False,
+        precisions=rows.precisions,
+    )
+    assert (spec.rows_total, spec.ncols) == (10**10, 10**6 - 1)
+
+
+def test_export_rows_of_scalars_empty_datasets_and_closed_views(
+    make_rig: Callable[..., Rig], zoo: Path
+) -> None:
+    """Rows are clamped to the grid; a scalar is one row of its one value (of each leaf of a
+    compound); an empty dataset exports no row; without an open dataset ``export_rows``
+    raises and ``export_selection`` is None."""
+    rig = make_rig("fake")
+    c = rig.controller
+    with pytest.raises(RuntimeError):
+        c.export_rows(0, 1)
+    assert c.export_selection() is None
+    fid = rig.file(zoo)
+    rig.show(fid, "/dtypes/float64")
+    n = c.rows.count
+    assert c.export_rows(-5, 3).row_spans == ((0, 3),)
+    assert c.export_rows(0, 10**20).row_spans == ((0, n),)
+    assert c.export_rows(5, 2).row_spans == ()
+    assert c.export_rows(5, 2).cells == 0
+    one = c.export_rows(0, n)
+    assert (one.col_spans, one.col_runs) == (((0, 1),), ((0, 1),))
+    assert one.header_texts == ("float64",)
+    rig.show(fid, "/shapes/scalar_f8")
+    scalar = c.export_rows(0, 1)
+    assert (scalar.row_spans, scalar.col_runs, len(scalar.columns)) == (((0, 1),), ((0, 1),), 1)
+    assert c.export_selection() is None  # a scalar has no grid selection
+    rig.show(fid, "/shapes/scalar_compound")
+    leaves = c.export_rows(0, 1)
+    assert len(leaves.columns) == len(c.columns) == sum(n for _, n in leaves.col_runs)
+    assert leaves.header_texts == tuple(c.header(i)[0] for i in range(len(c.columns)))
+    rig.show(fid, "/shapes/zero_2d")
+    assert c.phase == "empty"
+    empty = c.export_rows(0, 10)
+    assert (empty.row_spans, empty.col_spans, empty.cells) == ((), ((0, 5),), 0)
+    assert c.export_selection() is None
+    rig.show(fid, "/shapes/null_f4")
+    null = c.export_rows(0, 10)
+    assert (null.row_spans, null.col_spans, null.col_runs) == ((), (), ())
+    c.close()
+    with pytest.raises(RuntimeError):
+        c.export_rows(0, 1)
+
+
+def test_a_time_matrix_exports_with_one_spec_and_the_finest_precision(
+    make_rig: Callable[..., Rig], tmp_path: Path
+) -> None:
+    """A matrix's columns share one spec: the times the grid shows, or the numbers when every
+    exported column is switched to "Show Times as Numbers"; its precision is the finest the
+    grid has seen in the exported columns."""
+    path = tmp_path / "times.h5"
+    with h5py.File(path, "w") as f:
+        ds = f.create_dataset("t", data=np.arange(40, dtype=np.int64).reshape(10, 4) * 3_600)
+        ds.attrs["units"] = np.bytes_(b"seconds since 1970-01-01 00:00:00")
+    rig = make_rig("fake")
+    c = rig.show(rig.file(path), "/t")
+    whole = c.export_rows(0, 10)
+    assert whole.columns[0].kind == "cf_time"
+    assert whole.precisions == (c._precision.get((0, 0)),)
+    assert whole.precisions[0] is not None
+    c.set_times_as_numbers(1, True)
+    assert c.export_rows(0, 10).columns[0].kind == "cf_time"  # not every column is a number
+    c.selection.select_cols(1, 1)
+    alone = c.export_selection()
+    assert alone is not None
+    assert alone.columns[0].kind == "int"
+    assert alone.precisions == (None,)
+    for logical in (0, 2, 3):
+        c.set_times_as_numbers(logical, True)
+    assert c.export_rows(0, 10).columns[0].kind == "int"
+
+
+def test_an_export_of_the_selection_writes_what_copy_copies(
+    make_rig: Callable[..., Rig], zoo: Path, tmp_path: Path
+) -> None:
+    """M5a gate 2 (f), checked here: ``export_selection`` → ``ExportSpec`` → the worker's CSV
+    (``export_jobs`` in process) equals Copy with Headers of the same selection through the
+    real ``GridService``, with moved and hidden columns and a two-range selection (empty fields
+    where Copy has them), for a matrix, a compound, a matrix with dimension scales and a 1-D
+    dataset."""
+    from tinyh5.core.filehandle import open_file
+    from tinyh5.core.slicer import Slicer
+    from tinyh5.services import export_jobs as ej
+
+    rig = make_rig("service")
+    fid = rig.file(zoo)
+
+    def matrix(g: GridController) -> None:
+        g.layout.move(2, 7)
+        g.layout.hide(5)
+        _fit_extent(g)
+        g.selection.click(3, 1)
+        g.selection.shift_click(8, 4)
+        g.selection.ctrl_click(20, 9)
+        g.selection.shift_click(22, 10)
+
+    def compound(g: GridController) -> None:
+        g.layout.move(0, 3)
+        g.layout.hide(2)
+        _fit_extent(g)
+        g.select_all()
+
+    def whole(g: GridController) -> None:
+        g.select_all()
+
+    def some_rows(g: GridController) -> None:
+        g.selection.click(2, 0)
+        g.selection.shift_click(30, 0)
+
+    budget = MemoryBudget(512 * MiB)
+    slicer = Slicer(budget)
+    handle = open_file(str(zoo), budget)
+    try:
+        for path, edit in (
+            ("/layouts/contiguous", matrix),
+            ("/dtypes/compound_simple", compound),
+            ("/netcdf/station_obs", whole),
+            ("/dtypes/float64", some_rows),
+        ):
+            c = rig.show(fid, path)
+            edit(c)
+            selected = c.export_selection()
+            assert selected is not None
+            QGuiApplication.clipboard().setText("")
+            with rig.qtbot.waitSignal(c.copyFinished, timeout=WAIT_MS):
+                assert c.copy(headers=True).action == "started"
+            request = rig.port.calls("copy")[-1]["request"]
+            expected = list(
+                csv.reader(io.StringIO(QGuiApplication.clipboard().text()), delimiter="\t")
+            )
+            out = tmp_path / "selection.csv"
+            spec = ExportSpec(
+                export_id=7,
+                path=path,
+                out_path=str(out),
+                part_path=part_path(str(out), 7, os.getpid()),
+                open_paths=(),
+                fmt="csv",
+                scope="selection",
+                slice_spec=c.spec,  # type: ignore[arg-type]
+                row_spans=selected.row_spans,
+                col_spans=selected.col_spans,
+                col_runs=selected.col_runs,
+                ranges=selected.ranges,
+                columns=selected.columns,
+                header_texts=selected.header_texts,
+                row_label=request.row_label,
+                header=True,
+                precisions=selected.precisions,
+            )
+            state = ej.plan_export(slicer, handle, spec, tiles=None)
+            try:
+                while ej.export_step(state, slicer, handle, check=lambda: None):
+                    pass
+                ej.finish_export(state)
+            finally:
+                ej.abort_export(state)
+            with open(out, encoding="utf-8", newline="") as fh:
+                assert list(csv.reader(fh)) == expected, path
+            out.unlink()
+    finally:
+        handle.close()
+        slicer.close()
+    assert budget.used() == 0

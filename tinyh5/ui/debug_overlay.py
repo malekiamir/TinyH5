@@ -9,10 +9,13 @@ used / total and (Milestone 3, 4.7 [TS5]) the data grid's paint times: the last 
 part and the 95th percentile over the paints its ``PaintTrace`` keeps (tile applications and
 opens, which the trace also records, are not paints); Milestone 4 (4.5.6) adds the plot's frame
 times beside them, from the plot panel's own ``PaintTrace`` (:meth:`DebugOverlay.set_plot_trace`;
-an export's render, ``"plot export"``, is not a frame). Showing it starts the watchdog if it is
-not running (the app runs the watchdog only while the overlay is shown or ``TINYH5_WATCHDOG=1``,
-4.20); hiding it stops a watchdog it started. The ``view.debug_overlay`` action calls
-:meth:`DebugOverlay.toggle`. UI thread only.
+an export's render, ``"plot export"``, is not a frame); Milestone 5a (4.5 #7) adds the image
+canvas's frame times in an "Image paint" line before the plot's, from the image panel's
+``PaintTrace`` (:meth:`DebugOverlay.set_image_trace`; the canvas records frames as ``"image"`` and
+a PNG export's render as ``"image export"``, which is not a frame). Showing it starts the watchdog
+if it is not running (the app runs the watchdog only while the overlay is shown or
+``TINYH5_WATCHDOG=1``, 4.20); hiding it stops a watchdog it started. The ``view.debug_overlay``
+action calls :meth:`DebugOverlay.toggle`. UI thread only.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ if TYPE_CHECKING:
     from tinyh5.services.ports import WorkerState
 
 __all__ = [
+    "IMAGE_NOT_PAINTS",
     "NOT_PAINTS",
     "PLOT_NOT_PAINTS",
     "REFRESH_MS",
@@ -58,6 +62,9 @@ NOT_PAINTS: Final = frozenset({"open", "tiles"})
 #: Plot ``PaintTrace`` parts that are not frames on screen: an export's render into an image
 #: (``PlotView`` records frames as ``"plot"``, exports as ``"plot export"``).
 PLOT_NOT_PAINTS: Final = frozenset({"plot export"})
+#: Image ``PaintTrace`` parts that are not frames on screen: a PNG export's render (``ImageCanvas``
+#: records frames as ``"image"``, exports as ``"image export"``, M5a 4.4.2).
+IMAGE_NOT_PAINTS: Final = frozenset({"image export"})
 
 
 class IoStatusSource(Protocol):
@@ -109,6 +116,7 @@ class DebugOverlay(QWidget):
         budget: MemoryBudget | None = None,
         paint_trace: UiTraceSource | None = None,
         plot_trace: UiTraceSource | None = None,
+        image_trace: UiTraceSource | None = None,
     ) -> None:
         super().__init__(parent)
         self._watchdog = watchdog
@@ -118,6 +126,7 @@ class DebugOverlay(QWidget):
         self._budget = budget
         self._paint_trace = paint_trace
         self._plot_trace = plot_trace
+        self._image_trace = image_trace
         self._started_watchdog = False
         self._lines: list[str] = []
         self.setObjectName("debugOverlay")
@@ -169,6 +178,13 @@ class DebugOverlay(QWidget):
         """The plot panel's ``PaintTrace`` entries (``PlotPanel.paint_trace.entries``, M4
         4.5.6), or ``None`` when no plot panel exists (the line then reads "not connected")."""
         self._plot_trace = source
+        if self.is_active():
+            self.refresh()
+
+    def set_image_trace(self, source: UiTraceSource | None) -> None:
+        """The image panel's ``PaintTrace`` entries (``ImagePanel.paint_trace.entries``, M5a
+        4.5 #7), or ``None`` when no image panel exists (the line then reads "not connected")."""
+        self._image_trace = source
         if self.is_active():
             self.refresh()
 
@@ -228,6 +244,7 @@ class DebugOverlay(QWidget):
             lines.append(f"Budget     {fmt_bytes(snap.used)} / {fmt_bytes(snap.total)}{over}")
         else:
             lines.append("Budget     not connected")
+        lines.append(f"Image paint {self._image_text()}")
         lines.append(f"Plot paint {self._plot_text()}")
         lines.append(f"Grid paint {self._paint_text()}")
         return lines
@@ -252,6 +269,17 @@ class DebugOverlay(QWidget):
         except Exception:
             log.warning("reading the plot's paint trace failed", exc_info=True)
             self._plot_trace = None
+            return "not connected"
+
+    def _image_text(self) -> str:
+        source = self._image_trace
+        if source is None:
+            return "not connected"
+        try:
+            return paint_summary(source(), not_paints=IMAGE_NOT_PAINTS)
+        except Exception:
+            log.warning("reading the image's paint trace failed", exc_info=True)
+            self._image_trace = None
             return "not connected"
 
     # ------------------------------------------------------------------ Qt overrides

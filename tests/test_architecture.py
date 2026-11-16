@@ -1,7 +1,10 @@
 """Architecture rules: the static checker (``tests/architecture.py``) on synthetic sources, the
 real ``tinyh5/`` tree, and a run-time check (in a subprocess) that ``tinyh5.core`` loads no Qt.
 Also the project settings these rules rely on: pinned dependencies and a test timeout that fails
-one test, not the whole session.
+one test, not the whole session. Milestone 5a (contract 2.5, 8.1.3): R5's ``plane_tiles``, R6's
+image, statistics and export modules, R13's image canvas and panel, R14's ``imaging``, R15
+under ``tinyh5/ui/image/`` and the new R16, each with its positive and negative cases, and the
+mypy overrides of the image package and the 5a Qt services.
 """
 
 from __future__ import annotations
@@ -23,6 +26,11 @@ import pytest
 
 from tests import conftest
 from tests.architecture import (
+    IMAGE_FORBIDDEN_NAMES,
+    PG_FORBIDDEN_NAMES,
+    PG_MODULES,
+    PG_RELPATHS,
+    PURE_RELPATHS,
     QT_FREE_SERVICES,
     QT_MODULES,
     Violation,
@@ -633,6 +641,12 @@ UI_TO_HDF5 = [
     "from tinyh5.core.slicer import fill_runs",
     "from tinyh5.core import decimate\ndecimate.fill_runs(h, '/x')",
     "if TYPE_CHECKING:\n    from tinyh5.core.pyramidfile import PyramidHeader",
+    # Milestone 5a (contract 2.5, R5): the written tiles of an image plane come from a listing
+    "from tinyh5.core.slicer import PlaneTiles",
+    "from tinyh5.core.imaging import plane_tiles",
+    "from tinyh5.core import imaging\ntiles = imaging.plane_tiles(h, '/sparse')",
+    "import tinyh5.core.imaging\ncall = tinyh5.core.imaging.plane_tiles",
+    "def lazy():\n    from ..core.imaging import plane_tiles\n    return plane_tiles",
 ]
 
 
@@ -691,6 +705,11 @@ def test_r5_nested_ui_modules_are_checked(source: str) -> None:
         "from tinyh5.core import decimate, stats",
         "from ..core.decimate import LevelBuffer",
         "self.slicer_like.fill_runs(h, path)",  # an attribute of another object, not core's
+        # Milestone 5a: the image arithmetic is a pure module the UI uses (contract 2.5, R5)
+        "from tinyh5.core.imaging import BlockAccumulator, map_to_index, percentile_levels",
+        "from tinyh5.core import imaging\nlevels = imaging.symmetric_levels(-1.0, 2.0)",
+        "from ..core.imaging import NAN_INDEX, MAP_SLICE_PIXELS",
+        "self.tiles_like.plane_tiles(h, path, dims=(0, 1), index=(0, 0))",
     ],
 )
 def test_r5_allowed_ui_imports(source: str) -> None:
@@ -754,12 +773,17 @@ def test_r6_lists_the_documented_modules() -> None:
         "gridgeom", "goto", "timefmt", "colspec", "cells", "grid_types", "grid_jobs",
         # Milestone 4 (contract 8.1.3, R6): the plot's Qt-free services
         "plot_types", "plot_axes", "plot_scan", "plot_jobs", "plot_cache",
+        # Milestone 5a (contract 2.5, R6): image, statistics and export records and jobs
+        "image_types", "image_scan", "image_jobs", "stats_types", "export_types", "export_jobs",
     }  # fmt: skip
     # tasks.py imports PySide6 (TaskRegistry is a QObject), so it is not Qt-free.
     assert "tinyh5/services/tasks.py" not in QT_FREE_SERVICES
     assert "tinyh5/services/grid_service.py" not in QT_FREE_SERVICES
     # PlotService is a QObject (contract 2.2): Qt, like GridService.
     assert "tinyh5/services/plot_service.py" not in QT_FREE_SERVICES
+    # Milestone 5a's three services are QObjects (contract 2.2).
+    for name in ("image_service", "stats_service", "export_service"):
+        assert f"tinyh5/services/{name}.py" not in QT_FREE_SERVICES
 
 
 @pytest.mark.parametrize(
@@ -807,12 +831,40 @@ def test_r6_the_grid_services_stay_qt_free(relpath: str) -> None:
         "tinyh5/services/settings.py",
         "tinyh5/services/tasks.py",
         "tinyh5/services/budget_bridge.py",
+        "tinyh5/services/image_service.py",
+        "tinyh5/services/stats_service.py",
+        "tinyh5/services/export_service.py",
         UI,
         TOP,
     ],
 )
 def test_r6_qt_using_modules_may_import_qt(relpath: str) -> None:
     assert rules(relpath, "from PySide6.QtCore import QObject, Signal\n") == []
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        "tinyh5/services/image_types.py",
+        "tinyh5/services/image_scan.py",
+        "tinyh5/services/image_jobs.py",
+        "tinyh5/services/stats_types.py",
+        "tinyh5/services/export_types.py",
+        "tinyh5/services/export_jobs.py",
+    ],
+)
+def test_r6_the_m5a_services_stay_qt_free(relpath: str) -> None:
+    """Milestone 5a (contract 2.5): image, statistics and export records and jobs run on the
+    I/O thread and in the worker, which must not load Qt."""
+    assert rules(relpath, "from PySide6.QtCore import QObject\n") == ["R6"]
+    assert rules(relpath, "if TYPE_CHECKING:\n    from PySide6.QtCore import Signal\n") == ["R6"]
+    assert sorted(rules(relpath, "import pyqtgraph as pg\n")) == ["R13", "R6"]
+    clean = (
+        "from tinyh5.core.imaging import BlockAccumulator\n"
+        "from tinyh5.services.plot_jobs import job_plot_open\n"
+        "from tinyh5.services.cells import copy_texts\n"
+    )
+    assert rules(relpath, clean) == []
 
 
 def test_r6_clean_qt_free_module() -> None:
@@ -1143,7 +1195,16 @@ PLOT = "tinyh5/ui/plot/"
 RUNTIME = PLOT + "runtime.py"
 PANEL = PLOT + "panel.py"
 CONTROLLER = PLOT + "controller.py"
-PG_FILES = [PLOT + f"{name}.py" for name in ("axes", "items", "viewbox", "view", "export")]
+IMAGE = "tinyh5/ui/image/"
+CANVAS = IMAGE + "canvas.py"
+IMAGE_PANEL = IMAGE + "panel.py"
+IMAGE_CONTROLLER = IMAGE + "controller.py"
+COLORMAPS = IMAGE + "colormaps.py"
+STATS_PANE = "tinyh5/ui/stats/pane.py"
+PG_FILES = [
+    *(PLOT + f"{name}.py" for name in ("axes", "items", "viewbox", "view", "export")),
+    CANVAS,
+]
 VIEW_IMPORTS = [
     "from tinyh5.ui.plot.view import PlotView",
     "from .view import PlotView",
@@ -1223,6 +1284,17 @@ def test_r13_the_runtime_imports_pyqtgraph_inside_functions_only(source: str) ->
         PLOT + "model.py",
         PLOT + "theme.py",
         PLOT + "__init__.py",
+        # Milestone 5a (contract 2.5): every image module but the canvas, and the other 5a UI
+        IMAGE_PANEL,
+        IMAGE_CONTROLLER,
+        COLORMAPS,
+        IMAGE + "model.py",
+        IMAGE + "controls.py",
+        IMAGE + "__init__.py",
+        STATS_PANE,
+        "tinyh5/ui/stats/controller.py",
+        "tinyh5/ui/export/dialog.py",
+        "tinyh5/services/image_service.py",
     ],
 )
 @pytest.mark.parametrize("source", PG_IMPORTS)
@@ -1257,10 +1329,22 @@ def test_r13_other_plot_modules_import_the_pg_modules_for_types_only(
 
 
 @pytest.mark.parametrize(
-    "relpath", ["tinyh5/ui/center/stack.py", "tinyh5/ui/main_window.py", "tinyh5/app.py", SERVICES]
+    "relpath",
+    [
+        "tinyh5/ui/center/stack.py",
+        "tinyh5/ui/main_window.py",
+        "tinyh5/app.py",
+        SERVICES,
+        STATS_PANE,
+        "tinyh5/ui/export/dialog.py",
+        "tinyh5/ui/imagex.py",
+    ],
 )
-def test_r13_the_type_checking_allowance_is_for_the_plot_package_only(relpath: str) -> None:
+def test_r13_the_type_checking_allowance_is_for_the_plot_and_image_packages_only(
+    relpath: str,
+) -> None:
     assert "R13" in rules(relpath, _type_checking(VIEW_IMPORTS[0]))
+    assert "R13" in rules(relpath, _type_checking("from tinyh5.ui.image.canvas import ImageCanvas"))
 
 
 def test_r13_type_checking_else_branches_run() -> None:
@@ -1285,13 +1369,16 @@ def test_r13_pyqtgraph_exporters_are_never_used(relpath: str, source: str) -> No
 def test_r13_messages_name_the_allowed_places() -> None:
     (pg,) = found("tinyh5/app.py", "import pyqtgraph as pg\n")
     assert pg.message == (
-        "pyqtgraph may be imported only by the (pg) modules tinyh5/ui/plot/"
-        "{axes,items,viewbox,view,export}.py, and inside functions by tinyh5/ui/plot/runtime.py: "
-        "`import pyqtgraph as pg`"
+        "pyqtgraph may be imported only by the (pg) modules tinyh5/ui/image/canvas.py and "
+        "tinyh5/ui/plot/{axes,export,items,view,viewbox}.py, and inside functions by "
+        "tinyh5/ui/plot/runtime.py: `import pyqtgraph as pg`"
     )
     (view,) = found(CONTROLLER, "from .view import PlotView\n")
     assert view.message.startswith("tinyh5.ui.plot.view imports pyqtgraph:")
-    assert "tinyh5/ui/plot/panel.py inside a function" in view.message
+    assert "tinyh5/ui/image/panel.py and tinyh5/ui/plot/panel.py inside a function" in view.message
+    assert "modules under tinyh5/ui/plot/ and tinyh5/ui/image/ under TYPE_CHECKING" in view.message
+    (canvas,) = found(IMAGE_CONTROLLER, "from .canvas import ImageCanvas\n")
+    assert canvas.message.startswith("tinyh5.ui.image.canvas imports pyqtgraph:")
     (ex,) = found(PLOT + "export.py", "import pyqtgraph.exporters\n")
     assert ex.message.startswith("pyqtgraph.exporters is never used")
 
@@ -1312,9 +1399,121 @@ def test_r13_clean_plot_sources(source: str) -> None:
         assert rules(relpath, source) == []
 
 
+# -- R13, Milestone 5a: the image canvas is a (pg) module (rule 48) ---------------------------
+
+CANVAS_IMPORTS = [
+    "from tinyh5.ui.image.canvas import ImageCanvas, render_png",
+    "from .canvas import ImageCanvas",
+    "from . import canvas",
+    "import tinyh5.ui.image.canvas",
+    "from tinyh5.ui.image import canvas, model",
+    "import importlib\nimportlib.import_module('tinyh5.ui.image.canvas')",
+]
+
+
+def test_r13_pg_relpaths_are_derived_from_the_module_names() -> None:
+    """Contract 2.5 (m9): each (pg) file comes from its own dotted name, not from a prefix."""
+    assert {name.replace(".", "/") + ".py" for name in PG_MODULES} == PG_RELPATHS
+    assert "tinyh5.ui.image.canvas" in PG_MODULES
+    assert set(PG_FILES) == PG_RELPATHS
+    for relpath in PG_RELPATHS:
+        assert module_name(relpath) in PG_MODULES
+        if relpath.startswith(PLOT):  # the plot's exist; the canvas arrives in wave 2
+            assert (REPO_ROOT / relpath).is_file(), relpath
+
+
+@pytest.mark.parametrize("source", PG_IMPORTS)
+def test_r13_the_canvas_imports_pyqtgraph(source: str) -> None:
+    assert rules(CANVAS, source) == []
+    assert rules(CANVAS, _in_function(source)) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from tinyh5.ui.plot.viewbox import TinyViewBox",
+        "from tinyh5.ui.plot.axes import RowAxis",
+        "from tinyh5.ui.plot import export",
+        "from ..plot.export import render_png",
+        "from ..plot import viewbox",
+    ],
+)
+def test_r13_the_canvas_imports_the_plot_pg_modules(source: str) -> None:
+    """Positive (rule 48): image (pg) modules may import the plot (pg) modules."""
+    assert rules(CANVAS, source) == []
+    # ...and a non-(pg) image module may not, except under TYPE_CHECKING
+    assert rules(IMAGE_CONTROLLER, source) == ["R13"]
+    assert rules(IMAGE_CONTROLLER, _type_checking(source)) == []
+
+
+@pytest.mark.parametrize("source", CANVAS_IMPORTS)
+def test_r13_the_image_panel_imports_the_canvas_inside_a_function_only(source: str) -> None:
+    """Positive: a function-level canvas import in ui/image/panel.py (after PlotRuntime.ready)
+    and one under TYPE_CHECKING; negative: a module-level one."""
+    assert rules(IMAGE_PANEL, _in_function(source)) == []
+    assert rules(IMAGE_PANEL, _type_checking(source)) == []
+    assert rules(IMAGE_PANEL, source) == ["R13"]
+    method = "class ImagePanel:\n    def _build(self):\n" + textwrap.indent(source, " " * 8)
+    assert rules(IMAGE_PANEL, method) == []
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [IMAGE_CONTROLLER, IMAGE + "controls.py", IMAGE + "model.py", COLORMAPS, IMAGE + "__init__.py"],
+)
+@pytest.mark.parametrize("source", CANVAS_IMPORTS)
+def test_r13_other_image_modules_import_the_canvas_for_types_only(
+    relpath: str, source: str
+) -> None:
+    """Negative: a runtime import of the canvas in ui/image/controller.py (also inside a
+    function); positive: the same import under TYPE_CHECKING."""
+    assert rules(relpath, source) == ["R13"]
+    assert rules(relpath, _in_function(source)) == ["R13"]
+    assert rules(relpath, _type_checking(source)) == []
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        STATS_PANE,
+        "tinyh5/ui/stats/controller.py",
+        "tinyh5/ui/export/dialog.py",
+        "tinyh5/ui/main_window.py",
+        "tinyh5/ui/center/stack.py",
+        PANEL,
+        CONTROLLER,
+    ],
+)
+@pytest.mark.parametrize("source", [CANVAS_IMPORTS[0], CANVAS_IMPORTS[3]])
+def test_r13_modules_outside_the_image_package_never_import_the_canvas(
+    relpath: str, source: str
+) -> None:
+    assert rules(relpath, source) == ["R13"]
+    assert rules(relpath, _in_function(source)) == (["R13"] if relpath != PANEL else [])
+    expected = [] if relpath.startswith(PLOT) else ["R13"]
+    assert rules(relpath, _type_checking(source)) == expected
+
+
+@pytest.mark.parametrize("relpath", [COLORMAPS, STATS_PANE])
+@pytest.mark.parametrize("source", PG_IMPORTS)
+def test_r13_colormaps_and_the_stats_pane_never_import_pyqtgraph(relpath: str, source: str) -> None:
+    """Negative (rule 48): ``ui/image/colormaps.py`` holds embedded tables, and the statistics
+    pane is a plain widget: neither imports pyqtgraph at any level."""
+    assert rules(relpath, source) == ["R13"]
+    assert rules(relpath, _in_function(source)) == ["R13"]
+    assert rules(relpath, _type_checking(source)) == ["R13"]
+
+
+def test_r13_the_canvas_never_uses_exporters() -> None:
+    for source in EXPORTERS:
+        violations = found(CANVAS, source)
+        assert {v.rule for v in violations} == {"R13"}, source
+
+
 # -- R14: the pure plot modules -------------------------------------------------------------
 
-PURE_FILES = ["tinyh5/core/decimate.py", "tinyh5/core/stats.py", PYRAMIDFILE]
+IMAGING = "tinyh5/core/imaging.py"
+PURE_FILES = ["tinyh5/core/decimate.py", "tinyh5/core/stats.py", PYRAMIDFILE, IMAGING]
 
 
 @pytest.mark.parametrize("relpath", PURE_FILES)
@@ -1332,6 +1531,8 @@ PURE_FILES = ["tinyh5/core/decimate.py", "tinyh5/core/stats.py", PYRAMIDFILE]
         "from tinyh5.core import errors, util",
         "from tinyh5.core import decimate, stats",
         "from .decimate import PyramidLevel\nfrom .stats import ColumnStats",
+        "from tinyh5.core.stats import ColumnStats, Moments",
+        "from tinyh5.core import imaging\nfrom .imaging import band_rows",
         "import tinyh5.core.util",
         "import os\nos.pread(fd, n, offset)",
         "if TYPE_CHECKING:\n    from collections.abc import Mapping",
@@ -1362,30 +1563,31 @@ def test_r14_allowed_imports(relpath: str, source: str) -> None:
 def test_r14_other_imports_are_refused(relpath: str, source: str) -> None:
     violations = found(relpath, source)
     assert [v.rule for v in violations] == ["R14"], violations
-    assert "pure plot module" in violations[0].message
+    assert "is a pure module" in violations[0].message
 
 
 @pytest.mark.parametrize("relpath", PURE_FILES)
 @pytest.mark.parametrize(
-    "source",
+    ("source", "also"),
     [
-        "import mmap",
-        "from mmap import mmap, ACCESS_READ",
-        "import importlib\nimportlib.import_module('mmap')",
-        "import numpy as np\nlevels = np.memmap(path, dtype='<f8', mode='r')",
-        "import numpy\nnumpy.memmap(path)",
-        "from numpy import memmap",
-        "from numpy.lib.format import open_memmap",
-        "import numpy as np\nnp.lib.format.open_memmap(path)",
-        "import numpy as np\narr = np.load(path, mmap_mode='r')",
+        ("import mmap", set()),
+        ("from mmap import mmap, ACCESS_READ", set()),
+        ("import importlib\nimportlib.import_module('mmap')", set()),
+        ("import numpy as np\nlevels = np.memmap(path, dtype='<f8', mode='r')", set()),
+        ("import numpy\nnumpy.memmap(path)", set()),
+        ("from numpy import memmap", set()),
+        # numpy.lib.format and np.load also break R16 (Milestone 5a, rule 54)
+        ("from numpy.lib.format import open_memmap", {"R16"}),
+        ("import numpy as np\nnp.lib.format.open_memmap(path)", {"R16"}),
+        ("import numpy as np\narr = np.load(path, mmap_mode='r')", {"R16"}),
     ],
 )
-def test_r14_memory_mapping_is_refused(relpath: str, source: str) -> None:
+def test_r14_memory_mapping_is_refused(relpath: str, source: str, also: set[str]) -> None:
     """No mmap [SC19]: positioned reads keep RSS flat."""
     violations = found(relpath, source)
     assert violations
-    assert {v.rule for v in violations} == {"R14"}
-    assert all("memory mapping" in v.message for v in violations)
+    assert {v.rule for v in violations} == {"R14", *also}
+    assert all("memory mapping" in v.message for v in violations if v.rule == "R14")
 
 
 @pytest.mark.parametrize(
@@ -1404,9 +1606,11 @@ def test_r14_and_r3_together() -> None:
 # -- R15: pyqtgraph API the plot does not use -----------------------------------------------
 
 PLOT_FILES = [PLOT + "view.py", PLOT + "items.py", PLOT + "viewbox.py", CONTROLLER, PANEL]
+#: Milestone 5a: rule 27's list applies under tinyh5/ui/image/ too (rule 49).
+IMAGE_FILES = [CANVAS, IMAGE_PANEL, IMAGE_CONTROLLER, COLORMAPS, IMAGE + "model.py"]
 
 
-@pytest.mark.parametrize("relpath", PLOT_FILES)
+@pytest.mark.parametrize("relpath", [*PLOT_FILES, *IMAGE_FILES])
 @pytest.mark.parametrize(
     "source",
     [
@@ -1463,15 +1667,97 @@ def test_r15_forbidden_imports_in_the_pg_modules(relpath: str, source: str) -> N
     ],
 )
 def test_r15_allowed_plot_sources(source: str) -> None:
-    for relpath in PLOT_FILES:
+    for relpath in [*PLOT_FILES, *IMAGE_FILES]:
         assert rules(relpath, source) == []
 
 
+#: pyqtgraph API the image view never uses (Milestone 5a, rule 49), as code and as imports.
+IMAGE_FORBIDDEN_CODE = [
+    "view = pg.ImageView()",
+    "lut = pg.HistogramLUTItem(image=item)",
+    "widget = pg.HistogramLUTWidget()",
+    "bar = pg.ColorBarItem(values=(0, 1), colorMap=cmap)",
+    "bar = ColorBarItem()",
+    "item.setAutoDownsample(True)",
+    "auto = item.setAutoDownsample",
+    "getattr(item, 'setAutoDownsample')(True)",
+    "item = pg.ImageItem(axisOrder='row-major', autoDownsample=True)",
+    "item = pg.ImageItem(autoDownsample=False)",  # the default: never passed at all
+    "flag = item.autoDownsample",
+    "self.items['autoDownsample'] = getattr(self.item, 'autoDownsample')",
+]
+IMAGE_FORBIDDEN_IMPORTS = [
+    "from pyqtgraph import ColorBarItem",
+    "from pyqtgraph import ImageView as View",
+    "from pyqtgraph.graphicsItems.HistogramLUTItem import HistogramLUTItem",
+    "from pyqtgraph.widgets.HistogramLUTWidget import HistogramLUTWidget",
+]
+
+
+@pytest.mark.parametrize("relpath", IMAGE_FILES)
+@pytest.mark.parametrize("source", IMAGE_FORBIDDEN_CODE)
+def test_r15_forbidden_image_api_under_the_image_package(relpath: str, source: str) -> None:
+    """Negative (rule 49): images are fed uint8 indices with a LUT and levels=None; no
+    ImageView, histogram LUT, ColorBarItem or automatic downsampling [IM1]."""
+    violations = found(relpath, source)
+    assert [v.rule for v in violations] == ["R15"], violations
+    assert "image view (rule 49" in violations[0].message
+
+
+@pytest.mark.parametrize("source", IMAGE_FORBIDDEN_IMPORTS)
+def test_r15_forbidden_image_imports_in_the_canvas(source: str) -> None:
+    assert rules(CANVAS, source) == ["R15"]
+    # elsewhere under tinyh5/ui/image/ the import also breaks R13 (no pyqtgraph there)
+    assert sorted(rules(IMAGE_CONTROLLER, source)) == ["R13", "R15"]
+
+
 @pytest.mark.parametrize(
-    "relpath", [UI, "tinyh5/ui/grid/view.py", SERVICES, CORE, "tinyh5/ui/plotx.py"]
+    "source",
+    [
+        "item = pg.ImageItem(axisOrder='row-major')",
+        "item.setImage(index, levels=None, lut=lut, autoLevels=False)",
+        "box = TinyViewBox()\nbox.invertY(True)\nbox.setAspectLocked(True, 1.0)",
+        "bar = pg.ImageItem(ramp, axisOrder='row-major')\nstrip = pg.ViewBox(enableMenu=False)",
+        "label = 'ColorBarItem, ImageView and autoDownsample are never used'",
+        "self.setObjectName('imageCanvas')",
+        "item.setLookupTable(lut)",
+    ],
 )
-def test_r15_applies_under_the_plot_package_only(relpath: str) -> None:
-    source = "self.vb.autoRange()\nbox = ViewBox(name='x')\nitem = ScatterPlotItem()\n"
+def test_r15_allowed_image_sources(source: str) -> None:
+    for relpath in IMAGE_FILES:
+        assert rules(relpath, source) == [], relpath
+
+
+def test_r15_image_names_stay_allowed_in_the_plot() -> None:
+    """The density plot keeps its ColorBarItem (``ui/plot/items.py``): the image names are
+    refused under tinyh5/ui/image/ only (contract 2.5)."""
+    assert IMAGE_FORBIDDEN_NAMES.isdisjoint(PG_FORBIDDEN_NAMES)
+    for source in IMAGE_FORBIDDEN_CODE:
+        for relpath in PLOT_FILES:
+            assert rules(relpath, source) == [], (relpath, source)
+    for source in IMAGE_FORBIDDEN_IMPORTS:
+        assert rules(PLOT + "items.py", source) == []
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [
+        UI,
+        "tinyh5/ui/grid/view.py",
+        SERVICES,
+        CORE,
+        "tinyh5/ui/plotx.py",
+        "tinyh5/ui/imagex.py",
+        STATS_PANE,
+        "tinyh5/ui/export/dialog.py",
+        "tinyh5/services/image_service.py",
+    ],
+)
+def test_r15_applies_under_the_plot_and_image_packages_only(relpath: str) -> None:
+    source = (
+        "self.vb.autoRange()\nbox = ViewBox(name='x')\nitem = ScatterPlotItem()\n"
+        "bar = ColorBarItem()\nitem = ImageItem(autoDownsample=True)\nview = ImageView()\n"
+    )
     assert "R15" not in rules(relpath, source)
 
 
@@ -1502,6 +1788,211 @@ def test_m4_rules_on_a_synthetic_plot_package(tmp_path: Path) -> None:
         ("tinyh5/ui/plot/export.py", 1, "R13"),
         ("tinyh5/ui/plot/items.py", 2, "R15"),
     ]
+
+
+# -- R16: numpy.lib.format in one module, no whole-array files (Milestone 5a) ---------------
+
+EXPORT_JOBS = "tinyh5/services/export_jobs.py"
+EXPORT_SERVICE = "tinyh5/services/export_service.py"
+IMAGE_JOBS = "tinyh5/services/image_jobs.py"
+NPY_FORMAT_USES = [
+    "from numpy.lib import format",
+    "from numpy.lib import format as npy",
+    "import numpy.lib.format",
+    "import numpy.lib.format as fmt",
+    "from numpy.lib.format import write_array_header_2_0, MAGIC_PREFIX",
+    "import numpy as np\nheader = np.lib.format.header_data_from_array_1_0(a)",
+    "import numpy\nmagic = numpy.lib.format.magic(1, 0)",
+    "from numpy import lib\nwriter = lib.format.write_array_header_1_0",
+    "import numpy as np\nmodule = getattr(np.lib, 'format')",
+    "import importlib\nnpy = importlib.import_module('numpy.lib.format')",
+    "if TYPE_CHECKING:\n    from numpy.lib import format",
+    "def header(d):\n    from numpy.lib import format\n    return format.magic(1, 0)",
+]
+WHOLE_ARRAY_FILES = [
+    "import numpy as np\nnp.save(path, values)",
+    "import numpy as np\nnp.savez(path, a=values)",
+    "import numpy as np\nnp.savez_compressed(path, a=values)",
+    "import numpy as np\nnp.savetxt(path, values, delimiter=',')",
+    "import numpy as np\nvalues = np.load(path)",
+    "import numpy\nvalues = numpy.load(path, allow_pickle=False)",
+    "from numpy import save",
+    "from numpy import load as npload",
+    "import numpy as np\nwrite = getattr(np, 'savetxt')",
+    "values.tofile(f)",
+    "self.band.tofile(handle)",
+    "getattr(values, 'tofile')(f)",
+    "dump = np.asarray(values).tofile",
+]
+
+
+@pytest.mark.parametrize("source", NPY_FORMAT_USES)
+def test_r16_export_jobs_may_use_numpy_lib_format(source: str) -> None:
+    """Positive: ``from numpy.lib import format`` (and the other spellings) in
+    ``services/export_jobs.py``, the NPY header writer (rule 54)."""
+    assert rules(EXPORT_JOBS, source) == []
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [EXPORT_SERVICE, IMAGE_JOBS, SERVICES, UI, CORE, SLICER, "tinyh5/ui/export/dialog.py", TOP],
+)
+@pytest.mark.parametrize("source", NPY_FORMAT_USES)
+def test_r16_numpy_lib_format_elsewhere_is_refused(relpath: str, source: str) -> None:
+    """Negative: the same import in ``export_service.py`` and every other module."""
+    violations = found(relpath, source)
+    assert [v.rule for v in violations] == ["R16"], violations
+    assert violations[0].message.startswith(
+        "numpy.lib.format is used only by tinyh5/services/export_jobs.py"
+    )
+
+
+@pytest.mark.parametrize(
+    "relpath", [EXPORT_JOBS, EXPORT_SERVICE, IMAGE_JOBS, UI, CORE, SLICER, CANVAS, TOP]
+)
+@pytest.mark.parametrize("source", WHOLE_ARRAY_FILES)
+def test_r16_whole_array_files_are_refused_everywhere(relpath: str, source: str) -> None:
+    """Negative: ``np.save(...)`` in ``export_jobs.py``, ``arr.tofile(f)`` in
+    ``image_jobs.py``, and every other whole-array reader or writer anywhere under tinyh5/."""
+    violations = found(relpath, source)
+    assert [v.rule for v in violations] == ["R16"], violations
+    assert "reads or writes a whole array at once" in violations[0].message
+
+
+def test_r16_a_chained_reference_is_reported_once() -> None:
+    source = (
+        "import numpy as np\n\ndef head(f, d):\n    np.lib.format.write_array_header_1_0(f, d)\n"
+    )
+    (violation,) = found(EXPORT_SERVICE, source)
+    assert (violation.line, violation.rule) == (4, "R16")
+    assert violation.message.endswith("`np.lib.format`")
+    (save,) = found(EXPORT_JOBS, "import numpy as np\nnp.save(f, np.lib.format.magic(1, 0))\n")
+    assert save.message == (
+        "numpy.save reads or writes a whole array at once; values leave TinyH5 only through the "
+        "export's bounded steps in tinyh5/services/export_jobs.py (rule 54): `np.save`"
+    )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import numpy as np\nvalues = np.frombuffer(data, dtype='<f8')",
+        "handle.write(band.tobytes())",
+        "handle.write(memoryview(band).cast('B'))",
+        "import numpy as np\nview = np.lib.stride_tricks.sliding_window_view(a, 3)",
+        "from numpy.lib import stride_tricks",
+        "import json\nstate = json.load(f)",
+        "self.load(path)",
+        "rows = values.tolist()",
+        "name = 'np.save and np.lib.format are not used here'",
+        "import numpy as np\nfmt = np.format_float_positional(1.5)",
+        "from numpy.lib.recfunctions import structured_to_unstructured",
+    ],
+)
+def test_r16_allowed_sources(source: str) -> None:
+    for relpath in (EXPORT_JOBS, EXPORT_SERVICE, IMAGE_JOBS, UI, CORE):
+        assert "R16" not in rules(relpath, source), (relpath, source)
+
+
+@pytest.mark.parametrize("relpath", ["tests/test_x.py", "scripts/measure_m5a.py"])
+def test_r16_applies_under_tinyh5_only(relpath: str) -> None:
+    source = "import numpy as np\nfrom numpy.lib import format\nnp.save(p, a)\na.tofile(f)\n"
+    assert rules(relpath, source) == []
+
+
+def test_m5a_rules_on_a_synthetic_package(tmp_path: Path) -> None:
+    """R5, R6, R13, R14, R15 and R16 of Milestone 5a through check_tree (relative imports
+    resolved per file)."""
+    files = {
+        "tinyh5/__init__.py": "",
+        "tinyh5/core/imaging.py": (
+            "import numpy as np\nfrom .stats import Moments\nfrom .slicer import PlaneTiles\n"
+        ),
+        "tinyh5/core/stats.py": "import numpy as np\n",
+        "tinyh5/ui/image/__init__.py": "",
+        "tinyh5/ui/image/canvas.py": (
+            "import pyqtgraph as pg\nfrom ..plot.viewbox import TinyViewBox\n"
+            "bar = pg.ColorBarItem()\n"
+        ),
+        "tinyh5/ui/image/colormaps.py": "import numpy as np\nimport pyqtgraph as pg\n",
+        "tinyh5/ui/image/panel.py": (
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n"
+            "    from .canvas import ImageCanvas\n\n"
+            "def build():\n    from .canvas import ImageCanvas\n    return ImageCanvas\n"
+        ),
+        "tinyh5/ui/image/controller.py": (
+            "from tinyh5.core.imaging import map_to_index\nfrom .canvas import ImageCanvas\n"
+        ),
+        "tinyh5/ui/image/model.py": "from tinyh5.core.imaging import plane_tiles\n",
+        "tinyh5/ui/plot/__init__.py": "",
+        "tinyh5/ui/plot/viewbox.py": "import pyqtgraph as pg\n",
+        "tinyh5/ui/plot/items.py": "import pyqtgraph as pg\nbar = pg.ColorBarItem()\n",
+        "tinyh5/ui/stats/pane.py": "import pyqtgraph\n",
+        "tinyh5/services/image_types.py": "from PySide6.QtCore import QObject\n",
+        "tinyh5/services/image_jobs.py": "def dump(values, f):\n    values.tofile(f)\n",
+        "tinyh5/services/export_jobs.py": (
+            "from numpy.lib import format\nimport numpy as np\n\ndef f(a, out):\n"
+            "    np.save(out, a)\n"
+        ),
+        "tinyh5/services/export_service.py": (
+            "from PySide6.QtCore import QObject\nfrom numpy.lib import format\n"
+        ),
+    }
+    for relpath, content in files.items():
+        _write(tmp_path, relpath, content)
+    summary = [(v.path, v.line, v.rule) for v in check_tree(tmp_path)]
+    assert summary == [
+        ("tinyh5/core/imaging.py", 3, "R14"),
+        ("tinyh5/services/export_jobs.py", 5, "R16"),
+        ("tinyh5/services/export_service.py", 2, "R16"),
+        ("tinyh5/services/image_jobs.py", 2, "R16"),
+        ("tinyh5/services/image_types.py", 1, "R6"),
+        ("tinyh5/ui/image/canvas.py", 3, "R15"),
+        ("tinyh5/ui/image/colormaps.py", 2, "R13"),
+        ("tinyh5/ui/image/controller.py", 2, "R13"),
+        ("tinyh5/ui/image/model.py", 1, "R5"),
+        ("tinyh5/ui/stats/pane.py", 1, "R13"),
+    ]
+
+
+def _override(options: dict[str, Any], module: str) -> dict[str, Any]:
+    """The mypy override section of pyproject.toml whose module list names ``module``."""
+    for section in options["tool"]["mypy"]["overrides"]:
+        modules = section["module"]
+        if module in ([modules] if isinstance(modules, str) else modules):
+            result: dict[str, Any] = section
+            return result
+    raise AssertionError(f"no mypy override names {module}")
+
+
+def test_mypy_overrides_of_the_m5a_modules() -> None:
+    """Contract 2.5: ``tinyh5.ui.image.*`` gets the plot's override (subclassing pyqtgraph's
+    classes allowed), and the three Qt services of 5a join the Qt-services relaxations; the
+    Qt-free 5a services stay fully strict (no override names them)."""
+    options = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text("utf-8"))
+    plot = _override(options, "tinyh5.ui.plot.*")
+    image = _override(options, "tinyh5.ui.image.*")
+    assert image is plot
+    assert image["disallow_subclassing_any"] is False
+    qt_services = _override(options, "tinyh5.services.plot_service")
+    for name in ("image_service", "stats_service", "export_service"):
+        assert _override(options, f"tinyh5.services.{name}") is qt_services
+    assert set(qt_services) - {"module"} == set(plot) - {"module", "disallow_subclassing_any"}
+    assert all(value is False for key, value in qt_services.items() if key != "module")
+    named = {
+        module
+        for section in options["tool"]["mypy"]["overrides"]
+        for module in (
+            [section["module"]] if isinstance(section["module"], str) else section["module"]
+        )
+    }
+    for relpath in sorted(QT_FREE_SERVICES):
+        assert module_name(relpath) not in named, relpath
+
+
+def test_pure_modules_include_imaging() -> None:
+    assert "tinyh5/core/imaging.py" in PURE_RELPATHS
+    assert {"tinyh5/core/decimate.py", "tinyh5/core/stats.py"} < PURE_RELPATHS
 
 
 # -- run time: importing the Qt-free services modules loads no Qt -------------------------------

@@ -14,7 +14,12 @@ its popover with the raw value.
 Milestone 4 (8.2): the Plot tab's parts are named and show their focus (the plot, its series
 panel, the grid below the plot), also on a histogram and a complex series; Tab follows 6.2's
 focus order (tree → tab bar → plot → series panel → banners → the grid below → Inspector) both
-ways with no trap."""
+ways with no trap.
+
+Milestone 5a (8.2, 5.4): the Image tab's parts and the Column Statistics pane are named and show
+their focus; Tab follows 5.4's focus order (tree → tab bar → canvas → controls → banners →
+Inspector) both ways with no trap; an image is shown, zoomed, a pixel selected, its colormap
+changed and its data exported from the keyboard alone."""
 
 from __future__ import annotations
 
@@ -25,10 +30,16 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QAbstractButton, QApplication, QToolButton, QWidget
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QApplication,
+    QFileDialog,
+    QToolButton,
+    QWidget,
+)
 from pytestqt.qtbot import QtBot
 
-from tests.ui.conftest import GridWindow, PlotWindow
+from tests.ui.conftest import GridWindow, ImageWindow, PlotWindow
 from tests.ui.test_main_window import WAIT_MS, activate, go, open_file
 from tinyh5.services.gridgeom import MIN_COLUMN_PX
 from tinyh5.services.settings import Settings
@@ -578,14 +589,17 @@ def test_plot_parts_are_named_and_show_focus(plot_window: PlotWindow) -> None:
     w.registry.action("plot.type_histogram").trigger()
     pw.wait_plotted(bt, "/table")
     assert pw.plot.chart == "histogram"
-    bins = [x for x in w.findChildren(QWidget) if x.accessibleName() == "Bins"]
+    bins = [x for x in w.plot_panel().findChildren(QWidget) if x.accessibleName() == "Bins"]
     assert bins
     assert bins[0].isVisible()
     assert check_window(qtbot, w) == []
     w.registry.action("view.data_below").trigger()
     zoo = pw.open("zoo.h5")
     pw.show_plot(zoo, "/dtypes/complex128")
-    parts = [x for x in w.findChildren(QWidget) if x.accessibleName() == "Complex part"]
+    # the plot's (the Image tab has a "Complex part" box of its own, hidden here; M5a)
+    parts = [
+        x for x in w.plot_panel().findChildren(QWidget) if x.accessibleName() == "Complex part"
+    ]
     assert parts
     assert parts[0].isVisible()
     plot_settled(qtbot, w)
@@ -645,3 +659,138 @@ def test_plot_focus_order(plot_window: PlotWindow) -> None:
     trigger_data.trigger()
     forward = tab_walk(qtbot, tree, inspector)
     assert forward == ["Dataset views", "Data: /table", "Inspector contents"]
+
+
+# ---------------------------------------------------------------------------------------------
+# the image and the statistics pane (M5a 8.2, 5.4)
+# ---------------------------------------------------------------------------------------------
+def press(qtbot: QtBot, window: MainWindow, target: QWidget, action_id: str) -> None:
+    """The shortcut of ``action_id`` typed on ``target`` once the action is enabled."""
+    action = window.registry.action(action_id)
+    qtbot.waitUntil(action.isEnabled, timeout=WAIT_MS)
+    sequence = action.shortcut()
+    assert not sequence.isEmpty(), action_id
+    QTest.keySequence(target, sequence)
+
+
+def test_image_parts_and_the_stats_pane_are_named_and_show_focus(
+    image_window: ImageWindow,
+) -> None:
+    """5.4: the canvas ("Image of {dataset}", with its description), the controls, the
+    "Approximate image" chip and the statistics pane ("Column statistics", its table "Column
+    statistics table") carry their names; every focusable widget of the window is named and
+    shows its focus on the Image tab and with the statistics pane shown."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    iw.show_image(zoo, "/images/gray")
+    canvas = iw.canvas
+    assert canvas.accessibleName() == "Image of gray"
+    assert canvas.accessibleDescription().startswith("512 × 512 pixels; Gray; contrast ")
+    assert iw.image_panel.chip.accessibleName() == "Approximate image"
+    names = [spoken(widget) for widget in iw.image_panel.tab_order()]
+    assert names[:5] == ["Image of gray", "Colormap", "Contrast", "Low", "High"]
+    plot_settled(qtbot, w)
+    assert check_window(qtbot, w) == []
+    bt = iw.open("big_table.h5")
+    iw.show(bt, "/table")
+    w.registry.action("view.column_stats").trigger()
+    pane = w.stats_pane()
+    qtbot.waitUntil(lambda: pane.isVisible() and pane.table.isVisible(), timeout=WAIT_MS)
+    assert pane.accessibleName() == "Column statistics"
+    assert pane.table.accessibleName() == "Column statistics table"
+    plot_settled(qtbot, w)
+    assert check_window(qtbot, w) == []
+
+
+def test_image_focus_order(image_window: ImageWindow) -> None:
+    """5.4: tree → tab bar → canvas → controls (colormap, contrast, Low, High, color bar; the
+    slice bar of a stack) → Inspector, and Shift+Tab back the same way; Tab leaves the canvas
+    (no keyboard trap, WCAG 2.1.2); the Data tab keeps M3's order."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    iw.show_image(zoo, "/images/gray")
+    tree, inspector = w.tree_view(), w.inspector()
+    plot_settled(qtbot, w)
+    controls = [spoken(x) for x in iw.image_panel.controls.tab_order() if x.isVisible()]
+    assert controls[:4] == ["Colormap", "Contrast", "Low", "High"]
+    expected = ["Dataset views", "Image of gray", *controls]
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[:-1] == expected
+    backward = tab_walk(qtbot, inspector.attributes_view, tree, back=True)
+    assert [n for n in backward if n in expected] == expected[::-1]
+    assert backward[-1] == "Object tree"
+    iw.go(zoo, "/images/stack")
+    iw.wait_image(zoo, "/images/stack")
+    plot_settled(qtbot, w)
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[:2] == ["Dataset views", "Image of stack"]
+    stack_controls = [spoken(x) for x in iw.image_panel.controls.tab_order() if x.isVisible()]
+    assert forward[2:-1] == stack_controls
+    assert len(stack_controls) > len(controls)  # the slice bar joined after the controls
+    w.registry.action("view.center_data").trigger()
+    iw.wait_shown(zoo, "/images/stack")
+    forward = tab_walk(qtbot, tree, inspector)
+    assert forward[0] == "Dataset views"
+    assert "Image of stack" not in forward
+
+
+def test_an_image_from_the_keyboard_alone(image_window: ImageWindow) -> None:
+    """PROMPT 4.6 / WCAG 2.1.1: show an image with View > Show Image's shortcut, reach the
+    canvas with Focus Center, zoom with its key, select a pixel with Shift+arrows (the first
+    selects the centre pixel), cycle the colormap with its shortcut, copy the pixel, then
+    Export Data… with its shortcut and Export… with Return (the save dialog opens); no
+    mouse."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    tree = w.tree_view()
+    iw.go(zoo, "/images/gray")
+    iw.wait_shown(zoo, "/images/gray")
+    tree.setFocus(Qt.FocusReason.TabFocusReason)
+    qtbot.waitUntil(tree.hasFocus, timeout=10_000)
+    press(qtbot, w, tree, "view.center_image")
+    panel = iw.wait_image(zoo, "/images/gray")
+    c, canvas = iw.image, iw.canvas
+    press(qtbot, w, tree, "view.focus_center")
+    qtbot.waitUntil(canvas.hasFocus, timeout=10_000)
+    fit = canvas.view_rect()
+    qtbot.keyClick(canvas, Qt.Key.Key_Plus)
+    qtbot.waitUntil(lambda: canvas.view_rect().height < fit.height, timeout=WAIT_MS)
+    qtbot.keyClick(canvas, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+    qtbot.waitUntil(lambda: c.selected is not None, timeout=WAIT_MS)
+    first = c.selected
+    qtbot.keyClick(canvas, Qt.Key.Key_Right, Qt.KeyboardModifier.ShiftModifier)
+    qtbot.waitUntil(lambda: c.selected == (first[0], first[1] + 1), timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: panel.readout_text().startswith("Selected: "), timeout=WAIT_MS)
+    colormap = c.colormap
+    press(qtbot, w, canvas, "image.cycle_colormap")
+    qtbot.waitUntil(lambda: c.colormap != colormap, timeout=WAIT_MS)
+    assert canvas.hasFocus()
+    press(qtbot, w, canvas, "edit.copy")
+    row, col = c.selected
+    qtbot.waitUntil(
+        lambda: QApplication.clipboard().text().startswith(f"{row}\t{col}\t"), timeout=WAIT_MS
+    )
+    press(qtbot, w, canvas, "data.export")
+    qtbot.waitUntil(lambda: w.export_dialog() is not None, timeout=WAIT_MS)
+    dialog = w.export_dialog()
+    assert dialog is not None
+    qtbot.waitUntil(lambda: QApplication.activeModalWidget() is dialog, timeout=WAIT_MS)
+    assert dialog.export_button.isDefault()  # Return in the dialog presses Export…
+    qtbot.waitUntil(
+        lambda: (f := QApplication.focusWidget()) is not None and dialog.isAncestorOf(f),
+        timeout=WAIT_MS,
+    )
+    focus = QApplication.focusWidget()
+    assert focus is not None
+    qtbot.keyClick(focus, Qt.Key.Key_Return)
+    qtbot.waitUntil(
+        lambda: isinstance(QApplication.activeModalWidget(), QFileDialog), timeout=WAIT_MS
+    )
+    save = QApplication.activeModalWidget()
+    assert isinstance(save, QFileDialog)
+    assert save.windowTitle() == "Export Data as CSV"
+    save.reject()
+    dialog.reject()

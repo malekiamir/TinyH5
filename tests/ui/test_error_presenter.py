@@ -2,7 +2,8 @@
 "no Settings in M2" rewrite (4.11, [C10]) and the ErrorState it feeds (8.2); M3's "data"
 context and its three raise bands (M3 contract 4.5.5, lead note 13 L-1); M4's "plot" context
 (M4 contract 4.5.4, 4.6 "Error" [UX17]) with its title, raise bands and "Plot with a temporary
-{size} raise"."""
+{size} raise"; Milestone 5a's "image", "export" and "stats" contexts (M5a contract 4.5 #5, gate 1
+(f)) with their titles, raise bands and the raise verbs Show, Export and Compute."""
 
 from __future__ import annotations
 
@@ -64,7 +65,7 @@ from tinyh5.ui.errors import (
     without_settings,
 )
 
-CONTEXTS = ("file", "object", "attr", "page", "data", "plot")
+CONTEXTS = ("file", "object", "attr", "page", "data", "plot", "image", "export", "stats")
 
 
 def _info(exc: BaseException, **kwargs: str) -> ErrorInfo:
@@ -735,3 +736,164 @@ def test_earlier_contexts_keep_read(tmp_path: Path, ci_fixture_path) -> None:
         p = _present(error, "plot")
         assert not any("Settings" in text for text in _all_text(p)), (error.kind, p)
         assert not any(label.startswith("Read with") for _, label in p.actions), error.kind
+
+
+# ------------------------------------------------------------------ M5a contexts (4.5 #5)
+#: Each 5a context's generic title and raise verb (M5a contract 4.5 #5, 5.1-5.3).
+M5A_CONTEXTS: dict[str, tuple[str, str]] = {
+    "image": ("Cannot show this image", "Show"),
+    "export": ("Cannot export these values", "Export"),
+    "stats": ("Cannot compute these statistics", "Compute"),
+}
+
+
+def _present_in(
+    error: ErrorInfo, context: str, ceiling: int, monkeypatch: pytest.MonkeyPatch
+) -> Presentation:
+    """What a 5a panel shows on a computer with ``ceiling`` bytes of memory (512 MiB budget)."""
+    monkeypatch.setattr(sysmem, "memory_ceiling_bytes", lambda: ceiling)
+    return ErrorPresenter.present(
+        error,
+        context=context,  # type: ignore[arg-type]
+        raise_room=raise_room(BUDGET_512, memory_ceiling_bytes()),
+        raise_warn_room=raise_warn_room(BUDGET_512, memory_ceiling_bytes()),
+    )
+
+
+@pytest.mark.parametrize(("context", "title_verb"), M5A_CONTEXTS.items())
+def test_m5a_contexts_have_their_generic_titles(context: str, title_verb: tuple[str, str]) -> None:
+    title, _verb = title_verb
+    p = _present(_info(ReadTooExpensiveError(10 * GiB, GiB)), context)
+    assert p.title == title
+    assert _ids(p) == [RETRY]
+    # the M2-M4 rows keep their titles and actions in the new contexts (5.1, 5.2, 5.3)
+    assert _present(_info(FilterUnavailableError(32767, "mystery")), context).title == (
+        "Filter not available"
+    )
+    changed = _present(_info(FileChangedError("/d/zoo.h5"), file_path="/d/zoo.h5"), context)
+    assert changed.title == "'zoo.h5' changed on disk"
+    assert changed.actions == ((REFRESH, "Refresh File"), (CLOSE, "Close File"))
+    gone = _present(_info(FileGoneError("/d/zoo.h5"), file_path="/d/zoo.h5"), context)
+    assert gone.title == "'zoo.h5' is no longer there"
+    assert gone.actions == ((CLOSE, "Close File"),)
+    unsupported = _info(UnsupportedDtypeError("float128", "no NumPy equivalent"))
+    assert _present(unsupported, context).title == "Values cannot be displayed"
+    assert _ids(_present(_worker_unavailable(), context)) == [RESTART_WORKER]
+    assert _ids(_present(_worker_crashed(), context)) == [RETRY]
+    internal = _present(_info(ValueError("boom")), context)
+    assert (internal.title, internal.message) == ("Internal error", INTERNAL_PRESENTED)
+    assert _ids(internal) == [COPY_DETAILS]
+
+
+@pytest.mark.parametrize(("context", "title_verb"), M5A_CONTEXTS.items())
+def test_budget_refusal_in_m5a_contexts_offers_a_raise_with_its_verb(
+    context: str, title_verb: tuple[str, str]
+) -> None:
+    """Gate 1 (f): a ``BudgetExceededError`` in the image, export and stats contexts offers
+    "Show / Export / Compute with a temporary {size} raise", as the data and plot contexts do."""
+    _title, verb = title_verb
+    error = _budget_refusal(80 * MiB, 10 * MiB)
+    p = _present(error, context)
+    assert p.title == "Not enough memory budget"
+    assert p.actions == ((RAISE_BUDGET, raise_label(70 * MiB, verb=verb)),)
+    assert p.actions[0][1] == f"{verb} with a temporary {fmt_bytes(70 * MiB)} raise"
+    assert p.hint == "Close files you are not using, or read it once with a temporary budget raise."
+    without_amount = plain_error("BudgetExceededError", "x")
+    assert _ids(_present(without_amount, context)) == [RETRY]
+    chunk = _present(_chunk_error(int(1.5 * GiB)), context)
+    assert chunk.title == "Chunk too large for memory budget"
+    assert chunk.actions == (
+        (RAISE_BUDGET, f"{verb} with a temporary {fmt_bytes(int(1.5 * GiB))} raise"),
+    )
+    assert _ids(_present(_chunk_error(None), context)) == [COPY_DETAILS]
+
+
+@pytest.mark.parametrize(("context", "title_verb"), M5A_CONTEXTS.items())
+def test_m5a_band_1_offers_the_raise_with_its_verb(
+    context: str, title_verb: tuple[str, str], ci_fixture_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``/bigchunk_2g`` at 512 MiB on an 8 GiB computer: the image tab offers "Show with a
+    temporary 3.5 GB raise" (5.1), the export failure box "Export with ..." (5.3), the
+    statistics pane "Compute with ..." (5.2); title, message and hint as for "data"."""
+    _title, verb = title_verb
+    error = _bigchunk_2g_refusal(ci_fixture_path)
+    p = _present_in(error, context, 8 * GiB, monkeypatch)
+    assert p.title == "Chunk too large for memory budget"
+    assert p.message == "Chunk too large for memory budget (2.0 GB chunk, 512 MB budget)"
+    assert p.actions == ((RAISE_BUDGET, f"{verb} with a temporary 3.5 GB raise"),)
+    assert p.copy_text == error.full_text()
+    data = _present_data(error, 8 * GiB, monkeypatch)
+    assert (data.title, data.message, data.hint) == (p.title, p.message, p.hint)
+    assert data.actions == ((RAISE_BUDGET, "Read with a temporary 3.5 GB raise"),)
+
+
+@pytest.mark.parametrize(("context", "title_verb"), M5A_CONTEXTS.items())
+def test_m5a_band_2_warns_and_band_3_explains(
+    context: str, title_verb: tuple[str, str], ci_fixture_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The raise bands of 13 L-1 apply to the three contexts as to "data" and "plot"."""
+    _title, verb = title_verb
+    error = _bigchunk_2g_refusal(ci_fixture_path)
+    warned = _present_in(error, context, 5 * GiB, monkeypatch)
+    assert warned.actions == ((RAISE_BUDGET, f"{verb} with a temporary 3.5 GB raise"),)
+    assert warned.message == (
+        "Chunk too large for memory budget (2.0 GB chunk, 512 MB budget). This raise uses most "
+        "of this computer's memory (5.0 GB); other apps may slow down until you stop it."
+    )
+    assert warned.copy_text.startswith(warned.message)
+    refused = _present_in(error, context, 4 * GiB, monkeypatch)
+    assert refused.hint == "Reading one chunk needs 4.0 GB; this computer has 4.0 GB."
+    assert refused.actions == ((COPY_DETAILS, "Copy Details"),)
+    budget_error = _budget_refusal(3500 * MiB, 0)
+    q = _present_in(budget_error, context, 5 * GiB, monkeypatch)
+    assert q.message.endswith("other apps may slow down until you stop it.")
+    assert q.actions == ((RAISE_BUDGET, f"{verb} with a temporary 3.4 GB raise"),)
+    amount = budget_raise(_chunk_error(int(1.5 * GiB)))
+    assert amount is not None
+    at_room = ErrorPresenter.present(
+        _chunk_error(int(1.5 * GiB)),
+        context=context,  # type: ignore[arg-type]
+        raise_room=amount,
+    )
+    assert _ids(at_room) == [RAISE_BUDGET]  # the band edges are inclusive
+    above = ErrorPresenter.present(
+        _chunk_error(int(1.5 * GiB)),
+        context=context,  # type: ignore[arg-type]
+        raise_room=amount - 1,
+    )
+    assert _ids(above) == [COPY_DETAILS]
+
+
+def test_each_context_keeps_its_own_verb(tmp_path: Path, ci_fixture_path) -> None:
+    """The verbs never leak: M2/M3 contexts say "Read", "plot" "Plot", the 5a ones theirs; no
+    presented field of a 5a context mentions Settings or another context's verb."""
+    chunk = _chunk_error(int(1.5 * GiB))
+    expected = {
+        "object": "Read", "attr": "Read", "page": "Read", "data": "Read",
+        "plot": "Plot", "image": "Show", "export": "Export", "stats": "Compute",
+    }  # fmt: skip
+    assert set(expected) == set(CONTEXTS) - {"file"}  # a failed open offers Close / Try Again
+    for context, verb in expected.items():
+        p = _present(chunk, context)
+        assert p.actions == (
+            (RAISE_BUDGET, f"{verb} with a temporary {fmt_bytes(int(1.5 * GiB))} raise"),
+        ), context
+    others = ("Read with", "Plot with")
+    for error in every_error(tmp_path, ci_fixture_path):
+        for context in M5A_CONTEXTS:
+            p = _present(error, context)
+            assert not any("Settings" in text for text in _all_text(p)), (error.kind, context)
+            assert not any(label.startswith(others) for _, label in p.actions), (error.kind, p)
+
+
+def test_m2_contexts_ignore_the_bands_and_5a_contexts_apply_them() -> None:
+    error = _chunk_error(int(1.5 * GiB))
+    for context in M5A_CONTEXTS:
+        bounded = ErrorPresenter.present(
+            error,
+            context=context,  # type: ignore[arg-type]
+            raise_room=0,
+            raise_warn_room=0,
+        )
+        assert _ids(bounded) == [COPY_DETAILS], context
+        assert bounded != _present(error, context)

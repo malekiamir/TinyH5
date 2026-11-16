@@ -91,6 +91,7 @@ from tinyh5.services.plot_jobs import (
     job_plot_specs,
     job_plot_value,
     job_plot_view,
+    scan_specs,
 )
 from tinyh5.services.plot_types import (
     DENSITY_SNAPSHOT_MS,
@@ -834,54 +835,27 @@ class PlotService(QObject):
     def _infos(opened: PlotOpened) -> list[SeriesInfo]:
         return [*opened.ys, *([opened.x] if opened.x is not None else [])]
 
+    def _next_scan_id(self) -> int:
+        self._scan_ids += 1
+        return self._scan_ids
+
     def _dataset_specs(
         self, st: _View, opened: PlotOpened, *, route: Literal["io", "worker"]
     ) -> list[ScanSpec]:
-        """One ``ScanSpec`` per source dataset of the open: its plottable columns in the plot's
-        order (ys, then x; the controller maps deltas by it), the cache fields of the one
-        column a cache file is written for (``plot_scan`` finds it by ``cache_key``)."""
-        infos = self._infos(opened)
-        ny = len(opened.ys)
-        by_path: dict[str, list[int]] = {}
-        for i, info in enumerate(infos):
-            if info.reason is None:
-                by_path.setdefault(normalize_path(info.ref.path), []).append(i)
-        specs: list[ScanSpec] = []
-        for path, idx in by_path.items():
-            first = next((infos[i] for i in idx if infos[i].file_levels), infos[idx[0]])
-            ui_from = min(infos[i].ui_from for i in idx)
-            file_levels = first.file_levels if route == "worker" else ()
-            emit_from = min(ui_from, file_levels[0]) if file_levels else ui_from
-            self._scan_ids += 1
-            specs.append(
-                ScanSpec(
-                    view=st.view,
-                    gen=st.gen,
-                    scan_id=self._scan_ids,
-                    path=path,
-                    refs=tuple(infos[i].ref for i in idx),
-                    roles=tuple("x" if i == ny else "y" for i in idx),
-                    n=opened.n,
-                    pyramid=True,
-                    emit_from=emit_from,
-                    ui_from=ui_from,
-                    file_levels=file_levels,
-                    cache_dir=opened.cache_dir if file_levels else None,
-                    cache_cap=opened.cache_cap if file_levels else 0,
-                    cache_min_free=opened.cache_min_free if file_levels else 0,
-                    cache_final=first.cache_final if file_levels else None,
-                    cache_key=first.cache_key if file_levels else None,
-                    min_cache_s=self._min_cache_s,
-                    hist=None,
-                    density=None,
-                    known_stats=(),
-                    partial_ms=0.0 if route == "io" else self._partial_ms,
-                    hist_ms=HIST_SNAPSHOT_MS,
-                    density_ms=DENSITY_SNAPSHOT_MS,
-                    allow_temporary_budget=st.allowance,
-                )
-            )
-        return specs
+        """One ``ScanSpec`` per source dataset of the open (``plot_jobs.scan_specs``): its
+        plottable columns in the plot's order (ys, then x; the controller maps deltas by it),
+        the cache fields of the one column a cache file is written for (``plot_scan`` finds it
+        by ``cache_key``)."""
+        return scan_specs(
+            opened,
+            view=st.view,
+            gen=st.gen,
+            next_id=self._next_scan_id,
+            route=route,
+            min_cache_s=self._min_cache_s,
+            partial_ms=self._partial_ms,
+            allowance=st.allowance,
+        )
 
     def _name(self, opened: PlotOpened) -> str:
         for info in self._infos(opened):

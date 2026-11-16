@@ -52,12 +52,43 @@ the plot focused copies the selected point's stored values; Focus Center on the 
 focuses the plot. Clear Plot Cache… asks first (a message box shown with ``open()``). The Plot
 tab's Tab order is tree → tab bar → plot → series panel → banners → the grid below →
 Inspector.
+
+Milestone 5a (contract 4.5 #6, 5.3, 6.3):
+
+* **Image.** The stack's sixth page is the ``ImagePanel``; the tab bar's fourth tab, Image, is
+  shown only while the selected dataset qualifies (``image_types.image_shape`` of its
+  ``NodeInfo``: the Inspector's, cached or when its ``inspected`` arrives). A remembered Image
+  tab (``center/dataset_tab``) shows Data for any other dataset, keeping the setting, and comes
+  back with the next image: a dataset whose ``NodeInfo`` is not known yet opens on Data and
+  moves to Image when it arrives, unless another tab was chosen meanwhile. Zoom In / Zoom Out /
+  Reset Zoom and Previous / Next Slice / Play Slices act on the shown tab (the image, its stack;
+  else the plot and the grid); the Image menu's actions act on the shown image and their checks
+  follow it. Show Pixel in Data shows the Data tab at the pixel (its row and column current,
+  the sliders at its plane). The image's paint trace joins the watchdog and the overlay. The
+  Image tab's Tab order is tree → tab bar → canvas → controls → banners → Inspector.
+* **Column statistics.** The ``StatsPane`` sits below the grid in ``GridPanel.stats_host()``
+  (also when the grid is below the plot); View > Show Column Statistics shows it (persisted).
+  Its controller is active only while the pane is shown with the selected dataset's grid; its
+  target is the grid's ``stats_selection()`` (current column, or the selected columns).
+* **Export.** Data > Export Data… (also the grid menus and the copy banner's Export
+  Selection…) opens a non-modal ``ExportDialog`` on an ``ExportContext`` built from the grid in
+  O(runs + leaves); the export runs in ``ExportService``. Done: "Exported {rows:,} rows to
+  '{file}' ({size})." with Show in Finder / Explorer / File Manager (plus the missing-sources
+  sentence); a cancel: "Export of '{file}' cancelled." (a ``DataExportDone`` that wins the race
+  is the done notice); a failure: a warning box shown with ``open()`` ("Could not export
+  '{file}'", the presented message, hint and details, [Copy] [Close], and [Export with a
+  temporary {size} raise] when the presenter offers one, which starts the same export again
+  with that allowance).
+* **Copy** routes by focus: a text selection, the grid, the plot, the image's selected pixel
+  (``row\\tcolumn\\tvalue``), the statistics pane (TSV), else the row's path.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
+import itertools
 import logging
 import ntpath
 import os
@@ -125,7 +156,15 @@ from tinyh5.services.cli import CliArgs
 from tinyh5.services.colspec import ColumnSpec
 from tinyh5.services.describe import display_text
 from tinyh5.services.errorinfo import ErrorInfo
+from tinyh5.services.export_types import (
+    DataExportDone,
+    DataExportFailed,
+    ExportScope,
+    ExportSpec,
+    part_path,
+)
 from tinyh5.services.grid_service import GridService
+from tinyh5.services.image_types import image_shape
 from tinyh5.services.io_service import IoService
 from tinyh5.services.paths import AppPaths
 from tinyh5.services.plot_axes import plottable, x_capable
@@ -145,15 +184,20 @@ from tinyh5.services.types import (
     RequestFailed,
 )
 from tinyh5.services.worker_client import WorkerClient
+from tinyh5.ui import errors
 from tinyh5.ui.about import AboutDialog
 from tinyh5.ui.actions import (
     DATA_FORMAT_IDS,
+    IMAGE_COLORMAP_IDS,
+    IMAGE_CONTRAST_IDS,
     PLOT_COMPLEX_IDS,
     PLOT_TYPE_IDS,
     ActionContext,
     ActionRegistry,
     GridArea,
     chart_for_radio,
+    colormap_for_radio,
+    contrast_for_radio,
     cycled_chart,
     cycled_number_format,
     cycled_part,
@@ -168,8 +212,18 @@ from tinyh5.ui.center.tabs import CenterTabs
 from tinyh5.ui.center.welcome import WelcomePage
 from tinyh5.ui.crash import CrashHandler
 from tinyh5.ui.debug_overlay import DebugOverlay
-from tinyh5.ui.errors import CLOSE, REFRESH, REOPEN, guarded
+from tinyh5.ui.errors import (
+    CLOSE,
+    RAISE_BUDGET,
+    REFRESH,
+    REOPEN,
+    ErrorPresenter,
+    budget_raise,
+    guarded,
+)
+from tinyh5.ui.export.dialog import ContextKind, ExportContext, ExportDialog, ExportRequest
 from tinyh5.ui.grid.panel import GridPanel
+from tinyh5.ui.image.panel import ImagePanel
 from tinyh5.ui.inspector.overview import TokenLabel, elide_middle
 from tinyh5.ui.inspector.panel import InspectorPanel
 from tinyh5.ui.navigation import NavigationController
@@ -178,6 +232,8 @@ from tinyh5.ui.plot.controller import PlotController, PlotSpec
 from tinyh5.ui.plot.model import PlotBin, PlotPoint
 from tinyh5.ui.plot.panel import PlotPanel
 from tinyh5.ui.plot.runtime import PlotRuntime
+from tinyh5.ui.stats.controller import StatsController
+from tinyh5.ui.stats.pane import StatsPane
 from tinyh5.ui.statusbar import WORKER_NOTICE, MainStatusBar
 from tinyh5.ui.theme.icons import IconSet
 from tinyh5.ui.theme.manager import Preference, ThemeManager
@@ -197,8 +253,11 @@ from tinyh5.ui.watchdog import APP_INTERVAL_MS, EventLoopWatchdog
 from tinyh5.ui.widgets.banner import Banner
 
 if TYPE_CHECKING:
+    from tinyh5.services.export_service import ExportService
     from tinyh5.services.gridgeom import GridSelection
+    from tinyh5.services.image_service import ImageService
     from tinyh5.services.plot_service import PlotService
+    from tinyh5.services.stats_service import StatsService
 
 __all__ = [
     "DEFAULT_HEIGHT",
@@ -275,6 +334,26 @@ _PLOT_ACTIVE: Final = frozenset({"coarse", "scanning", "ready"})
 _PLOT_PAGE_MIN_SIZE: Final = (120, 180)
 #: A bound on the window's focus chain walked when the Plot tab's Tab order is set (a ring).
 _FOCUS_CHAIN_MAX: Final = 100_000
+#: Image phases with a canvas drawing something (``ActionContext.image_ready``, M5a 6.3).
+_IMAGE_ACTIVE: Final = frozenset({"building", "ready", "stopped"})
+#: Grid phases an export can start from (``ActionContext.export_ready``): an open dataset, also
+#: a null or zero-size one (it exports a header line or an empty array, M5a W1-B B-10).
+_EXPORT_PHASES: Final = frozenset({"ready", "empty"})
+#: Exact texts of M5a 5.3.
+_EXPORTED: Final = "Exported {rows:,} rows to '{file}' ({size})."
+_EXPORTED_MISSING: Final = (
+    " Some source files were missing; their values were exported as fill values."
+)
+_EXPORT_CANCELLED: Final = "Export of '{file}' cancelled."
+_EXPORT_FAILED_TITLE: Final = "Could not export '{file}'"
+_EXPORT_COPY: Final = "Copy"
+#: The export context's kind of each grid kind (a plain 1-D grid is a "vector", M5a 4.4.4).
+_CONTEXT_KINDS: Final[dict[str, ContextKind]] = {
+    "scalar": "scalar",
+    "plain": "vector",
+    "matrix": "matrix",
+    "record": "record",
+}
 
 type FileState = Literal["ok", "changed", "gone", "unreachable"]
 #: A followed reference cell's target: ``(file_id, path, region bounding box | None)``.
@@ -322,6 +401,31 @@ class _PlotFields(TypedDict, total=False):
     plot_cache_known: bool
 
 
+class _ImageFields(TypedDict, total=False):
+    """The Milestone 5a fields of ``ActionContext`` (6.3) the window computes from the image
+    panel, the statistics pane and the grid."""
+
+    image_available: bool
+    image_shown: bool
+    image_ready: bool
+    image_focus: bool
+    image_rgb: bool
+    image_complex: bool
+    image_stack: bool
+    image_pixel: bool
+    stats_focus: bool
+    export_ready: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _Export:
+    """An export the window started (M5a 5.3): what its failure box's raise starts again."""
+
+    file_id: int
+    spec: ExportSpec
+    label: str
+
+
 # ---------------------------------------------------------------------------------------------
 # services
 # ---------------------------------------------------------------------------------------------
@@ -342,27 +446,42 @@ class AppServices:
     paths: AppPaths
     #: The data grid's service (M3 4.3), stopped before the browse service.
     grid: GridService
-    #: The plot service (M4 4.3), stopped first.
+    #: The plot service (M4 4.3), stopped after the Milestone 5a services.
     plot: PlotService
+    #: The image service (M5a 4.3), stopped first.
+    image: ImageService
+    #: The column statistics service (M5a 4.3), stopped second.
+    stats: StatsService
+    #: The data export service (M5a 4.3), stopped third: running exports are cancelled
+    #: without asking (the worker deletes their part files, 3.9).
+    export: ExportService
     _done: bool = field(default=False, init=False, repr=False)
     _clean: bool = field(default=True, init=False, repr=False)
 
     def shutdown(self, timeout: float = 1.0) -> bool:
-        """Stop the plot service (it cancels its requests, scans and exports, finishes its
-        tasks and releases what it holds, M4 3.11), the grid service (it cancels its requests
-        and copies and releases what it holds, M3 3.9), the browse service (it cancels the
-        worker's requests, then closes the I/O service, whose thread closes every handle), the
-        worker process, the stat probe and the budget bridge. A service that fails to stop is
-        logged and the others still stop. True when the I/O thread ended within ``timeout``.
+        """Stop the image, statistics and export services (each cancels its requests, jobs and
+        tasks and releases its leases, M5a 3.9; running exports are cancelled without asking),
+        the plot service (it cancels its requests, scans and exports, finishes its tasks and
+        releases what it holds, M4 3.11), the grid service (it cancels its requests and copies
+        and releases what it holds, M3 3.9), the browse service (it cancels the worker's
+        requests, then closes the I/O service, whose thread closes every handle), the worker
+        process, the stat probe and the budget bridge. A service that fails to stop is logged
+        and the others still stop. True when the I/O thread ended within ``timeout``.
         Idempotent."""
         if self._done:
             return self._clean
         self._done = True
         clean = False
-        try:
-            self.plot.shutdown()
-        except Exception:
-            log.exception("stopping the plot service failed")
+        for name, service in (
+            ("image", self.image),
+            ("statistics", self.stats),
+            ("export", self.export),
+            ("plot", self.plot),
+        ):
+            try:
+                service.shutdown()
+            except Exception:
+                log.exception("stopping the %s service failed", name)
         try:
             self.grid.shutdown()
         except Exception:
@@ -545,6 +664,11 @@ def _selected_text(widget: QWidget | None) -> str | None:
     return None
 
 
+def _file_name(path: str) -> str:
+    """The file name of an export target, as 5.3's notices name it."""
+    return os.path.basename(path.rstrip("/\\")) or path
+
+
 def _same_dataset(a: tuple[int, str] | None, b: tuple[int, str] | None) -> bool:
     """Whether two ``(file_id, path)`` name one dataset (paths compared normalised)."""
     if a is None or b is None:
@@ -645,12 +769,25 @@ class MainWindow(QMainWindow):
         # widths on small screens and keep the window from 760 x 560 (M2 [S15]); below this
         # the page clips, as the grid's cells do.
         self._plot_panel.setMinimumSize(_PLOT_PAGE_MIN_SIZE[0], _PLOT_PAGE_MIN_SIZE[1])
+        #: The Image tab's page: one dataset's image (M5a 4.4.3); its canvas is built after
+        #: ``PlotRuntime.ready``.
+        self._image_panel = ImagePanel(
+            services.image, browse, budget, settings, self._plot_runtime, icons, theme=theme
+        )
+        self._image_panel.setMinimumSize(_PLOT_PAGE_MIN_SIZE[0], _PLOT_PAGE_MIN_SIZE[1])
+        #: Column Statistics (M5a 4.4.4): below the grid, in its statistics host, so it travels
+        #: with the grid under the plot (7 #17); a Qt child of the window.
+        self._stats = StatsController(services.stats, settings, self, budget=budget)
+        self._stats_pane = StatsPane(self._stats)
+        self._grid_panel.stats_host().addWidget(self._stats_pane)
+        self._grid_panel.set_stats_visible(settings.stats_pane())
         self._center = CenterStack(
             self._welcome,
             self._summary,
             empty_selection_state(icons),
             data=self._grid_panel,
             plot=self._plot_panel,
+            image=self._image_panel,
         )
         #: Data | Plot | Summary, above the stack for dataset rows only (M3 4.5.5, M4 4.5.1).
         self._center_tabs = CenterTabs()
@@ -770,6 +907,11 @@ class MainWindow(QMainWindow):
         self._plot_entries = self._plot_panel.paint_trace.entries
         self._watchdog.add_ui_trace(self._plot_entries)
         self._overlay.set_plot_trace(self._plot_entries)
+        #: The image's paint trace (the panel's, which exists before its canvas): stalls read
+        #: "UI image … ms", and the overlay shows "Image paint …" (M5a 4.5 #6-#7).
+        self._image_entries = self._image_panel.paint_trace.entries
+        self._watchdog.add_ui_trace(self._image_entries)
+        self._overlay.set_image_trace(self._image_entries)
         if watchdog_enabled:
             self._watchdog.start()
 
@@ -848,6 +990,28 @@ class MainWindow(QMainWindow):
         self._tab_order_timer.setSingleShot(True)
         self._tab_order_timer.setInterval(0)
         self._tab_order_timer.timeout.connect(self._sync_tab_order)
+        # ---- Milestone 5a (4.5 #6) ----
+        #: Whether the selected dataset has an Image tab: ``(file_id, normalised path,
+        #: available)`` from its ``NodeInfo`` (None: not known yet).
+        self._image_avail: tuple[int, str, bool] | None = None
+        #: A dataset shown on Data in place of the remembered Image tab while its ``NodeInfo``
+        #: was not known: it moves to Image when the info says it is an image.
+        self._image_wait: tuple[int, str] | None = None
+        #: The image's context menu is open: Copy and the image actions act on the image.
+        self._image_menu_open = False
+        #: Coalesces the statistics pane's target and activity (grid moves come in bursts).
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setSingleShot(True)
+        self._stats_timer.setInterval(0)
+        self._stats_timer.timeout.connect(self._sync_stats)
+        #: Export ids (one sequence for the dialogs and the failure boxes' raises).
+        self._export_ids = itertools.count(1)
+        #: The open Export Data dialog (it deletes itself when it closes).
+        self._export_dialog: ExportDialog | None = None
+        #: Exports started by this window, by export id, until their final signal.
+        self._exports: dict[int, _Export] = {}
+        #: Export failure boxes shown (``open()``), closed by ``release()``.
+        self._export_boxes: list[QMessageBox] = []
 
         self._wire()
         self._events.set_target_window(self)
@@ -860,6 +1024,7 @@ class MainWindow(QMainWindow):
         data_below = settings.data_below()
         self._registry.action("view.data_below").setChecked(data_below)
         self._center.set_data_below(data_below)
+        self._registry.action("view.column_stats").setChecked(settings.stats_pane())
         self._welcome.set_shortcut_hint(
             self._registry.action("file.open")
             .shortcut()
@@ -929,6 +1094,7 @@ class MainWindow(QMainWindow):
         header = self._view.horizontalHeader()
         settings.set_tree_column_widths([header.sectionSize(i) for i in range(header.count())])
         self._save_plot_layout()
+        self._save_image_and_stats_layout()
         settings.set_recent(self._services.recent.paths())
         settings.set_theme(self._theme.preference())
         settings.sync()
@@ -971,6 +1137,29 @@ class MainWindow(QMainWindow):
     def plot_runtime(self) -> PlotRuntime:
         """The window's pyqtgraph runtime (tests make it ready with ``ensure_ready()``)."""
         return self._plot_runtime
+
+    def image_panel(self) -> ImagePanel:
+        """The Image tab's page (the center stack's ``"image"`` page, M5a 4.4.3)."""
+        return self._image_panel
+
+    def stats_pane(self) -> StatsPane:
+        """The Column Statistics pane below the grid (M5a 4.4.4)."""
+        return self._stats_pane
+
+    def stats_controller(self) -> StatsController:
+        """The statistics pane's controller."""
+        return self._stats
+
+    def export_dialog(self) -> ExportDialog | None:
+        """The Export Data dialog while it is open."""
+        dialog = self._export_dialog
+        if dialog is None or not shiboken6.isValid(dialog):
+            return None
+        return dialog
+
+    def export_boxes(self) -> list[QMessageBox]:
+        """The export failure boxes shown now (oldest first)."""
+        return [box for box in self._export_boxes if shiboken6.isValid(box)]
 
     def center_tabs(self) -> CenterTabs:
         """The Data | Plot | Summary tab bar (visible for dataset rows only)."""
@@ -1043,9 +1232,13 @@ class MainWindow(QMainWindow):
             self._watchdog.stop()
             self._watchdog.remove_ui_trace(self._paint_entries)
             self._watchdog.remove_ui_trace(self._plot_entries)
+            self._watchdog.remove_ui_trace(self._image_entries)
             self._overlay.set_active(False)
             self._overlay.set_paint_trace(None)
             self._overlay.set_plot_trace(None)
+            self._overlay.set_image_trace(None)
+            self._stats_timer.stop()
+            self._close_export_windows()
             self._open.close()
             self._nav.close()
             if self._own_events:
@@ -1060,6 +1253,13 @@ class MainWindow(QMainWindow):
                 box.close()
             self._inspector.release_memory()
             self._summary.release_memory()
+            self._image_wait = None
+            self._exports.clear()
+            # The image's overview and detail layers, their leases and its saved states; its
+            # open, build, region and pixel requests are cancelled (M5a 3.9).
+            self._image_panel.release()
+            # The statistics pane's requests are cancelled and a held raise ended (3.9).
+            self._stats.release()
             # The grid goes back to the data page first: under the plot it is a child of the
             # plot's grid host (M4 4.5.2).
             self._center.set_data_below(False)
@@ -1132,6 +1332,8 @@ class MainWindow(QMainWindow):
         self._theme.changed.connect(self._on_theme)
         self._wire_grid()
         self._wire_plot()
+        self._wire_image()
+        self._wire_stats_and_export()
         app = QApplication.instance()
         if isinstance(app, QApplication):
             app.focusChanged.connect(self._on_focus_changed)
@@ -1183,8 +1385,9 @@ class MainWindow(QMainWindow):
             "view.center_data": lambda: self._choose_tab("data"),
             "view.center_summary": lambda: self._choose_tab("summary"),
             "data.show_value": self._show_value,
-            "data.prev_slice": lambda: self._grid_command(lambda: grid.step_slice(-1)),
-            "data.next_slice": lambda: self._grid_command(lambda: grid.step_slice(1)),
+            # the shown image's stack, else the grid's slider (M5a 6.3)
+            "data.prev_slice": lambda: self._step_slice(-1),
+            "data.next_slice": lambda: self._step_slice(1),
             "data.play": self._toggle_play,
             "data.swap_dims": lambda: self._grid_command(grid.swap_dims),
             "data.hide_column": lambda: self._grid_command(grid.grid.hide_current_column),
@@ -1214,9 +1417,10 @@ class MainWindow(QMainWindow):
             "plot.plot_row": self._plot_row,
             "plot.use_as_x": self._use_as_x,
             "plot.show_in_data": self._show_selected_in_data,
-            "plot.reset_zoom": lambda: self._plot_command(lambda c: c.reset_ranges()),
-            "plot.zoom_in": lambda: self._plot_command(lambda c: c.zoom(_PLOT_ZOOM_STEP)),
-            "plot.zoom_out": lambda: self._plot_command(lambda c: c.zoom(1.0 / _PLOT_ZOOM_STEP)),
+            # the shown image, else the shown plot (M5a 6.3)
+            "plot.reset_zoom": self._reset_zoom,
+            "plot.zoom_in": lambda: self._zoom(_PLOT_ZOOM_STEP),
+            "plot.zoom_out": lambda: self._zoom(1.0 / _PLOT_ZOOM_STEP),
             "plot.log_x": lambda: self._plot_toggle("log_x", "plot.log_x"),
             "plot.log_y": lambda: self._plot_toggle("log_y", "plot.log_y"),
             "plot.grid_lines": lambda: self._plot_toggle("grid", "plot.grid_lines"),
@@ -1231,6 +1435,22 @@ class MainWindow(QMainWindow):
             "plot.export_csv": lambda: self._export_plot("csv"),
             "plot.add_dataset": self._add_dataset,
             "plot.clear_cache": self._clear_plot_cache,
+            # Milestone 5a (6.1): View's Show Image and Show Column Statistics, Export Data…,
+            # the Image menu
+            "view.center_image": lambda: self._choose_tab("image"),
+            "view.column_stats": self._toggle_column_stats,
+            "data.export": lambda: self._export_data(None),
+            "image.actual_pixels": lambda: self._image_command(lambda p: p.actual_pixels()),
+            "image.square_pixels": self._toggle_square_pixels,
+            "image.cycle_colormap": lambda: self._image_command(lambda p: p.cycle_colormap()),
+            "image.cycle_contrast": lambda: self._image_command(lambda p: p.cycle_contrast()),
+            "image.auto_contrast_visible": lambda: self._image_command(
+                lambda p: p.fit_contrast_visible()
+            ),
+            "image.colorbar": self._toggle_colorbar,
+            "image.show_in_data": self._show_pixel_in_data,
+            "image.export_png": lambda: self._image_command(lambda p: p.export_png()),
+            "image.cycle_complex": self._cycle_image_part,
         }
         for action_id in DATA_FORMAT_IDS:
             handlers[action_id] = functools.partial(self._set_number_format_radio, action_id)
@@ -1238,6 +1458,10 @@ class MainWindow(QMainWindow):
             handlers[action_id] = functools.partial(self._set_chart_radio, action_id)
         for action_id in PLOT_COMPLEX_IDS:
             handlers[action_id] = functools.partial(self._set_part_radio, action_id)
+        for action_id in IMAGE_COLORMAP_IDS:
+            handlers[action_id] = functools.partial(self._set_colormap_radio, action_id)
+        for action_id in IMAGE_CONTRAST_IDS:
+            handlers[action_id] = functools.partial(self._set_contrast_radio, action_id)
         for action_id, handler in handlers.items():
             self._registry.action(action_id).triggered.connect(self._guard(action_id, handler))
 
@@ -1268,6 +1492,12 @@ class MainWindow(QMainWindow):
         # The plot's row marker follows the grid's current row (M4 4.5.5, 7 #5).
         c.currentChanged.connect(self._sync_row_marker)
         c.phaseChanged.connect(self._sync_row_marker)
+        # The statistics pane's target is the grid's current column or selected columns
+        # (M5a 4.5 #6); the copy banner's Export Selection… opens the export dialog (5.3).
+        for signal in (c.phaseChanged, c.selectionChanged, c.currentChanged, c.headersDirty):
+            signal.connect(self._sync_stats_soon)
+        c.opened.connect(self._sync_stats_soon)
+        panel.exportRequested.connect(self._on_grid_export)
 
     def _wire_plot(self) -> None:
         """The plot panel's signals and the plot service's cache answers (M4 4.5.5). The
@@ -1295,6 +1525,36 @@ class MainWindow(QMainWindow):
         plots.cacheInfo.connect(self._on_cache_info)
         plots.failed.connect(self._on_plot_failed)
         plots.updated.connect(self._on_plot_updated)
+
+    def _wire_image(self) -> None:
+        """The image panel's signals (M5a 4.5 #6). The panel connected its own slots first."""
+        panel = self._image_panel
+        panel.pixelPicked.connect(self._on_pixel_picked)
+        panel.showDataRequested.connect(self._on_show_data)
+        panel.restartWorkerRequested.connect(self._on_restart_requested)
+        panel.noticeRequested.connect(self._on_plot_notice)  # PNG exports: as the plot's (4.6)
+        panel.exportFinished.connect(self._on_exported)
+        panel.contextMenuRequested.connect(self._on_image_context_menu)
+        panel.showSummaryRequested.connect(self._on_show_sources)
+        panel.referenceActivated.connect(self._on_grid_reference)
+        c = panel.controller
+        # What the Image menu's enablement reads (ActionContext's image fields), coalesced.
+        for signal in (c.phaseChanged, c.openedChanged, c.readoutChanged, c.planeShown):
+            signal.connect(self._update_actions_soon)
+        # The Image menu's radios and checks follow the shown image (6.1).
+        c.settingsChanged.connect(self._sync_image_checks)
+        c.openedChanged.connect(self._sync_image_checks)
+        # the canvas is built and banners come and go with these: the Tab order follows (5.4)
+        for signal in (c.phaseChanged, c.bannerChanged):
+            signal.connect(self._sync_tab_order_soon)
+        panel.controls.indexChanged.connect(self._update_actions_soon)  # Play Slices' check
+
+    def _wire_stats_and_export(self) -> None:
+        """The statistics pane and the export service (M5a 4.5 #6, 5.3)."""
+        self._stats_pane.restartWorkerRequested.connect(self._on_stats_restart)
+        export = self._services.export
+        export.finished.connect(self._on_export_finished)
+        export.failed.connect(self._on_export_failed)
 
     def _guard(self, action_id: str, handler: Callable[..., None]) -> Callable[[bool], None]:
         """A ``triggered`` slot that never lets an exception escape into Qt (3.7)."""
@@ -1425,33 +1685,112 @@ class MainWindow(QMainWindow):
 
     # ================================================================== data grid
     def _show_dataset(self, file_id: int, path: str, target: _GridTarget | None) -> None:
-        """A dataset row: the Data | Plot | Summary tab bar and the chosen tab
+        """A dataset row: the Data | Plot | Summary | Image tab bar and the chosen tab
         (``center/dataset_tab``; a followed reference shows its target's data with the region
-        selected; a plotted point's pending target is applied when the grid shows it)."""
-        tab = self._settings.dataset_tab()
+        selected; a plotted point's pending target is applied when the grid shows it). The
+        Image tab is offered when the dataset's ``NodeInfo`` says it is an image (M5a 4.5 #6);
+        a remembered Image tab shows Data for any other dataset, keeping the setting, and for
+        a dataset whose ``NodeInfo`` is not known yet until it arrives."""
+        remembered = self._settings.dataset_tab()
+        tab = remembered
+        self._set_dataset((file_id, path))
+        available = self._image_known(file_id, path)
+        self._center_tabs.set_image_available(bool(available))
+        if tab == "image" and not available:
+            tab = "data"  # the setting stays: the next image shows its Image tab again
+            if available is None:
+                self._image_wait = (file_id, normalize_path(path))
         bbox = None
         column = None
         if target is not None:
             bbox = target[2]
-            if tab != "data":  # the reference was followed from the data: show its target's
+            self._image_wait = None  # the region is shown on Data, whatever the info says
+            if remembered != "data":  # the reference was followed from the data: its target's
                 tab = "data"
                 self._settings.set_dataset_tab(tab)
         else:
             bbox, column = self._take_point_target((file_id, path), tab)
-        self._set_dataset((file_id, path))
         self._center_tabs.set_tab(tab)
         self._center.show_dataset(file_id, path, tab, pending_bbox=bbox, pending_column=column)
         self._sync_inspector_grid()
         self._sync_row_marker()
-        if tab == "plot":
+        self._after_tab_shown(tab)
+
+    def _after_tab_shown(self, tab: DatasetTab) -> None:
+        """What follows a tab shown: the Tab order of the Plot and Image tabs, the Image menu's
+        checks and the statistics pane's activity."""
+        if tab in ("plot", "image"):
             self._sync_tab_order_soon()
+        if tab == "image":
+            self._sync_image_checks()
+        self._sync_stats_soon()
 
     def _set_dataset(self, dataset: tuple[int, str] | None) -> None:
         """The dataset row whose tabs are shown; ``None`` hides the tab bar (any other row)."""
+        if dataset is None or not _same_dataset(dataset, self._dataset):
+            self._image_wait = None
         self._dataset = dataset
         visible = dataset is not None
         if self._center_tabs.isHidden() == visible:
             self._center_tabs.setVisible(visible)
+
+    def _image_known(self, file_id: int, path: str) -> bool | None:
+        """Whether the dataset has an Image tab (``image_shape`` of its ``NodeInfo`` is not
+        None: an image, or a ``CLASS="IMAGE"`` dataset shown with its empty state), from the
+        Inspector's info when it shows this dataset (cached or fresh); None while unknown."""
+        key = (int(file_id), normalize_path(path))
+        info = self._inspector.info()
+        if info is not None and self._inspector.current() == key:
+            available = image_shape(info) is not None
+            self._image_avail = (key[0], key[1], available)
+            return available
+        known = self._image_avail
+        if known is not None and known[:2] == key:
+            return known[2]
+        return None
+
+    def _image_available(self) -> bool:
+        """``ActionContext.image_available``: the selected dataset has an Image tab."""
+        dataset = self._dataset
+        known = self._image_avail
+        return (
+            dataset is not None
+            and known is not None
+            and known[2]
+            and known[:2] == (dataset[0], normalize_path(dataset[1]))
+        )
+
+    def _apply_image_info(self, file_id: int, path: str, info: NodeInfo) -> None:
+        """The selected dataset's ``NodeInfo`` arrived: offer the Image tab when it is an image;
+        a dataset that opened on Data in place of the remembered Image tab moves there (unless
+        another tab was chosen meanwhile); an Image tab shown for a dataset that is no longer
+        an image (its file changed) goes back to Data."""
+        dataset = self._dataset
+        if dataset is None or not _same_dataset(dataset, (file_id, path)):
+            return
+        key = (dataset[0], normalize_path(dataset[1]))
+        available = image_shape(info) is not None
+        self._image_avail = (key[0], key[1], available)
+        self._center_tabs.set_image_available(available)
+        wait, self._image_wait = self._image_wait, None
+        page = self._center.page()
+        if (
+            available
+            and wait == key
+            and self._settings.dataset_tab() == "image"
+            and self._center_tabs.tab() == "data"
+            and page == "data"
+        ):
+            self._center_tabs.set_tab("image")
+            self._center.show_dataset(dataset[0], dataset[1], "image")
+            self._sync_inspector_grid()
+            self._after_tab_shown("image")
+        elif not available and page == "image":
+            self._center_tabs.set_tab("data")  # the hidden Image tab moved the bar already
+            self._center.show_dataset(dataset[0], dataset[1], "data")
+            self._sync_inspector_grid()
+            self._after_tab_shown("data")
+        self._update_actions_soon()
 
     def _data_tab_shown(self) -> bool:
         """The Data tab itself shows the selected dataset's grid."""
@@ -1484,25 +1823,31 @@ class MainWindow(QMainWindow):
 
     @guarded
     def _on_tab_chosen(self, tab: object) -> None:
-        """A tab of the Data | Plot | Summary bar was picked (click or arrow keys): show it and
-        remember it for the next dataset (``center/dataset_tab``)."""
+        """A tab of the Data | Plot | Summary | Image bar was picked (click or arrow keys): show
+        it and remember it for the next dataset (``center/dataset_tab``)."""
         if tab == "data":
             self._show_tab("data")
         elif tab == "plot":
             self._show_tab("plot")
         elif tab == "summary":
             self._show_tab("summary")
+        elif tab == "image" and self._image_available():
+            self._show_tab("image")
 
     def _choose_tab(self, tab: DatasetTab) -> None:
-        """View > Show Data / Show Plot / Show Summary (and the VDS banner's Show Sources,
-        Show Row in Data, the plot's Show Data)."""
+        """View > Show Data / Show Plot / Show Summary / Show Image (and the VDS banner's Show
+        Sources, Show Row in Data, Show Pixel in Data, the plot's and image's Show Data). The
+        Image tab only for a dataset that has one."""
         if self._dataset is None:
+            return
+        if tab == "image" and not self._image_available():
             return
         self._center_tabs.set_tab(tab)
         self._show_tab(tab)
 
     def _show_tab(self, tab: DatasetTab) -> None:
         self._settings.set_dataset_tab(tab)
+        self._image_wait = None  # a tab chosen: a dataset waiting for its info stays there
         dataset = self._dataset
         if dataset is not None:
             bbox, column = self._take_point_target(dataset, tab)
@@ -1511,8 +1856,7 @@ class MainWindow(QMainWindow):
             )
         self._sync_inspector_grid()
         self._sync_row_marker()
-        if tab == "plot":
-            self._sync_tab_order_soon()
+        self._after_tab_shown(tab)
         self._update_actions()
 
     @guarded
@@ -1752,6 +2096,9 @@ class MainWindow(QMainWindow):
 
     @guarded
     def _on_inspected(self, ev: Inspected) -> None:
+        if ev.view == _INSPECTOR_VIEW and ev.info.is_dataset:
+            # the selected dataset's NodeInfo decides its Image tab (M5a 4.5 #6)
+            self._apply_image_info(ev.file_id, ev.path, ev.info)
         pending = self._pending_target
         if (
             pending is None
@@ -1771,6 +2118,13 @@ class MainWindow(QMainWindow):
 
     @guarded
     def _on_request_failed(self, ev: RequestFailed) -> None:
+        if (
+            ev.view == _INSPECTOR_VIEW
+            and ev.op == "inspect"
+            and self._image_wait is not None
+            and _same_dataset(self._image_wait, (ev.file_id, ev.path))
+        ):
+            self._image_wait = None  # no NodeInfo: the dataset stays on Data
         pending = self._pending_target
         if (
             pending is not None
@@ -1840,6 +2194,8 @@ class MainWindow(QMainWindow):
             self._pending_point = None
         for key in [k for k in self._x_choice if k[0] == ev.file_id]:
             del self._x_choice[key]
+        self._forget_file_images(ev.file_id)
+        self._close_export_dialog_of(ev.file_id)
         if self._selected_file_at_removal == ev.file_id:  # the closed file held the selection
             self._selected_file_at_removal = None
             if not self._after_close_pending:  # next pass: Close All closes every file first
@@ -1875,6 +2231,8 @@ class MainWindow(QMainWindow):
     def _on_file_refreshed(self, ev: FileOpened) -> None:
         self._file_states.pop(ev.file_id, None)
         self._forget_gone(ev.file_id)
+        self._forget_file_images(ev.file_id)
+        self._close_export_dialog_of(ev.file_id)
         self._dismissed_notices.discard(ev.file_id)
         self._remove_banner(ev.file_id, "state")
         self._remove_banner(ev.file_id, "notice")
@@ -1954,6 +2312,16 @@ class MainWindow(QMainWindow):
     def _forget_gone(self, file_id: int) -> None:
         self._gone_reopen.discard(file_id)
         self._gone_checks.discard(file_id)
+
+    def _forget_file_images(self, file_id: int) -> None:
+        """A closed or refreshed file: what was known of its datasets' Image tabs is read
+        again from the next ``NodeInfo``."""
+        known = self._image_avail
+        if known is not None and known[0] == file_id:
+            self._image_avail = None
+        wait = self._image_wait
+        if wait is not None and wait[0] == file_id:
+            self._image_wait = None
 
     @guarded
     def _on_display_name(self, ev: tuple[int, str]) -> None:
@@ -2062,6 +2430,10 @@ class MainWindow(QMainWindow):
         elif self._worker_notice and state in ("ready", "starting", "restarting"):
             self._status.clear_notice()
             self._worker_notice = False
+        dialog = self.export_dialog()
+        if dialog is not None:  # its note and Export… follow the worker (5.3)
+            dialog.set_worker_available(self._export_worker_available())
+        self._sync_stats_soon()  # a column waiting for the worker is asked again (3.5 E)
         self._update_actions()
 
     @guarded
@@ -2159,6 +2531,13 @@ class MainWindow(QMainWindow):
             file_open = info is not None and ref.kind not in (Kind.FILE_OPENING, Kind.FILE_ERROR)
             file_state = self._file_states.get(ref.file_id, "ok" if file_open else None)
             row_state = self._row_state(ref)
+        grid = self._grid_context()
+        image = self._image_context()
+        if image.get("image_shown") and image.get("image_stack"):
+            # Play Slices' check follows the shown stack, the grid's or the image's (M5a 6.3)
+            grid["grid_playing"] = self._image_panel.controls.slice_bar is not None and bool(
+                self._image_panel.controls.slice_bar.playing
+            )
         return ActionContext(
             selected=ref,
             file_open=file_open,
@@ -2173,9 +2552,34 @@ class MainWindow(QMainWindow):
             text_focus=_is_text_widget(QApplication.focusWidget()),
             row_state=row_state,
             expanded=row_state in (RowState.EXPANDED, RowState.LOADING),
-            **self._grid_context(),
+            **grid,
             **self._plot_context(),
+            **image,
         )
+
+    def _image_context(self) -> _ImageFields:
+        """The ``ActionContext`` fields of Milestone 5a (6.3): the image of the selected
+        dataset shown on the Image tab, the statistics pane's focus and whether the selected
+        dataset's grid is open for an export."""
+        out: _ImageFields = {
+            "image_available": self._image_available(),
+            "stats_focus": self._stats_pane.has_focus_within(),
+            "export_ready": self._export_ready(),
+        }
+        if not self._image_shown():
+            return out
+        panel = self._image_panel
+        c = panel.controller
+        info, shape = c.info, c.shape
+        out["image_shown"] = True
+        out["image_ready"] = self._image_ready()
+        out["image_focus"] = panel.has_focus_within() or self._image_menu_open
+        out["image_rgb"] = bool(c.rgb)
+        dti = info.dtype_info if info is not None else None
+        out["image_complex"] = dti is not None and bool(dti.is_complex)
+        out["image_stack"] = shape is not None and shape.kind == "stack"
+        out["image_pixel"] = c.selected is not None
+        return out
 
     def _plot_context(self) -> _PlotFields:
         """The ``ActionContext`` plot fields (M4 4.5.4)."""
@@ -2263,6 +2667,7 @@ class MainWindow(QMainWindow):
             self._set_dataset(None)  # no object: no Data | Summary tabs
         if self._welcome_stale and page == "welcome":
             self._update_welcome_recent()
+        self._sync_stats_soon()  # the pane is active only while the grid shows
 
     @guarded
     def _on_recent_changed(self, _paths: object) -> None:
@@ -2327,8 +2732,10 @@ class MainWindow(QMainWindow):
         text selection; else, with the grid (or a scalar's value card) focused, also below the
         plot, the grid's selection as TSV (built off the UI thread; the value card's text at
         once); else, with the plot focused (or its context menu open), the selected point's
-        stored values ``row\\tx\\ty`` (a bar's or bin's ``lo\\thi\\tcount``); else the row's
-        path."""
+        stored values ``row\\tx\\ty`` (a bar's or bin's ``lo\\thi\\tcount``); else, with the
+        image focused (or its context menu open), the selected pixel's ``row\\tcolumn\\tvalue``
+        (M5a 3.4 #6); else, with the statistics pane focused, its table as TSV (5.2); else the
+        row's path."""
         text = _selected_text(QApplication.focusWidget())
         if text is not None:
             self._clipboard(text)
@@ -2337,6 +2744,11 @@ class MainWindow(QMainWindow):
             self._grid_panel.copy(headers=False)
             return
         if self._plot_focused() and self._plot_panel.copy_readout() is not None:
+            return
+        if self._image_focused() and self._image_panel.copy_readout() is not None:
+            return
+        if self._stats_pane.has_focus_within():
+            self._clipboard(self._stats_pane.copy_text())
             return
         self._copy_path()
 
@@ -2433,8 +2845,21 @@ class MainWindow(QMainWindow):
             self._grid_command(lambda: self._grid_panel.grid.fit_column(current[1]))
 
     def _toggle_play(self) -> None:
+        """Play Slices: the shown image's stack (M5a 6.3), else the grid's slider."""
         on = self._registry.action("data.play").isChecked()
+        if self._image_stack_shown():
+            self._image_panel.play(on)
+            self._update_actions()
+            return
         self._grid_command(lambda: self._grid_panel.set_playing(on))
+
+    def _step_slice(self, delta: int) -> None:
+        """Previous / Next Slice: the shown image's stack (M5a 6.3), else the grid's slider."""
+        if self._image_stack_shown():
+            self._image_panel.step_slice(delta)
+            self._update_actions()
+            return
+        self._grid_command(lambda: self._grid_panel.step_slice(delta))
 
     def _toggle_pin_index(self) -> None:
         """``data.pin_index``: the grid, the setting and the menu together."""
@@ -2455,9 +2880,10 @@ class MainWindow(QMainWindow):
 
     def _apply_number_format(self, fmt: NumberFormat) -> None:
         """A new global number format: persisted, the grid formats again from what it read (no
-        I/O), the radios follow."""
+        I/O), the statistics pane writes its texts again, the radios follow."""
         self._settings.set_number_format(fmt)
         self._grid_panel.set_number_format(fmt)
+        self._stats.set_number_format(fmt)
         self._registry.set_number_format(fmt)
         self._update_actions()
 
@@ -2498,6 +2924,7 @@ class MainWindow(QMainWindow):
     def _menus_closed(self) -> None:
         self._plot_menu_open = False
         self._grid_menu_open = False
+        self._image_menu_open = False
         self._update_actions_soon()
 
     # ---- what to plot, from the grid (4.5.5, 7 #2)
@@ -2674,6 +3101,8 @@ class MainWindow(QMainWindow):
             return None, None
         if tab == "summary" or (tab == "plot" and not self._center.data_below()):
             return None, None
+        if tab == "image" and not _same_dataset(self._grid_panel.current(), dataset):
+            return None, None  # the Image tab applies it only to a grid holding the dataset
         self._pending_point = None
         return self._point_pending(point[2], point[3])
 
@@ -2745,6 +3174,7 @@ class MainWindow(QMainWindow):
             self._on_point_picked(point)
         self._sync_row_marker()
         self._sync_tab_order_soon()
+        self._sync_stats_soon()  # the pane travels with the grid (M5a 7 #17)
         self._update_actions()
 
     def _sync_tab_order_soon(self, *_args: object) -> None:
@@ -2781,6 +3211,36 @@ class MainWindow(QMainWindow):
             plot_widgets.insert(0, view)
         before = start
         for widget in (*plot_widgets, *grid_widgets):
+            QWidget.setTabOrder(before, widget)
+            before = widget
+        self._sync_image_tab_order()
+
+    def _sync_image_tab_order(self) -> None:
+        """The Image tab's Tab order (M5a 5.4): tab bar → canvas → controls (colormap,
+        contrast, Low, High, color bar, part, slice bar) → banners → Inspector. The canvas is
+        made after the window, so it joins the focus chain at its end: the image's widgets are
+        put right after the tab bar, in the panel's own order (they are hidden on the other
+        tabs, where Tab skips them)."""
+        panel = self._image_panel
+        start: QWidget = self._center_tabs
+        inside: list[QWidget] = []
+        widget = start.nextInFocusChain()
+        for _ in range(_FOCUS_CHAIN_MAX):
+            if widget is None or widget is start:
+                break
+            if (
+                widget.focusPolicy() & Qt.FocusPolicy.TabFocus
+                and widget.focusProxy() is None
+                and panel.isAncestorOf(widget)
+            ):
+                inside.append(widget)
+            widget = widget.nextInFocusChain()
+        present = set(inside)
+        ordered = [w for w in panel.tab_order() if w in present]
+        chosen = set(ordered)
+        ordered.extend(w for w in inside if w not in chosen)
+        before = start
+        for widget in ordered:
             QWidget.setTabOrder(before, widget)
             before = widget
 
@@ -2969,6 +3429,474 @@ class MainWindow(QMainWindow):
             below = panel.below_splitter.sizes()
             if len(below) == 2 and below[0] > 0 and below[1] > 0:
                 settings.set_below_sizes(below[0], below[1])
+
+    def _save_image_and_stats_layout(self) -> None:
+        """The image and statistics layout keys (M5a 4.6), saved with the window's layout: the
+        image controls' width and collapsed state while the Image tab shows, the grid and
+        statistics pane heights while the pane is shown (both panels also write them when
+        their splitter moves)."""
+        settings = self._settings
+        side = self._image_panel.side_splitter
+        sizes = side.sizes()
+        if side.isVisible() and len(sizes) == 2 and sizes[0] > 0:
+            width = sizes[1] if sizes[1] > 0 else settings.image_controls()[0]
+            with contextlib.suppress(ValueError, TypeError):
+                settings.set_image_controls(width, sizes[1] == 0)
+        grid = self._grid_panel
+        if grid.stats_visible() and grid.stats_host().isVisible():
+            heights = grid.stats_sizes()
+            with contextlib.suppress(ValueError, TypeError):
+                settings.set_stats_sizes(heights[0], heights[1])
+
+    # ================================================================== the image (M5a 4.5 #6)
+    def _image_shown(self) -> bool:
+        """The Image tab shows the selected dataset's image."""
+        return self._center.page() == "image" and _same_dataset(
+            self._image_panel.current(), self._dataset
+        )
+
+    def _image_ready(self) -> bool:
+        """The shown image's canvas draws something (phase building, ready or stopped)."""
+        return (
+            self._image_shown()
+            and self._image_panel.canvas() is not None
+            and self._image_panel.controller.phase in _IMAGE_ACTIVE
+        )
+
+    def _image_focused(self) -> bool:
+        """The keyboard focus is on a part of the shown image, or its context menu is open."""
+        return self._image_shown() and (
+            self._image_panel.has_focus_within() or self._image_menu_open
+        )
+
+    def _image_stack_shown(self) -> bool:
+        """The Image tab shows a stack (Previous / Next Slice and Play Slices act on it)."""
+        shape = self._image_panel.controller.shape
+        return self._image_shown() and shape is not None and shape.kind == "stack"
+
+    def _zoom(self, factor: float) -> None:
+        """Zoom In / Zoom Out: the shown image (1.25× about the centre), else the shown plot."""
+        if self._image_ready():
+            if factor >= 1.0:
+                self._image_panel.zoom_in()
+            else:
+                self._image_panel.zoom_out()
+            self._update_actions()
+            return
+        self._plot_command(lambda c: c.zoom(factor))
+
+    def _reset_zoom(self) -> None:
+        """Reset Zoom: the shown image fits the view, else the shown plot resets its ranges."""
+        if self._image_ready():
+            self._image_panel.reset_zoom()
+            self._update_actions()
+            return
+        self._plot_command(lambda c: c.reset_ranges())
+
+    def _image_command(self, command: Callable[[ImagePanel], object]) -> None:
+        """Run an Image menu command on the shown image when it draws something, then bring the
+        menus' checks and enablement up to date."""
+        if self._image_ready():
+            command(self._image_panel)
+        self._sync_image_checks()
+        self._update_actions()
+
+    def _toggle_square_pixels(self) -> None:
+        """Image > Square Pixels: square or stretched (per dataset, session only, 7 #18)."""
+        on = self._registry.action("image.square_pixels").isChecked()
+        self._image_command(lambda p: p.set_square(on))
+
+    def _toggle_colorbar(self) -> None:
+        """Image > Show Color Bar (the panel persists it, 4.6)."""
+        on = self._registry.action("image.colorbar").isChecked()
+        self._image_command(lambda p: p.set_colorbar(on))
+
+    def _cycle_image_part(self) -> None:
+        """Image > Cycle Complex Part: Magnitude → Phase → Real → Imaginary (complex images)."""
+        info = self._image_panel.controller.info
+        dti = info.dtype_info if info is not None else None
+        if dti is not None and dti.is_complex:
+            self._image_command(lambda p: p.cycle_complex())
+
+    def _set_colormap_radio(self, action_id: str) -> None:
+        name = colormap_for_radio(action_id)
+        self._image_command(lambda p: p.set_colormap(name))
+
+    def _set_contrast_radio(self, action_id: str) -> None:
+        mode = contrast_for_radio(action_id)
+        self._image_command(lambda p: p.set_contrast(mode))
+
+    @guarded
+    def _sync_image_checks(self, *_args: object) -> None:
+        """The Image menu's radios and checks show the shown image's colormap, contrast mode,
+        color bar and square pixels (6.1); they keep their last state while no image shows."""
+        c = self._image_panel.controller
+        if c.shape is None or self._released:
+            return
+        self._registry.set_image_colormap(c.colormap)
+        self._registry.set_image_contrast(c.contrast)
+        for action_id, on in (("image.colorbar", c.colorbar), ("image.square_pixels", c.square)):
+            action = self._registry.action(action_id)
+            if action.isChecked() != on:
+                action.setChecked(on)
+
+    def _show_pixel_in_data(self) -> None:
+        """Image > Show Pixel in Data: the panel emits ``pixelPicked`` of its selected pixel."""
+        if self._image_shown():
+            self._image_panel.show_selected_in_data()
+
+    @guarded
+    def _on_pixel_picked(self, target: object) -> None:
+        """Show Pixel in Data (the action, Return on the canvas, the image menu): the Data tab
+        of the image's dataset with the pixel's cell current, the sliders at its plane. A grid
+        that holds the dataset ready goes there at once (``GridPanel.show_point``); otherwise
+        the cell is the grid's pending target, applied when it has opened (M5a 4.5 #6)."""
+        file_id, path, index = cast(tuple[int, str, tuple[int, ...]], target)
+        if not _same_dataset((file_id, path), self._dataset):
+            return
+        keyboard = self._image_panel.has_focus_within()
+        point = tuple(int(i) for i in index)
+        grid = self._grid_panel
+        c = grid.controller
+        spec = c.spec
+        if (
+            _same_dataset(grid.current(), (file_id, path))
+            and c.phase == "ready"
+            and spec is not None
+            and len(point) == len(spec.shape)
+        ):
+            logical = None
+            if spec.col_dim is not None and not any(col.member_path for col in c.columns):
+                logical = point[spec.col_dim]
+            if grid.show_point(point, logical):
+                self._pending_point = None
+                self._choose_tab("data")
+                if keyboard:
+                    self._focus_pane(_CENTER)
+                return
+        self._pending_point = (int(file_id), path, point, None)
+        self._choose_tab("data")
+        if keyboard:
+            self._focus_pane(_CENTER)
+
+    @guarded
+    def _on_image_context_menu(self, pos: object) -> None:
+        """Right-click, Menu or Shift+F10 on the image: the registry's image menu (M5a 6.2)."""
+        self._image_menu_open = True
+        self._update_actions()
+        menu: QMenu = self._registry.image_context_menu(self)
+        menu.aboutToHide.connect(self._menu_hiding)
+        menu.popup(cast(QPoint, pos))
+
+    # ================================================================== column statistics
+    def _toggle_column_stats(self) -> None:
+        """View > Show Column Statistics: the pane below the grid, persisted (M5a 4.6)."""
+        on = self._registry.action("view.column_stats").isChecked()
+        self._settings.set_stats_pane(on)
+        self._grid_panel.set_stats_visible(on)
+        self._sync_stats()
+        self._update_actions()
+
+    def _sync_stats_soon(self, *_args: object) -> None:
+        if not self._stats_timer.isActive() and not self._released:
+            self._stats_timer.start()
+
+    @guarded
+    def _sync_stats(self) -> None:
+        """The statistics pane's activity and target: active while it is shown below the
+        selected dataset's grid (the Data tab, or the grid below the plot); its target the
+        grid's current column or selected columns (``stats_selection``), nothing for a grid
+        that is not open (a hidden pane requests nothing, 7 #9)."""
+        self._stats_timer.stop()
+        if self._released:
+            return
+        on = self._settings.stats_pane() and self._data_shown()
+        if on:
+            grid = self._grid_panel
+            current = grid.current()
+            c = grid.controller
+            if current is not None and c.phase == "ready":
+                self._stats.set_target(current[0], c.stats_selection())
+            else:
+                self._stats.set_target(None, None)
+        self._stats.set_active(on)
+
+    @guarded
+    def _on_stats_restart(self) -> None:
+        """The pane's Restart Background Worker: restart it, then compute again (its columns
+        wait for the worker to be ready, 3.5 E)."""
+        self._restart_worker()
+        self._stats.compute_again()
+
+    # ================================================================== data export (5.3)
+    def _export_worker_available(self) -> bool:
+        try:
+            return bool(self._services.export.worker_available())
+        except Exception:
+            log.exception("asking the export service for the worker failed")
+            return False
+
+    def _next_export_id(self) -> int:
+        return next(self._export_ids)
+
+    def _export_ready(self) -> bool:
+        """``ActionContext.export_ready``: the selected dataset's grid is open (shown or held
+        behind another tab), so an export can follow its orientation, slice and columns."""
+        dataset = self._dataset
+        grid = self._grid_panel
+        c = grid.controller
+        return (
+            dataset is not None
+            and _same_dataset(grid.current(), dataset)
+            and c.phase in _EXPORT_PHASES
+            and c.spec is not None
+            and c.geometry is not None
+            and c.info is not None
+        )
+
+    def _export_context(self) -> ExportContext | None:
+        """The ``ExportContext`` of the selected dataset's grid (M5a 4.4.4), in O(runs +
+        leaves): the grid's orientation and slice, its visible columns as logical runs sharing
+        one spec for a matrix, Copy's header texts, row label and precisions, its selection
+        and every open file. None when no grid is open for the selected dataset."""
+        if not self._export_ready():
+            return None
+        grid = self._grid_panel
+        current = grid.current()
+        c = grid.controller
+        info, spec, geometry = c.info, c.spec, c.geometry
+        if current is None or info is None or spec is None or geometry is None:
+            return None
+        file_id = current[0]
+        kind = _CONTEXT_KINDS.get(geometry.kind)
+        if kind is None:
+            return None
+        rows = c.export_rows(0, c.rows.count)
+        row_label = "row"
+        scale = c.scales.get(spec.row_dim) if geometry.kind != "scalar" else None
+        if scale is not None and not scale.phantom and scale.column is not None:
+            row_label = display_text(scale.name)  # Copy with Headers' rule (M3 7 #4)
+        open_paths: list[str] = []
+        for fid, _name in self._model.files():
+            if self._browse.file_info(fid) is None:
+                continue
+            path = self._browse.file_path(fid)
+            if path:
+                open_paths.append(os.path.abspath(path))
+        try:
+            return ExportContext(
+                file_id=file_id,
+                file_path=self._browse.file_path(file_id) or "",
+                path=info.path,
+                name=info.name,
+                shape=info.shape,
+                slice_spec=spec,
+                kind=kind,
+                columns=rows.columns,
+                col_runs=rows.col_runs,
+                ncols=sum(n for _start, n in rows.col_runs),
+                hidden=c.layout.hidden_count,
+                header_texts=rows.header_texts,
+                row_label=row_label,
+                precisions=rows.precisions,
+                selection=c.export_selection(),
+                open_paths=tuple(open_paths),
+            )
+        except (TypeError, ValueError):  # an inconsistent grid state: no dialog, logged
+            log.exception("building the export context of %s failed", info.path)
+            return None
+
+    def _export_data(self, scope: ExportScope | None) -> None:
+        """Data > Export Data… (also the grid menus and the copy banner's Export Selection…):
+        the non-modal Export Data dialog on the grid's context, ``scope`` chosen when the
+        dataset offers it. A dialog already open is replaced."""
+        ctx = self._export_context()
+        if ctx is None:
+            return
+        old = self.export_dialog()
+        if old is not None:
+            old.close()
+        dialog = ExportDialog(
+            ctx,
+            self._settings,
+            worker_available=self._export_worker_available(),
+            next_id=self._next_export_id,
+            is_target=self._services.export.is_target,
+            parent=self,
+        )
+        me = weakref.ref(dialog)
+        # direct: a refusal must reach the dialog before its emit returns (W3-C C3-3)
+        dialog.exportRequested.connect(
+            functools.partial(self._on_export_request, me, ctx.file_id),
+            Qt.ConnectionType.DirectConnection,
+        )
+        dialog.restartWorkerRequested.connect(self._on_restart_requested)
+        dialog.finished.connect(functools.partial(self._forget_export_dialog, me))
+        if scope is not None and scope in dialog.scopes():
+            dialog.set_scope(scope)
+        self._export_dialog = dialog
+        dialog.open()
+
+    @guarded
+    def _forget_export_dialog(self, dialog_ref: weakref.ref[ExportDialog], _result: int) -> None:
+        """The dialog finished (it deletes itself): the window keeps no reference to it."""
+        if self._export_dialog is dialog_ref():
+            self._export_dialog = None
+        self._update_actions_soon()
+
+    @guarded
+    def _on_grid_export(self, scope: object) -> None:
+        """The copy banner's Export Selection… (``GridPanel.exportRequested(scope)``)."""
+        if scope == "selection" or scope == "rows" or scope == "dataset":  # noqa: PLR1714
+            self._export_data(scope)
+
+    @guarded
+    def _on_export_request(
+        self, dialog_ref: weakref.ref[ExportDialog], file_id: int, request: object
+    ) -> None:
+        """The dialog's ``exportRequested``: start it in the export service; a refusal (another
+        export of that target started first) goes back under the dialog's buttons."""
+        req = cast(ExportRequest, request)
+        try:
+            export_id = self._services.export.start(file_id, req.spec, label=req.label)
+        except ValueError as exc:
+            dialog = dialog_ref()
+            if dialog is not None and shiboken6.isValid(dialog):
+                dialog.refuse(str(exc))
+            return
+        self._exports[export_id] = _Export(int(file_id), req.spec, req.label)
+        self._update_actions_soon()
+
+    @guarded
+    def _on_export_finished(self, done: object) -> None:
+        """5.3's done notice with the button that shows the file (a ``DataExportDone`` that
+        arrives after a cancel lands here too: it finished first)."""
+        if not isinstance(done, DataExportDone) or self._released:
+            return
+        self._exports.pop(done.export_id, None)
+        text = _EXPORTED.format(
+            rows=done.rows, file=_file_name(done.out_path), size=fmt_bytes(done.nbytes)
+        )
+        if done.warnings:
+            text += _EXPORTED_MISSING
+        self._exported = None  # a PNG notice waiting for its file is not this one
+        self._last_export = done.out_path
+        self._status.show_notice(text, action=self._show_export)
+
+    @guarded
+    def _on_export_failed(self, failed: object) -> None:
+        """A cancelled export's notice, or the failure box of 5.3."""
+        if not isinstance(failed, DataExportFailed) or self._released:
+            return
+        record = self._exports.pop(failed.export_id, None)
+        if failed.cancelled:
+            self._status.show_notice(_EXPORT_CANCELLED.format(file=_file_name(failed.out_path)))
+            return
+        self._show_export_failure(failed, record)
+
+    def _show_export_failure(self, failed: DataExportFailed, record: _Export | None) -> None:
+        """The non-modal warning box of a failed export (shown with ``open()``): the presented
+        message (context ``"export"``, with this computer's raise bands), its hint and details,
+        [Copy] [Close], and the presenter's raise offer, which starts the export again."""
+        ceiling = errors.memory_ceiling_bytes()
+        total = self._services.budget.total
+        shown = ErrorPresenter.present(
+            failed.error,
+            context="export",
+            raise_room=errors.raise_room(total, ceiling),
+            raise_warn_room=errors.raise_warn_room(total, ceiling),
+        )
+        box = QMessageBox(self)
+        box.setObjectName("exportFailedBox")
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setWindowTitle(_EXPORT_FAILED_TITLE.format(file=_file_name(failed.out_path)))
+        box.setText(shown.message)
+        if shown.hint:
+            box.setInformativeText(shown.hint)
+        if shown.details:
+            box.setDetailedText(shown.details)
+        amount = budget_raise(failed.error)
+        offer = next((label for action, label in shown.actions if action == RAISE_BUDGET), None)
+        raise_button = None
+        if offer is not None and amount is not None and record is not None:
+            raise_button = box.addButton(offer, QMessageBox.ButtonRole.AcceptRole)
+        copy = box.addButton(_EXPORT_COPY, QMessageBox.ButtonRole.ActionRole)
+        close = box.addButton(QMessageBox.StandardButton.Close)
+        box.setDefaultButton(close)
+        box.setEscapeButton(close)
+        box.finished.connect(
+            functools.partial(
+                self._on_failure_answer,
+                box,
+                copy,
+                raise_button,
+                shown.copy_text,
+                record,
+                amount or 0,
+            )
+        )
+        self._export_boxes.append(box)
+        box.open()
+
+    @guarded
+    def _on_failure_answer(  # noqa: PLR0917  (bound with functools.partial)
+        self,
+        box: QMessageBox,
+        copy: QWidget,
+        raise_button: QWidget | None,
+        copy_text: str,
+        record: _Export | None,
+        amount: int,
+        _result: int = 0,
+    ) -> None:
+        if box in self._export_boxes:
+            self._export_boxes.remove(box)
+        if self._released or not shiboken6.isValid(box):
+            return
+        clicked: QWidget | None = box.clickedButton()
+        if clicked is None:
+            return
+        if clicked is copy:
+            self._clipboard(copy_text)
+        elif raise_button is not None and clicked is raise_button and record is not None:
+            self._start_raised(record, amount)
+
+    def _start_raised(self, record: _Export, amount: int) -> None:
+        """[Export with a temporary {size} raise]: the same export again (a new id and part
+        file) carrying ``allow_temporary_budget``."""
+        export_id = self._next_export_id()
+        spec = dataclasses.replace(
+            record.spec,
+            export_id=export_id,
+            part_path=part_path(record.spec.out_path, export_id, os.getpid()),
+            allow_temporary_budget=max(0, int(amount)),
+        )
+        try:
+            self._services.export.start(record.file_id, spec, label=record.label)
+        except ValueError as exc:  # its target is being exported meanwhile
+            self._status.show_notice(str(exc), severity="warning")
+            return
+        self._exports[export_id] = _Export(record.file_id, spec, record.label)
+
+    def _close_export_dialog_of(self, file_id: int) -> None:
+        """A closed or refreshed file closes the export dialog of its dataset."""
+        dialog = self.export_dialog()
+        if dialog is not None and dialog.context.file_id == file_id:
+            dialog.close()
+            self._export_dialog = None
+
+    def _close_export_windows(self) -> None:
+        """``release()``: the export dialog and the failure boxes close."""
+        dialog = self.export_dialog()
+        self._export_dialog = None
+        if dialog is not None:
+            dialog.close()
+        boxes, self._export_boxes = self._export_boxes, []
+        for box in boxes:
+            if shiboken6.isValid(box):
+                box.close()
 
     def _focus_filter(self) -> None:
         self._set_pane_visible(_SIDEBAR, True)
@@ -3191,6 +4119,11 @@ class MainWindow(QMainWindow):
                 view = self._plot_panel.view
                 if view is not None and view.isVisible():
                     view.setFocus(Qt.FocusReason.ShortcutFocusReason)
+                    return
+            if self._center.page() == "image":  # the Image tab: the canvas (M5a 5.4)
+                canvas = self._image_panel.canvas()
+                if canvas is not None and canvas.isVisible():
+                    canvas.setFocus(Qt.FocusReason.ShortcutFocusReason)
                     return
             grid = self._grid_panel.grid
             if self._data_tab_shown() and self._grid_ready() and grid.isVisible():

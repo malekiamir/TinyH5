@@ -1485,7 +1485,11 @@ def test_dataset_rows_have_data_and_summary_tabs(grid_window: GridWindow) -> Non
     panel = gw.show(zoo, "/dtypes/int32")
     assert tabs.isVisible()
     assert tabs.tab() == "data"
-    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Data", "Plot", "Summary"]
+    assert [tabs.tabText(i) for i in range(tabs.count()) if tabs.isTabVisible(i)] == [
+        "Data",
+        "Plot",
+        "Summary",
+    ]
     assert tabs.geometry().bottom() < w.center().geometry().top()
     assert panel.grid.isVisible()
     assert w.inspector().current() == (zoo, "/dtypes/int32")
@@ -2131,7 +2135,11 @@ def test_the_plot_tab_plots_the_dataset_and_keeps_it_across_tabs(
     bt = big_table_id(pw)
     pw.show(bt, "/table")
     tabs = w.center_tabs()
-    assert [tabs.tabText(i) for i in range(tabs.count())] == ["Data", "Plot", "Summary"]
+    assert [tabs.tabText(i) for i in range(tabs.count()) if tabs.isTabVisible(i)] == [
+        "Data",
+        "Plot",
+        "Summary",
+    ]
     tabs.setCurrentIndex(1)  # a click or an arrow key on the bar: tabChosen("plot")
     panel = pw.wait_plotted(bt, "/table")
     assert w.center().page() == "plot"
@@ -2179,7 +2187,8 @@ def test_plot_plot_selected_plot_row_and_use_as_x_from_the_grid_menus(
     menu = open_menu(qtbot, grid.header, header_point(grid, 0))
     assert menu.objectName() == "gridContextMenu"
     entries = menu_entries(menu)
-    assert list(entries)[:3] == ["plot.plot", "plot.plot_selected", "plot.use_as_x"]
+    # M5a 6.2: Export Data… follows Plot Selected
+    assert list(entries)[:4] == ["plot.plot", "plot.plot_selected", "data.export", "plot.use_as_x"]
     assert c.selection.current[1] == 0
     choose(qtbot, menu, "plot.plot")
     pw.wait_plotted(bt, "/table")
@@ -2555,7 +2564,7 @@ def test_release_releases_the_plot_panel(
 
     monkeypatch.setattr(panel, "release", release)
     sources = list(w.watchdog()._ui_traces)
-    assert len(sources) == 2  # the grid's and the plot's paint traces
+    assert len(sources) == 3  # the grid's, the plot's and the image's paint traces (M5a)
     w.release()
     assert calls == [True]
     assert panel.current() is None
@@ -2677,3 +2686,792 @@ def test_leaving_a_plotted_dataset_and_closing_while_its_overview_scans(
     assert budget.used(PLOT_BUFFERS) > 0
     w.release()
     assert budget.used(PLOT_BUFFERS) == 0
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5a: the image, the statistics pane and the export (contract 4.5 #6, 5.3, 6.3, 8.2)
+# ---------------------------------------------------------------------------------------------
+#: zoo datasets: each with whether it has an Image tab (``image_shape(info) is not None``).
+IMAGE_WALK: tuple[tuple[str, bool], ...] = (
+    ("/images/gray", True),
+    ("/dtypes/enum_i1", False),
+    ("/images/rgb", True),
+    ("/netcdf/temperature", False),
+    ("/images/stack", True),
+    ("/shapes/five_d", False),
+    ("/images/large", True),
+    ("/vds/good", False),
+    ("/layouts/contiguous", True),
+)
+
+
+def wait_tabs(qtbot: QtBot, w: MainWindow, *, image: bool) -> None:
+    """Wait until the selection's NodeInfo decided the Image tab: offered or not."""
+    tabs = w.center_tabs()
+    expected = ("data", "plot", "summary", "image") if image else ("data", "plot", "summary")
+    qtbot.waitUntil(lambda: w.inspector().info() is not None, timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: tabs.tabs() == expected, timeout=WAIT_MS)
+    wait_enabled(qtbot, w, "view.center_image", image)
+
+
+def test_the_image_tab_is_offered_only_for_images(image_window: Any, tmp_path: Path) -> None:
+    """4.5 #6, 7 #1: walking zoo datasets, the fourth tab, Image, is shown exactly for the
+    datasets ``image_shape`` gives a tab (images, a stack, a 2-D matrix of 64 or more a side)
+    and hidden for the others; View > Show Image is enabled with it. A ``CLASS="IMAGE"``
+    dataset that cannot be shown gets the tab with its designed empty state (5.1)."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    tabs = w.center_tabs()
+    for path, image in IMAGE_WALK:
+        iw.go(zoo, path)
+        wait_tabs(qtbot, w, image=image)
+        assert w.center().page() == "data", path  # a fresh INI: datasets open on Data
+        assert tabs.tab() == "data"
+    marked = tmp_path / "marked.h5"
+    with h5py.File(marked, "w") as f:
+        ds = f.create_dataset("four", data=np.zeros((2, 3, 64, 64), "u1"))
+        ds.attrs["CLASS"] = np.bytes_(b"IMAGE")
+    other = iw.open(str(marked))
+    iw.go(other, "/four")
+    wait_tabs(qtbot, w, image=True)
+    panel = iw.show_image(other, "/four")
+    assert iw.image.phase == "empty"
+    assert panel.state.state() == "empty"
+    assert panel.empty_state.message() == (
+        "This dataset is marked as an image (CLASS=IMAGE) but has 4 dimensions; images need 2 or 3."
+    )
+    iw.go(zoo, "/dtypes/enum_i1")  # not an image: back on Data, the Image tab hidden
+    wait_tabs(qtbot, w, image=False)
+    assert w.center().page() == "data"
+
+
+def test_a_remembered_image_tab_falls_back_to_data_and_returns(image_window: Any) -> None:
+    """4.5 #6: the Image tab chosen for one image is remembered (``center/dataset_tab``); a
+    dataset without one shows Data and keeps the setting; the next image shows its Image tab
+    again (once its NodeInfo is known when it was not cached); a tab chosen while the info is
+    on its way wins."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    settings = w._settings
+    zoo = iw.open("zoo.h5")
+    iw.show_image(zoo, "/images/gray")
+    assert settings.dataset_tab() == "image"
+    assert w.center_tabs().tab() == "image"
+    iw.go(zoo, "/dtypes/enum_i1")
+    qtbot.waitUntil(lambda: w.center().page() == "data", timeout=WAIT_MS)
+    wait_tabs(qtbot, w, image=False)
+    assert settings.dataset_tab() == "image"  # kept
+    assert w.center_tabs().tab() == "data"
+    assert iw.image_panel.current() is None  # the image of another dataset was closed
+    iw.go(zoo, "/images/large")  # not inspected before: Data until its NodeInfo arrives
+    iw.wait_image(zoo, "/images/large")
+    assert w.center_tabs().tab() == "image"
+    assert settings.dataset_tab() == "image"
+    iw.go(zoo, "/images/gray")  # inspected before (the Inspector's cache): Image at once
+    qtbot.waitUntil(lambda: w.center().page() == "image", timeout=WAIT_MS)
+    iw.wait_image(zoo, "/images/gray")
+    iw.go(zoo, "/images/rgb")
+    w.registry.action("view.center_summary").trigger()  # chosen before the info decides
+    qtbot.waitUntil(lambda: w.inspector().info() is not None, timeout=WAIT_MS)
+    wait_tabs(qtbot, w, image=True)
+    assert w.center().page() == "summary"
+    assert settings.dataset_tab() == "summary"
+
+
+def stored_value(path: Path, dataset: str, index: tuple[int, ...]) -> Any:
+    with allow_direct_reads(), h5py.File(path, "r") as f:
+        return f[dataset][index]
+
+
+def test_zoom_slice_and_copy_route_by_tab_and_focus(
+    image_window: Any, ci_fixture_path: Callable[[str], Path]
+) -> None:
+    """6.3, 4.5 #6: on the Image tab Zoom In / Zoom Out / Reset Zoom act on the image,
+    Previous / Next Slice and Play Slices on its stack (not the grid's slider), and Copy with
+    the canvas focused copies the selected pixel's ``row\\tcolumn\\tvalue``; with the tree
+    focused Copy copies the dataset's path; on the Data tab the slice actions move the grid's
+    slider again."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    iw.show_image(zoo, "/images/stack")
+    c, canvas = iw.image, iw.canvas
+    assert c.shape.kind == "stack"
+    assert c.index[0] == 0
+    fit = canvas.view_rect()
+    for action_id in ("plot.zoom_in", "plot.zoom_out", "plot.reset_zoom", "data.next_slice"):
+        wait_enabled(qtbot, w, action_id)
+    trigger(w, "plot.zoom_in")
+    zoomed = canvas.view_rect()
+    assert zoomed.height < fit.height
+    trigger(w, "plot.zoom_out")
+    trigger(w, "plot.zoom_out")
+    trigger(w, "plot.reset_zoom")
+    qtbot.waitUntil(lambda: canvas.view_rect() == fit, timeout=WAIT_MS)
+    trigger(w, "data.next_slice")
+    trigger(w, "data.next_slice")
+    qtbot.waitUntil(lambda: c.index[0] == 2, timeout=WAIT_MS)
+    iw.wait_image(zoo, "/images/stack")
+    trigger(w, "data.prev_slice")
+    qtbot.waitUntil(lambda: c.index[0] == 1, timeout=WAIT_MS)
+    iw.wait_image(zoo, "/images/stack")
+    canvas.pixelClicked.emit((3, 4))
+    qtbot.waitUntil(lambda: c.selected == (3, 4), timeout=WAIT_MS)
+    want = stored_value(ci_fixture_path("zoo.h5"), "/images/stack", (1, 3, 4))
+    focus_on(qtbot, canvas)
+    wait_enabled(qtbot, w, "edit.copy")
+    wait_enabled(qtbot, w, "image.show_in_data")
+    QGuiApplication.clipboard().setText("")
+    qtbot.waitUntil(lambda: (c.copy_text() or "").endswith(f"\t{int(want)}"), timeout=WAIT_MS)
+    trigger(w, "edit.copy")
+    assert clipboard_text() == f"3\t4\t{int(want)}"
+    focus_on(qtbot, w.tree_view())
+    trigger(w, "edit.copy")
+    assert clipboard_text() == "/images/stack"
+    # Play Slices plays the image's stack; its check follows
+    focus_on(qtbot, canvas)
+    play = w.registry.action("data.play")
+    play.trigger()
+    qtbot.waitUntil(lambda: c.index[0] >= 3, timeout=WAIT_MS)
+    assert play.isChecked()
+    play.trigger()
+    qtbot.waitUntil(lambda: not iw.image_panel.controls.slice_bar.playing, timeout=WAIT_MS)
+    # the Data tab: the slice actions move the grid's slider (M3), not the image's
+    plane = c.index[0]
+    trigger(w, "view.center_data")
+    grid = iw.wait_shown(zoo, "/images/stack")
+    gc = grid.controller
+    first = gc.spec.index
+    wait_enabled(qtbot, w, "data.next_slice")
+    trigger(w, "data.next_slice")
+    qtbot.waitUntil(lambda: gc.spec.index != first, timeout=WAIT_MS)
+    assert c.index[0] == plane  # the image (hidden, kept) did not move
+
+
+def test_show_pixel_in_data_on_a_stack_moves_the_sliders(
+    image_window: Any, ci_fixture_path: Callable[[str], Path]
+) -> None:
+    """4.5 #6 (the linked pixel): Show Pixel in Data on the plane 5 of ``/images/stack`` shows
+    the Data tab with the grid's slider on plane 5 and the pixel's cell current, whether the
+    grid opens for it or already holds the dataset (hidden behind the Image tab); Return on the
+    canvas does the same and the keyboard user lands on the grid."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    iw.show_image(zoo, "/images/stack")
+    iw.go(zoo, "/images/gray")  # the remembered Image tab (Data first: not inspected yet)
+    iw.wait_image(zoo, "/images/gray")
+    iw.go(zoo, "/images/stack")  # inspected before: the Image tab at once, no grid opens
+    iw.wait_image(zoo, "/images/stack")
+    assert iw.panel.current() is None  # the grid of /images/gray closed; none of this one
+    c, canvas = iw.image, iw.canvas
+    iw.image_panel.controls.slice_bar.step(5)
+    qtbot.waitUntil(lambda: c.index[0] == 5, timeout=WAIT_MS)
+    iw.wait_image(zoo, "/images/stack")
+    canvas.pixelClicked.emit((17, 42))
+    qtbot.waitUntil(lambda: c.selected == (17, 42), timeout=WAIT_MS)
+    wait_enabled(qtbot, w, "image.show_in_data")
+    trigger(w, "image.show_in_data")
+    grid = iw.wait_shown(zoo, "/images/stack")
+    gc = grid.controller
+    spec = gc.spec
+    assert (spec.row_dim, spec.col_dim) == (1, 2)
+    qtbot.waitUntil(lambda: gc.spec.index[0] == 5, timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: gc.selection.current == (17, 42), timeout=WAIT_MS)
+    assert grid.slicebar is not None
+    # the grid holds the dataset now: from the Image tab with another plane and pixel
+    trigger(w, "view.center_image")
+    iw.wait_image(zoo, "/images/stack")
+    iw.image_panel.controls.slice_bar.step(-3)
+    qtbot.waitUntil(lambda: c.index[0] == 2, timeout=WAIT_MS)
+    iw.wait_image(zoo, "/images/stack")
+    canvas.pixelClicked.emit((100, 7))
+    qtbot.waitUntil(lambda: c.selected == (100, 7), timeout=WAIT_MS)
+    focus_on(qtbot, canvas)
+    qtbot.keyClick(canvas, Qt.Key.Key_Return)  # Show Pixel in Data on the canvas (6.4)
+    qtbot.waitUntil(lambda: w.center().page() == "data", timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: gc.spec.index[0] == 2, timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: gc.selection.current == (100, 7), timeout=WAIT_MS)
+    qtbot.waitUntil(grid.grid.cells.hasFocus, timeout=WAIT_MS)
+    assert stored_value(ci_fixture_path("zoo.h5"), "/images/stack", (2, 100, 7)) is not None
+
+
+def wait_stats_exact(qtbot: QtBot, w: MainWindow, labels: list[str]) -> None:
+    ctl = w.stats_controller()
+    qtbot.waitUntil(
+        lambda: (
+            [row.label for row in ctl.rows] == labels
+            and all(row.phase == "exact" for row in ctl.rows)
+        ),
+        timeout=WAIT_MS,
+    )
+
+
+def test_the_stats_pane_in_the_window(image_window: Any, settings: Any) -> None:
+    """4.5 #6, 7 #9, #17: View > Show Column Statistics shows the pane below the grid
+    (persisted); it computes the current column, then the selected columns; it runs only while
+    shown (the Summary or Image tab makes it inactive), also below the plot; Copy with the pane
+    focused copies its table as TSV; the number format reaches it; hiding it again is
+    persisted."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    pane, ctl = w.stats_pane(), w.stats_controller()
+    bt = iw.open("big_table.h5")
+    grid = iw.show(bt, "/table")
+    gc = grid.controller
+    assert not pane.isVisible()
+    assert not ctl.active
+    assert grid.stats_host().indexOf(pane) == 1
+    action = w.registry.action("view.column_stats")
+    assert action.isEnabled()
+    assert not action.isChecked()
+    action.trigger()
+    assert settings.stats_pane()
+    qtbot.waitUntil(pane.isVisible, timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: ctl.active, timeout=WAIT_MS)
+    wait_stats_exact(qtbot, w, ["id"])
+    assert ctl.rows[0].stats is not None
+    assert ctl.rows[0].stats.n_finite == 262_144
+    gc.selection.click(0, 1)
+    gc.selection.shift_click(5, 3)
+    wait_stats_exact(qtbot, w, ["value", "flag", "kind"])
+    focus_on(qtbot, pane.table)
+    wait_enabled(qtbot, w, "edit.copy")
+    trigger(w, "edit.copy")
+    lines = clipboard_text().split("\n")
+    assert lines[0] == "Column\tValues\tNaN\tMin\tMax\tMean\tStd\tStatus"
+    assert [line.split("\t")[0] for line in lines[1:]] == ["value", "flag", "kind"]
+    assert all(line.endswith("\tExact") for line in lines[1:])
+    # the number format reaches the pane's texts
+    fmt = NumberFormat("scientific", 3, "plain", ",")
+    w._apply_number_format(fmt)
+    assert ctl.number_format == fmt
+    # hidden behind another tab: nothing runs
+    trigger(w, "view.center_summary")
+    qtbot.waitUntil(lambda: not ctl.active, timeout=WAIT_MS)
+    trigger(w, "view.center_data")
+    qtbot.waitUntil(lambda: ctl.active, timeout=WAIT_MS)
+    # below the plot: the pane travels with the grid and stays active
+    trigger(w, "view.center_plot")
+    iw.wait_plotted(bt, "/table")
+    qtbot.waitUntil(lambda: not ctl.active, timeout=WAIT_MS)
+    trigger(w, "view.data_below")
+    qtbot.waitUntil(lambda: grid.isVisible() and pane.isVisible(), timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: ctl.active, timeout=WAIT_MS)
+    assert iw.plot_panel.grid_host().isAncestorOf(pane)
+    gc.selection.click(0, 0)
+    wait_stats_exact(qtbot, w, ["id"])
+    trigger(w, "view.data_below")
+    trigger(w, "view.center_data")
+    action.trigger()
+    assert not settings.stats_pane()
+    qtbot.waitUntil(lambda: not pane.isVisible() and not ctl.active, timeout=WAIT_MS)
+
+
+def cell_point(grid: Any, row: int, visual: int) -> QPoint:
+    rect = grid.cell_rect(row, visual)
+    assert rect is not None, f"cell ({row}, {visual}) is not visible"
+    return rect.center()
+
+
+def wait_dialog(qtbot: QtBot, w: MainWindow) -> Any:
+    qtbot.waitUntil(lambda: (d := w.export_dialog()) is not None and d.isVisible(), timeout=WAIT_MS)
+    dialog = w.export_dialog()
+    assert dialog is not None
+    return dialog
+
+
+def test_export_from_the_menu_the_copy_banner_and_the_context_menu(
+    image_window: Any, tmp_path: Path, opened_urls: list[QUrl]
+) -> None:
+    """5.3, 6.2: Data > Export Data… opens the dialog on the grid's context (the selection by
+    default); its export runs in the worker and ends with the done notice and its Show in
+    Finder button; the copy banner's Export Selection… and the cell menu's Export Data… open it
+    too; Export Data… is disabled without an open grid."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    bt = iw.open("big_table.h5")
+    iw.go(bt, "/")
+    wait_enabled(qtbot, w, "data.export", False)
+    grid = iw.show(bt, "/table")
+    gc = grid.controller
+    gc.selection.click(10, 0)
+    gc.selection.shift_click(19, 2)
+    wait_enabled(qtbot, w, "data.export")
+    trigger(w, "data.export")
+    dialog = wait_dialog(qtbot, w)
+    assert dialog.windowTitle() == "Export Data"
+    assert dialog.scope() == "selection"
+    ctx = dialog.context
+    assert (ctx.kind, ctx.ncols, ctx.hidden, ctx.row_label) == ("record", 7, 0, "row")
+    assert ctx.selection is not None
+    assert ctx.selection.cells == 30
+    assert ctx.open_paths == (os.path.abspath(iw.fixture_path("big_table.h5")),)
+    dialog.format_buttons["csv"].click()
+    dialog.row_numbers_box.setChecked(True)
+    dialog.column_names_box.setChecked(True)
+    out = tmp_path / "sel.csv"
+    assert dialog.export_to(str(out))
+    qtbot.waitUntil(
+        lambda: (w.status().notice_text() or "").startswith("Exported "), timeout=WAIT_MS
+    )
+    size = out.stat().st_size
+    from tinyh5.core.util import fmt_bytes
+
+    assert w.status().notice_text() == f"Exported 10 rows to 'sel.csv' ({fmt_bytes(size)})."
+    button = w.status().notice_button()
+    assert button is not None
+    expected = {"darwin": "Show in Finder", "win32": "Show in Explorer"}
+    assert button.text() == expected.get(sys.platform, "Show in File Manager")
+    button.click()
+    assert opened_urls[-1] == QUrl.fromLocalFile(str(tmp_path))
+    lines = out.read_text("utf-8").splitlines()
+    assert lines[0] == "row,id,value,flag"
+    assert len(lines) == 11
+    assert not list(tmp_path.glob("*.tinyh5-part"))
+    qtbot.waitUntil(lambda: w.export_dialog() is None, timeout=WAIT_MS)
+    activate(qtbot, w)  # the window-modal dialog closed: the window is active again
+    # the copy banner's Export Selection… (more than 100,000 cells)
+    gc.select_all()
+    focus_on(qtbot, grid.grid.cells)
+    trigger(w, "edit.copy")
+    qtbot.waitUntil(lambda: grid.late_banner("copy") is not None, timeout=WAIT_MS)
+    banner = grid.late_banner("copy")
+    export_button = [b for b in banner.buttons() if b.text() == "Export Selection…"]
+    assert len(export_button) == 1
+    export_button[0].click()
+    dialog = wait_dialog(qtbot, w)
+    assert dialog.scope() == "selection"
+    assert dialog.context.selection is not None
+    assert dialog.context.selection.cells == 262_144 * 7
+    dialog.close()
+    qtbot.waitUntil(lambda: w.export_dialog() is None, timeout=WAIT_MS)
+    activate(qtbot, w)
+    # the cell menu's Export Data… (the clicked cell becomes current)
+    gc.selection.click(0, 0)
+    menu = open_menu(qtbot, grid.grid.cells.viewport(), cell_point(grid.grid, 2, 1))
+    choose(qtbot, menu, "data.export")
+    dialog = wait_dialog(qtbot, w)
+    assert dialog.scopes() == ("rows", "dataset")  # one cell selected: no Selection scope
+    assert dialog.scope() == "dataset"
+    dialog.close()
+
+
+def test_export_notices_cancel_and_the_failure_box(
+    image_window: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """5.3: a finished export with missing VDS sources appends its sentence; a cancelled one
+    says so; a ``DataExportDone`` that wins a cancel race is the done notice; a failure opens
+    the non-modal warning box ("Could not export '{file}'", the presented message, hint and
+    details, [Copy] [Close]) and a budget refusal adds the raise button, which starts the same
+    export again with that allowance."""
+    from tinyh5.core.errors import BudgetExceededError
+    from tinyh5.core.util import MiB
+    from tinyh5.services.errorinfo import error_info, plain_error
+    from tinyh5.services.export_types import DataExportDone, DataExportFailed
+    from tinyh5.ui.errors import budget_raise
+
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    export = w.services.export
+    started: list[tuple[int, Any, str]] = []
+
+    def fake_start(file_id: int, spec: Any, *, label: str) -> int:
+        started.append((file_id, spec, label))
+        return int(spec.export_id)
+
+    monkeypatch.setattr(export, "start", fake_start)
+    bt = iw.open("big_table.h5")
+    iw.show(bt, "/table")
+    trigger(w, "data.export")
+    dialog = wait_dialog(qtbot, w)
+    dialog.set_scope("dataset")
+    out = tmp_path / "whole.csv"
+    assert dialog.export_to(str(out))
+    ((file_id, spec, label),) = started
+    assert file_id == bt
+    assert label == "Exporting 'table' to CSV"
+    assert spec.out_path == str(out)
+    assert spec.row_spans == ((0, 262_144),)
+    assert spec.part_path == f"{out}.{os.getpid()}-{spec.export_id}.tinyh5-part"
+    # done, with the missing-sources sentence
+    missing = "VDS sources missing: their values are fill values."
+    done = DataExportDone(spec.export_id, str(out), 262_144, 2 * 1024 * 1024, 12.0, (missing,))
+    export.finished.emit(done)
+    wait_notice(
+        qtbot,
+        w,
+        "Exported 262,144 rows to 'whole.csv' (2.0 MB). Some source files were missing; their "
+        "values were exported as fill values.",
+    )
+    # cancelled (the final reply was Cancelled)
+    cancelled = plain_error("Cancelled", "Cancelled")
+    export.failed.emit(DataExportFailed(spec.export_id, str(out), cancelled, True))
+    wait_notice(qtbot, w, "Export of 'whole.csv' cancelled.")
+    # a failure: the warning box shown with open(), Copy copies the presented text
+    disk = plain_error(
+        "TinyH5Error",
+        "The export needs about 2.0 GB and the disk has 900 MB free.",
+        hint="Choose another folder or export fewer rows.",
+    )
+    export.failed.emit(DataExportFailed(spec.export_id, str(out), disk, False))
+    qtbot.waitUntil(lambda: len(w.export_boxes()) == 1, timeout=WAIT_MS)
+    box = w.export_boxes()[0]
+    qtbot.waitUntil(box.isVisible, timeout=WAIT_MS)
+    assert box.objectName() == "exportFailedBox"
+    assert box.icon() == QMessageBox.Icon.Warning
+    if sys.platform != "darwin":  # a macOS message box has no title (Qt ignores it there)
+        assert box.windowTitle() == "Could not export 'whole.csv'"
+    assert box.text() == "The export needs about 2.0 GB and the disk has 900 MB free."
+    assert box.informativeText() == "Choose another folder or export fewer rows."
+    assert box.windowModality() != Qt.WindowModality.ApplicationModal
+    texts = [b.text().replace("&", "") for b in box.buttons()]
+    assert "Copy" in texts
+    assert not any("raise" in t for t in texts)
+    copy = next(b for b in box.buttons() if b.text().replace("&", "") == "Copy")
+    QGuiApplication.clipboard().setText("")
+    copy.click()
+    qtbot.waitUntil(lambda: w.export_boxes() == [], timeout=WAIT_MS)
+    assert clipboard_text().startswith("The export needs about 2.0 GB")
+    # a budget refusal of an export this window started: the raise starts it again
+    trigger(w, "data.export")
+    dialog = wait_dialog(qtbot, w)
+    dialog.set_scope("dataset")
+    out2 = tmp_path / "again.csv"
+    assert dialog.export_to(str(out2))
+    first = started[-1][1]
+    exc = BudgetExceededError(110 * MiB, 40 * MiB, account=READ_SCRATCH)
+    exc.required_raise = 70 * MiB
+    refusal = error_info(exc)
+    assert budget_raise(refusal) == 70 * MiB
+    export.failed.emit(DataExportFailed(first.export_id, str(out2), refusal, False))
+    qtbot.waitUntil(lambda: len(w.export_boxes()) == 1, timeout=WAIT_MS)
+    box = w.export_boxes()[0]
+    raise_button = next(b for b in box.buttons() if "raise" in b.text())
+    assert raise_button.text() == "Export with a temporary 70.0 MB raise"
+    raise_button.click()
+    qtbot.waitUntil(lambda: len(started) == 3, timeout=WAIT_MS)
+    file_id, again, label = started[-1]
+    assert (file_id, label) == (bt, "Exporting 'table' to CSV")
+    assert again.allow_temporary_budget == 70 * MiB
+    assert again.export_id != first.export_id
+    assert again.part_path == f"{out2}.{os.getpid()}-{again.export_id}.tinyh5-part"
+    assert (again.out_path, again.row_spans, again.columns) == (
+        first.out_path,
+        first.row_spans,
+        first.columns,
+    )
+
+
+def test_export_data_on_a_million_column_grid_under_the_5_ms_watchdog(
+    image_window: Any, record_property: Callable[[str, object], None]
+) -> None:
+    """8.2 (review M7): Data > Export Data… on ``/grid_1e10x1e6``'s grid with every cell
+    selected and its columns moved and hidden builds the context and the dialog in O(runs):
+    under the 5 ms watchdog no gap over 50 ms; the context holds column runs, never one entry
+    per column."""
+    from tinyh5.ui.watchdog import TEST_INTERVAL_MS, EventLoopWatchdog
+
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    huge = iw.open("huge_sparse.h5")
+    grid = iw.show(huge, "/grid_1e10x1e6")
+    gc = grid.controller
+    gc.goto(GotoTarget(0, 500_000))
+    grid.grid.hide_current_column()
+    gc.goto(GotoTarget(0, 10))
+    grid.grid.move_current_column(1)
+    gc.select_all()
+    wait_enabled(qtbot, w, "data.export")
+    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=50.0, io=w.services.io)
+    dog.add_ui_trace(gc.paint_trace.entries)
+    dog.start()
+    try:
+        qtbot.waitUntil(lambda: dog.report().ticks >= 40, timeout=WAIT_MS)
+        t0 = time.perf_counter()
+        trigger(w, "data.export")
+        opened_ms = (time.perf_counter() - t0) * 1e3
+        dialog = wait_dialog(qtbot, w)
+        qtbot.waitUntil(lambda: dog.report().ticks >= 240, timeout=WAIT_MS)
+    finally:
+        dog.stop()
+    report = dog.report()
+    ctx = dialog.context
+    record_property(
+        "export_dialog_1e6",
+        {
+            "opened_ms": round(opened_ms, 2),
+            "max_gap_ms": round(report.max_gap_ms, 2),
+            "p99_corrected_ms": round(report.p99_corrected_ms, 2),
+            "ticks": report.ticks,
+            "runs": len(ctx.col_runs),
+        },
+    )
+    assert (ctx.kind, ctx.ncols, ctx.hidden) == ("matrix", 999_999, 1)
+    assert len(ctx.col_runs) <= 5
+    assert len(ctx.columns) == 1
+    assert ctx.header_texts == ()
+    assert ctx.selection is not None
+    assert ctx.selection.cells == 10**10 * 999_999
+    assert len(ctx.selection.col_runs) <= 5
+    assert dialog.scope() == "selection"
+    assert report.max_gap_ms <= 50.0, report
+    dialog.close()
+
+
+def test_the_image_menu_acts_on_the_shown_image_and_follows_it(
+    image_window: Any, tmp_path: Path
+) -> None:
+    """6.1-6.3: the Image menu's radios, Cycle Colormap / Contrast, Fit Contrast to Visible
+    Area, Show Color Bar, Square Pixels, Actual Pixels and Cycle Complex Part act on the shown
+    image, and their checks follow it (another image restores its own); the image's context
+    menu holds registry actions only; RGB disables the colour actions."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    a = w.registry.action
+    zoo = iw.open("zoo.h5")
+    iw.show_image(zoo, "/images/large")
+    c = iw.image
+    assert c.colormap == "gray"  # CLASS="IMAGE" and uint8: Gray (7 #4)
+    qtbot.waitUntil(lambda: a("image.cmap_gray").isChecked(), timeout=WAIT_MS)
+    for action_id in ("image.cmap_magma", "image.cycle_colormap", "image.contrast_minmax"):
+        wait_enabled(qtbot, w, action_id)
+    trigger(w, "image.cmap_magma")
+    assert c.colormap == "magma"
+    trigger(w, "image.cycle_colormap")
+    assert c.colormap == "gray"
+    assert a("image.cmap_gray").isChecked()
+    trigger(w, "image.contrast_minmax")
+    assert c.contrast == "minmax"
+    trigger(w, "image.cycle_contrast")
+    assert c.contrast == "visible"
+    assert a("image.contrast_visible").isChecked()
+    trigger(w, "image.auto_contrast_visible")
+    assert c.contrast == "visible"
+    assert c.square
+    assert a("image.square_pixels").isChecked()
+    a("image.square_pixels").trigger()
+    assert not c.square
+    assert not iw.canvas.square
+    a("image.colorbar").trigger()
+    assert not c.colorbar
+    a("image.colorbar").trigger()
+    assert c.colorbar
+    wait_enabled(qtbot, w, "image.actual_pixels")
+    fit = iw.canvas.view_rect()
+    trigger(w, "image.actual_pixels")
+    assert iw.canvas.view_rect() != fit
+    assert not a("image.cycle_complex").isEnabled()
+    # the canvas' context menu: the registry's image menu
+    iw.canvas.contextMenuRequested.emit(iw.canvas.mapToGlobal(QPoint(20, 20)))
+    qtbot.waitUntil(lambda: isinstance(QApplication.activePopupWidget(), QMenu), timeout=WAIT_MS)
+    menu = QApplication.activePopupWidget()
+    assert isinstance(menu, QMenu)
+    assert menu.objectName() == "imageContextMenu"
+    entries = menu_entries(menu)
+    assert set(entries) <= set(w.registry.all()) | {""}
+    assert "image.export_png" in entries
+    choose(qtbot, menu, "plot.reset_zoom")
+    qtbot.waitUntil(lambda: iw.canvas.view_rect() == fit or not iw.image.square, timeout=WAIT_MS)
+    # another image restores its own checks; RGB disables the colour actions
+    iw.go(zoo, "/images/rgb")
+    iw.wait_image(zoo, "/images/rgb")
+    assert iw.image.rgb
+    wait_enabled(qtbot, w, "image.cmap_magma", False)
+    wait_enabled(qtbot, w, "image.export_png")
+    assert a("image.square_pixels").isChecked()  # this image's default
+    iw.go(zoo, "/images/large")  # its session state: Visible Area, stretched
+    iw.wait_image(zoo, "/images/large")
+    qtbot.waitUntil(lambda: a("image.contrast_visible").isChecked(), timeout=WAIT_MS)
+    assert not a("image.square_pixels").isChecked()
+    # a complex image: Cycle Complex Part
+    path = tmp_path / "complex.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("z", data=(np.arange(128 * 128).reshape(128, 128) * (1 + 2j)).astype("c8"))
+    other = iw.open(str(path))
+    iw.show_image(other, "/z")
+    wait_enabled(qtbot, w, "image.cycle_complex")
+    part = iw.image.part
+    trigger(w, "image.cycle_complex")
+    qtbot.waitUntil(lambda: iw.image.part != part, timeout=WAIT_MS)
+
+
+def test_release_releases_the_image_panel_and_the_stats_pane(
+    image_window: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3.9, 4.5 #6: ``MainWindow.release()`` calls ``ImagePanel.release()`` and
+    ``StatsController.release()`` before the services shut down: the image's ``plot_buffers``
+    leases are back, the statistics request cancelled, the image's paint trace leaves the
+    watchdog and the overlay, an open export dialog closes."""
+    from tinyh5.core.budget import PLOT_BUFFERS
+
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    budget = w.services.budget
+    zoo = iw.open("zoo.h5")
+    bt = iw.open("big_table.h5")
+    iw.show(bt, "/table")
+    w.registry.action("view.column_stats").trigger()
+    qtbot.waitUntil(lambda: w.stats_controller().active, timeout=WAIT_MS)
+    iw.show_image(zoo, "/images/large")
+    assert budget.used(PLOT_BUFFERS) > 0
+    entries = iw.image_panel.paint_trace.entries
+    assert entries in w.watchdog()._ui_traces
+    assert w.overlay()._image_trace == entries
+    calls: list[str] = []
+    for name, obj in (("image", iw.image_panel), ("stats", w.stats_controller())):
+        real = obj.release
+
+        def release(_real: Any = real, _name: str = name) -> None:
+            calls.append(_name)
+            _real()
+
+        monkeypatch.setattr(obj, "release", release)
+    iw.go(zoo, "/images/gray")
+    qtbot.waitUntil(lambda: w.center().page() in ("data", "image"), timeout=WAIT_MS)
+    w.release()
+    assert sorted(calls) == ["image", "stats"]
+    assert iw.image_panel.current() is None
+    assert budget.used(PLOT_BUFFERS) == 0
+    assert w.watchdog()._ui_traces == []
+    assert w.overlay()._image_trace is None
+
+
+#: (dataset, the dialog's whole-dataset text, its scopes, rows written) of the window's context
+#: (the same texts as the dialog's own context tests, 5.3).
+EXPORT_KINDS: tuple[tuple[str, str, tuple[str, ...], int], ...] = (
+    ("/dtypes/float64", "Whole dataset (10 values)", ("rows", "dataset"), 10),
+    ("/dtypes/compound_simple", "Whole dataset (6 rows × 5 columns)", ("rows", "dataset"), 6),
+    ("/shapes/five_d", "Whole slice (6 rows × 7 columns)", ("rows", "dataset"), 6),
+    ("/netcdf/temperature", "Whole slice (10 rows × 20 columns)", ("rows", "dataset"), 10),
+    ("/shapes/compound_2d", "Whole slice (1,000 rows × 3 columns)", ("rows", "dataset"), 1000),
+    ("/shapes/scalar_f8", "The value", ("dataset",), 1),
+    ("/shapes/scalar_compound", "The value", ("dataset",), 1),
+    ("/shapes/null_f4", "Whole dataset (0 values)", ("dataset",), 0),
+    ("/shapes/zero_1d", "Whole dataset (0 values)", ("dataset",), 0),
+    ("/shapes/zero_cols", "Whole dataset (5 rows × 0 columns)", ("rows", "dataset"), 5),
+)
+
+
+def test_the_export_context_of_every_kind_of_grid(image_window: Any, tmp_path: Path) -> None:
+    """4.4.4, 5.3: the window's ``ExportContext`` of a vector, a compound, N-D slices (the row
+    scale's name as the row label), a 2-D compound, scalars, a null dataspace and zero-size
+    datasets gives the dialog's texts and scopes, and each whole export runs in the worker to
+    its done notice, the file in place and no part file left."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    for n, (dataset, whole, scopes, rows) in enumerate(EXPORT_KINDS):
+        iw.show(zoo, dataset)
+        activate(qtbot, w)
+        wait_enabled(qtbot, w, "data.export")
+        trigger(w, "data.export")
+        dialog = wait_dialog(qtbot, w)
+        ctx = dialog.context
+        assert dialog.scope_buttons["dataset"].text() == whole, dataset
+        assert dialog.scopes() == scopes, dataset
+        if dataset == "/netcdf/temperature":
+            assert ctx.row_label == "lat"  # the row dimension's scale (Copy with Headers)
+        dialog.set_scope("dataset")
+        dialog.format_buttons["csv"].click()
+        out = tmp_path / f"{n}.csv"
+        assert dialog.export_to(str(out)), (dataset, dialog.problem(), dialog.refusal_text())
+        qtbot.waitUntil(
+            lambda o=out.name: (
+                (w.status().notice_text() or "").startswith("Exported ")
+                and f"'{o}'" in (w.status().notice_text() or "")
+            ),
+            timeout=WAIT_MS,
+        )
+        assert w.status().notice_text().startswith(f"Exported {rows:,} rows to '{out.name}'")
+        assert out.is_file()
+        qtbot.waitUntil(lambda: w.export_dialog() is None, timeout=WAIT_MS)
+    assert not list(tmp_path.glob("*.tinyh5-part"))
+
+
+def test_the_export_dialog_follows_the_worker_and_its_file(
+    image_window: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """5.3, 4.5 #6: the open dialog's worker-down note and Export… follow the worker's state;
+    refreshing or closing its file closes it (the window keeps no reference)."""
+    from tinyh5.ui.export.dialog import WORKER_DOWN_TEXT
+
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    export = w.services.export
+    zoo = iw.open("zoo.h5")
+    iw.show(zoo, "/dtypes/float64")
+    trigger(w, "data.export")
+    dialog = wait_dialog(qtbot, w)
+    assert dialog.problem() is None
+    monkeypatch.setattr(export, "worker_available", lambda: False)
+    w._on_worker_state("unavailable")
+    assert dialog.problem() == WORKER_DOWN_TEXT
+    assert not dialog.export_button.isEnabled()
+    monkeypatch.setattr(export, "worker_available", lambda: True)
+    w._on_worker_state("ready")
+    assert dialog.problem() is None
+    assert dialog.export_button.isEnabled()
+    w.services.browse.refresh_file(zoo)
+    qtbot.waitUntil(lambda: w.export_dialog() is None, timeout=WAIT_MS)
+    assert not shiboken6.isValid(dialog) or not dialog.isVisible()
+    activate(qtbot, w)
+    iw.show(zoo, "/dtypes/float64")
+    trigger(w, "data.export")
+    dialog = wait_dialog(qtbot, w)
+    w.services.browse.close_file(zoo)
+    qtbot.waitUntil(lambda: w.export_dialog() is None, timeout=WAIT_MS)
+    assert w._export_dialog is None
+
+
+def test_the_image_controls_and_stats_pane_sizes_are_saved_with_the_layout(
+    image_window: Any, settings: Any
+) -> None:
+    """4.6 (W1-D's note for W4-A): ``image/controls_width`` / ``image/controls_collapsed`` and
+    ``grid/stats_sizes`` are written with the window's layout (``save_layout``, on close)."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    iw.show_image(zoo, "/images/gray")
+    side = iw.image_panel.side_splitter
+    qtbot.waitUntil(lambda: side.isVisible() and sum(side.sizes()) > 400, timeout=WAIT_MS)
+    total = sum(side.sizes())
+    side.setSizes([total - 300, 300])
+    qtbot.waitUntil(lambda: side.sizes()[1] == 300, timeout=WAIT_MS)
+    w.save_layout()
+    assert settings.image_controls() == (300, False)
+    side.setSizes([total, 0])
+    qtbot.waitUntil(lambda: side.sizes()[1] == 0, timeout=WAIT_MS)
+    w.save_layout()
+    assert settings.image_controls() == (300, True)
+    trigger(w, "view.center_data")
+    grid = iw.wait_shown(zoo, "/images/gray")
+    w.registry.action("view.column_stats").trigger()
+    host = grid.stats_host()
+    qtbot.waitUntil(lambda: w.stats_pane().isVisible(), timeout=WAIT_MS)
+    height = sum(host.sizes())
+    host.setSizes([height - 150, 150])
+    qtbot.waitUntil(lambda: host.sizes()[1] == 150, timeout=WAIT_MS)
+    w.save_layout()
+    assert settings.stats_sizes() == (height - 150, 150)
+    assert settings.stats_pane()
+
+
+def test_a_followed_reference_into_an_image_stays_on_data(image_window: Any) -> None:
+    """4.5 #6 with M3 4.7: a region reference followed while the Image tab is remembered shows
+    its target's data with the region selected (the setting becomes Data, as for any followed
+    reference), and the target's NodeInfo arriving later does not move it to the Image tab."""
+    iw = image_window
+    w, qtbot = iw.window, iw.qtbot
+    zoo = iw.open("zoo.h5")
+    iw.show_image(zoo, "/images/gray")
+    assert w._settings.dataset_tab() == "image"
+    w.grid_panel().referenceActivated.emit((zoo, "/images/large", ((10, 12), (20, 23))))
+    grid = iw.wait_shown(zoo, "/images/large")
+    gc = grid.controller
+    qtbot.waitUntil(lambda: gc.selection.current == (10, 20), timeout=WAIT_MS)
+    wait_tabs(qtbot, w, image=True)  # the info arrived: Image offered, Data kept
+    assert w.center().page() == "data"
+    assert w.center_tabs().tab() == "data"
+    assert w._settings.dataset_tab() == "data"

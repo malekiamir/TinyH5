@@ -27,6 +27,10 @@
 * Seeded property tests run :func:`property_trials` trials per case: ``TINYH5_PROPERTY_TRIALS``
   (a positive integer), 100 by default (Milestone 4 rule 36). ``pytest_configure`` refuses any
   other value with a usage error, so a typo never silently runs the default.
+* Free disk (M5a rule 61, 13 L-4): :func:`free_disk_bytes` reads the free space of the volume
+  that holds a path; :func:`require_free_disk` skips the calling test with the reason when the
+  volume lacks the bytes it will write (a data export also needs ``EXPORT_FREE_MARGIN``, 1 GiB,
+  beyond its size, or the worker refuses it: M5a rule 53).
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ import importlib.util
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -406,3 +411,35 @@ def fixtures() -> FixtureStore:
     if profile not in PROFILE_ORDER:
         raise pytest.UsageError(f"TINYH5_FIXTURE_PROFILE must be one of {PROFILE_ORDER}")
     return FixtureStore(root, profile)
+
+
+# ---------------------------------------------------------------------------------------------
+# free disk (M5a rule 61, 13 L-4)
+# ---------------------------------------------------------------------------------------------
+def free_disk_bytes(path: Path | str) -> int:
+    """Free bytes on the volume holding ``path`` (its nearest existing ancestor, so a folder a
+    test is about to create can be named)."""
+    folder = Path(path).absolute()
+    while not folder.exists() and folder.parent != folder:
+        folder = folder.parent
+    return int(shutil.disk_usage(folder).free)
+
+
+def require_free_disk(path: Path | str, nbytes: int, *, what: str, export: bool = False) -> int:
+    """Skip the calling test, naming ``what`` and both sizes, unless the volume holding
+    ``path`` has at least ``nbytes`` free (M5a rule 61: every test writing more than 100 MB
+    checks first); returns the free bytes. ``export``:
+    ``nbytes`` are a data export's, which also needs ``EXPORT_FREE_MARGIN`` (1 GiB) free beyond
+    its size, or the worker refuses it before writing (M5a rule 53)."""
+    need = max(0, int(nbytes))
+    if export:
+        from tinyh5.services.export_types import EXPORT_FREE_MARGIN
+
+        need += int(EXPORT_FREE_MARGIN)
+    free = free_disk_bytes(path)
+    if free < need:
+        pytest.skip(
+            f"{what} needs {need / 2**30:.2f} GiB free on the volume of {path}; it has "
+            f"{free / 2**30:.2f} GiB"
+        )
+    return free

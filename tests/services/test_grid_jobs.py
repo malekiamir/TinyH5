@@ -29,7 +29,14 @@ from tests.conftest import FixtureStore
 from tests.services.plain import assert_plain
 from tests.timing import limit, ui_limit
 from tinyh5.core import slicer as slicer_mod
-from tinyh5.core.budget import BLOCK_CACHE, DECODED_STRINGS, HDF5_CACHES, READ_SCRATCH, MemoryBudget
+from tinyh5.core.budget import (
+    BLOCK_CACHE,
+    DECODED_STRINGS,
+    HDF5_CACHES,
+    READ_SCRATCH,
+    BudgetLease,
+    MemoryBudget,
+)
 from tinyh5.core.errors import (
     BudgetExceededError,
     FileChangedError,
@@ -1701,3 +1708,175 @@ def test_describe_columns_is_the_first_half_of_the_open(
             gj.describe_columns(ctx, other.handle(1), "/dtypes/float64", token())
     finally:
         other.close_all()
+
+
+# ---------------------------------------------------------------------------------- M5a extractions
+@dataclasses.dataclass(frozen=True)
+class _Group:
+    """A ``CopyLike`` that is not a CopyRequest (the export's per-group request)."""
+
+    path: str
+    columns: tuple[ColumnSpec, ...]
+    column_index: tuple[int, ...]
+
+
+def test_copy_column_values_without_the_cache(fixtures: FixtureStore, ctx: IoContext) -> None:
+    """M5a 4.2.7: ``use_cache=False`` reads the same values and leaves the BlockCache as it
+    was; a plain ``CopyLike`` reads matrix runs, records and scalars as the copy does."""
+    zoo = fixtures.path("zoo", "zoo.h5")
+    open_file(ctx, zoo)
+    handle = ctx.handle(1)
+    slicer = ctx.slicer
+    matrix = grid_open(ctx, "/layouts/chunked_all_builtin")
+    logicals = (*range(100, 140), *range(3, 10), 250)
+    group = _Group(matrix.path, tuple(matrix.columns[0] for _ in logicals), logicals)
+    before = slicer.cache.stats
+    leases: list[BudgetLease] = []
+    try:
+        cold = gj.copy_column_values(
+            slicer,
+            handle,
+            group,
+            matrix.spec,
+            start=5,
+            stop=70,
+            allowance=0,
+            leases=leases,
+            use_cache=False,
+        )
+        after = slicer.cache.stats
+        assert (after.inserts, after.hits, after.entries) == (
+            before.inserts,
+            before.hits,
+            before.entries,
+        )
+        assert [n for n, _, block in cold] == [40, 7, 1]
+        assert all(block for _, _, block in cold)
+        reference_box = reference(zoo, "/layouts/chunked_all_builtin")[5:70]
+        joined = np.concatenate([values for _, values, _ in cold], axis=1)
+        np.testing.assert_array_equal(joined, reference_box[:, list(logicals)])
+        warm = gj.copy_column_values(
+            slicer, handle, group, matrix.spec, start=5, stop=70, allowance=0, leases=leases
+        )
+        assert slicer.cache.stats.inserts > after.inserts  # the grid's reads fill the cache
+        for (_, a, _), (_, b, _) in zip(cold, warm, strict=True):
+            np.testing.assert_array_equal(a, b)
+        transposed = gj.copy_column_values(
+            slicer,
+            handle,
+            _Group(matrix.path, (matrix.columns[0],), (12,)),
+            matrix.spec.swapped(),
+            start=0,
+            stop=200,
+            allowance=0,
+            leases=leases,
+            use_cache=False,
+        )
+        np.testing.assert_array_equal(transposed[0][1][:, 0], reference_column(zoo, 12))
+        records = grid_open(ctx, "/dtypes/compound_nested")
+        leaves = _Group(
+            records.path, records.columns[::-1], tuple(range(len(records.columns)))[::-1]
+        )
+        got = gj.copy_column_values(
+            slicer,
+            handle,
+            leaves,
+            records.spec,
+            start=1,
+            stop=3,
+            allowance=0,
+            leases=leases,
+            use_cache=False,
+        )
+        assert len(got) == len(records.columns)
+        assert all(n == 1 and not block for n, _, block in got)
+        scalar = grid_open(ctx, "/shapes/scalar_f8")
+        one = gj.copy_column_values(
+            slicer,
+            handle,
+            _Group(scalar.path, scalar.columns, (0,)),
+            scalar.spec,
+            start=0,
+            stop=1,
+            allowance=0,
+            leases=leases,
+            use_cache=False,
+        )
+        assert one[0][1].shape == (1,)
+    finally:
+        for lease in leases:
+            lease.release()
+
+
+def reference_column(path: Path, column: int) -> Any:
+    return reference(path, "/layouts/chunked_all_builtin", np.s_[column, 0:200])
+
+
+def scaled_file(path: Path) -> None:
+    with h5py.File(path, "w") as f:
+        f.create_dataset("m", data=np.arange(6 * 500, dtype="<i4").reshape(6, 500))
+        cols = f.create_dataset("cols", data=np.linspace(0.0, 1.0, 500) ** 3)
+        cols.attrs.create("units", np.bytes_(b"seconds since 2001-01-01"))  # fixed-length
+        cols.make_scale("cols")
+        rows = f.create_dataset(
+            "rows",
+            data=np.array([f"r{i}" for i in range(6)], dtype=object),
+            dtype=h5py.string_dtype(),
+        )
+        rows.make_scale("rows")
+        f["m"].dims[1].attach_scale(cols)
+        f["m"].dims[0].attach_scale(rows)
+        f.create_dataset("plain", data=np.zeros((3, 4), dtype="<f8"))
+
+
+def test_column_header_texts_equal_copy_with_headers(tmp_path: Path, ctx: IoContext) -> None:
+    """The worker's header line: the column scale's canonical texts with the scale's own
+    conventions (here CF times), as Copy with Headers renders a loaded column-scale tile; any
+    order of columns (a dense range or runs); the logical index without a scale."""
+    path = tmp_path / "scaled.h5"
+    scaled_file(path)
+    open_file(ctx, path)
+    handle = ctx.handle(1)
+    opened = grid_open(ctx, "/m")
+    scale = next(s for s in opened.scales if s.dim == 1)
+    assert scale.column is not None
+    assert scale.column.kind == "cf_time"
+    values = reference(path, "/cols")
+    # the UI's _copy_header formats each loaded header cell alone
+    every = [cells.copy_texts(values[i : i + 1], scale.column)[0] for i in range(500)]
+    assert every[0] == "2001-01-01"  # its own precision, not its neighbours'
+    for logicals in ([0, 1, 2], [499, 3, 250, 251], [*range(400, 500), *range(10)], [7]):
+        got = gj.column_header_texts(ctx.slicer, handle, "/m", opened.spec, logicals)
+        assert got == [every[i] for i in logicals]
+        quick = gj.column_header_texts(ctx.slicer, handle, "/m", opened.spec, logicals, pace=False)
+        assert quick == got
+    sparse = [0, 10_000 // 25, 499]
+    assert gj.column_header_texts(ctx.slicer, handle, "/m", opened.spec, sparse) == [
+        every[i] for i in sparse
+    ]
+    assert gj.column_header_texts(ctx.slicer, handle, "/m", opened.spec, []) == []
+    plain = grid_open(ctx, "/plain")
+    assert gj.column_header_texts(ctx.slicer, handle, "/plain", plain.spec, [2, 0]) == ["2", "0"]
+    swapped = opened.spec.swapped()  # columns are now the rows' dimension: its text scale
+    assert gj.column_header_texts(ctx.slicer, handle, "/m", swapped, [5, 0]) == ["r5", "r0"]
+
+
+def test_row_label_texts_without_pacing(
+    tmp_path: Path, ctx: IoContext, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "scaled.h5"
+    scaled_file(path)
+    open_file(ctx, path)
+    handle = ctx.handle(1)
+    opened = grid_open(ctx, "/m")
+    paced = gj.row_label_texts(ctx.slicer, handle, "/m", opened.spec, "rows", 1, 4)
+    assert paced == ["r1", "r2", "r3"]
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    assert (
+        gj.row_label_texts(ctx.slicer, handle, "/m", opened.spec, "rows", 1, 4, pace=False) == paced
+    )
+    assert sleeps == []
+    assert gj.row_label_texts(ctx.slicer, handle, "/m", opened.spec, "row", 2, 5) == ["2", "3", "4"]
+    assert gj.row_label_texts(ctx.slicer, handle, "/m", opened.spec, None, 0, 2) == ["0", "1"]
+    assert sleeps == []  # row numbers read nothing

@@ -69,6 +69,19 @@ every outstanding step job (queued, between steps or with a held reply) fails at
 answered by the new process; a crash fails everything with ``WorkerCrashed``;
 :meth:`FakeWorker.close_file` ends the live step jobs of that file with ``Cancelled`` first.
 A step job without a handler answers "unsupported operation", as before.
+
+Milestone 5a (contract 3.6 #5, 3.7): ``cancel(rid, keep_reply=True)`` keeps the request's
+``on_reply`` for one final reply, as ``WorkerClient`` does, and drops its ``on_progress``. A job
+that has not run, or a step job between steps, is answered ``Cancelled``
+(:data:`STEP_CANCELLED`) at its next turn, which comes before every other job (``"queued"``:
+the next :meth:`FakeWorker.run_pending`; ``"deferred"`` and ``"immediate"``: a 0 ms timer, never
+inside ``cancel``); a step that is executing ends first (its handler's next ``check()`` raises
+``Cancelled``; a step that finishes the job without one delivers the job's result, as the
+child does); a held reply (:meth:`FakeWorker.hold`) stays deliverable, so a result that won the
+race with the cancel still arrives. A restart or kill answers such a request ``WORKER_RESTARTED``
+like a step job, a crash ``WorkerCrashed``. ``WOp.EXPORT``, ``WOp.IMAGE_OVERVIEW`` and
+``WOp.IMAGE_REGION`` run through the generic step handlers (``tests/fakes/export.py`` has the
+export's).
 """
 
 from __future__ import annotations
@@ -431,6 +444,9 @@ class _Pending:
     elapsed_ms: float = 0.0
     #: A step of this job is executing (a cancel then closes the generator after the step).
     running: bool = False
+    #: Cancelled with ``keep_reply``: answered ``Cancelled`` at its next turn (or its result
+    #: when a step that is executing finishes the job, or a held reply).
+    kept: bool = False
 
 
 class StepJob:
@@ -465,7 +481,7 @@ class StepJob:
         it), or the fake is gone: its handler should stop at its next :meth:`check`."""
         pending = self._pending()
         worker = self._worker()
-        if pending is None or worker is None or pending.cancelled:
+        if pending is None or worker is None or pending.cancelled or pending.kept:
             return True
         return worker._pending.get(pending.request.rid) is not pending
 
@@ -543,6 +559,8 @@ class FakeWorker(QObject):
         #: Every request submitted, in order (control operations included, as WRequests).
         self.requests: list[WRequest] = []
         self.cancelled: list[int] = []
+        #: The rids of the cancels made with ``keep_reply`` (also in :attr:`cancelled`).
+        self.kept_cancels: list[int] = []
         self.closed_files: list[str] = []
         self.restarts = 0
         self.replies: list[WReply] = []
@@ -621,11 +639,16 @@ class FakeWorker(QObject):
             self._schedule(rid)
         return rid
 
-    def cancel(self, rid: int) -> None:
+    def cancel(self, rid: int, *, keep_reply: bool = False) -> None:
         """Logical cancel: the callbacks are dropped at once (a held reply too), and a step
-        job's generator is closed (at once, or after the step that is executing)."""
+        job's generator is closed (at once, or after the step that is executing). With
+        ``keep_reply`` only ``on_progress`` is dropped and the request gets one final reply
+        (module docstring)."""
         self.cancelled.append(rid)
         self.requests.append(WRequest(rid=rid, op=WOp.CANCEL))
+        if keep_reply:
+            self._cancel_keeping_reply(rid)
+            return
         pending = self._pending.pop(rid, None)
         if pending is not None:
             pending.cancelled = True
@@ -634,6 +657,21 @@ class FakeWorker(QObject):
         for held, _ in self._held:
             if held.request.rid == rid:
                 held.cancelled = True
+                held.on_progress = None
+
+    def _cancel_keeping_reply(self, rid: int) -> None:
+        """``cancel(rid, keep_reply=True)``: progress dropped; the job answered ``Cancelled``
+        at its next turn (moved before every other job); a held reply stays deliverable."""
+        self.kept_cancels.append(rid)
+        pending = self._pending.get(rid)
+        if pending is not None and not pending.cancelled:
+            pending.kept = True
+            pending.on_progress = None
+            if not pending.running and self.mode != "queued":
+                self._schedule(rid)
+        for held, _ in self._held:
+            if held.request.rid == rid and not held.cancelled:
+                held.kept = True  # its reply stays deliverable (release_held)
                 held.on_progress = None
 
     def close_file(self, file_path: str) -> None:
@@ -814,10 +852,14 @@ class FakeWorker(QObject):
 
     def pending(self) -> list[WRequest]:
         """Outstanding requests in the order the child would run them (lowest
-        ``(priority, seq)`` first: arrival order, a step job re-queued after each step)."""
+        ``(priority, seq)`` first: arrival order, a step job re-queued after each step; a
+        request cancelled with ``keep_reply`` first, as the child answers a CANCEL before its
+        next job)."""
         return [
             p.request
-            for p in sorted(self._pending.values(), key=lambda p: (p.request.priority, p.seq))
+            for p in sorted(
+                self._pending.values(), key=lambda p: (not p.kept, p.request.priority, p.seq)
+            )
         ]
 
     def steps_done(self, rid: int) -> int:
@@ -907,13 +949,18 @@ class FakeWorker(QObject):
             self._reply(pending, WReply(pending.request.rid, False, error=error))
 
     def _fail_steps(self, error: ErrorInfo) -> None:
-        """Fail every outstanding step job (queued, between steps, or with a held reply) with
-        ``error`` (the client ended the process: contract 3.7); one-shot requests stay."""
-        failed = [p for p in self._pending.values() if p.request.op in STEP_OPS]
+        """Fail every outstanding step job (queued, between steps, or with a held reply) and
+        every request cancelled with ``keep_reply`` with ``error`` (the client ended the
+        process: contract 3.7); the other one-shot requests stay."""
+
+        def doomed(p: _Pending) -> bool:
+            return p.request.op in STEP_OPS or p.kept
+
+        failed = [p for p in self._pending.values() if doomed(p)]
         for pending in failed:
             del self._pending[pending.request.rid]
-        held = [p for p, _ in self._held if p.request.op in STEP_OPS and not p.cancelled]
-        self._held = [(p, r) for p, r in self._held if p.request.op not in STEP_OPS]
+        held = [p for p, _ in self._held if doomed(p) and not p.cancelled]
+        self._held = [(p, r) for p, r in self._held if not doomed(p)]
         failed += held
         failed.sort(key=lambda p: p.request.rid)
         for pending in failed:
@@ -988,6 +1035,11 @@ class FakeWorker(QObject):
             self._pending.pop(rid, None)
             self._close_gen(pending)
             return False
+        if pending.kept:
+            self._pending.pop(rid, None)
+            self._close_gen(pending)
+            self._reply(pending, self._kept_reply(pending))
+            return False
         if not self.available:
             self._pending.pop(rid, None)
             self._close_gen(pending)
@@ -1035,6 +1087,11 @@ class FakeWorker(QObject):
         if self._gone(pending):  # cancelled or answered while the step ran
             self._close_gen(pending)
             return
+        if pending.kept:  # cancelled with keep_reply while the step ran
+            del self._pending[rid]
+            self._close_gen(pending)
+            self._reply(pending, self._kept_reply(pending))
+            return
         # Queued again (a fresh seq) before its progress is delivered: a crash, restart,
         # cancel or file close from the progress callback finds the job outstanding, as the
         # client would.
@@ -1048,6 +1105,16 @@ class FakeWorker(QObject):
                 return  # answered or dropped from the progress callback
         if self.mode == "deferred":
             self._schedule(rid)
+
+    def _kept_reply(self, pending: _Pending) -> WReply:
+        """The ``Cancelled`` reply of a request cancelled with ``keep_reply``."""
+        return WReply(
+            pending.request.rid,
+            False,
+            error=STEP_CANCELLED,
+            worker_used=self.budget.used(),
+            elapsed_ms=pending.elapsed_ms,
+        )
 
     def _step_done(self, pending: _Pending, t0: float, *, ended: bool) -> None:
         pending.running = False
@@ -1096,6 +1163,9 @@ class FakeWorker(QObject):
             return
         self._pending.pop(request.rid, None)
         if pending.cancelled:
+            return
+        if pending.kept:
+            self._reply(pending, self._kept_reply(pending))
             return
         t0 = time.perf_counter()
         if not self.available:

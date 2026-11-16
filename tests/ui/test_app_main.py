@@ -1073,3 +1073,162 @@ def _alive(pid: int) -> bool:
     except ChildProcessError:
         return False
     return done == 0
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5a: the image, statistics and export services (4.5 #6, 3.9)
+# ---------------------------------------------------------------------------------------------
+def test_build_services_builds_the_m5a_services_and_stops_them_first(
+    qtbot: QtBot, app_paths: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """4.5 #6, 3.9: ``AppServices`` holds ``ImageService``, ``StatsService`` and
+    ``ExportService`` built on the same I/O service, worker, browse service, task registry,
+    budget and settings; ``shutdown`` stops them first, in that order, then M4's order."""
+    from tinyh5.services.export_service import ExportService
+    from tinyh5.services.image_service import ImageService
+    from tinyh5.services.stats_service import StatsService
+
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    assert isinstance(services.image, ImageService)
+    assert isinstance(services.stats, StatsService)
+    assert isinstance(services.export, ExportService)
+    assert services.export.worker_available() == bool(services.worker.available)
+    order: list[str] = []
+    for name in ("image", "stats", "export", "plot", "grid", "browse"):
+        service = getattr(services, name)
+        real = service.shutdown
+
+        def record(*args: Any, _name: str = name, _real: Any = real) -> Any:
+            order.append(_name)
+            return _real(*args)
+
+        monkeypatch.setattr(service, "shutdown", record)
+    assert services.shutdown(2.0) is True
+    assert order == ["image", "stats", "export", "plot", "grid", "browse"]
+    assert services.shutdown(2.0) is True  # idempotent
+    assert order == ["image", "stats", "export", "plot", "grid", "browse"]
+
+
+@pytest.mark.allow_logged_errors  # the failing image service stop is logged on purpose
+def test_a_failing_m5a_service_stop_is_logged_and_the_others_stop(
+    qtbot: QtBot,
+    app_paths: AppPaths,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    real = services.image.shutdown
+
+    def broken() -> None:
+        real()
+        raise RuntimeError("a broken image service stop")
+
+    monkeypatch.setattr(services.image, "shutdown", broken)
+    with caplog.at_level(logging.ERROR, logger="tinyh5.ui.main_window"):
+        assert services.shutdown(2.0) is True
+    assert [r.getMessage() for r in caplog.records if r.name == "tinyh5.ui.main_window"] == [
+        "stopping the image service failed"
+    ]
+    assert services.stat.closed
+
+
+def test_shutdown_while_an_export_and_an_overview_run(  # noqa: PLR0917  (fixtures)
+    qtbot: QtBot,
+    app_paths: AppPaths,
+    settings: Settings,
+    app_runtime: None,
+    fixtures: FixtureStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    record_property: Callable[[str, object], None],
+) -> None:
+    """3.9: quitting while a CSV export of big_table and the ``/sparse`` overview build run in
+    the worker (both slowed by the child hook so they are mid-way): ``AppServices.shutdown``
+    cancels them without asking, ends their tasks, emits nothing afterwards, ends the worker
+    process and leaves no part file and no target; every lease is back."""
+    from tests.fakes.export import export_spec
+    from tests.services import child_slow
+    from tests.services.test_image_service import shape_of
+    from tinyh5.core.budget import PLOT_BUFFERS, READ_SCRATCH
+    from tinyh5.services.image_types import IMAGE_VIEW, ImageRequest
+
+    monkeypatch.setenv("TINYH5_CHILD_HOOK", child_slow.HOOK)
+    monkeypatch.setenv(child_slow.STEP_MS_ENV, "150")
+    monkeypatch.setenv(child_slow.EXPORT_STEP_MS_ENV, "40")
+    big = fixtures.path("big_table", "big_table.h5")
+    huge = fixtures.path("huge_sparse", "huge_sparse.h5")
+    budget = MemoryBudget(512 * MiB)
+    services = build_services(
+        budget,
+        app_paths,
+        start_worker=True,
+        check_payloads=True,
+        settings=settings,
+        io_context=lambda b, stat: IoContext(b, stat_probe=stat),
+    )
+    after: list[object] = []
+    stopped = False
+
+    def late(value: object) -> None:
+        if stopped:
+            after.append(value)
+
+    for signal in (
+        services.export.finished,
+        services.export.failed,
+        services.export.progress,
+        services.image.updated,
+        services.image.failed,
+        services.image.opened,
+    ):
+        signal.connect(late)
+    out = tmp_path / "out"
+    out.mkdir()
+    target = out / "table.csv"
+    pid: int | None = None
+    try:
+        worker = services.worker
+        assert isinstance(worker, WorkerClient)
+        qtbot.waitUntil(lambda: bool(worker.available) and worker.pid is not None, timeout=30_000)
+        pid = worker.pid
+        assert pid is not None
+        big_id = services.browse.open_file(str(big))
+        huge_id = services.browse.open_file(str(huge))
+        qtbot.waitUntil(
+            lambda: all(services.browse.file_info(f) is not None for f in (big_id, huge_id)),
+            timeout=30_000,
+        )
+        spec = export_spec(big, "/table", target, open_paths=(str(big), str(huge)))
+        services.export.start(big_id, spec, label="Exporting 'table' to CSV")
+        shape, zero = shape_of(huge, "/sparse")
+        gen = services.image.bump(IMAGE_VIEW)
+        opened: list[Any] = []
+        services.image.opened.connect(opened.append)
+        services.image.open(
+            ImageRequest(IMAGE_VIEW, gen, huge_id, "/sparse", shape, zero, Selector.ABS, 1 << 21)
+        )
+        qtbot.waitUntil(lambda: bool(opened), timeout=30_000)
+        assert opened[0].flow == "worker_build"
+        qtbot.waitUntil(lambda: os.path.exists(spec.part_path), timeout=30_000)
+        qtbot.waitUntil(lambda: len(worker._steps) >= 2, timeout=30_000)  # both step jobs run
+        assert len(services.tasks) == 2
+        assert services.export.running() == (spec.export_id,)
+        stopped = True
+        t0 = time.perf_counter()
+        assert services.shutdown(5.0) is True
+        shutdown_ms = (time.perf_counter() - t0) * 1e3
+    finally:
+        stopped = True
+        services.shutdown(5.0)
+    tick = QTimer()
+    tick.setSingleShot(True)
+    with qtbot.waitSignal(tick.timeout, timeout=10_000):  # queued deliveries get their pass
+        tick.start(100)
+    assert after == []
+    assert len(services.tasks) == 0
+    qtbot.waitUntil(lambda: not _alive(pid), timeout=10_000)
+    qtbot.waitUntil(lambda: not os.path.exists(spec.part_path), timeout=10_000)
+    assert sorted(p.name for p in out.iterdir()) == []
+    assert budget.used(PLOT_BUFFERS) == 0, budget.snapshot()
+    assert budget.used(READ_SCRATCH) == 0, budget.snapshot()
+    record_property("m5a_shutdown_ms", round(shutdown_ms, 1))

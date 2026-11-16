@@ -1,6 +1,8 @@
 """Settings over one INI file: typed round trips across processes, validation, corruption
 (contract 4.13, 8.1) [S13][S14][S15]; the six Milestone 3 keys (M3 contract 4.2.12, 8.1.2);
-the Plot tab and the eleven plot keys of Milestone 4 (M4 contract 4.2.8, 8.1.2); AppPaths."""
+the Plot tab and the eleven plot keys of Milestone 4 (M4 contract 4.2.8, 8.1.2); the Image tab
+and the eleven image, statistics and export keys of Milestone 5a (M5a contract 4.6, 8.1.2);
+AppPaths."""
 
 from __future__ import annotations
 
@@ -28,25 +30,39 @@ from tinyh5.services.settings import (
     DEFAULT_DATA_BELOW,
     DEFAULT_DATASET_TAB,
     DEFAULT_DENSITY_THRESHOLD,
+    DEFAULT_EXPORT_FORMAT,
+    DEFAULT_EXPORT_HEADER,
+    DEFAULT_EXPORT_ROW_NUMBERS,
     DEFAULT_FLOAT_DECIMALS,
     DEFAULT_FLOAT_FORMAT,
     DEFAULT_HIST_BINS,
     DEFAULT_HIST_LOG_Y,
+    DEFAULT_IMAGE_COLORBAR,
+    DEFAULT_IMAGE_COLORMAP,
+    DEFAULT_IMAGE_CONTRAST,
+    DEFAULT_IMAGE_CONTROLS,
     DEFAULT_INT_FORMAT,
     DEFAULT_LAST_WIDTHS,
     DEFAULT_PIN_INDEX,
     DEFAULT_PLOT_GRID_LINES,
     DEFAULT_PLOT_LEGEND,
     DEFAULT_SERIES_PANEL,
+    DEFAULT_STATS_PANE,
+    DEFAULT_STATS_SIZES,
     DEFAULT_THOUSANDS_SEPARATOR,
     DENSITY_THRESHOLD_MAX,
     DENSITY_THRESHOLD_MIN,
     FLOAT_DECIMALS_MAX,
     HIST_BIN_CHOICES,
+    IMAGE_CONTROLS_WIDTH_MAX,
+    IMAGE_CONTROLS_WIDTH_MIN,
     SERIES_PANEL_WIDTH_MAX,
     SERIES_PANEL_WIDTH_MIN,
     SETTINGS_VERSION,
     DatasetTab,
+    ExportFileFormat,
+    ImageColormap,
+    ImageContrast,
     Settings,
     snap_hist_bins,
 )
@@ -94,6 +110,16 @@ print(json.dumps({
     "cache_cap_bytes": s.cache_cap_bytes(),
     "series_panel": list(s.series_panel()),
     "below_sizes": list(s.below_sizes()),
+    "image_colormap": s.image_colormap(),
+    "image_contrast": s.image_contrast(),
+    "image_colorbar": s.image_colorbar(),
+    "image_controls": list(s.image_controls()),
+    "stats_pane": s.stats_pane(),
+    "stats_sizes": list(s.stats_sizes()),
+    "data_export_dir": s.data_export_dir(),
+    "export_format": s.export_format(),
+    "export_row_numbers": s.export_row_numbers(),
+    "export_header": s.export_header(),
 }))
 """
 
@@ -129,6 +155,20 @@ PLOT_DEFAULTS: dict[str, Any] = {
     "below_sizes": [600, 300],
 }
 DEFAULTS.update(PLOT_DEFAULTS)
+#: What a fresh process reads for the eleven image, statistics and export keys (M5a 4.6).
+M5A_DEFAULTS: dict[str, Any] = {
+    "image_colormap": "viridis",
+    "image_contrast": "auto",
+    "image_colorbar": True,
+    "image_controls": [220, False],
+    "stats_pane": False,
+    "stats_sizes": [600, 160],
+    "data_export_dir": "",
+    "export_format": "csv",
+    "export_row_numbers": True,
+    "export_header": True,
+}
+DEFAULTS.update(M5A_DEFAULTS)
 
 
 def read_in_subprocess(path: Path) -> dict[str, Any]:
@@ -194,6 +234,7 @@ def test_round_trip_through_a_subprocess(tmp_path: Path) -> None:
         "pin_index": False,
         "dataset_tab": "summary",
         **PLOT_DEFAULTS,
+        **M5A_DEFAULTS,
     }
 
 
@@ -249,7 +290,7 @@ def test_bad_values_read_as_defaults(tmp_path: Path) -> None:
         "thousands_separator=,\n"
         "pin_index=perhaps\n"
         "[center]\n"
-        "dataset_tab=image\n"
+        "dataset_tab=graph\n"
         "[plot]\n"
         "density_threshold=999\n"
         "hist_bins=0\n"
@@ -412,7 +453,7 @@ M3_VALUES: dict[str, list[Any]] = {
     "int_format": ["plain", "grouped", "hex"],
     "thousands_separator": ["comma", "underscore", "space", "apostrophe", "thin_space"],
     "pin_index": [True, False],
-    "dataset_tab": ["data", "plot", "summary"],
+    "dataset_tab": ["data", "plot", "summary", "image"],
 }
 
 
@@ -526,7 +567,7 @@ def test_m3_values_written_by_hand(tmp_path: Path, line: str, key: str, expected
         ("set_float_decimals", True),
         ("set_int_format", "octal"),
         ("set_thousands_separator", ","),
-        ("set_dataset_tab", "image"),
+        ("set_dataset_tab", "graph"),
     ],
 )
 def test_m3_setters_refuse_unknown_values(settings: Settings, setter: str, value: object) -> None:
@@ -850,7 +891,7 @@ def _read_back(s: Settings) -> dict[str, Any]:
 
 
 def test_plot_defaults(settings: Settings) -> None:
-    assert get_args(DatasetTab) == ("data", "plot", "summary")
+    assert get_args(DatasetTab) == ("data", "plot", "summary", "image")
     assert settings.dataset_tab() == DEFAULT_DATASET_TAB == "data"
     assert settings.density_threshold() == DEFAULT_DENSITY_THRESHOLD == 200_000
     assert settings.hist_bins() == DEFAULT_HIST_BINS == 100
@@ -993,7 +1034,7 @@ def test_plot_values_written_by_hand(tmp_path: Path) -> None:
 
 def test_dataset_tab_names_are_exact(tmp_path: Path) -> None:
     ini = tmp_path / "settings.ini"
-    for text in ("Plot", '"plot "', "plots", "image"):  # a quoted value keeps its blank
+    for text in ("Plot", '"plot "', "plots", "graph", "Image", "images"):  # quoted: blank kept
         write_ini(ini, f"[center]\ndataset_tab={text}\n")
         assert Settings(ini).dataset_tab() == "data", text
 
@@ -1186,3 +1227,406 @@ def test_plot_keys_of_a_corrupt_file_read_as_defaults(tmp_path: Path) -> None:
     assert not s.status_ok()
     assert s.dataset_tab() == "data"
     assert _read_back(s) == {"dataset_tab": "data", **PLOT_DEFAULTS}
+
+
+# -- Milestone 5a: the Image tab and the image, statistics and export keys (contract 4.6) -------
+
+
+def _m5a_values(folder: Path) -> list[dict[str, Any]]:
+    """Five sets of accepted values of the twelve keys (the dataset tab with ``image`` and the
+    eleven 5a keys) as a fresh process reads them; the export folders exist."""
+    first = folder / "données é, 数据; #2"
+    second = folder / "csv out"
+    first.mkdir()
+    second.mkdir()
+    return [
+        {
+            "dataset_tab": "image",
+            "image_colormap": "magma",
+            "image_contrast": "minmax",
+            "image_colorbar": False,
+            "image_controls": [IMAGE_CONTROLS_WIDTH_MIN, True],
+            "stats_pane": True,
+            "stats_sizes": [1, 1],
+            "data_export_dir": str(first),
+            "export_format": "npy",
+            "export_row_numbers": False,
+            "export_header": False,
+        },
+        {
+            "dataset_tab": "data",
+            "image_colormap": "gray",
+            "image_contrast": "auto",
+            "image_colorbar": True,
+            "image_controls": [IMAGE_CONTROLS_WIDTH_MAX, False],
+            "stats_pane": False,
+            "stats_sizes": [BELOW_SIZE_MAX, BELOW_SIZE_MAX],
+            "data_export_dir": str(second),
+            "export_format": "csv",
+            "export_row_numbers": True,
+            "export_header": True,
+        },
+        {
+            "dataset_tab": "image",
+            "image_colormap": "diverging",
+            "image_contrast": "minmax",
+            "image_colorbar": True,
+            "image_controls": [221, True],
+            "stats_pane": True,
+            "stats_sizes": [750, 2],
+            "data_export_dir": "",
+            "export_format": "npy",
+            "export_row_numbers": True,
+            "export_header": False,
+        },
+        {
+            "dataset_tab": "summary",
+            "image_colormap": "viridis",
+            "image_contrast": "auto",
+            "image_colorbar": False,
+            "image_controls": [400, False],
+            "stats_pane": False,
+            "stats_sizes": [3_000, 4_500],
+            "data_export_dir": str(first),
+            "export_format": "csv",
+            "export_row_numbers": False,
+            "export_header": True,
+        },
+        {
+            "dataset_tab": "plot",
+            "image_colormap": "gray",
+            "image_contrast": "minmax",
+            "image_colorbar": True,
+            "image_controls": [220, True],
+            "stats_pane": True,
+            "stats_sizes": [600, 160],
+            "data_export_dir": str(second),
+            "export_format": "npy",
+            "export_row_numbers": True,
+            "export_header": True,
+        },
+    ]
+
+
+def _store_m5a(s: Settings, values: dict[str, Any]) -> None:
+    """Write ``values`` (keys as in the subprocess reader) through the public setters."""
+    s.set_dataset_tab(values["dataset_tab"])
+    s.set_image_colormap(values["image_colormap"])
+    s.set_image_contrast(values["image_contrast"])
+    s.set_image_colorbar(values["image_colorbar"])
+    s.set_image_controls(*values["image_controls"])
+    s.set_stats_pane(values["stats_pane"])
+    s.set_stats_sizes(*values["stats_sizes"])
+    s.set_data_export_dir(values["data_export_dir"])
+    s.set_export_format(values["export_format"])
+    s.set_export_row_numbers(values["export_row_numbers"])
+    s.set_export_header(values["export_header"])
+
+
+def _read_back_m5a(s: Settings) -> dict[str, Any]:
+    """The twelve keys as this process reads them (same shapes as the subprocess reader)."""
+    return {
+        "dataset_tab": s.dataset_tab(),
+        "image_colormap": s.image_colormap(),
+        "image_contrast": s.image_contrast(),
+        "image_colorbar": s.image_colorbar(),
+        "image_controls": list(s.image_controls()),
+        "stats_pane": s.stats_pane(),
+        "stats_sizes": list(s.stats_sizes()),
+        "data_export_dir": s.data_export_dir(),
+        "export_format": s.export_format(),
+        "export_row_numbers": s.export_row_numbers(),
+        "export_header": s.export_header(),
+    }
+
+
+def test_m5a_defaults(settings: Settings) -> None:
+    """Contract 4.6: the names, ranges and defaults of the eleven keys."""
+    assert get_args(ImageColormap) == ("viridis", "magma", "gray", "diverging")
+    assert get_args(ImageContrast) == ("auto", "minmax")
+    assert get_args(ExportFileFormat) == ("csv", "npy")
+    assert settings.image_colormap() == DEFAULT_IMAGE_COLORMAP == "viridis"
+    assert settings.image_contrast() == DEFAULT_IMAGE_CONTRAST == "auto"
+    assert settings.image_colorbar() is DEFAULT_IMAGE_COLORBAR is True
+    assert settings.image_controls() == DEFAULT_IMAGE_CONTROLS == (220, False)
+    assert (IMAGE_CONTROLS_WIDTH_MIN, IMAGE_CONTROLS_WIDTH_MAX) == (160, 640)
+    assert settings.stats_pane() is DEFAULT_STATS_PANE is False
+    assert settings.stats_sizes() == DEFAULT_STATS_SIZES == (600, 160)
+    assert settings.data_export_dir() == ""
+    assert settings.export_format() == DEFAULT_EXPORT_FORMAT == "csv"
+    assert settings.export_row_numbers() is DEFAULT_EXPORT_ROW_NUMBERS is True
+    assert settings.export_header() is DEFAULT_EXPORT_HEADER is True
+    assert _read_back_m5a(settings) == {"dataset_tab": "data", **M5A_DEFAULTS}
+    assert not settings.path.exists()  # reading never creates the file
+
+
+@pytest.mark.parametrize("index", range(5))
+def test_m5a_keys_round_trip_through_a_subprocess(tmp_path: Path, index: int) -> None:
+    """The twelve keys (the dataset tab with ``image`` and the eleven 5a keys) survive a
+    restart with their types (INI loses them [S14]), each set read back in this process too."""
+    ini = tmp_path / "settings.ini"
+    chosen = _m5a_values(tmp_path)[index]
+    s = Settings(ini)
+    _store_m5a(s, chosen)
+    assert _read_back_m5a(s) == chosen
+    s.sync()
+    got = read_in_subprocess(ini)
+    assert {key: got[key] for key in chosen} == chosen
+    for key in ("image_colorbar", "stats_pane", "export_row_numbers", "export_header"):
+        assert type(got[key]) is bool
+    assert [type(v) for v in got["image_controls"]] == [int, bool]
+    assert [type(v) for v in got["stats_sizes"]] == [int, int]
+    others = {key: value for key, value in DEFAULTS.items() if key not in chosen}
+    assert {key: got[key] for key in others} == others  # the 5a keys write nothing else
+
+
+def test_m5a_keys_are_stored_as_plain_values(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    folder = tmp_path / "out"
+    folder.mkdir()
+    s = Settings(ini)
+    s.set_dataset_tab("image")
+    s.set_image_colormap("diverging")
+    s.set_image_contrast("minmax")
+    s.set_image_colorbar(False)
+    s.set_image_controls(300, True)
+    s.set_stats_pane(True)
+    s.set_stats_sizes(700, 200)
+    s.set_data_export_dir(str(folder))
+    s.set_export_format("npy")
+    s.set_export_row_numbers(False)
+    s.set_export_header(False)
+    s.sync()
+    lines = ini.read_text("utf-8").splitlines()
+    for line in (
+        "[center]",
+        "dataset_tab=image",
+        "[image]",
+        "colormap=diverging",
+        "contrast=minmax",
+        "colorbar=false",
+        "controls_width=300",
+        "controls_collapsed=true",
+        "[grid]",
+        "stats_pane=true",
+        "stats_sizes=700, 200",
+        "[export]",
+        f"dir={folder}",
+        "format=npy",
+        "row_numbers=false",
+        "header=false",
+    ):
+        assert line in lines, line
+
+
+@pytest.mark.parametrize(
+    ("section", "line", "key"),
+    [
+        ("image", "colormap=Viridis", "image_colormap"),  # names are case-sensitive
+        ("image", "colormap=jet", "image_colormap"),
+        ("image", "colormap=", "image_colormap"),
+        ("image", "colormap=gray, magma", "image_colormap"),  # a list
+        ("image", "contrast=visible", "image_contrast"),  # not remembered (4.6)
+        ("image", "contrast=custom", "image_contrast"),
+        ("image", "contrast=MinMax", "image_contrast"),
+        ("image", "colorbar=maybe", "image_colorbar"),
+        ("image", "colorbar=2", "image_colorbar"),
+        ("image", "controls_width=159", "image_controls"),
+        ("image", "controls_width=641", "image_controls"),
+        ("image", "controls_width=wide", "image_controls"),
+        ("image", "controls_width=300.0", "image_controls"),
+        ("image", "controls_width=220, 300", "image_controls"),
+        ("image", "controls_collapsed=perhaps", "image_controls"),
+        ("grid", "stats_pane=yes", "stats_pane"),
+        ("grid", "stats_pane=", "stats_pane"),
+        ("grid", "stats_sizes=600", "stats_sizes"),
+        ("grid", "stats_sizes=600, 160, 100", "stats_sizes"),
+        ("grid", "stats_sizes=0, 160", "stats_sizes"),
+        ("grid", "stats_sizes=600, -1", "stats_sizes"),
+        ("grid", "stats_sizes=600, 8001", "stats_sizes"),
+        ("grid", "stats_sizes=600, true", "stats_sizes"),
+        ("grid", "stats_sizes=a, b", "stats_sizes"),
+        ("export", "dir=relative/folder", "data_export_dir"),
+        ("export", "dir=12", "data_export_dir"),
+        ("export", "dir=/a, /b", "data_export_dir"),  # a list
+        ("export", "format=CSV", "export_format"),
+        ("export", "format=xlsx", "export_format"),
+        ("export", "format=", "export_format"),
+        ("export", "row_numbers=sometimes", "export_row_numbers"),
+        ("export", "header=2", "export_header"),
+        ("image", "stats_pane=true", "stats_pane"),  # the wrong section
+        ("plot", "colormap=gray", "image_colormap"),
+        ("export", "stats_sizes=700, 200", "stats_sizes"),
+    ],
+)
+def test_m5a_bad_values_read_as_defaults(tmp_path: Path, section: str, line: str, key: str) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(ini, f"[{section}]\n{line}\n")
+    s = Settings(ini)
+    got = getattr(s, key)()
+    assert (list(got) if isinstance(got, tuple) else got) == DEFAULTS[key]
+    assert s.status_ok()
+    assert read_in_subprocess(ini)[key] == DEFAULTS[key]
+
+
+def test_m5a_values_written_by_hand(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(
+        ini,
+        "[center]\ndataset_tab=image\n"
+        "[image]\ncolormap=diverging\ncontrast=minmax\ncolorbar=0\ncontrols_width= 300 \n"
+        "controls_collapsed=TRUE\n"
+        "[grid]\nstats_pane=1\nstats_sizes= 700 , 200\n"
+        "[export]\nformat=npy\nrow_numbers=false\nheader=FALSE\n",
+    )
+    s = Settings(ini)
+    assert s.dataset_tab() == "image"
+    assert s.image_colormap() == "diverging"
+    assert s.image_contrast() == "minmax"
+    assert s.image_colorbar() is False
+    assert s.image_controls() == (300, True)
+    assert s.stats_pane() is True
+    assert s.stats_sizes() == (700, 200)
+    assert s.export_format() == "npy"
+    assert s.export_row_numbers() is False
+    assert s.export_header() is False
+
+
+def test_image_controls_validate_each_part(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    cases = [
+        ("controls_width=159\ncontrols_collapsed=true\n", (220, True)),
+        ("controls_width=641\n", (220, False)),
+        ("controls_width=narrow\ncontrols_collapsed=false\n", (220, False)),
+        ("controls_width=160\ncontrols_collapsed=maybe\n", (160, False)),
+        ("controls_width=640\ncontrols_collapsed=1\n", (640, True)),
+    ]
+    for text, expected in cases:
+        write_ini(ini, "[image]\n" + text)
+        assert Settings(ini).image_controls() == expected, text
+
+
+@pytest.mark.parametrize(
+    ("width", "stored"),
+    [(0, 160), (-40, 160), (159, 160), (160, 160), (333, 333), (640, 640), (641, 640),
+     (10**12, 640)],
+)  # fmt: skip
+def test_set_image_controls_clamps_the_width(settings: Settings, width: int, stored: int) -> None:
+    """A splitter reports 0 for a collapsed panel: the width is clamped, never refused."""
+    settings.set_image_controls(width, collapsed=width <= 0)
+    assert settings.image_controls() == (stored, width <= 0)
+
+
+@pytest.mark.parametrize(
+    ("grid", "pane", "stored"),
+    [(600, 0, (600, 1)), (0, 0, (1, 1)), (-5, 160, (1, 160)), (9_000, 160, (BELOW_SIZE_MAX, 160)),
+     (1, 1, (1, 1)), (BELOW_SIZE_MAX, 2, (BELOW_SIZE_MAX, 2))],
+)  # fmt: skip
+def test_set_stats_sizes_clamps_into_the_valid_range(
+    tmp_path: Path, grid: int, pane: int, stored: tuple[int, int]
+) -> None:
+    """A collapsed pane (0) is kept as 1 px, so the restored splitter keeps it collapsed."""
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    s.set_stats_sizes(grid, pane)
+    assert s.stats_sizes() == stored
+    s.sync()
+    assert read_in_subprocess(ini)["stats_sizes"] == list(stored)
+
+
+@pytest.mark.parametrize(
+    ("setter", "args"),
+    [
+        ("set_dataset_tab", ("Image",)),
+        ("set_dataset_tab", ("images",)),
+        ("set_image_colormap", ("jet",)),
+        ("set_image_colormap", ("Viridis",)),
+        ("set_image_colormap", (None,)),
+        ("set_image_contrast", ("visible",)),
+        ("set_image_contrast", ("custom",)),
+        ("set_image_contrast", ("Auto",)),
+        ("set_image_controls", (220.0, False)),
+        ("set_image_controls", ("220", False)),
+        ("set_image_controls", (True, False)),
+        ("set_stats_sizes", (600.0, 160)),
+        ("set_stats_sizes", (600, "160")),
+        ("set_stats_sizes", (None, 160)),
+        ("set_data_export_dir", ("relative/folder",)),
+        ("set_data_export_dir", ("/bad\0path",)),
+        ("set_data_export_dir", (None,)),
+        ("set_data_export_dir", (Path("/tmp"),)),
+        ("set_export_format", ("xlsx",)),
+        ("set_export_format", ("CSV",)),
+        ("set_export_format", (None,)),
+    ],
+)
+def test_m5a_setters_refuse_bad_values(
+    settings: Settings, setter: str, args: tuple[Any, ...]
+) -> None:
+    with pytest.raises(ValueError, match=r"unknown|invalid|outside"):
+        getattr(settings, setter)(*args)
+    settings.sync()
+    assert read_in_subprocess(settings.path) == DEFAULTS  # nothing was written
+
+
+def test_m5a_setters_accept_numpy_values(settings: Settings) -> None:
+    settings.set_image_controls(np.int16(200), np.bool_(True))  # type: ignore[arg-type]
+    settings.set_stats_sizes(np.intp(500), np.int64(250))  # type: ignore[arg-type]
+    settings.set_image_colormap(np.str_("magma"))  # type: ignore[arg-type]
+    settings.set_export_format(np.str_("npy"))  # type: ignore[arg-type]
+    settings.set_export_header(np.bool_(False))  # type: ignore[arg-type]
+    settings.sync()
+    got = read_in_subprocess(settings.path)
+    assert got["image_controls"] == [200, True]
+    assert got["stats_sizes"] == [500, 250]
+    assert got["image_colormap"] == "magma"
+    assert got["export_format"] == "npy"
+    assert got["export_header"] is False
+
+
+def test_data_export_dir_is_its_own_existing_folder(tmp_path: Path) -> None:
+    """``export/dir`` (data exports) and ``plot/export_dir`` (PNG exports) are separate keys;
+    each reads as ``""`` once its folder is gone (the dialog then starts in Documents)."""
+    ini = tmp_path / "settings.ini"
+    data_folder = tmp_path / "csv"
+    png_folder = tmp_path / "png"
+    data_folder.mkdir()
+    png_folder.mkdir()
+    s = Settings(ini)
+    s.set_data_export_dir(str(data_folder))
+    assert (s.data_export_dir(), s.export_dir()) == (str(data_folder), "")
+    s.set_export_dir(str(png_folder))
+    assert (s.data_export_dir(), s.export_dir()) == (str(data_folder), str(png_folder))
+    s.sync()
+    got = read_in_subprocess(ini)
+    assert (got["data_export_dir"], got["export_dir"]) == (str(data_folder), str(png_folder))
+    lines = ini.read_text("utf-8").splitlines()
+    assert f"dir={data_folder}" in lines
+    assert f"export_dir={png_folder}" in lines
+    data_folder.rmdir()  # gone since it was chosen
+    assert (s.data_export_dir(), s.export_dir()) == ("", str(png_folder))
+    data_folder.write_text("now a file", encoding="utf-8")
+    assert s.data_export_dir() == ""
+    data_folder.unlink()
+    data_folder.mkdir()  # back again: remembered
+    assert Settings(ini).data_export_dir() == str(data_folder)
+    s.set_data_export_dir("")  # forget it
+    assert s.data_export_dir() == ""
+    assert s.export_dir() == str(png_folder)
+
+
+def test_m5a_keys_of_a_corrupt_file_read_as_defaults(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    ini.write_bytes(b"[image\ncolormap=gray\n[export\nformat=npy\n[center\ndataset_tab=image\n")
+    s = Settings(ini)
+    assert not s.status_ok()
+    assert _read_back_m5a(s) == {"dataset_tab": "data", **M5A_DEFAULTS}
+
+
+def test_image_colormap_names_match_the_image_model() -> None:
+    """The stored colormap names are the Image tab's ``ColormapName`` (``ui/image/model.py``,
+    Milestone 5a wave 2; skipped until it exists)."""
+    model = pytest.importorskip("tinyh5.ui.image.model")
+    assert get_args(ImageColormap) == get_args(model.ColormapName.__value__)
+    assert set(get_args(ImageColormap)) == set(model.COLORMAP_TEXTS)
+    assert set(get_args(ImageContrast)) < set(model.CONTRAST_TEXTS)

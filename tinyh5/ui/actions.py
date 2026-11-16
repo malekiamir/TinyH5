@@ -1,5 +1,6 @@
 """Every command of the main window as one ``QAction`` (contract 4.16, section 6; Milestone 3
-contract 4.7 and 6.1; Milestone 4 contract 4.5.4 and 6.1). UI thread.
+contract 4.7 and 6.1; Milestone 4 contract 4.5.4 and 6.1; Milestone 5a contract section 6). UI
+thread.
 
 :class:`ActionRegistry` creates the actions, gives each its explicit shortcuts for the platform
 it is built for, builds the menu bar, the tree's context menu and the data grid's context menu
@@ -23,15 +24,17 @@ handlers: the main window connects each action's ``triggered`` signal.
 * **Menu roles**: ``NoRole`` everywhere except Quit (``QuitRole``) and About (``AboutRole``):
   the default ``TextHeuristicRole`` moves items whose text looks like "Settings…", "Quit" or
   "About" on macOS [H13].
-* **Menu bar**: File, Edit, Go, View, Data, Plot, Help. On macOS one parentless
+* **Menu bar**: File, Edit, Go, View, Data, Plot, Image, Help. On macOS one parentless
   ``QMenuBar(None)``, which cocoa makes the native menu bar and which survives while no window is
   open [H13]; elsewhere ``window.menuBar()``.
-* Every entry of every menu and of the context menus (tree, data grid, plot) is a registry
-  action (the "Open Recent" items are the one generated family, exempt from shortcuts like the
-  :data:`SHORTCUT_EXEMPT` ids: M2's five, the Number Format radios, :data:`DATA_FORMAT_IDS`, the
-  plot's Chart Type and Complex Part radios, :data:`PLOT_RADIO_IDS`, and Clear Plot Cache…,
-  reached like the theme radios through the menu bar, ⌃F2 on macOS and Alt mnemonics elsewhere;
-  the radios also through Cycle Chart Type and Cycle Complex Part).
+* Every entry of every menu and of the context menus (tree, data grid, plot, image) is a
+  registry action (the "Open Recent" items are the one generated family, exempt from shortcuts
+  like the :data:`SHORTCUT_EXEMPT` ids: M2's five, the Number Format radios,
+  :data:`DATA_FORMAT_IDS`, the plot's Chart Type and Complex Part radios, :data:`PLOT_RADIO_IDS`,
+  Clear Plot Cache…, the image's Colormap and Contrast radios, :data:`IMAGE_RADIO_IDS`, and
+  Square Pixels, reached like the theme radios through the menu bar, ⌃F2 on macOS and Alt
+  mnemonics elsewhere; the radios also through Cycle Chart Type, Cycle Complex Part, Cycle
+  Colormap and Cycle Contrast, Square Pixels also through the image's context menu).
 * **Checked states**: the theme radios follow :meth:`ActionRegistry.set_theme_preference`, the
   Number Format radios :meth:`ActionRegistry.set_number_format`, Pin Index Column
   :meth:`ActionRegistry.set_index_pinned`, Play Slices ``ActionContext.grid_playing``, the Chart
@@ -47,6 +50,18 @@ handlers: the main window connects each action's ``triggered`` signal.
   :data:`LOG_X_HISTOGRAM_TIP`, 4.6); the pure helpers :func:`chart_for_radio`,
   :func:`part_for_radio`, :func:`cycled_chart`, :func:`cycled_part` and :func:`stepped_bins` give
   the radios' values and the next values of the Cycle and Bins actions.
+* **Milestone 5a** (section 6): Show Image (enabled for datasets with an Image tab) and Show
+  Column Statistics (checkable, persisted by the window) in View, Export Data… first in Data and
+  in the grid's context menus, the Image menu between Plot and Help (Plot's Zoom In, Zoom Out
+  and Reset Zoom and Data's slice actions act on the Image tab when it is shown, 6.1), the
+  image's own context menu (:meth:`ActionRegistry.image_context_menu`), the image fields of
+  :class:`ActionContext` and their enablement (6.3). The Colormap and Contrast radios follow
+  :meth:`ActionRegistry.set_image_colormap` and :meth:`ActionRegistry.set_image_contrast`;
+  :func:`colormap_for_radio` and :func:`contrast_for_radio` give their values; the window sets
+  Show Color Bar, Square Pixels (per dataset, default ``ImageOpened.square``) and Show Column
+  Statistics with ``action(...).setChecked``. None of the image keys of 6.4 (R, Home, 1, +, =,
+  -, arrows, Shift+arrows, Page Up/Down, Return, Enter, Escape, Menu, Shift+F10) is a window
+  sequence: the canvas handles them itself (rule 0.20).
 """
 
 from __future__ import annotations
@@ -68,8 +83,16 @@ from tinyh5.core.stats import BIN_CHOICES, snap_bins
 from tinyh5.services.cells import SEPARATORS, FloatMode, IntMode, NumberFormat
 from tinyh5.services.describe import display_text
 from tinyh5.services.plot_types import MAX_SERIES, ChartType
-from tinyh5.services.settings import DEFAULT_PIN_INDEX, FLOAT_DECIMALS_MAX
+from tinyh5.services.settings import (
+    DEFAULT_IMAGE_COLORBAR,
+    DEFAULT_IMAGE_COLORMAP,
+    DEFAULT_IMAGE_CONTRAST,
+    DEFAULT_PIN_INDEX,
+    DEFAULT_STATS_PANE,
+    FLOAT_DECIMALS_MAX,
+)
 from tinyh5.services.types import Kind
+from tinyh5.ui.image.model import COLORMAP_TEXTS, CONTRAST_TEXTS, ColormapName, ContrastMode
 from tinyh5.ui.theme.icons import IconSet
 from tinyh5.ui.tree.model import RowRef, RowState
 
@@ -77,6 +100,9 @@ __all__ = [
     "ACTION_IDS",
     "DATA_FORMAT_IDS",
     "GRID_COLUMN_ACTION_IDS",
+    "IMAGE_COLORMAP_IDS",
+    "IMAGE_CONTRAST_IDS",
+    "IMAGE_RADIO_IDS",
     "LOG_X_HISTOGRAM_TIP",
     "PLOT_COMPLEX_IDS",
     "PLOT_RADIO_IDS",
@@ -88,6 +114,8 @@ __all__ = [
     "GridArea",
     "Preference",
     "chart_for_radio",
+    "colormap_for_radio",
+    "contrast_for_radio",
     "cycled_chart",
     "cycled_number_format",
     "cycled_part",
@@ -173,6 +201,31 @@ PLOT_RADIO_IDS: Final[tuple[str, ...]] = PLOT_TYPE_IDS + PLOT_COMPLEX_IDS
 LOG_X_HISTOGRAM_TIP: Final = "Histogram bins are evenly spaced, so this axis stays linear."
 
 
+# --------------------------------------------------------------------------- Image radios
+#: (action id, colormap) of Image > Colormap, in menu order (M5a 6.1); the texts are the image
+#: model's ``COLORMAP_TEXTS`` ("Viridis", "Magma", "Gray", "Blue–White–Red").
+_COLORMAP_RADIOS: Final[tuple[tuple[str, ColormapName], ...]] = (
+    ("image.cmap_viridis", "viridis"),
+    ("image.cmap_magma", "magma"),
+    ("image.cmap_gray", "gray"),
+    ("image.cmap_diverging", "diverging"),
+)
+#: (action id, contrast mode) of Image > Contrast, in menu order (M5a 6.1); the texts are the
+#: image model's ``CONTRAST_TEXTS`` ("Auto (1–99 %)", "Min to Max", "Visible Area", "Custom").
+_CONTRAST_RADIOS: Final[tuple[tuple[str, ContrastMode], ...]] = (
+    ("image.contrast_auto", "auto"),
+    ("image.contrast_minmax", "minmax"),
+    ("image.contrast_visible", "visible"),
+    ("image.contrast_custom", "custom"),
+)
+#: The Colormap radio ids (M5a 6.1), in menu order.
+IMAGE_COLORMAP_IDS: Final[tuple[str, ...]] = tuple(r[0] for r in _COLORMAP_RADIOS)
+#: The Contrast radio ids (M5a 6.1), in menu order.
+IMAGE_CONTRAST_IDS: Final[tuple[str, ...]] = tuple(r[0] for r in _CONTRAST_RADIOS)
+#: Every image radio id (M5a 6.1), all exempt from shortcuts like the plot's radios (11.1 #11).
+IMAGE_RADIO_IDS: Final[tuple[str, ...]] = IMAGE_COLORMAP_IDS + IMAGE_CONTRAST_IDS
+
+
 def chart_for_radio(action_id: str) -> ChartType:
     """The chart type a Chart Type radio chooses. ``KeyError`` for another id."""
     for radio_id, chart, _text in _TYPE_RADIOS:
@@ -186,6 +239,22 @@ def part_for_radio(action_id: str) -> Selector:
     for radio_id, part, _text in _COMPLEX_RADIOS:
         if radio_id == action_id:
             return part
+    raise KeyError(action_id)
+
+
+def colormap_for_radio(action_id: str) -> ColormapName:
+    """The colormap an Image > Colormap radio chooses. ``KeyError`` for another id."""
+    for radio_id, name in _COLORMAP_RADIOS:
+        if radio_id == action_id:
+            return name
+    raise KeyError(action_id)
+
+
+def contrast_for_radio(action_id: str) -> ContrastMode:
+    """The contrast mode an Image > Contrast radio chooses. ``KeyError`` for another id."""
+    for radio_id, mode in _CONTRAST_RADIOS:
+        if radio_id == action_id:
+            return mode
     raise KeyError(action_id)
 
 
@@ -276,10 +345,12 @@ def number_format_radio_ids(fmt: NumberFormat) -> tuple[str, ...]:
 
 
 # --------------------------------------------------------------------------- shortcuts
-#: Actions without a shortcut (contract 4.16; M3 6.1; M4 6.1): reached through the menu (⌃F2
-#: menu-bar access on macOS, Alt mnemonics elsewhere), the status-bar button, the platform
-#: convention or, for the plot radios, Cycle Chart Type and Cycle Complex Part. Clear Plot Cache…
-#: is rare and destructive, like Restart Background Worker (11.1 #19).
+#: Actions without a shortcut (contract 4.16; M3 6.1; M4 6.1; M5a 6.1): reached through the menu
+#: (⌃F2 menu-bar access on macOS, Alt mnemonics elsewhere), the status-bar button, the platform
+#: convention or, for the plot radios, Cycle Chart Type and Cycle Complex Part, for the image
+#: radios Cycle Colormap and Cycle Contrast. Clear Plot Cache… is rare and destructive, like
+#: Restart Background Worker (11.1 #19); Square Pixels is a menu toggle like the radios (M5a
+#: 11.1 #11).
 SHORTCUT_EXEMPT: Final = (
     frozenset(
         {
@@ -293,6 +364,8 @@ SHORTCUT_EXEMPT: Final = (
     | frozenset(DATA_FORMAT_IDS)
     | frozenset(PLOT_RADIO_IDS)
     | {"plot.clear_cache"}
+    | frozenset(IMAGE_RADIO_IDS)
+    | {"image.square_pixels"}
 )
 #: ``objectName`` of the generated "Open Recent" items (their ``data()`` is the path).
 RECENT_ACTION_NAME: Final = "file.recent"
@@ -317,9 +390,9 @@ _FILE_ROWS: Final = frozenset({Kind.FILE, Kind.FILE_OPENING, Kind.FILE_ERROR})
 
 @dataclass(frozen=True, slots=True)
 class ActionContext:
-    """What the enablement rules look at (contract 4.16; M3 4.7; M4 4.5.4). M2's fields keep
-    their order; ``row_state`` and ``expanded`` and every Milestone 3 and 4 field are additive,
-    with defaults."""
+    """What the enablement rules look at (contract 4.16; M3 4.7; M4 4.5.4; M5a 6.3). M2's fields
+    keep their order; ``row_state`` and ``expanded`` and every Milestone 3, 4 and 5a field are
+    additive, with defaults."""
 
     selected: RowRef | None  #: current tree row (None: nothing selected)
     file_open: bool  #: the selected row's file is open (not opening, not failed)
@@ -363,6 +436,17 @@ class ActionContext:
     grid_column_x: bool = False  #: the current column is X-capable
     grid_plot_columns: int = 0  #: PlotSelection.count (plottable columns only)
     grid_matrix: bool = False  #: 2-D or N-D non-compound (Plot Row)
+    # Milestone 5a (6.3)
+    image_available: bool = False  #: the selected dataset has an Image tab
+    image_shown: bool = False  #: the Image tab shows the selected dataset
+    image_ready: bool = False  #: the canvas exists and the phase is building, ready or stopped
+    image_focus: bool = False  #: focus is on a part of the image (canvas, controls, banners)
+    image_rgb: bool = False  #: the image is RGB or RGBA (shown as stored: no colormap, contrast)
+    image_complex: bool = False  #: the image's values are complex (Cycle Complex Part applies)
+    image_stack: bool = False  #: the image is a stack (a slice slider)
+    image_pixel: bool = False  #: a pixel of the image is selected
+    stats_focus: bool = False  #: focus is on the Column Statistics pane
+    export_ready: bool = False  #: the selected dataset's grid is open and ready (Export Data…)
 
 
 EMPTY_CONTEXT: Final = ActionContext(
@@ -435,7 +519,15 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         ("Alt+Shift+U",),
         checkable=True,
     ),
+    _Spec(  # Milestone 5a, 6.1
+        "view.column_stats",
+        "Show Column Statistics",
+        ("Ctrl+Alt+S",),
+        ("Ctrl+Shift+S",),
+        checkable=True,
+    ),
     _Spec("view.center_summary", "Show Summary", ("Ctrl+Alt+0",), ("Alt+0",)),
+    _Spec("view.center_image", "Show Image", ("Ctrl+Alt+3",), ("Alt+3",)),  # Milestone 5a
     _Spec("view.focus_tree", "Focus Tree", ("Ctrl+1",), ("Ctrl+1",)),
     _Spec("view.focus_center", "Focus Center", ("Ctrl+2",), ("Ctrl+2",)),
     _Spec("view.focus_inspector", "Focus Inspector", ("Ctrl+3",), ("Ctrl+3",)),
@@ -457,6 +549,7 @@ _SPECS: Final[tuple[_Spec, ...]] = (
     ),
     _Spec("view.memory", "Show Memory Details", ("Ctrl+Shift+M",), ("Ctrl+Shift+M",)),
     _Spec("view.restart_worker", "Restart Background Worker", (), (), "refresh"),
+    _Spec("data.export", "Export Data…", ("Ctrl+E",), ("Ctrl+E",)),  # Milestone 5a, 6.1
     _Spec("data.show_value", "Show Full Value", ("Ctrl+Alt+V",), ("Alt+Shift+V",)),
     _Spec("data.prev_slice", "Previous Slice", ("Ctrl+Alt+Up",), ("Alt+Shift+Up",)),
     _Spec("data.next_slice", "Next Slice", ("Ctrl+Alt+Down",), ("Alt+Shift+Down",)),
@@ -542,6 +635,40 @@ _SPECS: Final[tuple[_Spec, ...]] = (
     ),
     _Spec("plot.add_dataset", "Add Dataset…", ("Ctrl+Alt+A",), ("Ctrl+Shift+A",)),
     _Spec("plot.clear_cache", "Clear Plot Cache…", (), ()),
+    # Milestone 5a, 6.1: the Image menu (its zoom and slice entries are Plot's and Data's)
+    _Spec("image.actual_pixels", "Actual Pixels", ("Ctrl+Alt+Z",), ("Alt+Shift+Z",)),
+    _Spec("image.square_pixels", "Square Pixels", (), (), checkable=True),
+    *(
+        _Spec(radio_id, COLORMAP_TEXTS[name], (), (), checkable=True)
+        for radio_id, name in _COLORMAP_RADIOS
+    ),
+    _Spec("image.cycle_colormap", "Cycle Colormap", ("Ctrl+Alt+Shift+K",), ("Ctrl+Shift+K",)),
+    *(
+        _Spec(radio_id, CONTRAST_TEXTS[mode], (), (), checkable=True)
+        for radio_id, mode in _CONTRAST_RADIOS
+    ),
+    _Spec("image.cycle_contrast", "Cycle Contrast", ("Ctrl+Alt+Shift+N",), ("Ctrl+Shift+N",)),
+    _Spec(
+        "image.auto_contrast_visible",
+        "Fit Contrast to Visible Area",
+        ("Ctrl+Alt+Shift+V",),
+        ("Ctrl+Shift+V",),
+    ),
+    _Spec(
+        "image.colorbar",
+        "Show Color Bar",
+        ("Ctrl+Alt+Shift+G",),
+        ("Ctrl+Shift+G",),
+        checkable=True,
+    ),
+    _Spec("image.cycle_complex", "Cycle Complex Part", ("Ctrl+Alt+Shift+U",), ("Alt+Shift+Q",)),
+    _Spec(
+        "image.show_in_data",
+        "Show Pixel in Data",
+        ("Ctrl+Alt+Shift+Return",),
+        ("Ctrl+Shift+Return",),
+    ),
+    _Spec("image.export_png", "Export Image as PNG…", ("Ctrl+Alt+Shift+I",), ("Ctrl+Shift+I",)),
     _Spec("tree.toggle", "Expand", ("Space",), ("Space",), tree=True),
     _Spec("tree.activate", "Open", ("Return", "Enter"), ("Return", "Enter"), tree=True),
     _Spec("help.about", "About TinyH5", (), (), role=_R.AboutRole),
@@ -585,6 +712,20 @@ _NEEDS_PLOT_READY: Final = (
 )
 _PLOT_EXPORTS: Final = ("plot.export_png", "plot.export_svg", "plot.export_csv")
 _BINS: Final = ("plot.more_bins", "plot.fewer_bins")
+# Milestone 5a (6.3)
+#: Plot's zoom actions also act on a ready image (M4 rule, or ``image_ready``).
+_ZOOMS: Final = ("plot.reset_zoom", "plot.zoom_in", "plot.zoom_out")
+_NEEDS_IMAGE_READY: Final = ("image.actual_pixels", "image.square_pixels", "image.export_png")
+#: Colormap, contrast and color bar: a ready image that is not RGB (colour images are shown as
+#: stored, 5.1).
+_NEEDS_IMAGE_MAPPED: Final = (
+    "image.cycle_colormap",
+    *IMAGE_COLORMAP_IDS,
+    "image.colorbar",
+    "image.cycle_contrast",
+    *IMAGE_CONTRAST_IDS,
+    "image.auto_contrast_visible",
+)
 
 
 def _is_mac(platform: str) -> bool:
@@ -660,6 +801,17 @@ class ActionRegistry(QObject):
         self._plot_groups = [self._radio_group(PLOT_TYPE_IDS), self._radio_group(PLOT_COMPLEX_IDS)]
         self._actions["plot.type_line"].setChecked(True)
         self.set_plot_part(Selector.ABS)
+        # Milestone 5a: the image radios show the settings' defaults until the window sets the
+        # shown image's; Show Color Bar and Show Column Statistics likewise (the window sets
+        # their persisted values, as for Pin Index Column)
+        self._image_groups = [
+            self._radio_group(IMAGE_COLORMAP_IDS),
+            self._radio_group(IMAGE_CONTRAST_IDS),
+        ]
+        self.set_image_colormap(DEFAULT_IMAGE_COLORMAP)
+        self.set_image_contrast(DEFAULT_IMAGE_CONTRAST)
+        self._actions["image.colorbar"].setChecked(DEFAULT_IMAGE_COLORBAR)
+        self._actions["view.column_stats"].setChecked(DEFAULT_STATS_PANE)
         self.update_state(EMPTY_CONTEXT)
 
     def _radio_group(self, action_ids: Iterable[str]) -> QActionGroup:
@@ -704,8 +856,9 @@ class ActionRegistry(QObject):
     # ------------------------------------------------------------------ menus
     def build_menu_bar(self, window: QMainWindow) -> QMenuBar:
         """File, Edit, Go, View (Theme submenu), Data (Number Format submenu), Plot (Chart Type
-        and Complex Part submenus) and Help. macOS: a parentless ``QMenuBar`` (native, survives
-        without a window) [H13]; elsewhere ``window.menuBar()``."""
+        and Complex Part submenus), Image (Colormap and Contrast submenus) and Help. macOS: a
+        parentless ``QMenuBar`` (native, survives without a window) [H13]; elsewhere
+        ``window.menuBar()``."""
         if self._menubar is not None:
             return self._menubar
         bar = QMenuBar(None) if _is_mac(self._platform) else window.menuBar()
@@ -762,7 +915,9 @@ class ActionRegistry(QObject):
             "view.center_data",
             "view.center_plot",
             "view.data_below",
+            "view.column_stats",  # M5a 6.2: after Show Data Below Plot
             "view.center_summary",
+            "view.center_image",  # M5a 6.2: after Show Summary
         ):
             view_menu.addAction(a[action_id])
         view_menu.addSeparator()
@@ -791,6 +946,7 @@ class ActionRegistry(QObject):
 
         self._build_data_menu(bar.addMenu("&Data"))
         self._build_plot_menu(bar.addMenu("&Plot"))
+        self._build_image_menu(bar.addMenu("&Image"))
 
         help_menu = bar.addMenu("&Help")
         help_menu.setObjectName("menuHelp")
@@ -801,9 +957,12 @@ class ActionRegistry(QObject):
         return bar
 
     def _build_data_menu(self, data_menu: QMenu) -> None:
-        """M3 6.1's Data entries in the table's order, the Number Format submenu last."""
+        """Export Data… first (M5a 6.2), then M3 6.1's Data entries in the table's order, the
+        Number Format submenu last."""
         a = self._actions
         data_menu.setObjectName("menuData")
+        data_menu.addAction(a["data.export"])
+        data_menu.addSeparator()
         data_menu.addAction(a["data.show_value"])
         data_menu.addSeparator()
         for action_id in ("data.prev_slice", "data.next_slice", "data.play", "data.swap_dims"):
@@ -866,6 +1025,49 @@ class ActionRegistry(QObject):
         plot_menu.addSeparator()
         plot_menu.addAction(a["plot.clear_cache"])
 
+    def _build_image_menu(self, image_menu: QMenu) -> None:
+        """M5a 6.2's Image menu: Zoom In, Zoom Out, Reset Zoom (the plot's actions, acting on
+        the shown image), Actual Pixels, Square Pixels; the Colormap submenu and Cycle Colormap,
+        the Contrast submenu and Cycle Contrast, Fit Contrast to Visible Area, Show Color Bar,
+        Cycle Complex Part; Data's Previous Slice, Next Slice and Play Slices; Show Pixel in
+        Data and Export Image as PNG…."""
+        a = self._actions
+        image_menu.setObjectName("menuImage")
+        for action_id in (
+            "plot.zoom_in",
+            "plot.zoom_out",
+            "plot.reset_zoom",
+            "image.actual_pixels",
+            "image.square_pixels",
+        ):
+            image_menu.addAction(a[action_id])
+        image_menu.addSeparator()
+        self._radio_menu(image_menu, "&Colormap", "menuColormap", IMAGE_COLORMAP_IDS)
+        image_menu.addAction(a["image.cycle_colormap"])
+        self._radio_menu(image_menu, "Co&ntrast", "menuContrast", IMAGE_CONTRAST_IDS)
+        for action_id in (
+            "image.cycle_contrast",
+            "image.auto_contrast_visible",
+            "image.colorbar",
+            "image.cycle_complex",
+        ):
+            image_menu.addAction(a[action_id])
+        image_menu.addSeparator()
+        for action_id in _NEEDS_SLIDERS:
+            image_menu.addAction(a[action_id])
+        image_menu.addSeparator()
+        image_menu.addAction(a["image.show_in_data"])
+        image_menu.addAction(a["image.export_png"])
+
+    def _radio_menu(self, menu: QMenu, title: str, name: str, action_ids: Iterable[str]) -> QMenu:
+        """A submenu of ``menu`` holding the radio actions ``action_ids`` (shared with every
+        other menu that holds them; their group stays exclusive)."""
+        sub = menu.addMenu(title)
+        sub.setObjectName(name)
+        for action_id in action_ids:
+            sub.addAction(self._actions[action_id])
+        return sub
+
     def context_menu(self, ref: RowRef, parent: QWidget) -> QMenu:
         """The tree's context menu for ``ref`` (contract 4.6), registry actions only. The
         caller shows it with ``popup()`` (never ``exec()``); it deletes itself when closed.
@@ -915,12 +1117,13 @@ class ActionRegistry(QObject):
 
     def grid_context_menu(self, area: GridArea, parent: QWidget) -> QMenu:
         """The data grid's context menu for a right-click (or Menu / Shift+F10) on ``area``
-        (M3 4.7, M4 4.5.4), registry actions only: cells: Copy, Copy with Headers, Copy as Code,
-        Show Full Value, then Plot and Plot Selected, then the column entries and Pin Index
-        Column; header: Plot, Plot Selected and Use Column as X Axis, then the column entries
-        (Hide Column … Show Times as Numbers); index: Plot Row (on a matrix, the last
-        :meth:`update_state`'s ``grid_matrix``), then Select All and Pin Index Column; corner:
-        Select All and Pin Index Column. The grid has made the clicked cell current first
+        (M3 4.7, M4 4.5.4, M5a 6.2), registry actions only: cells: Copy, Copy with Headers, Copy
+        as Code, Show Full Value, then Plot, Plot Selected and Export Data…, then the column
+        entries and Pin Index Column; header: Plot, Plot Selected, Export Data… and Use Column
+        as X Axis, then the column entries (Hide Column … Show Times as Numbers); index: Plot
+        Row (on a matrix, the last :meth:`update_state`'s ``grid_matrix``), then Export Data…,
+        Select All and Pin Index Column; corner: Select All and Pin Index Column. The grid has
+        made the clicked cell current first
         (4.4.7), so the entries act on it; their enabled states follow the last
         :meth:`update_state`. The caller shows the menu with ``popup()`` (never ``exec()``); it
         deletes itself when closed. ``ValueError`` for an unknown area."""
@@ -936,14 +1139,14 @@ class ActionRegistry(QObject):
                 menu.addAction(a[action_id])
             menu.addAction(a["data.show_value"])
             menu.addSeparator()
-            menu.addAction(a["plot.plot"])
-            menu.addAction(a["plot.plot_selected"])
+            for action_id in ("plot.plot", "plot.plot_selected", "data.export"):
+                menu.addAction(a[action_id])
             menu.addSeparator()
             for action_id in GRID_COLUMN_ACTION_IDS:
                 menu.addAction(a[action_id])
             menu.addAction(a["data.pin_index"])
         elif area == "header":
-            for action_id in ("plot.plot", "plot.plot_selected", "plot.use_as_x"):
+            for action_id in ("plot.plot", "plot.plot_selected", "data.export", "plot.use_as_x"):
                 menu.addAction(a[action_id])
             menu.addSeparator()
             for action_id in GRID_COLUMN_ACTION_IDS:
@@ -952,6 +1155,8 @@ class ActionRegistry(QObject):
             if area == "index" and self._context.grid_matrix:
                 menu.addAction(a["plot.plot_row"])
                 menu.addSeparator()
+            if area == "index":
+                menu.addAction(a["data.export"])
             menu.addAction(a["data.select_all"])
             menu.addAction(a["data.pin_index"])
         return menu
@@ -979,6 +1184,33 @@ class ActionRegistry(QObject):
                 menu.addSeparator()
             for action_id in group:
                 menu.addAction(a[action_id])
+        return menu
+
+    def image_context_menu(self, parent: QWidget) -> QMenu:
+        """The image's context menu (right-click, Menu or Shift+F10 on the canvas; M5a 6.2,
+        objectName ``imageContextMenu``), registry actions only: Reset Zoom, Zoom In, Zoom Out,
+        Actual Pixels, Square Pixels; the Colormap and Contrast submenus, Fit Contrast to
+        Visible Area, Show Color Bar; Show Pixel in Data, Copy; Export Image as PNG…. Enabled
+        and checked states follow the last :meth:`update_state` and the window. The caller
+        shows the menu with ``popup()`` (never ``exec()``); it deletes itself (and its
+        submenus, its children) when closed."""
+        menu = QMenu(parent)
+        menu.setObjectName("imageContextMenu")
+        menu.setAccessibleName("Image actions")
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        a = self._actions
+        for action_id in (*_ZOOMS, "image.actual_pixels", "image.square_pixels"):
+            menu.addAction(a[action_id])
+        menu.addSeparator()
+        self._radio_menu(menu, "&Colormap", "imageColormapMenu", IMAGE_COLORMAP_IDS)
+        self._radio_menu(menu, "Co&ntrast", "imageContrastMenu", IMAGE_CONTRAST_IDS)
+        menu.addAction(a["image.auto_contrast_visible"])
+        menu.addAction(a["image.colorbar"])
+        menu.addSeparator()
+        menu.addAction(a["image.show_in_data"])
+        menu.addAction(a["edit.copy"])
+        menu.addSeparator()
+        menu.addAction(a["image.export_png"])
         return menu
 
     def set_recent(self, paths: Sequence[str]) -> None:
@@ -1018,10 +1250,29 @@ class ActionRegistry(QObject):
                 self._actions[radio_id].setChecked(True)
                 return
 
+    def set_image_colormap(self, name: ColormapName | str) -> None:
+        """Check the Colormap radio of ``name`` (the shown image's colormap, after a radio, a
+        Cycle Colormap or a new image). A name no radio has changes nothing. Emits no
+        ``triggered``."""
+        for radio_id, radio_name in _COLORMAP_RADIOS:
+            if radio_name == name:
+                self._actions[radio_id].setChecked(True)
+                return
+
+    def set_image_contrast(self, mode: ContrastMode | str) -> None:
+        """Check the Contrast radio of ``mode`` (the shown image's contrast mode, after a
+        radio, a Cycle Contrast, typed Low/High values or a new image). A mode no radio has
+        changes nothing. Emits no ``triggered``."""
+        for radio_id, radio_mode in _CONTRAST_RADIOS:
+            if radio_mode == mode:
+                self._actions[radio_id].setChecked(True)
+                return
+
     # ------------------------------------------------------------------ enablement
     def update_state(self, ctx: ActionContext) -> None:
-        """Enable each action by the tables of contract 4.16, M3 4.7 and M4 4.5.4 (Collapse All
-        also only while not filtering), set the row-dependent texts, Play Slices' checked state,
+        """Enable each action by the tables of contract 4.16, M3 4.7, M4 4.5.4 and M5a 6.3
+        (Collapse All also only while not filtering), set the row-dependent texts, Play Slices'
+        checked state (``grid_playing``: the window sets it for the shown grid or image stack),
         the Chart Type radio of the chart drawn (``plot_kind``) and Logarithmic X Axis's
         tooltip (4.6: on a histogram it says why it is disabled)."""
         self._context = ctx
@@ -1075,10 +1326,19 @@ class ActionRegistry(QObject):
             "plot.show_in_data": ctx.plot_point,
             "plot.right_axis": ctx.plot_series >= 2 and ctx.plot_kind == "line",
             "plot.clear_cache": ctx.plot_cache_known,
+            # Milestone 5a (6.3); view.column_stats is always enabled
+            "view.center_image": ctx.image_available,
+            "data.export": ctx.export_ready,
+            "image.cycle_complex": ctx.image_ready and ctx.image_complex,
+            "image.show_in_data": ctx.image_pixel,
         }
-        # Copy: M3's rule, or a selected point, bar or bin of the focused plot (its readout)
-        enabled["edit.copy"] = enabled["edit.copy"] or (
-            ctx.plot_focus and (ctx.plot_point or ctx.plot_bin)
+        # Copy: M3's rule, or a selected point, bar or bin of the focused plot (its readout), or
+        # the focused image's selected pixel, or the focused statistics pane (its table)
+        enabled["edit.copy"] = (
+            enabled["edit.copy"]
+            or (ctx.plot_focus and (ctx.plot_point or ctx.plot_bin))
+            or (ctx.image_focus and ctx.image_pixel)
+            or ctx.stats_focus
         )
         for action_id in _ROW_OF_OPEN_FILE:
             enabled[action_id] = row_of_open
@@ -1086,10 +1346,16 @@ class ActionRegistry(QObject):
             enabled[action_id] = ctx.files >= 1
         for action_id in _NEEDS_GRID:
             enabled[action_id] = ctx.grid_shown
-        for action_id in _NEEDS_SLIDERS:
-            enabled[action_id] = ctx.grid_sliders
+        for action_id in _NEEDS_SLIDERS:  # the grid's slider, or a shown image stack's (6.3)
+            enabled[action_id] = ctx.grid_sliders or (ctx.image_shown and ctx.image_stack)
         for action_id in _NEEDS_PLOT_READY:
             enabled[action_id] = ctx.plot_ready
+        for action_id in _ZOOMS:  # M4's rule, or a ready image (6.3)
+            enabled[action_id] = ctx.plot_ready or ctx.image_ready
+        for action_id in _NEEDS_IMAGE_READY:
+            enabled[action_id] = ctx.image_ready
+        for action_id in _NEEDS_IMAGE_MAPPED:
+            enabled[action_id] = ctx.image_ready and not ctx.image_rgb
         for action_id in _PLOT_EXPORTS:
             enabled[action_id] = ctx.plot_ready and ctx.plot_exportable
         for action_id in _BINS:

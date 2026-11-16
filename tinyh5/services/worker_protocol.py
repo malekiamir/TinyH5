@@ -31,9 +31,26 @@ SET_BUDGET, CLOSE_FILE and SHUTDOWN get none). Reply values by operation:
 * ``M4_RANGE``: a ``plot_types.ViewResult`` (``served=True, exact=True, level=0``); ``spec``
   is a ``plot_types.RangeSpec``.
 
-``SCAN`` and ``M4_RANGE`` are the step jobs of :data:`STEP_OPS`: the child runs them one step
-at a time, interleaved with other jobs (M4 contract 3.7). Like every job they get exactly one
-:class:`WReply`.
+Milestone 5a (contract 3.6, 3.7, 4.2.1, 4.2.5):
+
+* ``EXPORT``: an ``export_types.DataExportDone`` once the part file was synced and moved onto
+  its target with ``os.replace``; ``spec`` is the ``export_types.ExportSpec`` (its
+  ``part_path`` is chosen by the UI process). Its :class:`WProgress` messages carry
+  ``export_types.DataExportProgress``, at most every ``EXPORT_PROGRESS_MS``. A cancelled or
+  failed export deletes its part file in the job's ``finally``;
+* ``IMAGE_OVERVIEW``: an ``image_types.OverviewDone`` (the exact stats and the overview rows
+  not yet sent as partials); ``spec`` is the ``image_types.OverviewSpec``; its progress
+  messages carry ``image_types.OverviewPart`` (finished overview rows, at most every
+  ``OVERVIEW_PARTIAL_MS``);
+* ``IMAGE_REGION``: an ``image_types.RegionResult`` with ``values=None`` and ``route="worker"``
+  (the child never holds a whole region); ``spec`` is the ``image_types.RegionRequest``; each
+  finished band arrives first as one progress message carrying an ``image_types.RegionPart``,
+  never throttled.
+
+``SCAN``, ``M4_RANGE``, ``EXPORT``, ``IMAGE_OVERVIEW`` and ``IMAGE_REGION`` are the step jobs of
+:data:`STEP_OPS`: the child runs them one bounded step at a time, interleaved with other jobs
+(M4 contract 3.7, M5a rule 55). Like every job they get exactly one :class:`WReply`, and a
+client never sends one again to a new process (``worker_client.WORKER_RESTARTED``).
 
 The real worker also sends ``WReply(rid=0, ok=True)`` usage updates after closing files without
 a job (idle close, ``CLOSE_FILE``); no job has rid 0 and ``WorkerClient`` consumes them. It
@@ -74,6 +91,9 @@ class WOp(StrEnum):
     READ_CELL = "read_cell"
     SCAN = "scan"
     M4_RANGE = "m4_range"
+    EXPORT = "export"
+    IMAGE_OVERVIEW = "image_overview"
+    IMAGE_REGION = "image_region"
     CLOSE_FILE = "close_file"
     SET_BUDGET = "set_budget"
     CANCEL = "cancel"
@@ -96,14 +116,19 @@ JOB_OPS: Final = frozenset(
         WOp.READ_CELL,
         WOp.SCAN,
         WOp.M4_RANGE,
+        WOp.EXPORT,
+        WOp.IMAGE_OVERVIEW,
+        WOp.IMAGE_REGION,
         WOp.PING,
     }
 )
-#: Jobs the child runs as resumable steps (a generator per job, M4 contract 3.7); a subset of
-#: :data:`JOB_OPS`. A client must never send one of them again to a new process (one it starts
-#: after ending the old one itself): the job would start over at its first row, so it is failed
-#: with ``worker_client.WORKER_RESTARTED`` instead.
-STEP_OPS: Final = frozenset({WOp.SCAN, WOp.M4_RANGE})
+#: Jobs the child runs as resumable steps (a generator per job, M4 contract 3.7; the export and
+#: the image jobs of M5a 3.7); a subset of :data:`JOB_OPS`. A client must never send one of them
+#: again to a new process (one it starts after ending the old one itself): the job would start
+#: over at its first row, so it is failed with ``worker_client.WORKER_RESTARTED`` instead.
+STEP_OPS: Final = frozenset(
+    {WOp.SCAN, WOp.M4_RANGE, WOp.EXPORT, WOp.IMAGE_OVERVIEW, WOp.IMAGE_REGION}
+)
 #: Operations the child applies as soon as it reads them (no reply).
 CONTROL_OPS: Final = frozenset({WOp.CLOSE_FILE, WOp.SET_BUDGET, WOp.CANCEL, WOp.SHUTDOWN})
 
@@ -135,8 +160,10 @@ class WRequest:
     index: tuple[int, ...] = ()
     #: READ_CELL: the top-level member holding the cell's leaf (empty for a plain dataset)
     fields: tuple[str, ...] = ()
-    #: SCAN: a ``plot_types.ScanSpec``; M4_RANGE: a ``plot_types.RangeSpec`` (plain, picklable
-    #: records); ``None`` for every other operation
+    #: SCAN: a ``plot_types.ScanSpec``; M4_RANGE: a ``plot_types.RangeSpec``; EXPORT: an
+    #: ``export_types.ExportSpec``; IMAGE_OVERVIEW: an ``image_types.OverviewSpec``;
+    #: IMAGE_REGION: an ``image_types.RegionRequest`` (plain, picklable records); ``None`` for
+    #: every other operation
     spec: object = None
 
 
@@ -152,12 +179,15 @@ class WReply:
 
 @dataclass(frozen=True, slots=True, eq=False)
 class WProgress:
-    """A partial result of the running step job ``rid`` (``SCAN``), sent before its one
-    :class:`WReply` and at most once per step (M4 contract 3.7). It answers nothing: the
+    """A partial result of the running step job ``rid`` (a :data:`STEP_OPS` job), sent before
+    its one :class:`WReply` and at most once per step (M4 contract 3.7). It answers nothing: the
     request stays outstanding until its reply."""
 
     rid: int
-    value: object  #: a ``plot_types.ScanPartial``
+    #: SCAN: a ``plot_types.ScanPartial``; EXPORT: an ``export_types.DataExportProgress``;
+    #: IMAGE_OVERVIEW: an ``image_types.OverviewPart``; IMAGE_REGION: an
+    #: ``image_types.RegionPart``
+    value: object
     worker_used: int  #: the child's ``budget.used()`` when the progress was made
     files_open: int  #: open file handles in the child (PING reports them too)
 

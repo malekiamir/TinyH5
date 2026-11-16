@@ -34,6 +34,7 @@ import pytest
 from tests import guard
 from tests.conftest import FixtureStore
 from tests.core import oracles as orc
+from tests.fakes import export as export_fakes
 from tests.fakes import worker as fake_worker
 from tests.services.plain import assert_plain
 from tinyh5.core import decimate as dm
@@ -2199,3 +2200,1141 @@ def test_shutdown_while_a_step_job_lives_frees_it(
     assert _temporaries(cache_dir) == []
     assert h.budget.used() == 0
     assert not _has_slicer(h.loop)
+
+
+# ------------------------------------------------------------------ the export (M5a 3.6, 3.7)
+EXPORT_ROWS = 300_000  # rows of /col one export writes (about 5 MB of CSV)
+
+
+def _reference_export(path: Path, spec: Any, out: Path) -> bytes:
+    """The same export run in process (``export_jobs`` on a Slicer of its own): its bytes."""
+    import dataclasses
+
+    from tinyh5.services import export_jobs as ej
+    from tinyh5.services.export_types import part_path
+
+    budget = MemoryBudget(256 * MiB)
+    slicer = Slicer(budget)
+    other = dataclasses.replace(
+        spec, out_path=str(out), part_path=part_path(str(out), spec.export_id + 10_000, 1)
+    )
+    try:
+        with LocalH5File(path, budget) as handle:
+            state = export_fakes.plan_with_tiles(slicer, handle, other)
+            try:
+                while ej.export_step(state, slicer, handle, check=lambda: None):
+                    pass
+                ej.finish_export(state)
+            finally:
+                ej.abort_export(state)
+    finally:
+        slicer.close()
+    return out.read_bytes()
+
+
+def _parts(folder: Path) -> list[Path]:
+    return sorted(folder.glob("*.tinyh5-part"))
+
+
+def _col_export(path: Path, out: Path, **kw: Any) -> Any:
+    kw.setdefault("rows", (0, EXPORT_ROWS))
+    return export_fakes.export_spec(path, "/col", out, **kw)
+
+
+def test_an_export_runs_in_steps_and_replaces_the_target_last(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An EXPORT is a plan step, bounded steps with throttled ``DataExportProgress``, the sync
+    and the finish as its own last step: the target appears only then, holds the bytes of the
+    in-process export, and no part file or reservation is left."""
+    from tinyh5.services import export_jobs as ej
+    from tinyh5.services.export_types import DataExportDone, DataExportProgress
+
+    monkeypatch.setattr(ej, "EXPORT_PROGRESS_MS", 0.0)
+    path, _ = column
+    out = tmp_path / "col.csv"
+    spec = _col_export(path, out)
+    h = Harness()
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    try:
+        req = h.request(WOp.EXPORT, path, file_key=_key(path), spec=spec)
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the plan: the part file exists, the target does not
+        assert Path(spec.part_path).exists()
+        assert not out.exists()
+        steps = 1
+        while not _replies_for(h.conn, req.rid):
+            if not out.exists():
+                assert Path(spec.part_path).exists()
+            assert h.loop.run_next()
+            steps += 1
+        (reply,) = _replies_for(h.conn, req.rid)
+        assert reply.ok, reply.error
+        done = reply.value
+        assert isinstance(done, DataExportDone)
+        assert (done.export_id, done.rows, done.out_path) == (1, EXPORT_ROWS, str(out))
+        assert done.nbytes == out.stat().st_size
+        assert running.runs() == [req.rid] * steps
+        progress = [p.value for p in h.conn.progress if p.rid == req.rid]
+        assert progress
+        assert all(isinstance(p, DataExportProgress) for p in progress)
+        rows = [p.rows_done for p in progress if isinstance(p, DataExportProgress)]
+        assert rows == sorted(rows)
+        assert h.conn.sent[-1] is reply
+        assert out.read_bytes() == _reference_export(path, spec, tmp_path / "ref.csv")
+        assert _parts(tmp_path) == []
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+def test_an_export_interleaves_with_a_scan_and_a_count(
+    column: tuple[Path, np.ndarray[Any, Any]], wide: Path, tmp_path: Path
+) -> None:
+    """EXPORT, SCAN and COUNT at one priority take turns step by step (M4 3.7)."""
+    path, _ = column
+    out = tmp_path / "col.csv"
+    spec = _col_export(path, out, rows=(0, 1 << 17))
+    h = Harness()
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    try:
+        export = h.request(
+            WOp.EXPORT, path, file_key=_key(path), spec=spec, priority=Priority.METADATA
+        )
+        scan = h.request(
+            WOp.SCAN, path, file_key=_key(path), spec=_col_spec(), priority=Priority.METADATA
+        )
+        count = h.request(WOp.COUNT, wide, group="/wide", priority=Priority.METADATA)
+        _run_until_answered(h, export.rid)
+        _run_until_answered(h, scan.rid)
+        order = running.runs()
+        assert order[:4] == [export.rid, scan.rid, count.rid, export.rid]
+        first_scan_end = max(i for i, r in enumerate(order) if r == scan.rid)
+        assert export.rid in order[order.index(scan.rid) : first_scan_end]
+        assert _value(_replies_for(h.conn, count.rid)[0]) == WIDE_LINKS
+        assert _replies_for(h.conn, export.rid)[0].ok
+        assert _replies_for(h.conn, scan.rid)[0].ok
+        assert out.exists()
+        assert _parts(tmp_path) == []
+    finally:
+        h.loop.close_all()
+
+
+def test_cancel_of_an_export_answers_cancelled_and_deletes_its_part_file(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """A CANCEL read between steps closes the export at once; one read at a ``check()`` inside
+    a step stops that step: one ``Cancelled`` reply each, the part file deleted, the target
+    never written, nothing reserved."""
+    path, _ = column
+    h = Harness()
+    try:
+        out = tmp_path / "between.csv"
+        req = h.request(WOp.EXPORT, path, file_key=_key(path), spec=_col_export(path, out))
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        assert _parts(tmp_path)
+        h.conn.put(WRequest(req.rid, WOp.CANCEL))
+        h.loop.drain(0.0)
+        (reply,) = _replies_for(h.conn, req.rid)
+        assert reply.error == CANCELLED
+        assert _parts(tmp_path) == []
+        assert not out.exists()
+        assert h.loop.live_steps() == []
+        assert h.budget.used(READ_SCRATCH) == 0
+
+        out = tmp_path / "during.csv"
+        spec = _col_export(path, out, export_id=2)
+        again = h.request(WOp.EXPORT, path, file_key=_key(path), spec=spec)
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        conn = h.conn
+        start = conn.polls
+
+        def inject(n: int) -> None:
+            if n == start + 1:
+                conn.put(WRequest(again.rid, WOp.CANCEL))
+
+        conn.poll_hook = inject
+        assert h.loop.run_next()
+        conn.poll_hook = None
+        (stopped,) = _replies_for(conn, again.rid)
+        assert stopped.error == CANCELLED
+        assert _parts(tmp_path) == []
+        assert not out.exists()
+        assert h.budget.used(READ_SCRATCH) == 0
+        h.slot.value = 0
+    finally:
+        h.loop.close_all()
+
+
+def test_a_cancel_between_the_sync_and_the_finish_leaves_the_target_untouched(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """The finish is a step of its own: a CANCEL read after the sync step (the part file
+    complete) still deletes the part file and leaves an existing target as it was."""
+    from tinyh5.services import export_jobs as ej
+
+    path, _ = column
+    out = tmp_path / "keep.csv"
+    out.write_bytes(b"old\n")
+    spec = _col_export(path, out, rows=(0, 1000))
+    h = Harness()
+    states: list[Any] = []
+    real = ej.plan_export
+
+    def spy(*args: Any, **kw: Any) -> Any:
+        state = real(*args, **kw)
+        states.append(state)
+        return state
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(ej, "plan_export", spy)
+            req = h.request(WOp.EXPORT, path, file_key=_key(path), spec=spec)
+            h.loop.drain(0.0)
+            while not states or states[0].last_step != "sync":
+                assert h.loop.run_next()
+        assert Path(spec.part_path).exists()
+        h.conn.put(WRequest(req.rid, WOp.CANCEL))
+        h.loop.drain(0.0)
+        (reply,) = _replies_for(h.conn, req.rid)
+        assert reply.error == CANCELLED
+        assert out.read_bytes() == b"old\n"
+        assert _parts(tmp_path) == []
+    finally:
+        h.loop.close_all()
+
+
+def test_close_file_and_close_all_end_live_exports_without_part_files(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """``CLOSE_FILE`` of the export's file between steps answers it ``Cancelled`` before the
+    handle closes; ``close_all()`` (the child's ``finally`` at SHUTDOWN) closes a live export
+    without a reply. Both delete the part file."""
+    path, _ = column
+    h = Harness()
+    try:
+        first = h.request(
+            WOp.EXPORT, path, file_key=_key(path), spec=_col_export(path, tmp_path / "a.csv")
+        )
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        assert _parts(tmp_path)
+        h.conn.take()
+        h.conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(path)))
+        h.loop.drain(0.0)
+        cancelled, usage = h.conn.take()
+        assert (cancelled.rid, cancelled.error) == (first.rid, CANCELLED)
+        assert (usage.rid, usage.worker_used) == (0, 0)
+        assert _parts(tmp_path) == []
+        assert h.loop.open_files() == []
+
+        second = h.request(
+            WOp.EXPORT,
+            path,
+            file_key=_key(path),
+            spec=_col_export(path, tmp_path / "b.csv", export_id=2),
+        )
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        assert _parts(tmp_path)
+        h.conn.put(WRequest(0, WOp.SHUTDOWN))
+        h.loop.run()
+        assert h.loop.stopped
+    finally:
+        h.loop.close_all()
+    assert _replies_for(h.conn, second.rid) == []
+    assert _parts(tmp_path) == []
+    assert not (tmp_path / "b.csv").exists()
+    assert h.budget.used() == 0
+    assert not _has_slicer(h.loop)
+
+
+def test_a_refused_export_plan_succeeds_after_the_one_retry(
+    column: tuple[Path, np.ndarray[Any, Any]],
+    wide: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A plan refused for memory makes room (the files no live step job uses close) and runs
+    once more; a COUNT queued on the closed file reopens it when it runs."""
+    from tinyh5.core.errors import BudgetExceededError
+    from tinyh5.services import export_jobs as ej
+
+    path, _ = column
+    real = ej.plan_export
+    calls: list[int] = []
+
+    def refuse_once(*args: Any, **kw: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise BudgetExceededError(1 << 30, 0, account=READ_SCRATCH)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(ej, "plan_export", refuse_once)
+    h = Harness()
+    try:
+        h.request(WOp.COUNT, wide, group="/wide")
+        h.run_all()
+        out = tmp_path / "room.csv"
+        req = h.request(
+            WOp.EXPORT,
+            path,
+            file_key=_key(path),
+            spec=_col_export(path, out, rows=(0, 5000)),
+            priority=Priority.METADATA,
+        )
+        count = h.request(WOp.COUNT, wide, group="/wide", priority=Priority.METADATA)
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        assert len(calls) == 2
+        assert out.exists()
+        assert _value(_run_until_answered(h, count.rid)) == WIDE_LINKS
+    finally:
+        h.loop.close_all()
+
+
+def _matrix_file(path: Path) -> tuple[np.ndarray[Any, Any], set[tuple[int, int]]]:
+    """A 400 × 600 float32 matrix in 100 × 100 chunks with three written chunks (fill 7)."""
+    values = np.full((400, 600), 7.0, dtype=np.float32)
+    written = {(0, 0), (1, 4), (3, 5)}
+    with h5py.File(path, "w") as f:
+        ds = f.create_dataset("/m", shape=(400, 600), dtype="f4", chunks=(100, 100), fillvalue=7)
+        for tr, tc in written:
+            block = np.arange(100 * 100, dtype=np.float32).reshape(100, 100) + tr * 1000 + tc
+            ds[tr * 100 : (tr + 1) * 100, tc * 100 : (tc + 1) * 100] = block
+            values[tr * 100 : (tr + 1) * 100, tc * 100 : (tc + 1) * 100] = block
+    return values, written
+
+
+def test_a_matrix_export_gets_the_planes_written_tiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A matrix export plans with ``Slicer.plane_tiles`` of the grid's plane (dims
+    ``(row_dim, col_dim)``, the grid's index): only written chunks are read, and the CSV equals
+    the export planned without tiles."""
+    path = tmp_path / "m.h5"
+    values, written = _matrix_file(path)
+    asked: list[tuple[Any, ...]] = []
+    reads: list[Any] = []
+    real_tiles = Slicer.plane_tiles
+    real_read = Slicer.read
+
+    def tiles_spy(self: Slicer, handle: Any, p: str, **kw: Any) -> Any:
+        asked.append((p, kw["dims"], kw["index"]))
+        return real_tiles(self, handle, p, **kw)
+
+    def read_spy(self: Slicer, handle: Any, request: Any) -> Any:
+        reads.append(request.selection)
+        return real_read(self, handle, request)
+
+    out = tmp_path / "m.csv"
+    spec = export_fakes.export_spec(path, "/m", out)
+    h = Harness()
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(Slicer, "plane_tiles", tiles_spy)
+            mp.setattr(Slicer, "read", read_spy)
+            req = h.request(WOp.EXPORT, path, file_key=_key(path), spec=spec)
+            reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        assert asked == [("/m", (0, 1), (0, 0))]
+        for sel in reads:
+            rows, cols = sel
+            tile = (rows.start // 100, cols.start // 100)
+            assert tile in written, sel
+    finally:
+        h.loop.close_all()
+    rows = [line.split(",") for line in out.read_text().splitlines()]
+    assert rows[0] == ["row", *[str(c) for c in range(600)]]
+    got = np.array([[float(x) for x in r[1:]] for r in rows[1:]], dtype=np.float32)
+    assert np.array_equal(got, values)
+
+
+def test_an_npy_export_round_trips(tmp_path: Path) -> None:
+    path = tmp_path / "m.h5"
+    values, _ = _matrix_file(path)
+    out = tmp_path / "m.npy"
+    spec = export_fakes.export_spec(path, "/m", out, fmt="npy")
+    h = Harness()
+    try:
+        req = h.request(WOp.EXPORT, path, file_key=_key(path), spec=spec)
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+    finally:
+        h.loop.close_all()
+    loaded = np.load(out)
+    assert loaded.dtype == np.float32
+    assert np.array_equal(loaded, values)
+
+
+def test_an_export_needs_its_spec_and_its_refusals_are_plain(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """A wrong spec is a ``ValueError``; the same-file refusal of the plan is a plain reply
+    with 5.3's text and leaves no part file."""
+    path, _ = column
+    h = Harness()
+    try:
+        bad = h.request(WOp.EXPORT, path, file_key=_key(path), spec=_col_spec())
+        same = h.request(
+            WOp.EXPORT,
+            path,
+            file_key=_key(path),
+            spec=_col_export(path, path, open_paths=(str(path),), export_id=3),
+        )
+        replies = h.run_all()
+        (wrong,) = [r for r in replies if r.rid == bad.rid]
+        assert wrong.error is not None
+        assert wrong.error.kind == "ValueError"
+        (refused,) = [r for r in replies if r.rid == same.rid]
+        assert refused.error is not None
+        assert refused.error.user_message == "'col.h5' is an open HDF5 file; choose another name."
+        assert _parts(path.parent) == []
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+def test_ping_reports_no_qt_after_an_export_in_a_real_child(
+    column: tuple[Path, np.ndarray[Any, Any]], tmp_path: Path
+) -> None:
+    """A spawned worker exports, sends its reply, then PING reports no Qt module."""
+    path, _ = column
+    out = tmp_path / "child.csv"
+    spec = _col_export(path, out, rows=(0, 20_000))
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=True)
+    slot = ctx.Value("q", 0, lock=False)
+    running = ctx.Value("q", 0, lock=False)
+    process = ctx.Process(
+        target=worker_main, args=(child, slot, 128 * MiB, running), name="tinyh5-worker-test"
+    )
+    process.start()
+    child.close()
+    messages: list[object] = []
+
+    def until(rid: int) -> None:
+        while not any(isinstance(m, WReply) and m.rid == rid for m in messages):
+            assert parent.poll(60.0), "the child did not answer"
+            messages.append(parent.recv())
+
+    try:
+        parent.send(WRequest(1, WOp.EXPORT, str(path), _key(path), spec=spec))
+        until(1)
+        parent.send(WRequest(2, WOp.PING))
+        until(2)
+    finally:
+        with contextlib.suppress(OSError):
+            parent.send(WRequest(0, WOp.SHUTDOWN))
+        process.join(10.0)
+        if process.is_alive():
+            process.kill()
+            process.join(5.0)
+        parent.close()
+    replies = [m for m in messages if isinstance(m, WReply) and m.rid]
+    exported, ping = replies
+    assert exported.ok, exported.error
+    assert out.exists()
+    assert _value(ping)["qt_modules"] == []
+    assert _parts(tmp_path) == []
+
+
+# ------------------------------------------------------------------ FakeWorker's keep_reply (M5a)
+def _toy_steps(log: list[str], steps: int = 3) -> Any:
+    """A step handler of ``steps`` steps (each yields its number) that records its end."""
+
+    def handler(request: WRequest, job: Any) -> Any:
+        try:
+            for k in range(steps):
+                job.check()
+                yield k + 1
+            return "done"
+        finally:
+            log.append(f"closed {request.rid}")
+
+    return handler
+
+
+def _fake_with_steps(log: list[str], **kw: Any) -> fake_worker.FakeWorker:
+    return fake_worker.FakeWorker(step_jobs={WOp.EXPORT: _toy_steps(log)}, **kw)
+
+
+def test_fake_worker_keep_reply_answers_a_queued_job_cancelled_first(wide: Path) -> None:
+    """Queued mode: a job cancelled with ``keep_reply`` before it ran is answered
+    ``Cancelled`` (never inside the call) at the next ``run_pending``, before other jobs; its
+    progress callback is dropped. A plain cancel still answers nothing."""
+    replies: list[WReply] = []
+    worker = fake_worker.FakeWorker()
+    try:
+        count = worker.submit(
+            WOp.COUNT, file_path=str(wide), file_key=NO_KEY, group="/wide", on_reply=replies.append
+        )
+        kept = worker.submit(
+            WOp.COUNT, file_path=str(wide), file_key=NO_KEY, group="/wide", on_reply=replies.append
+        )
+        dropped = worker.submit(
+            WOp.COUNT, file_path=str(wide), file_key=NO_KEY, group="/wide", on_reply=replies.append
+        )
+        worker.cancel(kept, keep_reply=True)
+        worker.cancel(dropped)
+        assert replies == []
+        assert worker.kept_cancels == [kept]
+        assert [r.rid for r in worker.pending()] == [kept, count]
+        worker.run_pending()
+        assert [r.rid for r in replies] == [kept, count]
+        assert replies[0].error == CANCELLED
+        assert replies[1].value == WIDE_LINKS
+    finally:
+        worker.close()
+
+
+def test_fake_worker_keep_reply_of_a_step_job_closes_it_and_answers_cancelled() -> None:
+    """Between steps: the generator is closed and the job answered ``Cancelled`` at its next
+    turn; from inside a step (its progress callback) the step ends first, then the same; no
+    progress after the cancel."""
+    log: list[str] = []
+    replies: list[WReply] = []
+    progress: list[WProgress] = []
+    worker = _fake_with_steps(log)
+    try:
+        rid = worker.submit(
+            WOp.EXPORT,
+            file_path="",
+            file_key=NO_KEY,
+            on_reply=replies.append,
+            on_progress=progress.append,
+        )
+        worker.run_pending(max_jobs=1)
+        assert [p.value for p in progress] == [1]
+        worker.cancel(rid, keep_reply=True)
+        worker.run_pending()
+        assert [(r.rid, r.error) for r in replies] == [(rid, CANCELLED)]
+        assert log == [f"closed {rid}"]
+        assert [p.value for p in progress] == [1]
+
+        def cancel_inside(p: WProgress) -> None:
+            progress.append(p)
+            worker.cancel(p.rid, keep_reply=True)
+
+        other = worker.submit(
+            WOp.EXPORT,
+            file_path="",
+            file_key=NO_KEY,
+            on_reply=replies.append,
+            on_progress=cancel_inside,
+        )
+        worker.run_pending()
+        assert [(r.rid, r.error) for r in replies][-1] == (other, CANCELLED)
+        assert log[-1] == f"closed {other}"
+        assert [p.value for p in progress if p.rid == other] == [1]
+    finally:
+        worker.close()
+
+
+def test_fake_worker_keep_reply_delivers_a_held_result_and_restarts_answer_restarted() -> None:
+    """A reply made before the cancel (held) is still delivered; a restart or kill answers a
+    job cancelled with ``keep_reply`` ``WORKER_RESTARTED``, a crash ``WorkerCrashed``."""
+    log: list[str] = []
+    replies: list[WReply] = []
+    worker = _fake_with_steps(log)
+    try:
+        worker.hold(WOp.EXPORT)
+        held = worker.submit(WOp.EXPORT, file_path="", file_key=NO_KEY, on_reply=replies.append)
+        worker.run_pending()
+        assert replies == []
+        worker.cancel(held, keep_reply=True)
+        assert worker.release_held() == 1
+        assert [(r.rid, r.value) for r in replies] == [(held, "done")]
+
+        restarted = worker.submit(
+            WOp.EXPORT, file_path="", file_key=NO_KEY, on_reply=replies.append
+        )
+        worker.run_pending(max_jobs=1)
+        worker.cancel(restarted, keep_reply=True)
+        worker.kill()
+        assert replies[-1].rid == restarted
+        assert replies[-1].error == fake_worker.WORKER_RESTARTED
+
+        crashed = worker.submit(WOp.EXPORT, file_path="", file_key=NO_KEY, on_reply=replies.append)
+        worker.run_pending(max_jobs=1)
+        worker.cancel(crashed, keep_reply=True)
+        worker.crash()
+        assert replies[-1].rid == crashed
+        assert replies[-1].error == fake_worker.WORKER_CRASHED
+        assert len(replies) == 3
+    finally:
+        worker.close()
+
+
+def test_fake_worker_keep_reply_in_deferred_mode(qtbot: Any) -> None:
+    log: list[str] = []
+    replies: list[WReply] = []
+    worker = _fake_with_steps(log, mode="deferred")
+    try:
+        rid = worker.submit(WOp.EXPORT, file_path="", file_key=NO_KEY, on_reply=replies.append)
+        worker.cancel(rid, keep_reply=True)
+        assert replies == []
+        qtbot.waitUntil(lambda: bool(replies), timeout=5_000)
+        assert [(r.rid, r.error) for r in replies] == [(rid, CANCELLED)]
+        qtbot.wait(20)
+        assert len(replies) == 1
+    finally:
+        worker.close()
+
+
+def _edge_file(path: Path) -> list[str]:
+    """Datasets of the edge cases an export meets; their paths."""
+    with h5py.File(path, "w") as f:
+        f.create_dataset(
+            "zero_matrix", shape=(0, 64), maxshape=(None, 64), dtype="f4", chunks=(16, 16)
+        )
+        f.create_dataset("null", data=h5py.Empty("f8"))
+        f.create_dataset("scalar", data=np.float64(2.5))
+        f.create_dataset("big_endian", data=np.arange(50, dtype=">f8") / 3)
+        f.create_dataset("u64", data=np.array([2**64 - 1, 2**63, 0, 2**64 - 2], dtype="u8"))
+        nan = np.full((20, 30), np.nan, dtype="f4")
+        f.create_dataset("all_nan", data=nan, chunks=(10, 10))
+        f.create_dataset("unwritten", shape=(40, 50), dtype="i2", chunks=(10, 10), fillvalue=-7)
+        rec = np.zeros(6, dtype=[("a", "i4"), ("b", [("x", "f8"), ("y", "S3")])])
+        rec["a"] = np.arange(6)
+        rec["b"]["x"] = np.linspace(0, 1, 6)
+        rec["b"]["y"] = [b"p,q", b'"r"', b"s", b"t", b"u", b"v"]
+        f.create_dataset("records", data=rec)
+        f.create_dataset(
+            "text",
+            data=np.array(["plain", "a,b", 'q"t', "line\nbreak", "", "温度"], dtype=object),
+            dtype=h5py.string_dtype(),
+        )
+        f.create_dataset("inf", data=np.array([np.inf, -np.inf, 1.0, np.nan], dtype="f8"))
+    return [
+        "/zero_matrix", "/null", "/scalar", "/big_endian", "/u64", "/all_nan", "/unwritten",
+        "/records", "/text", "/inf",
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize("fmt", ["csv", "npy"])
+def test_edge_case_exports_through_the_worker_equal_the_in_process_ones(
+    tmp_path: Path, fmt: str
+) -> None:
+    """Every edge case answers through the worker as the in-process export does: the same
+    bytes, or the same refusal (NPY of variable-length text); no part file is left."""
+    path = tmp_path / "edge.h5"
+    datasets = _edge_file(path)
+    h = Harness()
+    try:
+        for k, name in enumerate(datasets, start=1):
+            out = tmp_path / f"{name.strip('/')}.{fmt}"
+            spec = export_fakes.export_spec(path, name, out, fmt=fmt, export_id=k)  # type: ignore[arg-type]
+            req = h.request(WOp.EXPORT, path, file_key=_key(path), spec=spec)
+            reply = _run_until_answered(h, req.rid)
+            ref = tmp_path / f"ref{k}.{fmt}"
+            try:
+                want: bytes | str = _reference_export(path, spec, ref)
+            except Exception as exc:
+                want = str(getattr(exc, "user_message", exc))
+            if isinstance(want, bytes):
+                assert reply.ok, (name, reply.error)
+                assert out.read_bytes() == want, name
+            else:
+                assert reply.error is not None, name
+                assert reply.error.user_message == want, name
+                assert not out.exists()
+        assert _parts(tmp_path) == []
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+# ------------------------------------------------------------------ the image's step jobs (M5a 3.7)
+#: Written chunk (tile row, tile column) of ``/sparse`` the regions centre on (8.6).
+SPARSE_TILE = (512, 64)
+SPARSE_CHUNK = 1024
+
+
+def _image_shape(path: Path, dataset: str) -> tuple[Any, tuple[int, ...]]:
+    from tinyh5.services.image_types import ImageShape, image_shape
+
+    budget = MemoryBudget(64 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(path, budget) as handle:
+            info = slicer.info(handle, dataset)
+    finally:
+        slicer.close()
+    shape = image_shape(info)
+    assert isinstance(shape, ImageShape), shape
+    return shape, tuple(0 for _ in info.shape or ())
+
+
+def _overview_spec(path: Path, dataset: str, *, build_id: int = 1) -> Any:
+    """The ``OverviewSpec`` ``ImageService`` sends for ``dataset`` (default factors)."""
+    from tinyh5.core.imaging import OVERVIEW_MAX_PIXELS, SQUARE_MAX_ASPECT, overview_factors
+    from tinyh5.services.image_types import OverviewSpec
+
+    shape, index = _image_shape(path, dataset)
+    budget = MemoryBudget(64 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(path, budget) as handle:
+            dims = slicer.info(handle, dataset).shape
+    finally:
+        slicer.close()
+    assert dims is not None
+    rows, cols = int(dims[shape.row_dim]), int(dims[shape.col_dim])
+    channels = int(dims[shape.channel_dim]) if shape.channel_dim is not None else 0
+    square = max(rows, cols) <= SQUARE_MAX_ASPECT * min(rows, cols)
+    factors = overview_factors(rows, cols, OVERVIEW_MAX_PIXELS, square=square)
+    return OverviewSpec(
+        ("image", 0), 1, build_id, dataset, shape, index, Selector.ABS, rows, cols, channels,
+        factors, 0.0,
+    )  # fmt: skip
+
+
+def _sparse_region(path: Path, tiles: int, k: int, *, seq: int = 1, rows0: int = 0) -> Any:
+    """A region of ``tiles`` × ``tiles`` chunks of ``/sparse`` from the chunk before
+    :data:`SPARSE_TILE` (``rows0`` chunk rows lower), at ``kr = kc = k``."""
+    from tinyh5.services.image_types import RegionRequest
+
+    shape, index = _image_shape(path, "/sparse")
+    r0 = (SPARSE_TILE[0] - 1 + rows0) * SPARSE_CHUNK
+    c0 = (SPARSE_TILE[1] - 1) * SPARSE_CHUNK
+    span = tiles * SPARSE_CHUNK
+    return RegionRequest(
+        ("image", 0), 1, seq, 1, "/sparse", shape, index, Selector.ABS, r0, r0 + span, c0,
+        c0 + span, k, k, None,
+    )  # fmt: skip
+
+
+def _overview_in_process(path: Path, spec: Any) -> tuple[np.ndarray[Any, Any], int | float]:
+    """``image_scan``'s overview of ``spec`` built in process: (residuals, offset)."""
+    import time
+
+    from tests.fakes import image_steps
+    from tinyh5.services import image_scan as isc
+
+    budget = MemoryBudget(512 * MiB)
+    slicer = Slicer(budget)
+    parts: list[Any] = []
+    try:
+        with LocalH5File(path, budget) as handle:
+            column, tiles = image_steps.image_inputs(
+                slicer, handle, spec.path, spec.shape, spec.index
+            )
+            state = isc.plan_overview(slicer, handle, spec, column=column, tiles=tiles)
+            try:
+                while isc.overview_step(state, slicer, handle, check=lambda: None):
+                    part = isc.overview_part(state, now=time.monotonic(), force=True)
+                    if part is not None:
+                        parts.append(part)
+                part = isc.overview_part(state, now=time.monotonic(), force=True)
+                if part is not None:
+                    parts.append(part)
+                parts += list(isc.overview_done(state).parts)
+            finally:
+                isc.close_overview(state)
+    finally:
+        slicer.close()
+    return _assemble(parts), parts[0].offset
+
+
+def _region_in_process(path: Path, request: Any) -> Any:
+    """The region read on the I/O route in process (``keep_rows=True``): its result."""
+    from tests.fakes import image_steps
+    from tinyh5.services import image_scan as isc
+
+    budget = MemoryBudget(1024 * MiB)
+    slicer = Slicer(budget)
+    try:
+        with LocalH5File(path, budget) as handle:
+            column, tiles = image_steps.image_inputs(
+                slicer, handle, request.path, request.shape, request.index
+            )
+            state = isc.plan_region(
+                slicer, handle, request, column=column, tiles=tiles, keep_rows=True
+            )
+            try:
+                while isc.region_step(state, slicer, handle, check=lambda: None):
+                    pass
+                return isc.region_result(state, route="io")
+            finally:
+                isc.close_region(state)
+    finally:
+        slicer.close()
+
+
+def _assemble(parts: list[Any]) -> np.ndarray[Any, Any]:
+    """Rows of ``parts`` (``row0``, ``values``) placed in one array, every row exactly once."""
+    parts = [p for p in parts if p.values.shape[0]]
+    rows = sum(int(p.values.shape[0]) for p in parts)
+    first = parts[0].values
+    out = np.full((rows, *first.shape[1:]), np.nan if first.dtype.kind == "f" else 0, first.dtype)
+    seen = np.zeros(rows, dtype=np.int64)
+    for p in parts:
+        n = int(p.values.shape[0])
+        out[p.row0 : p.row0 + n] = p.values
+        seen[p.row0 : p.row0 + n] += 1
+    assert bool(np.all(seen == 1))
+    return out
+
+
+def _same(a: np.ndarray[Any, Any], b: np.ndarray[Any, Any]) -> bool:
+    return bool(np.array_equal(a, b, equal_nan=a.dtype.kind == "f"))
+
+
+def _share(parent: int) -> int:
+    return MemoryBudget(parent).limit(WORKER)
+
+
+def test_an_image_overview_runs_in_steps_with_its_parts_and_done(zoo: Path) -> None:
+    """``IMAGE_OVERVIEW`` of ``/images/large``: a plan step, one read per step with an
+    ``OverviewPart`` per due step, then the ``OverviewDone``; every row once, equal to the
+    in-process build; nothing reserved afterwards."""
+    from tinyh5.services.image_types import OverviewDone, OverviewPart
+
+    spec = _overview_spec(zoo, "/images/large")
+    h = Harness()
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    try:
+        req = h.request(WOp.IMAGE_OVERVIEW, zoo, file_key=_key(zoo), spec=spec)
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        done = reply.value
+        assert isinstance(done, OverviewDone)
+        assert (done.build_id, done.rows_total) == (1, 2048)
+        progress: list[Any] = [p.value for p in h.conn.progress if p.rid == req.rid]
+        assert progress
+        assert all(isinstance(p, OverviewPart) for p in progress)
+        rows = [p.rows_done for p in progress]
+        assert rows == sorted(rows)
+        steps = running.runs().count(req.rid)
+        # the plan, then one step per band of 512 rows: its four 256 KiB chunks are batched
+        # into one read (tiles under 1 MiB, up to 8 MiB)
+        assert steps == 1 + 4
+        got = _assemble([*progress, *done.parts])
+        want, offset = _overview_in_process(zoo, spec)
+        assert {p.offset for p in [*progress, *done.parts]} == {offset}
+        assert _same(got, want)
+        assert done.stats.exact
+        assert done.stats.n_finite == 2048 * 2048
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+def test_a_worker_region_streams_one_part_per_band_and_holds_one_band(series: Path) -> None:
+    """``IMAGE_REGION`` of ``/sparse`` at ``kr = kc = 2`` (4 × 4 chunks, three written; the
+    512 MiB budget's worker share): one ``WProgress(RegionPart)`` per band of 1,024 data rows
+    (512 output rows), every output row once, equal to the I/O route's read; between steps the
+    child holds at most the band accumulator, a band's output and one band of finished rows;
+    the reply is the ``RegionResult`` without values. A region whose bands hold no written
+    chunk (finished by the plan) still goes out one band per part."""
+    from tinyh5.services.image_types import RegionPart, RegionResult
+
+    h = Harness(budget_total=_share(512 * MiB))
+    try:
+        request = _sparse_region(series, 4, 2, seq=5)
+        req = h.request(WOp.IMAGE_REGION, series, file_key=_key(series), spec=request)
+        h.loop.drain(0.0)
+        held: list[int] = []
+        while not _replies_for(h.conn, req.rid):
+            assert h.loop.run_next()
+            held.append(h.budget.used(READ_SCRATCH))
+        (reply,) = _replies_for(h.conn, req.rid)
+        assert reply.ok, reply.error
+        result = reply.value
+        assert isinstance(result, RegionResult)
+        assert (result.route, result.values, result.seq, result.kr) == ("worker", None, 5, 2)
+        parts: list[Any] = [p.value for p in h.conn.progress if p.rid == req.rid]
+        assert all(isinstance(p, RegionPart) and p.seq == 5 for p in parts)
+        assert len(parts) == 4
+        assert all(p.values.shape[0] <= SPARSE_CHUNK // 2 for p in parts)
+        want = _region_in_process(series, request)
+        assert {p.offset for p in parts} == {want.offset}
+        assert _same(_assemble(parts), want.values)
+        band = (SPARSE_CHUNK // 2) * 2048 * 4  # one band of output rows, float32
+        assert max(held) <= 8 * MiB + band + band  # accumulator + band output + rows
+        assert h.budget.used(READ_SCRATCH) == 0
+
+        fill = _sparse_region(series, 4, 2, seq=6, rows0=-200)  # chunk rows 311..314: no data
+        req = h.request(WOp.IMAGE_REGION, series, file_key=_key(series), spec=fill)
+        _run_until_answered(h, req.rid)
+        parts = [p.value for p in h.conn.progress if p.rid == req.rid]
+        assert [p.values.shape[0] for p in parts] == [512, 512, 512, 512]
+        assert sorted(p.row0 for p in parts) == [0, 512, 1024, 1536]
+        assert all(bool(np.all(p.values == 0)) for p in parts)  # residual 0 of the fill
+        assert {p.offset for p in parts} == {-1.0}
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+def test_image_jobs_interleave_with_a_scan_and_a_count(
+    series: Path, column: tuple[Path, np.ndarray[Any, Any]], wide: Path
+) -> None:
+    """IMAGE_OVERVIEW, IMAGE_REGION, SCAN and COUNT at one priority take turns step by step
+    (M4 3.7); each answers, with nothing reserved afterwards."""
+    path, _ = column
+    h = Harness(budget_total=_share(512 * MiB))
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    try:
+        meta = Priority.METADATA
+        overview = h.request(
+            WOp.IMAGE_OVERVIEW, series, file_key=_key(series),
+            spec=_overview_spec(series, "/sparse"), priority=meta,
+        )  # fmt: skip
+        region = h.request(
+            WOp.IMAGE_REGION, series, file_key=_key(series), spec=_sparse_region(series, 2, 2),
+            priority=meta,
+        )  # fmt: skip
+        scan = h.request(WOp.SCAN, path, file_key=_key(path), spec=_col_spec(), priority=meta)
+        count = h.request(WOp.COUNT, wide, group="/wide", priority=meta)
+        for rid in (overview.rid, region.rid, scan.rid):
+            reply = _run_until_answered(h, rid)
+            assert reply.ok, reply.error
+        order = running.runs()
+        assert order[:5] == [overview.rid, region.rid, scan.rid, count.rid, overview.rid]
+        assert order[5:7] == [region.rid, scan.rid]
+        assert _value(_replies_for(h.conn, count.rid)[0]) == WIDE_LINKS
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+@pytest.mark.parametrize("op", [WOp.IMAGE_OVERVIEW, WOp.IMAGE_REGION])
+def test_cancel_of_an_image_job_answers_cancelled_and_frees_its_state(
+    series: Path, op: WOp
+) -> None:
+    """A CANCEL read between steps closes the job at once; one read at a ``check()`` inside a
+    step stops that step: one ``Cancelled`` reply each, its reservation returned."""
+    h = Harness(budget_total=_share(512 * MiB))
+
+    def spec() -> Any:
+        if op is WOp.IMAGE_OVERVIEW:
+            return _overview_spec(series, "/sparse")
+        return _sparse_region(series, 3, 2)
+
+    try:
+        req = h.request(op, series, file_key=_key(series), spec=spec())
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the plan
+        assert h.loop.run_next()
+        assert h.loop.live_steps() == [req.rid]
+        h.conn.put(WRequest(req.rid, WOp.CANCEL))
+        h.loop.drain(0.0)
+        (reply,) = _replies_for(h.conn, req.rid)
+        assert reply.error == CANCELLED
+        assert h.loop.live_steps() == []
+        assert h.budget.used(READ_SCRATCH) == 0
+
+        again = h.request(op, series, file_key=_key(series), spec=spec())
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the plan
+        conn = h.conn
+        start = conn.polls
+
+        def inject(n: int) -> None:
+            if n == start + 1:
+                conn.put(WRequest(again.rid, WOp.CANCEL))
+
+        conn.poll_hook = inject
+        assert h.loop.run_next()
+        conn.poll_hook = None
+        (stopped,) = _replies_for(conn, again.rid)
+        assert stopped.error == CANCELLED
+        assert h.loop.live_steps() == []
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_close_file_and_close_all_end_live_image_jobs(series: Path) -> None:
+    """``CLOSE_FILE`` of their file between steps answers both image jobs ``Cancelled`` before
+    the handle closes; ``close_all()`` (the child's ``finally`` at SHUTDOWN) closes live ones
+    without a reply. Nothing stays reserved."""
+    h = Harness(budget_total=_share(512 * MiB))
+    try:
+        overview = h.request(
+            WOp.IMAGE_OVERVIEW, series, file_key=_key(series),
+            spec=_overview_spec(series, "/sparse"),
+        )  # fmt: skip
+        region = h.request(
+            WOp.IMAGE_REGION, series, file_key=_key(series), spec=_sparse_region(series, 3, 2)
+        )
+        h.loop.drain(0.0)
+        for _ in range(4):
+            assert h.loop.run_next()
+        assert sorted(h.loop.live_steps()) == sorted([overview.rid, region.rid])
+        h.conn.take()
+        h.conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(series)))
+        h.loop.drain(0.0)
+        replies = h.conn.take()
+        assert {(r.rid, r.error) for r in replies[:2]} == {
+            (overview.rid, CANCELLED),
+            (region.rid, CANCELLED),
+        }
+        assert (replies[-1].rid, replies[-1].worker_used) == (0, 0)
+        assert h.loop.open_files() == []
+        assert h.budget.used() == 0
+
+        later = h.request(
+            WOp.IMAGE_REGION, series, file_key=_key(series), spec=_sparse_region(series, 3, 2)
+        )
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        assert h.loop.run_next()
+        assert h.loop.live_steps() == [later.rid]
+        h.conn.put(WRequest(0, WOp.SHUTDOWN))
+        h.loop.run()
+        assert h.loop.stopped
+    finally:
+        h.loop.close_all()
+    assert _replies_for(h.conn, later.rid) == []
+    assert h.budget.used() == 0
+    assert not _has_slicer(h.loop)
+
+
+@pytest.mark.parametrize("which", ["plan_overview", "plan_region"])
+def test_a_refused_image_plan_succeeds_after_the_one_retry(
+    series: Path, wide: Path, monkeypatch: pytest.MonkeyPatch, which: str
+) -> None:
+    """A plan refused for memory makes room (the files no live step job uses close) and runs
+    once more; a COUNT queued on the closed file reopens it when it runs."""
+    from tinyh5.core.errors import BudgetExceededError
+    from tinyh5.services import image_scan as isc
+
+    real = getattr(isc, which)
+    calls: list[int] = []
+
+    def refuse_once(*args: Any, **kw: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 1:
+            raise BudgetExceededError(1 << 30, 0, account=READ_SCRATCH)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(isc, which, refuse_once)
+    h = Harness(budget_total=_share(512 * MiB))
+    try:
+        h.request(WOp.COUNT, wide, group="/wide")
+        h.run_all()
+        if which == "plan_overview":
+            op, spec = WOp.IMAGE_OVERVIEW, _overview_spec(series, "/sparse")
+        else:
+            op, spec = WOp.IMAGE_REGION, _sparse_region(series, 2, 2)
+        req = h.request(op, series, file_key=_key(series), spec=spec, priority=Priority.METADATA)
+        count = h.request(WOp.COUNT, wide, group="/wide", priority=Priority.METADATA)
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        assert len(calls) == 2
+        assert _value(_run_until_answered(h, count.rid)) == WIDE_LINKS
+    finally:
+        h.loop.close_all()
+
+
+def test_a_region_refused_for_memory_is_a_plain_budget_error(series: Path) -> None:
+    """At the 256 MiB budget's worker share (38.4 MiB) the child's file holds 12.5 MiB and one
+    8 MiB gzip chunk of ``/sparse`` is priced at 24 MiB (its chunk cache is smaller than the
+    chunk), so no ``kr = kc = 2`` region accumulator fits: the reply is the
+    ``BudgetExceededError`` with its ``required_raise``, after the one retry; nothing stays
+    reserved and the next job runs. The overview of ``/sparse`` (a tiny accumulator) fits."""
+    h = Harness(budget_total=_share(256 * MiB))
+    try:
+        req = h.request(
+            WOp.IMAGE_REGION, series, file_key=_key(series), spec=_sparse_region(series, 3, 2)
+        )
+        reply = _run_until_answered(h, req.rid)
+        assert not reply.ok
+        assert reply.error is not None
+        assert reply.error.kind == "BudgetExceededError"
+        assert not reply.error.internal
+        raise_bytes = reply.error.get("required_raise")
+        assert isinstance(raise_bytes, int)
+        assert raise_bytes > 0
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+        build = h.request(
+            WOp.IMAGE_OVERVIEW, series, file_key=_key(series),
+            spec=_overview_spec(series, "/sparse"),
+        )  # fmt: skip
+        done = _run_until_answered(h, build.rid)
+        assert done.ok, done.error
+    finally:
+        h.loop.close_all()
+
+
+def test_image_jobs_need_their_spec(series: Path) -> None:
+    h = Harness()
+    try:
+        bad = h.request(WOp.IMAGE_OVERVIEW, series, file_key=_key(series), spec=_col_spec())
+        worse = h.request(
+            WOp.IMAGE_REGION, series, file_key=_key(series), spec=_overview_spec(series, "/sparse")
+        )
+        replies = {r.rid: r for r in h.run_all()}
+        for rid, name in ((bad.rid, "OverviewSpec"), (worse.rid, "RegionRequest")):
+            error = replies[rid].error
+            assert error is not None
+            assert error.kind == "ValueError"
+            assert name in error.detail
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+def test_ping_reports_no_qt_after_image_jobs_in_a_real_child(zoo: Path, series: Path) -> None:
+    """A spawned worker (512 MiB budget's share) builds an overview and streams a region,
+    sends their replies, then PING reports no Qt module."""
+    from tinyh5.services.image_types import OverviewDone, RegionPart, RegionResult
+
+    ctx = multiprocessing.get_context("spawn")
+    parent, child = ctx.Pipe(duplex=True)
+    slot = ctx.Value("q", 0, lock=False)
+    running = ctx.Value("q", 0, lock=False)
+    process = ctx.Process(
+        target=worker_main,
+        args=(child, slot, _share(512 * MiB), running),
+        name="tinyh5-worker-test",
+    )
+    process.start()
+    child.close()
+    messages: list[object] = []
+
+    def until(rid: int) -> None:
+        while not any(isinstance(m, WReply) and m.rid == rid for m in messages):
+            assert parent.poll(60.0), "the child did not answer"
+            messages.append(parent.recv())
+
+    try:
+        spec = _overview_spec(zoo, "/images/large")
+        parent.send(WRequest(1, WOp.IMAGE_OVERVIEW, str(zoo), _key(zoo), spec=spec))
+        until(1)
+        region = _sparse_region(series, 4, 2)
+        parent.send(WRequest(2, WOp.IMAGE_REGION, str(series), _key(series), spec=region))
+        until(2)
+        parent.send(WRequest(3, WOp.PING))
+        until(3)
+    finally:
+        with contextlib.suppress(OSError):
+            parent.send(WRequest(0, WOp.SHUTDOWN))
+        process.join(10.0)
+        if process.is_alive():
+            process.kill()
+            process.join(5.0)
+        parent.close()
+    replies = {m.rid: m for m in messages if isinstance(m, WReply) and m.rid}
+    assert isinstance(replies[1].value, OverviewDone), replies[1].error
+    assert isinstance(replies[2].value, RegionResult), replies[2].error
+    parts = [m.value for m in messages if isinstance(m, WProgress) and m.rid == 2]
+    assert len(parts) == 4
+    assert all(isinstance(p, RegionPart) for p in parts)
+    assert _value(replies[3])["qt_modules"] == []

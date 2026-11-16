@@ -49,6 +49,19 @@ Added by M4 wave 3b (W3-A2):
   ``show_plot(file_id, path)`` (go, then View > Show Plot, then wait until the plot settled:
   scans ended, or its empty or error state), ``wait_plotted``, ``plot_panel`` / ``plot`` (the
   ``PlotController``) / ``view`` (the ``PlotView``).
+
+Added by M5a wave 4 (W4-A):
+
+* ``services`` holds the Milestone 5a services too: ``services.image`` (``ImageService``),
+  ``services.stats`` (``StatsService``) and ``services.export`` (``ExportService``), stopped
+  first by ``AppServices.shutdown``.
+* ``make_main_window``: after every window made is released, ``plot_buffers`` is back to 0 (the
+  plot's and the image's layers and leases), before the services shut down.
+* ``image_window``: an :class:`ImageWindow`, the ``plot_window`` with the Image tab's helpers:
+  ``show_image(file_id, path)`` (go, wait for the Image tab to be offered, View > Show Image,
+  then wait until the image settled: its phase ``ready``, ``stopped``, ``empty`` or ``error``,
+  nothing left to map and no sharper view loading), ``wait_image``, ``image_panel`` / ``image``
+  (the ``ImageController``) / ``canvas`` (the ``ImageCanvas``), ``stats_pane``.
 """
 
 from __future__ import annotations
@@ -279,11 +292,16 @@ def make_main_window(
     try:
         yield make
     finally:
+        from tinyh5.core.budget import PLOT_BUFFERS
+
         for window in made:
             if shiboken6.isValid(window):
                 window.release()
                 window.close()
                 shiboken6.delete(window)
+        if made:  # the plot's and the image's layers are back once the windows released them
+            used = services.budget.used(PLOT_BUFFERS)
+            assert used == 0, f"plot_buffers holds {used} bytes after the windows' release()"
 
 
 @pytest.fixture
@@ -468,3 +486,92 @@ def plot_window(
     window.activateWindow()
     qtbot.waitUntil(window.isActiveWindow, timeout=10_000)
     return PlotWindow(qtbot, window, ci_fixture_path)
+
+
+# ---------------------------------------------------------------------------------------------
+# M5a wave 4: the main window's image
+# ---------------------------------------------------------------------------------------------
+#: The image phases in which an image has settled (its designed states included).
+IMAGE_SETTLED = ("ready", "stopped", "empty", "error")
+
+
+@dataclass
+class ImageWindow(PlotWindow):
+    """The ``plot_window`` with helpers for the Image tab (``image_window``). The window's
+    plot runtime is ready (``make_main_window``), so the ``ImageCanvas`` is built at the first
+    image shown."""
+
+    @property
+    def image_panel(self) -> Any:
+        """The Image tab's ``ImagePanel``."""
+        return self.window.image_panel()
+
+    @property
+    def image(self) -> Any:
+        """The panel's ``ImageController``."""
+        return self.image_panel.controller
+
+    @property
+    def canvas(self) -> Any:
+        """The panel's ``ImageCanvas`` (None until the first image is shown)."""
+        return self.image_panel.canvas()
+
+    @property
+    def stats_pane(self) -> Any:
+        """The window's Column Statistics pane."""
+        return self.window.stats_pane()
+
+    def settle_image(self) -> None:
+        """Nothing left to map and no sharper view in flight."""
+        c = self.image
+        self.qtbot.waitUntil(
+            lambda: not c.mapping_pending() and "loading a sharper view" not in c.status_text(),
+            timeout=GRID_WAIT_MS,
+        )
+
+    def wait_image(
+        self, file_id: int, path: str, *, phases: tuple[str, ...] = IMAGE_SETTLED
+    ) -> Any:
+        """Wait until the Image tab shows ``path``'s image in one of ``phases`` (settled when
+        ready); returns the panel."""
+        window, panel = self.window, self.image_panel
+        c = panel.controller
+        self.qtbot.waitUntil(
+            lambda: window.center().page() == "image" and panel.current() == (file_id, path),
+            timeout=GRID_WAIT_MS,
+        )
+        self.qtbot.waitUntil(lambda: c.phase in phases, timeout=GRID_WAIT_MS)
+        if c.phase in ("building", "ready", "stopped"):
+            self.qtbot.waitUntil(lambda: panel.canvas() is not None, timeout=GRID_WAIT_MS)
+        if c.phase == "ready":
+            self.settle_image()
+        return panel
+
+    def wait_image_offered(self) -> None:
+        """Wait until View > Show Image is enabled (the selection's NodeInfo said image)."""
+        action = self.window.registry.action("view.center_image")
+        self.qtbot.waitUntil(action.isEnabled, timeout=GRID_WAIT_MS)
+
+    def show_image(
+        self, file_id: int, path: str, *, phases: tuple[str, ...] = IMAGE_SETTLED
+    ) -> Any:
+        """Select the dataset ``path``, choose View > Show Image once it is offered and wait as
+        :meth:`wait_image`."""
+        self.go(file_id, path)
+        self.wait_image_offered()
+        self.window.registry.action("view.center_image").trigger()
+        return self.wait_image(file_id, path, phases=phases)
+
+
+@pytest.fixture
+def image_window(
+    qtbot: Any, make_main_window: Callable[..., Any], ci_fixture_path: Callable[[str], Path]
+) -> ImageWindow:
+    """A shown, active 1200 x 800 ``MainWindow`` with the Image tab helpers of
+    :class:`ImageWindow`."""
+    window = make_main_window()
+    window.resize(1200, 800)
+    qtbot.waitUntil(lambda: window.splitter().width() == 1200, timeout=10_000)
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow, timeout=10_000)
+    return ImageWindow(qtbot, window, ci_fixture_path)

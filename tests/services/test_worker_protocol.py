@@ -1,12 +1,16 @@
 """Worker messages (contract 4.5) pickle as they cross the pipe, and ``FakeWorker`` (the
 WorkerPort fake used by the service tests) answers every job like the child does. Milestone 4
 (contract 4.2.6, 8.1.2): the step jobs ``SCAN`` and ``M4_RANGE``, ``WRequest.spec``,
-``WProgress``, and the fake's ``spec``, ``on_progress`` and ``pid``."""
+``WProgress``, and the fake's ``spec``, ``on_progress`` and ``pid``. Milestone 5a (contract
+4.2.7, 3.7, 8.1.2): the step jobs ``EXPORT``, ``IMAGE_OVERVIEW`` and ``IMAGE_REGION``, their
+specs and progress records (toy stand-ins: the real records are other agents' modules), the
+reply table, and the fake running them through its generic step handlers."""
 
 from __future__ import annotations
 
 import array
 import dataclasses
+import inspect
 import os
 import pickle
 import shutil
@@ -32,6 +36,7 @@ from tests.services.plain import assert_plain
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.errors import FileChangedError
 from tinyh5.core.filehandle import FileKey
+from tinyh5.services import worker_protocol
 from tinyh5.services.errorinfo import plain_error
 from tinyh5.services.requests import Priority
 from tinyh5.services.types import Kind
@@ -71,6 +76,7 @@ def test_wop_values() -> None:
     assert {op.value for op in WOp} == {
         "count", "page", "locate", "badges", "storage_size", "read_attr", "attr_previews",
         "conventions", "locate_addrs", "read_cell", "scan", "m4_range",
+        "export", "image_overview", "image_region",  # Milestone 5a (contract 4.2.7)
         "close_file", "set_budget", "cancel", "ping", "shutdown",
     }  # fmt: skip
     assert WOp.ATTR_PREVIEWS in JOB_OPS
@@ -258,7 +264,9 @@ class ToyPartial:
 
 def test_step_ops_are_jobs() -> None:
     """``STEP_OPS`` ⊂ ``JOB_OPS``: a step job still gets exactly one reply."""
-    assert {WOp.SCAN, WOp.M4_RANGE} == STEP_OPS
+    assert {
+        WOp.SCAN, WOp.M4_RANGE, WOp.EXPORT, WOp.IMAGE_OVERVIEW, WOp.IMAGE_REGION
+    } == STEP_OPS  # fmt: skip
     assert STEP_OPS < JOB_OPS
     assert not STEP_OPS & CONTROL_OPS
     assert WOp("scan") is WOp.SCAN
@@ -329,6 +337,110 @@ def test_progress_messages_pickle() -> None:
     assert WProgress(1, None, 0, 0) != WProgress(1, None, 0, 0)  # eq=False: arrays inside
     with pytest.raises(dataclasses.FrozenInstanceError):
         progress.rid = 13  # type: ignore[misc]
+
+
+# ------------------------------------------------------------------ Milestone 5a (4.2.7, 3.7)
+@dataclasses.dataclass(frozen=True, slots=True)
+class ToyExportSpec:
+    """Stands for an ``export_types.ExportSpec``: O(spans + leaves) plain fields."""
+
+    export_id: int
+    path: str
+    out_path: str
+    part_path: str
+    open_paths: tuple[str, ...]
+    fmt: str
+    row_spans: tuple[tuple[int, int], ...]
+    col_runs: tuple[tuple[int, int], ...]
+    header_texts: tuple[str, ...]
+    allow_temporary_budget: int = 0
+
+
+@dataclasses.dataclass(frozen=True, slots=True, eq=False)
+class ToyBand:
+    """Stands for an ``image_types.OverviewPart`` / ``RegionPart``: rows of a layer as a fresh,
+    C-contiguous float32 (residuals of ``offset``) or uint8 RGB array owned by the payload."""
+
+    gen: int
+    row0: int
+    values: np.ndarray[Any, np.dtype[Any]]
+    offset: int | float
+
+
+def test_m5a_ops_are_step_jobs() -> None:
+    """Contract 4.2.7: the export and the two image jobs are resumable step jobs, so a client
+    never sends one again to a new process (``WORKER_RESTARTED``)."""
+    new = {WOp.EXPORT, WOp.IMAGE_OVERVIEW, WOp.IMAGE_REGION}
+    assert {op.value for op in new} == {"export", "image_overview", "image_region"}
+    assert new <= STEP_OPS < JOB_OPS
+    assert not new & CONTROL_OPS
+    for op in new:
+        assert WOp(op.value) is op
+        assert str(op) == op.value  # a StrEnum: the value crosses as text
+
+
+def test_m5a_step_requests_and_progress_pickle() -> None:
+    """The specs of the three jobs cross in ``WRequest.spec`` and their partials in
+    ``WProgress.value`` as pickled copies: equal, plain, arrays keeping dtype, contiguity and
+    64-bit offsets (rule 47)."""
+    export = ToyExportSpec(
+        2**40 + 3,
+        "/données/series_1e9",
+        "/Users/x/exports/温度, 1.csv",
+        f"/Users/x/exports/温度, 1.csv.{os.getpid()}-{2**40 + 3}.tinyh5-part",
+        ("/data/données é 数据.h5", "C:\\data\\b.h5"),
+        "csv",
+        ((0, 80_000_000), (2**62, 2**62 + 5)),
+        ((0, 999_999), (1_000_000, 1)),
+        ("value", "id", "a.b", "a.b~2"),
+    )
+    overview = ToySpec("/sparse", ("image",), 2049 * 257, {"factors": (512, 512)})
+    region = ToySpec("/grid_1e10x1e6", ("image",), 10**10, {"r0": 9_999_998_976, "kr": 2})
+    requests = [
+        WRequest(1, WOp.EXPORT, "/data/données é 数据.h5", (1, 2, 3, 4), spec=export,
+                 priority=int(Priority.METADATA)),
+        WRequest(2, WOp.IMAGE_OVERVIEW, "/x.h5", (1, 2, 3, 4), spec=overview,
+                 priority=int(Priority.METADATA)),
+        WRequest(3, WOp.IMAGE_REGION, "/x.h5", (1, 2, 3, 4), spec=region,
+                 priority=int(Priority.VISIBLE)),
+    ]  # fmt: skip
+    for request in requests:
+        clone = _roundtrip(request)
+        assert isinstance(clone, WRequest)
+        assert clone == request
+        assert clone.op is request.op
+        assert clone.op in STEP_OPS
+        assert type(clone.spec) is type(request.spec)
+        assert clone.spec == request.spec
+        assert_plain(request, max_items=None)
+    gray = ToyBand(7, 1024, np.array([[np.nan, -1.5], [3.4e38, 0.0]], dtype=np.float32), 2**63 + 7)
+    rgb = ToyBand(8, 0, np.arange(2 * 3 * 3, dtype=np.uint8).reshape(2, 3, 3), 0)
+    for band in (gray, rgb):
+        progress = WProgress(rid=9, value=band, worker_used=38 * MiB, files_open=1)
+        clone = pickle.loads(pickle.dumps(progress, protocol=pickle.HIGHEST_PROTOCOL))  # noqa: S301
+        assert isinstance(clone, WProgress)
+        value = clone.value
+        assert isinstance(value, ToyBand)
+        assert (value.gen, value.row0, value.offset) == (band.gen, band.row0, band.offset)
+        assert type(value.offset) is int
+        assert value.values.dtype == band.values.dtype
+        assert value.values.flags.c_contiguous
+        assert np.array_equal(value.values, band.values, equal_nan=True)
+        assert_plain(progress, max_items=None)
+
+
+def test_the_reply_table_names_every_job() -> None:
+    """The module's reply table documents each job's reply (and each step job's spec and
+    progress record), so the three 5a jobs are described where the protocol is."""
+    doc = inspect.getdoc(worker_protocol) or ""
+    for op in JOB_OPS:
+        assert f"``{op.name}``" in doc, op
+    for record in ("export_types.ExportSpec", "export_types.DataExportDone",
+                   "export_types.DataExportProgress", "image_types.OverviewSpec",
+                   "image_types.OverviewDone", "image_types.OverviewPart",
+                   "image_types.RegionRequest", "image_types.RegionResult",
+                   "image_types.RegionPart"):  # fmt: skip
+        assert record in doc, record
 
 
 def test_log_records_pickle() -> None:
@@ -1081,6 +1193,47 @@ def test_fake_worker_step_jobs_in_immediate_and_deferred_modes(qtbot: QtBot, wid
     assert got2.last.rid == rid2
     assert len(progress2) == 3
     deferred.close()
+
+
+@pytestmark_gui
+def test_fake_worker_runs_the_m5a_ops_as_step_jobs(worker: FakeWorker, wide: Path) -> None:
+    """Contract 3.7: ``FakeWorker`` runs ``EXPORT``, ``IMAGE_OVERVIEW`` and ``IMAGE_REGION``
+    through its generic step handlers: progress per step, one reply, round-robin with a
+    ``SCAN`` and a ``COUNT``; a restart answers the live ones ``WORKER_RESTARTED`` (never
+    re-sent)."""
+    closed_rids.clear()
+    with pytest.raises(ValueError, match="not a step operation"):
+        worker.set_step_job(WOp.COUNT, toy_steps(1))
+    ops = (WOp.EXPORT, WOp.IMAGE_OVERVIEW, WOp.IMAGE_REGION, WOp.SCAN)
+    for op in ops:
+        worker.set_step_job(op, toy_steps(2))
+    got = Replies()
+    progress: list[WProgress] = []
+    rids = [_scan(worker, wide, got, op=op, progress=progress) for op in ops]
+    count = worker.submit(WOp.COUNT, file_path=str(wide), file_key=_key(wide), group="/wide",
+                          priority=Priority.METADATA, on_reply=got)  # fmt: skip
+    assert [r.op for r in worker.requests[-5:]] == [*ops, WOp.COUNT]
+    worker.run_pending(max_jobs=4)  # the first step of each job, in arrival order
+    assert worker.steps_run == rids
+    worker.run_pending(max_jobs=1)  # the count, queued before the re-queued steps
+    assert [r.rid for r in got.items] == [count]
+    worker.run_pending()
+    assert worker.steps_run == [*rids, *rids, *rids]  # two steps and the returning one each
+    assert [r.rid for r in got.items] == [count, *rids]
+    assert [r.value for r in got.items[1:]] == [("done", rid) for rid in rids]
+    assert sorted(p.rid for p in progress) == sorted(rids * 2)
+    assert sorted(closed_rids) == sorted(rids)
+    # a restart while an export and an overview run: answered, never sent again
+    closed_rids.clear()
+    export = _scan(worker, wide, got, op=WOp.EXPORT)
+    overview = _scan(worker, wide, got, op=WOp.IMAGE_OVERVIEW)
+    worker.run_pending(max_jobs=1)
+    worker.restart()
+    assert [(r.rid, r.error) for r in got.items[-2:]] == [
+        (export, WORKER_RESTARTED), (overview, WORKER_RESTARTED),
+    ]  # fmt: skip
+    assert closed_rids == [export]  # the started generator closed; the queued one never ran
+    assert worker.run_pending() == 0
 
 
 @pytestmark_gui

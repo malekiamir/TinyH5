@@ -1,38 +1,43 @@
-"""The center area: welcome page, object summary, empty selection, or a dataset's data grid or
-plot (contract 4.8; Milestone 3 contract 4.5.5, 7 #1; Milestone 4 contract 4.5.2, 7 #1-#4).
-UI thread only.
+"""The center area: welcome page, object summary, empty selection, or a dataset's data grid,
+plot or image (contract 4.8; Milestone 3 contract 4.5.5, 7 #1; Milestone 4 contract 4.5.2,
+7 #1-#4; Milestone 5a contract 4.5 #2, 3.3). UI thread only.
 
 ``MainWindow`` shows the welcome page while no file row exists, the summary for the selected
 object, and the empty-selection page ("Select an object in the tree to see its summary") when
-files are open but nothing is selected. A dataset row shows the Data | Plot | Summary tab bar
-above the stack (the window's) and :meth:`CenterStack.show_dataset` with the chosen tab:
+files are open but nothing is selected. A dataset row shows the Data | Plot | Summary | Image tab
+bar above the stack (the window's) and :meth:`CenterStack.show_dataset` with the chosen tab:
 ``"data"`` shows the data page (a container holding the ``GridPanel`` given as ``data``),
-``"plot"`` the plot page (the ``PlotPanel`` given as ``plot``), ``"summary"`` the summary.
+``"plot"`` the plot page (the ``PlotPanel`` given as ``plot``), ``"summary"`` the summary,
+``"image"`` the image page (the ``ImagePanel`` given as ``image``).
 
 * **The Summary tab inspects only when it is shown** [UX2]: ``show_dataset(..., "data")`` does
   not ask the summary to inspect, and switching between the tabs of one dataset (the summary,
   the grid or the plot already shows it, hidden) shows it again without a new inspect, open or
   scan.
-* **One dataset view at a time** (M3 3.9, M4 7 #3): every page other than this dataset's closes
-  the grid (``GridPanel.clear()``: its view state is kept for Back/Forward, its requests
-  cancelled and its tiles released) and the plot (``PlotPage.clear()``: its view state saved,
-  its scans cancelled), so a dataset left for a group, another dataset, the welcome page or an
-  error never keeps reading, scanning or holding memory while hidden; and the summary forgets an
-  object the Data or Plot tab replaced, releasing its NodeInfo reservation. Switching the tabs
-  of one dataset keeps its grid and its plot (with their scans).
+* **One dataset view at a time** (M3 3.9, M4 7 #3, M5a 3.3): every page other than this
+  dataset's closes the grid (``GridPanel.clear()``: its view state is kept for Back/Forward, its
+  requests cancelled and its tiles released), the plot (``PlotPage.clear()``: its view state
+  saved, its scans cancelled) and the image (``ImagePage.clear()``: its build and region jobs
+  cancelled, its overview dropped, its view state kept for the session), so a dataset left for a
+  group, another dataset, the welcome page or an error never keeps reading, scanning or holding
+  memory while hidden; and the summary forgets an object the Data, Plot or Image tab replaced,
+  releasing its NodeInfo reservation. Switching the tabs of one dataset keeps its grid, its plot
+  (with their scans) and its image (with its overview).
 * **Show Data Below Plot** (:meth:`CenterStack.set_data_below`, M4 7 #4 [UX8]): while it is on
   and the Plot tab is shown, the live ``GridPanel`` is re-parented into the plot's
   ``grid_host()`` (it shows the plotted dataset there); showing the Data tab moves it back into
   the data page. A move never re-opens the grid (1.41-2.64 ms, 0 extra opens [UX8]).
 
-``data`` and ``plot`` are keyword-only with defaults, so M2's ``CenterStack(welcome, summary,
-empty)`` and M3's ``CenterStack(..., data=panel)`` keep working: without a data page
-``show_dataset`` shows the summary for ``"data"``; without a plot page ``"plot"`` behaves as
-``"data"``.
+``data``, ``plot`` and ``image`` are keyword-only with defaults, so M2's ``CenterStack(welcome,
+summary, empty)``, M3's ``CenterStack(..., data=panel)`` and M4's ``plot=`` form keep working:
+without a data page ``show_dataset`` shows the summary for ``"data"``; without a plot page
+``"plot"`` behaves as ``"data"``; without an image page ``"image"`` behaves as ``"data"``.
 
 The plot page is typed by the local :class:`PlotPage` Protocol: ``ui/plot/panel.py`` is written
 after this module (M4 wave 3a), and naming it here, even under ``TYPE_CHECKING``, would make the
-stack depend on a module that does not exist yet [CP5].
+stack depend on a module that does not exist yet [CP5]. The image page is typed by the local
+:class:`ImagePage` Protocol for the same reason (``ui/image/panel.py`` is written in the same
+wave as this change, M5a rule 62).
 """
 
 from __future__ import annotations
@@ -57,15 +62,16 @@ __all__ = [
     "EMPTY_SELECTION_TITLE",
     "CenterPage",
     "CenterStack",
+    "ImagePage",
     "PlotPage",
     "empty_selection_state",
 ]
 
 EMPTY_SELECTION_TITLE: Final = "Select an object in the tree to see its summary"
 
-type CenterPage = Literal["welcome", "summary", "empty", "data", "plot"]
+type CenterPage = Literal["welcome", "summary", "empty", "data", "plot", "image"]
 
-_TABS: Final[frozenset[str]] = frozenset({"data", "plot", "summary"})
+_TABS: Final[frozenset[str]] = frozenset({"data", "plot", "summary", "image"})
 
 
 class PlotPage(Protocol):
@@ -84,6 +90,19 @@ class PlotPage(Protocol):
     def grid_host(self) -> QWidget: ...
 
     def set_data_below(self, on: bool) -> None: ...
+
+
+class ImagePage(Protocol):
+    """What the stack needs of ``ImagePanel`` (M5a contract 4.4.3, 4.5 #2); the page itself must
+    be a ``QWidget``. ``show_dataset`` shows a dataset as an image (it inspects, then opens),
+    ``clear`` closes it (build and region jobs cancelled, overview dropped, view state kept),
+    ``current`` is ``(file_id, path)`` of the image shown or None."""
+
+    def show_dataset(self, file_id: int, path: str, *, spec: Any = None) -> None: ...
+
+    def clear(self) -> None: ...
+
+    def current(self) -> tuple[int, str] | None: ...
 
 
 def _same(current: tuple[int, str] | None, key: tuple[int, str]) -> bool:
@@ -133,8 +152,18 @@ def _show_grid(
         data.show_dataset(file_id, path, pending_bbox=pending_bbox, pending_column=pending_column)
 
 
+def _close_other(page: PlotPage | ImagePage | None, key: tuple[int, str]) -> None:
+    """Close ``page`` when it shows a dataset other than ``key`` (one dataset view at a time);
+    a page showing ``key``, or nothing, is left alone."""
+    if page is None:
+        return
+    current = page.current()
+    if current is not None and not _same(current, key):
+        page.clear()
+
+
 class CenterStack(QStackedWidget):
-    """Welcome | summary | empty selection | data | plot (objectName "centerStack")."""
+    """Welcome | summary | empty selection | data | plot | image (objectName "centerStack")."""
 
     def __init__(
         self,
@@ -145,10 +174,13 @@ class CenterStack(QStackedWidget):
         *,
         data: GridPanel | None = None,
         plot: PlotPage | None = None,
+        image: ImagePage | None = None,
     ) -> None:
+        # checked before any page is adopted: a half-built stack would delete them
         if plot is not None and not isinstance(plot, QWidget):
-            # checked before any page is adopted: a half-built stack would delete them
             raise TypeError(f"the plot page must be a QWidget, not {type(plot).__name__}")
+        if image is not None and not isinstance(image, QWidget):
+            raise TypeError(f"the image page must be a QWidget, not {type(image).__name__}")
         super().__init__(parent)
         self.setObjectName("centerStack")
         self.setAccessibleName("Center")
@@ -159,9 +191,12 @@ class CenterStack(QStackedWidget):
         self.data = data
         #: The plot page (``PlotPanel``), or None.
         self.plot: PlotPage | None = plot
+        #: The image page (``ImagePanel``), or None.
+        self.image: ImagePage | None = image
         #: The data page: a margin-free container holding :attr:`data` (None without a grid).
         self.data_page: QWidget | None = None
         self._plot_widget: QWidget | None = None
+        self._image_widget: QWidget | None = None
         self._data_below = False
         for page in (welcome, summary, empty):
             self.addWidget(page)
@@ -177,6 +212,9 @@ class CenterStack(QStackedWidget):
         if isinstance(plot, QWidget):
             self._plot_widget = plot
             self.addWidget(plot)
+        if isinstance(image, QWidget):
+            self._image_widget = image
+            self.addWidget(image)
         self.setCurrentWidget(welcome)
 
     # =============================================================================== queries
@@ -191,6 +229,8 @@ class CenterStack(QStackedWidget):
             return "data"
         if self._plot_widget is not None and current is self._plot_widget:
             return "plot"
+        if self._image_widget is not None and current is self._image_widget:
+            return "image"
         return "welcome"
 
     def data_below(self) -> bool:
@@ -224,7 +264,8 @@ class CenterStack(QStackedWidget):
         pending_bbox: tuple[tuple[int, int], ...] | None = None,
         pending_column: int | None = None,
     ) -> None:
-        """A dataset row on the Data | Plot | Summary tab ``tab`` (M3 4.5.5, M4 4.5.2).
+        """A dataset row on the Data | Plot | Summary | Image tab ``tab`` (M3 4.5.5, M4 4.5.2,
+        M5a 4.5 #2).
 
         * ``"data"``: ``GridPanel.show_dataset`` (with ``pending_bbox``, a followed region
           reference's box or a plotted point's cell, and ``pending_column``, the logical
@@ -236,24 +277,35 @@ class CenterStack(QStackedWidget):
           ``PlotPage.show_dataset`` follows. Without a plot page ``"plot"`` is ``"data"``.
         * ``"summary"``: ``ObjectSummaryPage.show_object``, which inspects when it is first
           shown.
+        * ``"image"``: ``ImagePage.show_dataset`` (the panel inspects, then opens). The grid
+          stays where it is: closed when it shows another dataset, else kept hidden with this
+          dataset, where a pending target is applied (otherwise it is left to the window, as
+          for the Plot tab). Without an image page ``"image"`` is ``"data"``.
 
-        Every tab closes the views that hold another dataset (the grid, the plot) and clears a
-        summary of another object. Switching the tab of the dataset already shown re-shows the
-        page that holds it without a new open, inspect or scan; selecting it again (the same
-        tab) opens, plots or inspects again, as a new selection does. Without a data page the
-        summary is shown for ``"data"``. ``ValueError`` for an unknown tab."""
+        Every tab closes the views that hold another dataset (the grid, the plot, the image) and
+        clears a summary of another object. Switching the tab of the dataset already shown
+        re-shows the page that holds it without a new open, inspect or scan; selecting it again
+        (the same tab) opens, plots, inspects or shows the image again, as a new selection
+        does. Without a data page the summary is shown for ``"data"``. ``ValueError`` for an
+        unknown tab."""
         if tab not in _TABS:
             raise ValueError(f"unknown dataset tab {tab!r}")
         key = (file_id, normalize_path(path))
+        image, image_widget = self.image, self._image_widget
+        if tab == "image":
+            if image is not None and image_widget is not None:
+                self._show_image(
+                    image, image_widget, file_id, path, key, pending_bbox, pending_column
+                )
+                return
+            tab = "data"  # without an image page the Image tab shows the data (4.5 #2)
         plot, widget = self.plot, self._plot_widget
+        _close_other(image, key)  # one dataset view at a time: the image of another dataset
         if tab == "plot" and plot is not None and widget is not None:
             self._show_plot(plot, widget, file_id, path, key, pending_bbox, pending_column)
             return
         data, page = self.data, self.data_page
-        if plot is not None:
-            plotted = plot.current()
-            if plotted is not None and not _same(plotted, key):
-                plot.clear()  # one dataset view at a time: the plot of another dataset stops
+        _close_other(plot, key)  # one dataset view at a time: the plot of another dataset stops
         if tab == "summary" or data is None or page is None:
             if data is not None and not _same(data.current(), key):
                 self._close_grid()
@@ -319,6 +371,33 @@ class CenterStack(QStackedWidget):
                 data.show_dataset(current[0], current[1])
 
     # =============================================================================== helpers
+    def _show_image(  # noqa: PLR0917  (one call site, all positional)
+        self,
+        image: ImagePage,
+        widget: QWidget,
+        file_id: int,
+        path: str,
+        key: tuple[int, str],
+        pending_bbox: tuple[tuple[int, int], ...] | None,
+        pending_column: int | None,
+    ) -> None:
+        """The Image tab: the views of another dataset close (grid, plot, summary), the grid
+        holding this dataset stays where it is (hidden, also under the plot) and takes a pending
+        target; the image page shows the dataset unless it already does (a tab switch)."""
+        if not _same(self.summary.current(), key):
+            self.summary.clear()  # releases the replaced object's NodeInfo reservation
+        _close_other(self.plot, key)
+        data = self.data
+        if data is not None:
+            if not _same(data.current(), key):
+                self._close_grid()  # a grid of another dataset (one view at a time)
+            elif pending_bbox is not None or pending_column is not None:
+                # the grid holds this dataset hidden: the target is applied there now
+                _show_grid(data, file_id, path, pending_bbox, pending_column)
+        if self.currentWidget() is widget or not _same(image.current(), key):
+            image.show_dataset(file_id, path)
+        self.setCurrentWidget(widget)
+
     def _show_plot(  # noqa: PLR0917  (one call site, all positional)
         self,
         plot: PlotPage,
@@ -359,11 +438,12 @@ class CenterStack(QStackedWidget):
 
     def _close_views(self) -> None:
         """Close the dataset views (another object, the welcome or empty page, an error): the
-        grid and the plot, each keeping its view state for Back/Forward."""
+        grid, the plot and the image, each keeping its view state (Back/Forward, the image's
+        session state)."""
         self._close_grid()
-        plot = self.plot
-        if plot is not None and plot.current() is not None:
-            plot.clear()
+        for page in (self.plot, self.image):
+            if page is not None and page.current() is not None:
+                page.clear()
 
     def _close_grid(self) -> None:
         """Close the dataset view of the grid (its state is kept for Back/Forward)."""

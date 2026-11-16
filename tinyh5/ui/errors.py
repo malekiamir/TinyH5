@@ -4,9 +4,11 @@ actions a panel shows (contract 4.11, 7.5).
 :meth:`ErrorPresenter.present` maps an error and the context it happened in (``"file"``: a
 failed open; ``"object"``: inspecting or summarising an object; ``"attr"``: reading an
 attribute value; ``"page"``: listing a group's links; ``"data"``: reading a dataset's values
-for the data grid, M3; ``"plot"``: reading or scanning a dataset's values for its plot, M4) to a
-:class:`Presentation`. Panels show it with ``ErrorState`` or a
-``Banner`` and wire each action id to exactly one handler:
+for the data grid, M3; ``"plot"``: reading or scanning a dataset's values for its plot, M4;
+``"image"``: reading a dataset's pixels for the Image tab, ``"export"``: exporting its values to
+a file, ``"stats"``: scanning a column for its statistics, M5a) to a :class:`Presentation`.
+Panels show it with ``ErrorState`` or a ``Banner`` and wire each action id to exactly one
+handler:
 
 ========================  ====================================================================
 ``retry``                 re-issue the request that failed (a page: the tree's retry)
@@ -24,7 +26,7 @@ A failed open of a damaged file gets :data:`CORRUPT_OPEN_HINT` instead of core's
 ``CorruptFileError`` hint, which is for one object of an open file ("Other objects in the file
 may still be readable."); Copy carries the hint shown.
 
-No presented text mentions Settings: the Settings dialog arrives in M5. Core hints that send
+No presented text mentions Settings: the Settings dialog arrives in M5b. Core hints that send
 the user there (``BUDGET_HINT``, ``cost.OUTPUT_HINT``, the virtual-dataset hint) end in
 ", or raise the memory budget in Settings."; the presenter rewrites that ending to ", or read it
 once with a temporary budget raise." when it offers ``raise_budget``, else to ".". M5 removes
@@ -48,6 +50,17 @@ The plot context (M4 contract 4.5.4 [UX17]) is the data context with its own wor
 title "Cannot plot these values", and the [raise_budget] label "Plot with a temporary {size}
 raise" (:func:`raise_label` with ``verb="Plot"``); the three raise bands and
 ``BudgetExceededError``'s raise offer apply to it as they do to ``"data"``.
+
+Milestone 5a (contract 4.5 #5) adds three more contexts that read a dataset's values, each with
+its generic title and raise verb, and the same raise bands and ``BudgetExceededError`` offer:
+
+==========  ===================================  ===========================================
+context     generic title                        [raise_budget] label
+==========  ===================================  ===========================================
+``image``   "Cannot show this image"             "Show with a temporary {size} raise"
+``export``  "Cannot export these values"         "Export with a temporary {size} raise"
+``stats``   "Cannot compute these statistics"    "Compute with a temporary {size} raise"
+==========  ===================================  ===========================================
 
 Also here: :func:`guarded`, the decorator that keeps a UI slot's exception from escaping into
 Qt (logged once per class and method, contract 3.7). Thread: UI (the presenter itself is pure).
@@ -98,11 +111,20 @@ __all__ = [
     "without_settings",
 ]
 
-type Context = Literal["file", "object", "attr", "page", "data", "plot"]
+type Context = Literal["file", "object", "attr", "page", "data", "plot", "image", "export", "stats"]
 
 #: Contexts that read a dataset's values: the raise bands of 13 L-1 and a raise offered for a
-#: ``BudgetExceededError`` (M3 4.5.5, M4 4.5.4).
-_VALUE_CONTEXTS: Final[frozenset[str]] = frozenset({"data", "plot"})
+#: ``BudgetExceededError`` (M3 4.5.5, M4 4.5.4, M5a 4.5 #5).
+_VALUE_CONTEXTS: Final[frozenset[str]] = frozenset({"data", "plot", "image", "export", "stats"})
+#: The verb of the [raise_budget] label per context ("Read" for the others): "Plot with a
+#: temporary 3.5 GB raise" (M4 4.5.4), "Show ..." (the Image tab, M5a 5.1), "Export ..." (5.3),
+#: "Compute ..." (the statistics pane, 5.2).
+_RAISE_VERBS: Final[dict[str, str]] = {
+    "plot": "Plot",
+    "image": "Show",
+    "export": "Export",
+    "stats": "Compute",
+}
 
 #: A temporary raise is offered while the budget plus the raise stays within this share of the
 #: computer's memory ceiling (M3 lead note 13 L-1: "unless the read would need more than 90 %").
@@ -190,7 +212,8 @@ def budget_raise(error: ErrorInfo) -> int | None:
 
 def raise_label(nbytes: int, verb: str = "Read") -> str:
     """Label of the [raise_budget] action: "Read with a temporary 80 MB raise" (the plot
-    context passes ``verb="Plot"``: "Plot with a temporary 3.5 GB raise")."""
+    context passes ``verb="Plot"``: "Plot with a temporary 3.5 GB raise"; the image, export
+    and statistics contexts "Show", "Export" and "Compute")."""
     return f"{verb} with a temporary {fmt_bytes(nbytes)} raise"
 
 
@@ -272,15 +295,17 @@ _GENERIC_TITLES: Final[dict[Context, str]] = {
     "page": "Cannot list the links of this group",
     "data": "Cannot read these values",
     "plot": "Cannot plot these values",
+    "image": "Cannot show this image",
+    "export": "Cannot export these values",
+    "stats": "Cannot compute these statistics",
 }
 
 
 def _raise_bands(
     text: _Text, error: ErrorInfo, raise_room: int | None, raise_warn_room: int | None
 ) -> _Text:
-    """The data and plot contexts' raise offer within this computer's memory (13 L-1): kept,
-    kept with the warning sentence, or replaced by the "this computer has" hint and Copy
-    Details."""
+    """The value contexts' raise offer within this computer's memory (13 L-1): kept, kept with
+    the warning sentence, or replaced by the "this computer has" hint and Copy Details."""
     if not any(action == RAISE_BUDGET for action, _ in text.actions):
         return text
     amount = budget_raise(error)
@@ -302,7 +327,7 @@ def _raise_bands(
 
 def _text(error: ErrorInfo, context: Context) -> _Text:
     kind = error.kind
-    verb = "Plot" if context == "plot" else "Read"
+    verb = _RAISE_VERBS.get(context, "Read")
     name = _file_name(error)
     actions: tuple[tuple[str, str], ...]
     message = error.user_message
@@ -388,9 +413,9 @@ class ErrorPresenter:
         raise_warn_room: int | None = None,
     ) -> Presentation:
         """The presentation of ``error`` raised in ``context`` (table of contract 7.5; the
-        data context of M3 4.5.5; the plot context of M4 4.5.4). ``raise_room`` /
-        ``raise_warn_room`` bound the data and plot contexts' temporary raise (module notes;
-        ``None``: no such bound)."""
+        data context of M3 4.5.5; the plot context of M4 4.5.4; the image, export and stats
+        contexts of M5a 4.5 #5). ``raise_room`` / ``raise_warn_room`` bound the temporary raise
+        of the contexts that read values (module notes; ``None``: no such bound)."""
         if context not in _GENERIC_TITLES:
             raise ValueError(f"unknown error context {context!r}")
         text = _text(error, context)

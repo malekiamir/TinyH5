@@ -5,7 +5,14 @@ keyword-only (M2's three-argument form and M3's ``data=`` form unchanged), ``sho
 the Data, Plot and Summary tabs, the Summary tab inspecting only when shown, tab switches of one
 dataset neither re-opening, re-plotting nor re-inspecting, the Plot tab keeping the same
 dataset's grid open and hidden, every other page closing the grid and the plot, Show Data Below
-Plot moving the real ``GridPanel`` without a reopen [UX8], pending targets passed through."""
+Plot moving the real ``GridPanel`` without a reopen [UX8], pending targets passed through.
+
+Milestone 5a (4.5 #2, 3.3, 8.2): the image page with a stub ``ImagePage`` (the real
+``ImagePanel`` is W3-B's, the window's use of both W4-A's): ``image`` keyword-only and a
+``QWidget``, ``show_dataset(..., "image")`` showing it (without one ``"image"`` is ``"data"``),
+tab switches of one dataset keeping the image, every other dataset and page closing it, and the
+Image tab closing the grid and plot of another dataset while leaving this dataset's grid where it
+is (pending targets applied to it)."""
 
 from __future__ import annotations
 
@@ -28,7 +35,7 @@ from tinyh5.services.gridgeom import CellRange
 from tinyh5.services.ports import GridPort
 from tinyh5.services.settings import Settings
 from tinyh5.services.types import GroupStats
-from tinyh5.ui.center.stack import CenterStack, PlotPage, empty_selection_state
+from tinyh5.ui.center.stack import CenterStack, ImagePage, PlotPage, empty_selection_state
 from tinyh5.ui.center.summary import VIEW, ObjectSummaryPage
 from tinyh5.ui.center.welcome import WelcomePage
 from tinyh5.ui.grid.panel import GridPanel
@@ -139,7 +146,7 @@ def test_the_data_page_is_the_fourth_page(env: Env) -> None:
     assert env.data.parentWidget() is stack.data_page
     assert env.data.calls == [("show", env.file_id, "/dtypes/int32", None)]
     with pytest.raises(ValueError, match="dataset tab"):
-        stack.show_dataset(env.file_id, "/dtypes/int32", "image")  # type: ignore[arg-type]
+        stack.show_dataset(env.file_id, "/dtypes/int32", "graph")  # type: ignore[arg-type]
 
 
 def test_the_summary_inspects_only_when_its_tab_is_shown(env: Env) -> None:
@@ -417,7 +424,7 @@ def test_the_plot_page_is_the_fifth_page(penv: PlotEnv) -> None:
     assert not stack.data_below()
     assert not stack.grid_below()
     with pytest.raises(ValueError, match="dataset tab"):
-        stack.show_dataset(fid, "/dtypes/int32", "image")  # type: ignore[arg-type]
+        stack.show_dataset(fid, "/dtypes/int32", "graph")  # type: ignore[arg-type]
 
 
 def test_the_plot_page_must_be_a_widget(env: Env, icons_theme: Any) -> None:
@@ -698,3 +705,287 @@ def test_data_below_moves_the_real_grid_panel_without_a_reopen(
         summary.release_memory()
         grid.close()
         shiboken6.delete(stack)
+
+
+# ================================================================================== image page
+class FakeImagePage(QWidget):
+    """A stub of what CenterStack uses of ``ImagePanel`` (the ``ImagePage`` Protocol, M5a
+    4.5 #2): ``show_dataset``, ``clear`` and ``current``; it logs the calls."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setObjectName("imagePanel")
+        self.calls: list[tuple[Any, ...]] = []
+        self._current: tuple[int, str] | None = None
+
+    def show_dataset(self, file_id: int, path: str, *, spec: Any = None) -> None:
+        self.calls.append(("show", file_id, path, spec))
+        self._current = (file_id, path)
+
+    def clear(self) -> None:
+        self.calls.append(("clear",))
+        self._current = None
+
+    def current(self) -> tuple[int, str] | None:
+        return self._current
+
+    def shows(self) -> list[tuple[Any, ...]]:
+        return [c for c in self.calls if c[0] == "show"]
+
+    def clears(self) -> int:
+        return self.calls.count(("clear",))
+
+
+@dataclass
+class ImageEnv:
+    env: Env
+    plot: FakePlotPage
+    image: FakeImagePage
+    stack: CenterStack
+
+    @property
+    def data(self) -> FakeGridPanel:
+        return self.env.data
+
+    @property
+    def fid(self) -> int:
+        return self.env.file_id
+
+
+@pytest.fixture
+def ienv(env: Env, icons_theme: Any) -> Iterator[ImageEnv]:
+    """A stack holding the env's summary and grid stand-in, a plot page and an image page (the
+    env's stack gets its pages back at teardown, as ``make_plot_stack`` does)."""
+    icons, theme = icons_theme.icons, icons_theme.theme
+    plot, image = FakePlotPage(), FakeImagePage()
+    stack = CenterStack(
+        WelcomePage(theme, icons),
+        env.summary,
+        empty_selection_state(icons),
+        data=cast(Any, env.data),
+        plot=plot,
+        image=image,
+    )
+    stack.resize(800, 600)
+    stack.show()
+    try:
+        yield ImageEnv(env, plot, image, stack)
+    finally:
+        env.stack.addWidget(env.summary)
+        env.stack.addWidget(env.data)
+        shiboken6.delete(stack)
+
+
+def test_the_image_page_is_the_sixth_page(ienv: ImageEnv) -> None:
+    stack, image, plot, data, fid = ienv.stack, ienv.image, ienv.plot, ienv.data, ienv.fid
+    assert stack.count() == 6
+    assert stack.image is image
+    assert stack.indexOf(image) == 5
+    assert stack.indexOf(plot) == 4
+    stack.show_dataset(fid, "/images/gray", "image")
+    assert stack.page() == "image"
+    assert stack.currentWidget() is image
+    assert image.shows() == [("show", fid, "/images/gray", None)]
+    assert data.calls == []  # the Image tab does not open the grid
+    assert plot.calls == []  # nor plot
+    assert ienv.env.inspects() == 0  # nor inspect for the summary
+    with pytest.raises(ValueError, match="dataset tab"):
+        stack.show_dataset(fid, "/images/gray", "graph")  # type: ignore[arg-type]
+
+
+def test_the_image_page_must_be_a_widget(env: Env, icons_theme: Any) -> None:
+    icons, theme = icons_theme.icons, icons_theme.theme
+
+    class NotAWidget:
+        def show_dataset(self, file_id: int, path: str, *, spec: Any = None) -> None: ...
+
+        def clear(self) -> None: ...
+
+        def current(self) -> tuple[int, str] | None:
+            return None
+
+    page: ImagePage = NotAWidget()
+    with pytest.raises(TypeError, match="image page must be a QWidget"):
+        CenterStack(
+            WelcomePage(theme, icons), env.summary, empty_selection_state(icons), image=page
+        )
+    assert env.summary.parentWidget() is env.stack  # nothing was adopted
+
+
+def test_without_an_image_page_the_image_tab_shows_the_data(
+    env: Env, penv: PlotEnv, qtbot: QtBot, icons_theme: Any, ci_fixture_path: Any
+) -> None:
+    """M5a 4.5 #2: without an image page ``"image"`` behaves as ``"data"`` (with a plot page
+    too, the plot of another dataset closing); without a data page the summary shows."""
+    stack, data, plot, fid = penv.stack, penv.data, penv.plot, env.file_id
+    assert stack.image is None
+    stack.show_dataset(fid, "/dtypes/float64", "plot")
+    stack.show_dataset(fid, "/images/gray", "image")
+    assert stack.page() == "data"
+    assert data.calls == [("show", fid, "/images/gray", None)]
+    assert plot.calls[-1] == ("clear",)
+    stack.show_dataset(fid, "/images/gray", "image", pending_bbox=((3, 4),), pending_column=0)
+    assert data.last_call() == ("show", fid, "/images/gray", ((3, 4),), 0)
+    budget = MemoryBudget(256 * MiB)
+    fake = FakeBrowse(budget)
+    icons, theme = icons_theme.icons, icons_theme.theme
+    summary = ObjectSummaryPage(fake, _Stats(), theme, icons, fallback_data_font())
+    bare = CenterStack(WelcomePage(theme, icons), summary, empty_selection_state(icons))
+    qtbot.addWidget(bare)
+    try:
+        file_id = fake.open_file(str(ci_fixture_path("zoo.h5")))
+        qtbot.waitUntil(lambda: fake.file_info(file_id) is not None, timeout=WAIT_MS)
+        bare.show_dataset(file_id, "/images/gray", "image")
+        assert bare.page() == "summary"
+        assert summary.current() == (file_id, "/images/gray")
+    finally:
+        summary.release_memory()
+        fake.close()
+
+
+def test_tab_switches_of_one_dataset_keep_the_image(ienv: ImageEnv) -> None:
+    """M5a 3.3: switching the tabs of one dataset keeps the image (its overview): nothing is
+    shown, opened, plotted or inspected again; selecting it again on the Image tab shows it
+    again, as a new selection does."""
+    env, stack, image, plot, data, fid = (
+        ienv.env,
+        ienv.stack,
+        ienv.image,
+        ienv.plot,
+        ienv.data,
+        ienv.fid,
+    )
+    path = "/images/gray"
+    stack.show_dataset(fid, path, "data")
+    stack.show_dataset(fid, path, "image")
+    assert stack.page() == "image"
+    assert data.calls == [("show", fid, path, None)]  # kept open and hidden
+    assert data.current() == (fid, path)
+    assert not data.isVisible()
+    stack.show_dataset(fid, path, "plot")
+    stack.show_dataset(fid, "images/gray/", "image")  # the same path, written differently
+    stack.show_dataset(fid, path, "summary")
+    env.summary_loaded(path)
+    stack.show_dataset(fid, path, "image")
+    stack.show_dataset(fid, path, "data")
+    assert image.shows() == [("show", fid, path, None)]
+    assert image.clears() == 0
+    assert image.current() == (fid, path)  # kept behind the Data tab
+    assert plot.shows() == [("show", fid, path, None)]
+    assert plot.clears() == 0
+    assert data.calls == [("show", fid, path, None)]
+    assert env.inspects() == 1
+    stack.show_dataset(fid, path, "image")
+    stack.show_dataset(fid, path, "image")  # selected again on the Image tab: shown again
+    assert image.shows() == [("show", fid, path, None)] * 2
+
+
+@pytest.mark.parametrize("tab", ["data", "plot", "summary"])
+def test_another_dataset_closes_the_image(ienv: ImageEnv, tab: str) -> None:
+    """One dataset view at a time (M5a 3.3): every tab of another dataset closes the image of
+    the old one (its build and region jobs cancelled, its overview dropped)."""
+    env, stack, image, fid = ienv.env, ienv.stack, ienv.image, ienv.fid
+    stack.show_dataset(fid, "/images/gray", "image")
+    stack.show_dataset(fid, "/images/large", tab)  # type: ignore[arg-type]
+    assert image.calls == [("show", fid, "/images/gray", None), ("clear",)]
+    assert image.current() is None
+    assert stack.page() == tab
+    if tab == "summary":
+        env.summary_loaded("/images/large")
+    stack.show_dataset(fid, "/images/large", "data")  # nothing open: no second clear
+    assert image.clears() == 1
+
+
+def test_the_image_tab_closes_the_views_of_another_dataset(ienv: ImageEnv) -> None:
+    """The Image tab closes the grid and the plot of another dataset and clears the summary of
+    another object (releasing its NodeInfo reservation); the image page replaces its own
+    dataset (no clear)."""
+    env, stack, image, plot, data, fid = (
+        ienv.env,
+        ienv.stack,
+        ienv.image,
+        ienv.plot,
+        ienv.data,
+        ienv.fid,
+    )
+    stack.show_dataset(fid, "/dtypes/int32", "summary")
+    env.summary_loaded("/dtypes/int32")
+    assert env.budget.used(DECODED_STRINGS) > 0
+    stack.show_dataset(fid, "/images/gray", "image")
+    assert env.summary.current() is None
+    assert env.summary.info() is None
+    stack.show_dataset(fid, "/dtypes/int32", "data")
+    stack.show_dataset(fid, "/dtypes/int32", "plot")
+    assert image.calls[-1] == ("clear",)
+    stack.show_dataset(fid, "/images/large", "image")
+    assert data.last_call() == ("clear",)
+    assert plot.calls[-1] == ("clear",)
+    assert (data.current(), plot.current()) == (None, None)
+    assert image.current() == (fid, "/images/large")
+    stack.show_dataset(fid, "/images/gray", "image")  # another image: replaced, not cleared
+    assert image.shows()[-1] == ("show", fid, "/images/gray", None)
+    assert image.calls[-2:] == [
+        ("show", fid, "/images/large", None),
+        ("show", fid, "/images/gray", None),
+    ]
+
+
+@pytest.mark.parametrize("page", ["summary", "page_error", "error", "empty", "welcome"])
+def test_every_other_page_closes_the_grid_the_plot_and_the_image(ienv: ImageEnv, page: str) -> None:
+    stack, image, plot, data, fid = ienv.stack, ienv.image, ienv.plot, ienv.data, ienv.fid
+    path = "/images/gray"
+    for tab in ("data", "plot", "image"):
+        stack.show_dataset(fid, path, tab)
+    error = plain_error("WorkerCrashed", "The background worker stopped.")
+    if page == "summary":
+        stack.show_summary(fid, "/groups")
+    elif page == "page_error":
+        stack.show_page_error(fid, "/groups", error)
+    elif page == "error":
+        stack.show_error(error)
+    elif page == "empty":
+        stack.show_empty()
+    else:
+        stack.show_welcome()
+    assert data.calls == [("show", fid, path, None), ("clear",)]
+    assert plot.calls == [("show", fid, path, None), ("clear",)]
+    assert image.calls == [("show", fid, path, None), ("clear",)]
+    assert (data.current(), plot.current(), image.current()) == (None, None, None)
+    assert stack.page() == ("summary" if page in ("page_error", "error") else page)
+    stack.show_empty()  # nothing open: no second clear
+    assert (data.calls.count(("clear",)), plot.clears(), image.clears()) == (1, 1, 1)
+
+
+def test_pending_targets_reach_the_grid_from_the_image_tab(ienv: ImageEnv) -> None:
+    """A pending grid target given with the Image tab (Show Pixel in Data's cell, kept by the
+    window) is applied to the hidden grid holding this dataset; otherwise it is left to the
+    window (the grid is not opened behind the image)."""
+    stack, image, data, fid = ienv.stack, ienv.image, ienv.data, ienv.fid
+    path = "/images/gray"
+    stack.show_dataset(fid, path, "image", pending_bbox=((5, 6),), pending_column=7)
+    assert data.calls == []
+    stack.show_dataset(fid, path, "data")
+    stack.show_dataset(fid, path, "image", pending_bbox=((7, 8),), pending_column=9)
+    assert data.last_call() == ("show", fid, path, ((7, 8),), 9)
+    assert stack.page() == "image"
+    assert image.shows() == [("show", fid, path, None)]  # a tab switch: not shown again
+    stack.show_dataset(fid, path, "image", pending_bbox=((1, 2),))
+    assert data.last_call() == ("show", fid, path, ((1, 2),))
+
+
+def test_the_image_tab_leaves_the_grid_below_the_plot(ienv: ImageEnv) -> None:
+    """With Show Data Below Plot on, the Image tab does not move the grid out of the plot's grid
+    host (the plot keeps it, as behind the Summary tab); the Data tab brings it home."""
+    stack, plot, data, fid = ienv.stack, ienv.plot, ienv.data, ienv.fid
+    path = "/images/gray"
+    stack.set_data_below(True)
+    stack.show_dataset(fid, path, "plot")
+    assert data.parentWidget() is plot.host
+    stack.show_dataset(fid, path, "image")
+    assert stack.grid_below()
+    assert data.current() == (fid, path)
+    assert data.calls == [("show", fid, path, None)]
+    stack.show_dataset(fid, path, "data")
+    assert not stack.grid_below()
+    assert data.parentWidget() is stack.data_page
+    assert data.calls == [("show", fid, path, None)]
