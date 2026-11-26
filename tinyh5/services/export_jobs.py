@@ -59,6 +59,12 @@ kind is in :data:`NEVER_QUOTED` is written as is, every other field (and the hea
 row labels) gets RFC 4180 quotes when it holds a comma, a double quote, CR or LF. A selection's
 unselected cells inside the merged spans are empty fields (Copy's rule).
 
+**Tables** (Milestone 5b, 3.6.4): ``ExportSpec.path`` may be a pandas table target; the
+worker's Slicer reads it (one read per source dataset). A ``"refused"`` (pickled) column is an
+empty CSV field in every row and refuses an NPY export (:func:`npy_refusal`); ``all_dims``
+does not apply to a target (its one dimension is the grid's), and messages name the key's group
+(``describe.display_path``).
+
 Threads: the worker (every function but :func:`job_export_cleanup`, the I/O thread); one thread
 per :class:`ExportState`.
 """
@@ -83,6 +89,7 @@ import numpy as np
 from numpy.lib import format as npformat
 from numpy.typing import NDArray
 
+from tinyh5.core.adapters import is_table_target
 from tinyh5.core.budget import READ_SCRATCH, BudgetLease, MemoryBudget
 from tinyh5.core.dtypes import DtypeInfo
 from tinyh5.core.errors import (
@@ -100,7 +107,7 @@ from tinyh5.core.slicer import DEFAULT_OBJECT_BYTES, FillRuns, ReadRequest, Slic
 from tinyh5.core.util import GiB, MiB, fmt_bytes
 from tinyh5.services import cells
 from tinyh5.services.colspec import ColumnSpec, column_specs
-from tinyh5.services.describe import display_text
+from tinyh5.services.describe import display_path, display_text
 from tinyh5.services.export_types import (
     EXPORT_BAND_BYTES,
     EXPORT_FREE_MARGIN,
@@ -173,6 +180,7 @@ _NPY_KIND_WORDS: Final[Mapping[str, str]] = {
     "object_ref": "object references",
     "region_ref": "region references",
     "pickled": "pandas Python objects (pickles)",
+    "refused": "pandas Python objects (pickles)",
 }
 _NPY_OBJECTS: Final = "Python objects"
 _NPY_UNREADABLE: Final = "values of a type TinyH5 cannot read"
@@ -336,14 +344,15 @@ def _unique_names(names: Sequence[str]) -> list[str]:
 def npy_refusal(columns: Sequence[ColumnSpec]) -> str | None:
     """5.3's text when a column cannot go into NPY ("NPY cannot hold {kind} ('{column}');
     export as CSV or hide that column."): variable-length strings and sequences, references,
-    pandas objects and any other Python-object values (no pickled object arrays), and types
-    that cannot be read at all; ``None`` when every column fits. A column without a name (a
-    plain dataset's) is called ``values``. Thread: any."""
+    pandas objects and any other Python-object values (no pickled object arrays; a table's
+    ``"refused"`` pickled columns, 5b), and types that cannot be read at all; ``None`` when
+    every column fits. A column without a name (a plain dataset's) is called ``values``.
+    Thread: any."""
     for column in columns:
         rd = column.dtype.read_dtype
         if rd is None or column.dtype.unsupported_reason is not None:
             words = _NPY_UNREADABLE
-        elif rd.hasobject or column.dtype.is_object or column.kind == "pickled":
+        elif rd.hasobject or column.dtype.is_object or column.kind in ("pickled", "refused"):
             words = _NPY_KIND_WORDS.get(column.kind, _NPY_OBJECTS)
         else:
             continue
@@ -362,10 +371,11 @@ def npy_dtype(spec: ExportSpec, info: NodeInfo) -> tuple[np.dtype[Any], tuple[in
     dti = info.dtype_info
     if dti is None or dti.read_dtype is None:
         raise TinyH5Error(
-            f"The values of '{info.path}' cannot be read, so they cannot be exported."
+            f"The values of '{display_text(display_path(info.path))}' cannot be read, so they "
+            "cannot be exported."
         )
     scalar = spec.slice_spec.row_dim < 0
-    if spec.all_dims or info.shape is None:
+    if (spec.all_dims and not is_table_target(spec.path)) or info.shape is None:
         dims = (0,) if info.shape is None else tuple(int(s) for s in info.shape)
         base, sub = _split_sub(_clean(dti.read_dtype))
         return base, dims + sub
@@ -936,12 +946,12 @@ def plan_export(
     info = slicer.info(handle, spec.path)
     dti = info.dtype_info
     if not info.is_dataset or dti is None:
-        raise NotADatasetError(info.path, info.object_kind.value.replace("_", " "))
+        raise NotADatasetError(display_path(info.path), info.object_kind.value.replace("_", " "))
     shape = info.shape
     if shape is not None and tuple(shape) != spec.slice_spec.shape:
         raise FileChangedError(
             handle.path,
-            where=info.path,
+            where=display_path(info.path),
             detail=f"the grid's shape {spec.slice_spec.shape} is now {shape}",
         )
     _check_targets(spec, handle)
@@ -955,8 +965,10 @@ def plan_export(
 
 
 def _all_dims(spec: ExportSpec) -> bool:
-    """``all_dims`` applies to NPY only (a CSV always follows the grid)."""
-    return spec.all_dims and spec.fmt == "npy"
+    """``all_dims`` applies to NPY only (a CSV always follows the grid), and never to a table
+    target (its one dimension is the grid's; its columns are the grid's specs, refused ones
+    included)."""
+    return spec.all_dims and spec.fmt == "npy" and not is_table_target(spec.path)
 
 
 def _new_state(

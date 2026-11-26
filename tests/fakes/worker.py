@@ -82,6 +82,13 @@ race with the cancel still arrives. A restart or kill answers such a request ``W
 like a step job, a crash ``WorkerCrashed``. ``WOp.EXPORT``, ``WOp.IMAGE_OVERVIEW`` and
 ``WOp.IMAGE_REGION`` run through the generic step handlers (``tests/fakes/export.py`` has the
 export's).
+
+Milestone 5b (contract 3.7): ``WOp.SEARCH`` runs through the generic step handlers too
+(``tests/fakes/search.py`` builds its handler on ``search_scan``). Its yield rule asks
+:meth:`StepJob.better_waiting` and :meth:`StepJob.others_waiting`, the fake's counterparts of
+``WorkerLoop.better_waiting`` / ``others_waiting``: the other outstanding requests that are not
+cancelled (a ``keep_reply`` cancel included: it is answered next, not run), never the job
+itself.
 """
 
 from __future__ import annotations
@@ -119,6 +126,7 @@ from tinyh5.core.nodeinfo import (
 from tinyh5.core.refs import locate_addresses
 from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.core.util import MiB
+from tinyh5.services.badges import pandas_badge
 from tinyh5.services.describe import decode_bytes, display_text, format_value
 from tinyh5.services.errorinfo import ErrorInfo, error_info, plain_error
 from tinyh5.services.ports import WorkerState
@@ -237,7 +245,11 @@ def fake_badge_rows(
             kinds.append(kind)
             counts.append(-1)
             continue
-        badges.append(info.badge)
+        badge = info.badge
+        if info.kind is NodeKind.GROUP and info.link is None:  # compute_badges' pandas rule (5.4)
+            count_text = badge if info.child_count is not None else None
+            badge = pandas_badge(info.pandas_type, count_text) or badge
+        badges.append(badge)
         if info.is_dataset and info.kind is NodeKind.DATASET:
             sizes.append(-1 if info.storage_pending else info.storage_bytes)
             if info.storage_pending:
@@ -512,6 +524,32 @@ class StepJob:
         self.checks += 1
         if self.cancelled:
             raise Cancelled("cancelled by the client")
+
+    def _others(self) -> list[_Pending]:
+        """The outstanding requests that would run after this step: not this job, not
+        cancelled, not answered ``Cancelled`` next (a ``keep_reply`` cancel), as the child's
+        live heap entries (Milestone 5b 3.7)."""
+        worker = self._worker()
+        mine = self._pending()
+        if worker is None or mine is None:
+            return []
+        return [
+            p for p in worker._pending.values() if p is not mine and not p.cancelled and not p.kept
+        ]
+
+    def better_waiting(self, priority: int | None = None) -> bool:
+        """``WorkerLoop.better_waiting``: another outstanding request has a smaller priority
+        number than ``priority`` (default: this request's). True once this job was cancelled
+        or ended, so its step ends at once."""
+        if self.cancelled:
+            return True
+        limit = self.request.priority if priority is None else int(priority)
+        return any(p.request.priority < limit for p in self._others())
+
+    def others_waiting(self) -> bool:
+        """``WorkerLoop.others_waiting``: any other outstanding request (True once this job was
+        cancelled or ended)."""
+        return self.cancelled or bool(self._others())
 
 
 @dataclass

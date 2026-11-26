@@ -49,6 +49,7 @@ __all__ = [
     "describe_type",
     "repair_vlen",
     "swapped_vlen_paths",
+    "synthetic_compound",
     "to_native",
 ]
 
@@ -901,6 +902,77 @@ def describe_dtype(dtype: np.dtype[Any]) -> DtypeInfo:
             f"({describe_exception(exc)}).",
         )
     return describe_type(tid)
+
+
+def _packed(parts: Sequence[tuple[str, np.dtype[Any]]]) -> np.dtype[Any] | None:
+    """A packed structured dtype of ``parts`` in order (``None`` when there is none)."""
+    if not parts:
+        return None
+    offsets: list[int] = []
+    offset = 0
+    for _, dt in parts:
+        offsets.append(offset)
+        offset += dt.itemsize
+    spec: dict[str, Any] = {
+        "names": [name for name, _ in parts],
+        "formats": [dt for _, dt in parts],
+        "offsets": offsets,
+        "itemsize": offset,
+    }
+    return _struct_dtype(spec)
+
+
+def synthetic_compound(names: Sequence[str], members: Sequence[DtypeInfo]) -> DtypeInfo:
+    """A compound :class:`DtypeInfo` of ``members`` named ``names``, in order: the type of a
+    view assembled from several datasets (a pandas table's columns, Milestone 5b). Members are
+    packed by their ``read_dtype`` (``read_dtype`` and ``numpy`` are packed structured dtypes;
+    a member that cannot be read is left out of them and named in ``conversion_note``), with
+    ``fields``, ``flat_fields`` and the ``short`` / ``long`` texts of a compound of that many
+    fields. No HDF5 call. ``ValueError`` when the counts differ, a name repeats or is empty."""
+    names = list(names)
+    infos = list(members)
+    if len(names) != len(infos):
+        raise ValueError(f"{len(names)} names for {len(infos)} members")
+    if len(set(names)) != len(names) or not all(names):
+        raise ValueError("member names must be distinct and non-empty")
+    fields: list[FieldInfo] = []
+    read_parts: list[tuple[str, np.dtype[Any]]] = []
+    numpy_parts: list[tuple[str, np.dtype[Any]]] = []
+    numpy_complete = True
+    offset = 0
+    for name, info in zip(names, infos, strict=True):
+        fields.append(FieldInfo(name, name, offset, info))
+        if info.read_dtype is not None:
+            read_parts.append((name, info.read_dtype))
+            offset += info.read_dtype.itemsize
+        numpy_dtype = info.numpy if info.numpy is not None else info.read_dtype
+        if numpy_dtype is None:
+            numpy_complete = False
+        else:
+            numpy_parts.append((name, numpy_dtype))
+    flat = _flatten(fields)
+    notes = [f"{m.dotted}: {m.type.conversion_note}" for m in flat if m.type.conversion_note]
+    notes += [f"{m.dotted} cannot be read" for m in fields if m.type.read_dtype is None]
+    count = len(fields)
+    # a frame without columns is a compound of no members (an empty structured dtype)
+    read_dtype = _packed(read_parts) if count else np.dtype([])
+    return DtypeInfo(
+        hdf5_class="compound",
+        size=offset,
+        short=f"compound ({_plural(count, 'field')})",
+        long=_compound_long(f"compound ({_plural(count, 'field')}, {offset} bytes)", fields),
+        numpy=(_packed(numpy_parts) if count else np.dtype([])) if numpy_complete else None,
+        read_dtype=read_dtype,
+        conversion_note=_join_notes(notes),
+        byte_order=_common_order(m.type for m in flat),
+        has_vlen=any(info.has_vlen for info in infos),
+        has_refs=any(info.has_refs for info in infos),
+        fields=tuple(fields),
+        flat_fields=flat,
+        unsupported_reason=(
+            "None of the compound's members can be read." if read_dtype is None and fields else None
+        ),
+    )
 
 
 def to_native(dtype: np.dtype[Any]) -> np.dtype[Any]:

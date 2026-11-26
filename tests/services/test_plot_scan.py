@@ -1971,3 +1971,100 @@ def test_view_ranges_are_checked(tmp_path: Path, slicer: Slicer) -> None:
         assert got[0].n == 0
         assert points[0].x.shape == (0,)
     assert slicer.budget.used(READ_SCRATCH) == 0
+
+
+# ------------------------------------------------------------------------------ 5b: array elements
+def test_elements_of_one_array_member_share_one_read(
+    tmp_path: Path, slicer: Slicer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract 4.1.5: refs to elements 0 and 2 of a ``(3,)`` float member and a scalar field
+    are one read group (one request per window naming only the top-level fields, never the
+    text member); each element's levels and statistics equal NumPy on ``[..., e]``; the
+    dataset's specs (the array's) are turned into element specs without attributes, and the
+    element's own spec is accepted as it is."""
+    n = 200_000
+    rng = np.random.default_rng(5)
+    rec = np.zeros(n, dtype=[("block", "<f8", (3,)), ("x", "<i8"), ("note", "S4")])
+    rec["block"] = rng.standard_normal((n, 3))
+    rec["block"][rng.random(n) < 0.01, 2] = np.nan
+    rec["x"] = np.arange(n)
+    path = tmp_path / "blocks.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("t", data=rec, chunks=(32_768,))
+    refs = [
+        ColumnRef("/t", ("block",), element=0),
+        ColumnRef("/t", ("block",), element=2, name="third"),
+        ColumnRef("/t", ("x",)),
+    ]
+    with open_file(path, slicer.budget) as handle:
+        cols = specs_of(handle, slicer, "/t")
+        spy = Spy(slicer, monkeypatch)
+        spec = scan_spec("/t", refs, n, roles=("y", "y", "x"))
+        run = run_scan(slicer, handle, spec, cols, check=spy.check, before_step=spy.next_step)
+        spy.assert_checked_before_every_read()
+        requests = list(spy.requests)
+        own = [ps.column_of_ref(r, cols) for r in refs]
+        assert [s.kind for s in own] == ["float", "float", "int"]
+        assert [s.name for s in own] == ["block[0]", "block[2]", "x"]
+        again = run_scan(slicer, handle, spec, own)  # the element's own spec, as plot_jobs gives
+    assert {r.fields for r in requests} == {("block", "x")}
+    expected = [np.ascontiguousarray(v) for v in (rec["block"][:, 0], rec["block"][:, 2], rec["x"])]
+    for i, values in enumerate(expected):
+        for level, got in assemble(run, i, n, values.dtype).items():
+            assert orc.compare_records(records(got), orc.reduceat_level(values, level)) == [], (
+                i,
+                level,
+            )
+        check_stats(run.result.stats[i], values)
+        check_stats(again.result.stats[i], values)
+    assert run.result.monotonic == "increasing"
+
+
+def test_element_refs_in_range_and_coarse_and_their_errors(tmp_path: Path, slicer: Slicer) -> None:
+    """Range M4 and the coarse preview read ``[..., element]``; ``column_of_ref`` refuses an
+    element beyond the array, an element of an array of compounds, and ``ref_values`` takes
+    the element after the member lookup (also of a record fill value)."""
+    n = 50_000
+    rec = np.zeros(n, dtype=[("block", "<i4", (2,)), ("pairs", [("a", "<i4")], (2,))])
+    rec["block"][:, 1] = np.arange(n) % 997
+    rec["block"][:, 0] = -1
+    path = tmp_path / "e.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("t", data=rec, chunks=(8_192,))
+    ref = ColumnRef("/t", ("block",), element=1)
+    values = np.ascontiguousarray(rec["block"][:, 1])
+    with open_file(path, slicer.budget) as handle:
+        cols = specs_of(handle, slicer, "/t")
+        spec_e = ps.column_of_ref(ref, cols)
+        axis = pa.axis_for(spec_e, d.Selector.VALUE)
+        grid = d.PixelGrid(58.0, 1141.0)
+        rspec = RangeSpec(VIEW, 1, 1, "/t", (ref,), None, 0.0, float(n), 0, n, grid)
+        got, points = run_range(slicer, handle, rspec, cols, [axis])
+        edges = d.pixel_edges(0.0, float(n), grid, n)
+        assert orc.compare_records(got[0], as_records(orc.brute_m4(values, 0, edges))) == []
+        assert np.array_equal(points[0].values, values[points[0].rows])
+        coarse = ps.plan_coarse(
+            slicer, handle, CoarseRequest(VIEW, 1, 1, (ref,), n, 1e9), columns=[cols], fills=[None]
+        )
+        try:
+            while (span := ps.coarse_step(coarse, slicer, handle)) is not None:
+                if span.constant:
+                    continue
+                e = d.even_edges(span.r0, span.r1, min(span.r1 - span.r0, ps.COARSE_SPAN_BUCKETS))
+                want = orc.brute_m4(values[span.r0 : span.r1], span.r0, e)
+                assert orc.compare_records(span.records[0], want) == []
+        finally:
+            ps.close_coarse(coarse)
+        with pytest.raises(ValueError, match="no column spec"):
+            ps.column_of_ref(ColumnRef("/t", ("nope",), element=0), cols)
+        with pytest.raises(ValueError, match="outside"):
+            ps.column_of_ref(ColumnRef("/t", ("block",), element=2), cols)
+        pairs = next(s for s in cols if s.member_path == ("pairs",))
+        if pairs.kind == "array":
+            with pytest.raises(ValueError, match="is not a value"):
+                ps.column_of_ref(ColumnRef("/t", ("pairs",), element=0), cols)
+    fill = np.zeros((), dtype=rec.dtype)
+    fill["block"] = (7, 9)
+    assert int(ps.ref_values(fill, ref)) == 9
+    assert ps.ref_values(rec, ref).tolist() == values.tolist()
+    assert ps.ref_values(rec["block"], ColumnRef("/t", element=0)).tolist() == [-1] * n

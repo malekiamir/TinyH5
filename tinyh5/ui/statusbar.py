@@ -9,6 +9,9 @@ action button. A *transient* notice disappears after ``NOTICE_TIMEOUT_MS``; a *p
 (the "Background work stopped." notice with the Restart Background Worker button while the
 worker is unavailable, 3.5) stays until :meth:`clear_notice` or another persistent notice
 replaces it. A transient notice shown over a persistent one hides it only until it expires.
+While a notice is shown it keeps the message area: a hover status tip (``QMainWindow`` shows
+one with ``showMessage``, which hides the status bar's normal widgets) is dropped, whichever
+of the two arrives first; with no notice shown the tips show as usual (4.16).
 Warning notices are drawn on ``warning_bg`` with the ``warning`` icon (5.42:1 light /
 6.25:1 dark), info notices with the ``accent_fg`` info icon on the window colour; the icon
 shapes differ, so colour is never the only cue.
@@ -237,6 +240,7 @@ class MainStatusBar(QStatusBar):
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.timeout.connect(self._transient_expired)
+        self.messageChanged.connect(self._on_message_changed)
         bridge.changed.connect(self._gauge.set_snapshot)
         self._gauge.set_snapshot(bridge.latest())
         theme.changed.connect(self._on_theme)
@@ -330,7 +334,19 @@ class MainStatusBar(QStatusBar):
 
     # ------------------------------------------------------------------ internals
     def _refresh(self) -> None:
-        self._notice.show_notice(self._transient or self._persistent)
+        notice = self._transient or self._persistent
+        if notice is not None and self.currentMessage():
+            self.clearMessage()  # the notice takes the message area from a hover tip
+        self._notice.show_notice(notice)
+
+    def _on_message_changed(self, message: str) -> None:
+        """A hover status tip arrived (``showMessage`` hid the notice area): while a notice
+        is shown the tip is dropped, and clearing it shows the notice area again."""
+        try:
+            if message and (self._transient or self._persistent) is not None:
+                self.clearMessage()
+        except Exception:
+            log.exception("keeping a status notice over a status tip failed")
 
     def _transient_expired(self) -> None:
         try:

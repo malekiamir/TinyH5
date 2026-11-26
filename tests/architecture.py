@@ -26,7 +26,11 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   in the module is of one of these kinds; a name bound from another name inherits that name's
   bindings, and a name also bound by a loop, an unpacking, any other import or any other call
   is not harmless (``import os`` / ``import os as x`` bind the ``os`` module). Helpers such as
-  ``h5o.open`` or ``nodeinfo._open_typed`` return DatasetIDs under any name.
+  ``h5o.open`` or ``nodeinfo._open_typed`` return DatasetIDs under any name. Milestone 5b
+  (rule 64): ``tinyh5/core/tables.py`` and ``tinyh5/core/linkwalk.py`` read no values at all
+  (:data:`NON_READER_RELPATHS`): besides the core rule, any ``.astype`` reference and any
+  ``x[...]`` load (h5py's whole-dataset read) is refused there; ``slicer.read(handle, request)``
+  stays the one way ``tables.py`` reads values, and attribute ids (``h5a``) stay readable.
 
 * **R5** Under ``tinyh5/ui/``: no import of ``tinyh5.core.filehandle``, ``tinyh5.core.slicer``,
   ``tinyh5.core.blockcache``, ``tinyh5.core.selection``, ``tinyh5.core.cost`` or
@@ -35,13 +39,16 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   that touch HDF5: ``inspect_node``, ``child_names``, ``child_links``, ``child_entries``,
   ``count_children``, ``list_attrs``, ``read_attr``, ``locate_child``,
   ``count_allocated_chunks``, ``open_file``, ``LocalH5File``, ``FileHandle``, ``resolve_refs``,
-  ``locate_addresses``, ``fill_runs``, ``plane_tiles`` (Milestone 5a). The UI may import core
-  records and formatters (``nodeinfo`` dataclasses and enums, ``refs.RefCell``, ``errors``,
-  ``util``, ``budget``, ``dtypes``, ``filters``, ``scrollmap``, and the pure modules
-  ``decimate``, ``stats`` and ``imaging``): every HDF5 call runs on the I/O thread or in the
+  ``locate_addresses``, ``fill_runs``, ``plane_tiles`` (Milestone 5a), ``walk_step``,
+  ``start_walk``, ``inspect_table`` and ``read_table`` (Milestone 5b), nor
+  ``tinyh5.core.linkwalk`` and ``tinyh5.core.tables`` (5b). The UI may import core records and
+  formatters (``nodeinfo`` dataclasses and enums, ``refs.RefCell``, ``errors``, ``util``,
+  ``budget``, ``dtypes``, ``filters``, ``scrollmap``, and the pure modules ``decimate``,
+  ``stats``, ``imaging`` and ``adapters``): every HDF5 call runs on the I/O thread or in the
   worker.
 * **R6** The Qt-free services modules (:data:`QT_FREE_SERVICES`, Milestone 5a's image, statistics
-  and export records and jobs included) import no Qt module (R2's list): they run on the I/O
+  and export records and jobs and Milestone 5b's search, palette, preferences and table helpers
+  included) import no Qt module (R2's list): they run on the I/O
   thread and in the spawned worker, which must not load Qt.
 * **R7** No call to an attribute named ``processEvents`` anywhere under ``tinyh5/``
   (re-entrant event processing; the code synchronises through signals).
@@ -70,9 +77,11 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   and any module under ``tinyh5/ui/plot/`` or ``tinyh5/ui/image/`` may import them under
   ``if TYPE_CHECKING:`` (such imports never run). A UI-thread import that waits on the helper
   thread's import lock would freeze the window.
-* **R14** (Milestone 4; Milestone 5a) The pure modules
-  ``tinyh5/core/{decimate,stats,pyramidfile,imaging}.py`` import only the standard library,
-  ``numpy``, ``tinyh5.core.errors``, ``tinyh5.core.util`` and each other, and never memory-map:
+* **R14** (Milestone 4; Milestone 5a; Milestone 5b) The pure modules
+  ``tinyh5/core/{decimate,stats,pyramidfile,imaging,adapters}.py`` import only the standard
+  library, ``numpy``, ``tinyh5.core.errors``, ``tinyh5.core.util`` and each other (imports under
+  ``if TYPE_CHECKING:`` count: ``adapters`` names no ``DtypeInfo`` of the h5py module
+  ``core/dtypes.py``), and never memory-map:
   no ``mmap`` import, no ``numpy.memmap`` / ``open_memmap`` and no ``mmap_mode=`` argument
   (cache files are read with positioned reads: touching 208 MB through ``np.memmap`` raised RSS
   from 32 to 242 MB).
@@ -93,6 +102,13 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   ``save``, ``savez``, ``savez_compressed``, ``savetxt`` or ``load`` on the ``numpy`` module and
   no ``.tofile`` attribute anywhere under ``tinyh5/``: each holds a whole array at once, and the
   export writes NPY headers and bounded bands itself.
+* **R17** (Milestone 5b, rule 63) Nothing read from a user's file is ever unpickled: no import of
+  ``pandas``, ``tables`` (PyTables), ``pickletools``, ``copyreg``, ``shelve``, ``marshal``,
+  ``dill`` or ``joblib`` (any form; ``tinyh5.core.tables`` and ``tinyh5.services.tables`` are
+  TinyH5's own modules) anywhere under ``tinyh5/``; ``pickle`` (or ``_pickle``) imported only
+  by ``tinyh5/services/worker_main.py`` (its exception types for sends); no reference to
+  ``pickle.load``, ``pickle.loads``, ``pickle.Unpickler`` or ``pickle._Unpickler`` (also there);
+  no keyword ``allow_pickle`` with any value but the constant ``False``.
 
 Imports are resolved through aliases (``import h5py as h``, ``from h5py import h5d as d``),
 relative imports are resolved against the module's package, ``importlib.import_module`` /
@@ -145,6 +161,9 @@ UI_FORBIDDEN_CORE_MODULES: Final = frozenset(
         "tinyh5.core.selection",
         "tinyh5.core.cost",
         "tinyh5.core.pyramidfile",
+        # Milestone 5b (contract 2.5, R5): h5py modules (the walk; the table plans and reads)
+        "tinyh5.core.linkwalk",
+        "tinyh5.core.tables",
     }
 )
 #: Core names that touch HDF5, which the UI must not import from ``tinyh5.core.*`` (R5).
@@ -167,6 +186,11 @@ UI_FORBIDDEN_CORE_NAMES: Final = frozenset(
         "fill_runs",
         # Milestone 5a (contract 2.5, R5): the written tiles of an image plane (a chunk listing)
         "plane_tiles",
+        # Milestone 5b (contract 2.5, R5): the whole-file walk and the pandas table planner/reader
+        "walk_step",
+        "start_walk",
+        "inspect_table",
+        "read_table",
     }
 )
 #: Services modules that must stay Qt-free (R6): they run on the I/O thread or in the worker.
@@ -212,6 +236,13 @@ QT_FREE_SERVICES: Final = frozenset(
         "stats_types",
         "export_types",
         "export_jobs",
+        # Milestone 5b (contract 2.5, R6): search, palette, preferences and table helpers
+        "search_types",
+        "search_scan",
+        "fuzzy",
+        "palette_types",
+        "preferences",
+        "tables",
     )
 )
 #: Signal factories R10 looks at (the last component of the called name).
@@ -258,10 +289,11 @@ PYQTGRAPH: Final = "pyqtgraph"
 #: Never imported or referenced (R13): its exporters leave cyclic garbage (5,959 objects) and
 #: a 50,000-point scatter took 160 s and 652 MB through SVGExporter [PL24][PL28].
 PG_EXPORTERS: Final = "pyqtgraph.exporters"
-#: The pure modules (R14: the plot's of Milestone 4 and the image arithmetic of Milestone 5a) and
-#: what they may import besides the standard library and numpy.
+#: The pure modules (R14: the plot's of Milestone 4, the image arithmetic of Milestone 5a and the
+#: pandas planner of Milestone 5b) and what they may import besides the standard library and
+#: numpy.
 PURE_MODULES: Final = frozenset(
-    f"tinyh5.core.{name}" for name in ("decimate", "stats", "pyramidfile", "imaging")
+    f"tinyh5.core.{name}" for name in ("decimate", "stats", "pyramidfile", "imaging", "adapters")
 )
 PURE_RELPATHS: Final = frozenset(_relpath_of(name) for name in PURE_MODULES)
 PURE_ALLOWED: Final = frozenset({"numpy", "tinyh5.core.errors", "tinyh5.core.util", *PURE_MODULES})
@@ -306,6 +338,24 @@ NUMPY_FORMAT_RELPATH: Final = "tinyh5/services/export_jobs.py"
 NUMPY_WHOLE_ARRAY_NAMES: Final = frozenset({"save", "savez", "savez_compressed", "savetxt", "load"})
 #: ``ndarray.tofile`` (R16).
 TOFILE_ATTR: Final = "tofile"
+#: Core modules that read no values at all (R4, 5b rule 64): the pandas table planner/reader,
+#: which reads through ``Slicer.read`` only, and the whole-file walk.
+NON_READER_RELPATHS: Final = frozenset({"tinyh5/core/tables.py", "tinyh5/core/linkwalk.py"})
+#: Value conversions refused in :data:`NON_READER_RELPATHS` (``Dataset.astype`` reads; R4).
+NON_READER_ATTRS: Final = frozenset({"astype"})
+#: Modules never imported under tinyh5/ (R17, rule 63): pandas and PyTables, and the standard
+#: library's other ways to rebuild Python objects from bytes; ``tables`` is PyTables only as a
+#: top-level name (``tinyh5.core.tables`` is TinyH5's own).
+UNPICKLING_MODULES: Final = frozenset(
+    {"pandas", "tables", "pickletools", "copyreg", "shelve", "marshal", "dill", "joblib"}
+)
+#: The pickle modules: imported only by :data:`PICKLE_RELPATH` (R17).
+PICKLE_MODULES: Final = frozenset({"pickle", "_pickle"})
+PICKLE_RELPATH: Final = "tinyh5/services/worker_main.py"
+#: Their loaders, never referenced under tinyh5/ (R17).
+PICKLE_LOADERS: Final = frozenset({"load", "loads", "Unpickler", "_Unpickler"})
+#: The keyword that lets NumPy unpickle object arrays (R17).
+ALLOW_PICKLE: Final = "allow_pickle"
 _TYPE_CHECKING: Final = "TYPE_CHECKING"
 
 
@@ -532,6 +582,8 @@ class _Checker:
             else frozenset()
         )
         self.may_use_npy_format = relpath == NUMPY_FORMAT_RELPATH  # R16
+        self.non_reader = relpath in NON_READER_RELPATHS  # R4 (5b)
+        self.may_import_pickle = relpath == PICKLE_RELPATH  # R17
         self.layer: str | None = None
         self.forbidden_layers: tuple[str, ...] = ()
         for layer, forbidden in FORBIDDEN_LAYERS.items():
@@ -782,6 +834,72 @@ class _Checker:
             if parts[-1] in self.r15_names and len(parts) >= 2:
                 self._add_forbidden_pg(node, parts[-1], text)
             self._check_numpy_name(node, target, text)
+            self._check_pickle_name(node, target, text, imported=True)
+
+    # -- unpickling (R17) -------------------------------------------------------------------
+
+    def _check_pickle_name(self, node: ast.AST, target: str, text: str, *, imported: bool) -> None:
+        """R17 on an imported (``imported``) or referenced dotted name: the modules of
+        :data:`UNPICKLING_MODULES` anywhere, the pickle modules outside :data:`PICKLE_RELPATH`
+        (imports only) and their loaders anywhere."""
+        parts = target.split(".")
+        top = parts[0]
+        if imported and top in UNPICKLING_MODULES:
+            self._add(
+                node,
+                "R17",
+                f"{top} is never imported under tinyh5/ (rule 63: nothing read from a file is "
+                f"unpickled; pandas metadata is decoded by core.adapters.decode_p0_literal): "
+                f"`{text}`",
+            )
+        if top not in PICKLE_MODULES:
+            return
+        if imported and not self.may_import_pickle:
+            self._add(
+                node,
+                "R17",
+                f"{top} is imported only by {PICKLE_RELPATH} (its exception types for sends; "
+                f"rule 63): `{text}`",
+            )
+        if len(parts) >= 2 and parts[1] in PICKLE_LOADERS:
+            self._add(
+                node,
+                "R17",
+                f"{top}.{parts[1]} unpickles; TinyH5 never unpickles anything read from a file "
+                f"(rule 63): `{text}`",
+            )
+
+    def _check_pickle_reference(self, node: ast.expr, owner: ast.expr, attr: str) -> None:
+        """R17 on ``owner.attr`` (an attribute, or a constant ``getattr``): a pickle loader."""
+        if attr not in PICKLE_LOADERS:
+            return
+        qualified = self._qualified(owner)
+        if qualified is not None and qualified in PICKLE_MODULES:
+            self._check_pickle_name(node, f"{qualified}.{attr}", _snippet(node), imported=False)
+
+    def _check_pickle_getattr(self, call: ast.Call) -> None:
+        """``getattr(pickle, "loads")`` counts as ``pickle.loads`` (R17)."""
+        if not (isinstance(call.func, ast.Name) and call.func.id == "getattr"):
+            return
+        if len(call.args) < 2 or any(isinstance(a, ast.Starred) for a in call.args):
+            return
+        name = _const_str(call.args[1])
+        if name is not None:
+            self._check_pickle_reference(call, call.args[0], name)
+
+    def _check_allow_pickle(self, call: ast.Call) -> None:
+        """R17: ``allow_pickle=`` with anything but the constant ``False``."""
+        value = _keyword(call, ALLOW_PICKLE)
+        if value is None:
+            return
+        if isinstance(value, ast.Constant) and value.value is False:
+            return
+        self._add(
+            call,
+            "R17",
+            f"{ALLOW_PICKLE}= lets NumPy unpickle object arrays read from a file (rule 63): "
+            f"`{_snippet(call)}`",
+        )
 
     # -- pyqtgraph (R13) ------------------------------------------------------------------
 
@@ -1100,6 +1218,8 @@ class _Checker:
             self._add(node, "R4", f"{what} .{attr} reads dataset values outside {where}: `{text}`")
         if attr in FAST_PATH_NAMES:
             self._add(node, "R4", f"h5py's fast read path ({attr}) outside {where}: `{text}`")
+        if self.non_reader and load and attr in NON_READER_ATTRS:
+            self._add_non_reader(node, f".{attr}", text)
         if attr != "read":
             return
         owner = _terminal_name(value)
@@ -1123,6 +1243,24 @@ class _Checker:
         else:
             return
         self._add(node, "R4", f"{reason} reads dataset values outside {where}: `{text}`")
+
+    def _add_non_reader(self, node: ast.AST, what: str, text: str) -> None:
+        """R4 in :data:`NON_READER_RELPATHS` (5b rule 64)."""
+        self._add(
+            node,
+            "R4",
+            f"{what} may read h5py values, and {self.relpath} reads none: values come through "
+            f"Slicer.read ({SLICER_RELPATH}): `{text}`",
+        )
+
+    def _check_non_reader_subscript(self, node: ast.Subscript) -> None:
+        """R4 in :data:`NON_READER_RELPATHS`: ``x[...]`` loaded (h5py's whole-dataset read; on
+        a NumPy array it is a no-op view)."""
+        if not isinstance(node.ctx, ast.Load):
+            return
+        index = node.slice
+        if isinstance(index, ast.Constant) and index.value is Ellipsis:
+            self._add_non_reader(node, "[...]", _snippet(node))
 
     def _check_getattr(self, call: ast.Call) -> None:
         """``getattr(obj, "name")`` counts as ``obj.name`` (called if the result is called)."""
@@ -1181,8 +1319,13 @@ class _Checker:
             if isinstance(node, ast.Call):
                 self._check_exporters_getattr(node)
                 self._check_numpy_getattr(node)
+                self._check_pickle_getattr(node)
+                self._check_allow_pickle(node)
             if isinstance(node, ast.Attribute):
                 self._check_numpy_reference(node, node.value, node.attr)
+                self._check_pickle_reference(node, node.value, node.attr)
+            if self.non_reader and isinstance(node, ast.Subscript):
+                self._check_non_reader_subscript(node)
             if self.is_pure:
                 self._check_pure_node(node)
             if self.in_pg_package:

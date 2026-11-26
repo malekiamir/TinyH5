@@ -31,6 +31,11 @@
   that holds a path; :func:`require_free_disk` skips the calling test with the reason when the
   volume lacks the bytes it will write (a data export also needs ``EXPORT_FREE_MARGIN``, 1 GiB,
   beyond its size, or the worker refuses it: M5a rule 53).
+* ``names_file`` (session, Milestone 5b 8.3 F2): a :class:`NamesFile`, an HDF5 file under
+  pytest's base temp with two old-style groups of 100,000 hard links named by probe PL1's
+  generator and a group of 2,000 links whose names have 1,000 characters (about 23 MB, at most
+  :data:`NAMES_FILE_MAX_BYTES`). A child process writes it on first use (about 1.5 s); it is
+  deleted when the session ends (13 L-4).
 """
 
 from __future__ import annotations
@@ -443,3 +448,127 @@ def require_free_disk(path: Path | str, nbytes: int, *, what: str, export: bool 
             f"{free / 2**30:.2f} GiB"
         )
     return free
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5b 8.3 F2: 200,000 names the tree loads, and 2,000 names of 1,000 characters
+# ---------------------------------------------------------------------------------------------
+#: The two big groups (old-style: ``libver`` earliest, as wide_group.h5), each with this many
+#: hard links to ``/d``: exactly one tree window each (``NODE_ROW_CAP``), so the tree holds all.
+NAMES_GROUPS: tuple[str, ...] = ("/g1", "/g2")
+NAMES_GROUP_LINKS = 100_000
+#: The group of long names ("long-name-" repeated to 1,000 characters, numbered at the end).
+NAMES_LONG_GROUP = "/long"
+NAMES_LONG_LINKS = 2_000
+NAMES_LONG_CHARS = 1_000
+#: The file's size limit (13 L-4; about 23 MB is written).
+NAMES_FILE_MAX_BYTES = 32 * 2**20
+#: Longest write of the file (about 1.5 s here).
+NAMES_WRITE_TIMEOUT_S = 240
+
+#: The child that writes the names file (``python -c``, the repository as its working
+#: directory so that ``tests.services.palette_names`` imports): PL1's generator, each repeated
+#: name made unique by its index (as the palette's cross tests do).
+_MAKE_NAMES = """
+import sys
+
+import h5py
+import numpy as np
+
+from tests.services.palette_names import realistic_names
+
+path, per_group, groups = sys.argv[1], int(sys.argv[2]), sys.argv[3].split(",")
+long_group, long_links, long_chars = sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
+names = realistic_names(per_group * len(groups))
+seen = set()
+unique = []
+for i, name in enumerate(names):
+    k = 0
+    while name in seen:
+        name = f"{names[i]}_{i}" + (f"_{k}" if k else "")
+        k += 1
+    seen.add(name)
+    unique.append(name)
+if len(set(unique)) != len(unique):
+    raise SystemExit("the names are not unique")
+unit = "long-name-" * (long_chars // 10 + 1)
+longs = [unit[: long_chars - 4] + f"{i:04d}" for i in range(long_links)]
+with h5py.File(path, "w", libver="earliest") as f:
+    f.create_dataset("d", data=np.zeros(1, np.int8))
+    chunks = [unique[k * per_group : (k + 1) * per_group] for k in range(len(groups))]
+    for group, chunk in [*zip(groups, chunks), (long_group, longs)]:
+        gid = f.create_group(group).id
+        for name in chunk:
+            gid.links.create_hard(name.encode("utf-8"), f.id, b"/d")
+"""
+
+
+@dataclasses.dataclass(frozen=True)
+class NamesFile:
+    """F2's file (see the module notes): its path and what it holds."""
+
+    path: Path
+    groups: tuple[str, ...]
+    group_links: int
+    long_group: str
+    long_links: int
+    long_chars: int
+    nbytes: int
+
+    @property
+    def names(self) -> int:
+        """Links under the three groups (the root's own links not counted)."""
+        return len(self.groups) * self.group_links + self.long_links
+
+
+@pytest.fixture(scope="session")
+def names_file(tmp_path_factory: pytest.TempPathFactory) -> Iterator[NamesFile]:
+    """F2's 200,000-name file (module notes), written once per session under pytest's base
+    temp and deleted at the session's end."""
+    folder = tmp_path_factory.mktemp("names_200k")
+    require_free_disk(folder, NAMES_FILE_MAX_BYTES, what="the 200,000-name file")
+    path = folder / "names_200k.h5"
+    command = [
+        sys.executable,
+        "-c",
+        _MAKE_NAMES,
+        str(path),
+        str(NAMES_GROUP_LINKS),
+        ",".join(g.lstrip("/") for g in NAMES_GROUPS),
+        NAMES_LONG_GROUP.lstrip("/"),
+        str(NAMES_LONG_LINKS),
+        str(NAMES_LONG_CHARS),
+    ]
+    try:
+        proc = subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=NAMES_WRITE_TIMEOUT_S,
+            check=False,
+        )
+        if proc.returncode != 0:
+            pytest.fail(
+                f"writing the 200,000-name file failed (exit {proc.returncode}):\n"
+                f"{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}"
+            )
+        nbytes = path.stat().st_size
+        if nbytes > NAMES_FILE_MAX_BYTES:
+            pytest.fail(
+                f"the 200,000-name file has {nbytes:,} bytes; at most "
+                f"{NAMES_FILE_MAX_BYTES:,} are allowed (13 L-4)"
+            )
+        yield NamesFile(
+            path,
+            NAMES_GROUPS,
+            NAMES_GROUP_LINKS,
+            NAMES_LONG_GROUP,
+            NAMES_LONG_LINKS,
+            NAMES_LONG_CHARS,
+            nbytes,
+        )
+    finally:
+        path.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            folder.rmdir()

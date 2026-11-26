@@ -38,9 +38,11 @@ from pytestqt.qtbot import QtBot
 from tests.guard import allow_direct_reads
 from tests.timing import ui_limit
 from tests.ui.conftest import GridWindow, PlotWindow
+from tinyh5.core.adapters import TABLE_SEP, table_target
 from tinyh5.core.budget import DECODED_STRINGS, READ_SCRATCH
 from tinyh5.core.filehandle import NOTICE_SWMR
 from tinyh5.core.util import library_versions
+from tinyh5.services import tables as tables_module
 from tinyh5.services.cells import NumberFormat
 from tinyh5.services.cli import CliArgs, OpenRequest
 from tinyh5.services.goto import GotoTarget
@@ -177,8 +179,21 @@ def test_layout_object_names_and_no_docks(main_window: MainWindow) -> None:
     assert splitter is w.splitter()
     assert splitter.handleWidth() == 1
     panes = [splitter.widget(i) for i in range(splitter.count())]
-    assert isinstance(panes[0], TreePanel)
-    assert panes[0].objectName() == "treePanel"
+    # Milestone 5b (4.5 #6): the sidebar is a vertical splitter, the tree panel above the
+    # Search Results pane (hidden until first used)
+    sidebar = panes[0]
+    assert isinstance(sidebar, QSplitter)
+    assert sidebar is w.sidebar()
+    assert sidebar.objectName() == "sidebarSplitter"
+    assert sidebar.orientation() == Qt.Orientation.Vertical
+    assert sidebar.count() == 2
+    tree_panel = sidebar.widget(0)
+    assert isinstance(tree_panel, TreePanel)
+    assert tree_panel.objectName() == "treePanel"
+    assert tree_panel.minimumWidth() == TREE_MIN_WIDTH
+    assert sidebar.widget(1) is w.search_pane()
+    assert w.search_pane().objectName() == "searchPane"
+    assert w.search_pane().isHidden()
     assert panes[1].findChild(CenterStack, "centerStack") is w.center()
     assert isinstance(panes[2], InspectorPanel)
     assert panes[2].objectName() == "inspectorPanel"
@@ -188,7 +203,7 @@ def test_layout_object_names_and_no_docks(main_window: MainWindow) -> None:
     status = w.statusBar()
     assert isinstance(status, MainStatusBar)
     assert status.objectName() == "statusBar"
-    assert w.tree_view() is panes[0].view
+    assert w.tree_view() is tree_panel.view
     assert w.inspector() is panes[2]
     # Right-clicking the toolbar shows no menu (QMainWindow's toolbar toggles are not
     # registry actions).
@@ -3475,3 +3490,675 @@ def test_a_followed_reference_into_an_image_stays_on_data(image_window: Any) -> 
     assert w.center().page() == "data"
     assert w.center_tabs().tab() == "data"
     assert w._settings.dataset_tab() == "data"
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5b (8.2 "additions to test_main_window.py", W3-A)
+# ---------------------------------------------------------------------------------------------
+FIXED = "/fixed"
+BLOCKS = "/variants/blocks_table"
+
+
+def nul_strings(value: object, where: str = "", depth: int = 0) -> list[str]:
+    """Every string (or bytes) holding a NUL inside ``value`` (dataclass fields, tuples, lists,
+    dicts and partials walked; arrays skipped), with where it was found."""
+    import dataclasses as dc
+    import functools as ft
+
+    if depth > 12:
+        return []
+    if isinstance(value, str):
+        return [f"{where}={value!r}"] if "\x00" in value else []
+    if isinstance(value, bytes):
+        return [f"{where}={value!r}"] if b"\x00" in value else []
+    if isinstance(value, np.ndarray):
+        return []
+    found: list[str] = []
+    if isinstance(value, ft.partial):
+        found += nul_strings(value.args, f"{where}.args", depth + 1)
+        found += nul_strings(value.keywords, f"{where}.keywords", depth + 1)
+    elif dc.is_dataclass(value) and not isinstance(value, type):
+        for f in dc.fields(value):
+            found += nul_strings(getattr(value, f.name, None), f"{where}.{f.name}", depth + 1)
+    elif isinstance(value, dict):
+        for k, v in value.items():
+            found += nul_strings(k, f"{where}[key]", depth + 1)
+            found += nul_strings(v, f"{where}[{k!r}]", depth + 1)
+    elif isinstance(value, tuple | list | frozenset | set):
+        for i, v in enumerate(value):
+            found += nul_strings(v, f"{where}[{i}]", depth + 1)
+    return found
+
+
+def logical_of(controller: Any, name: str) -> int:
+    """The logical column of the grid column named ``name``."""
+    names = [spec.name for spec in controller.columns]
+    assert name in names, names
+    return names.index(name)
+
+
+def current_column(qtbot: QtBot, grid: Any, logical: int) -> None:
+    """Make ``logical`` the current column of row 0 and focus the cells (Plot acts on it)."""
+    c = grid.controller
+    c.goto(GotoTarget(0, logical))
+    qtbot.waitUntil(lambda: c.selection.current == (0, logical), timeout=WAIT_MS)
+    focus_on(qtbot, grid.grid.cells)
+
+
+def test_a_pandas_key_opens_on_its_table_and_its_raw_children_stay(
+    search_window: Any, settings: Any
+) -> None:
+    """4.5 #6, rule 66, 7 #12: a group whose inspected NodeInfo carries ``table_kind`` shows its
+    table on the table target (Data | Plot | Summary, no Image; a remembered Image tab reads as
+    Data and stays remembered); the tree, the breadcrumb, the window title and the history keep
+    the group's path; its raw children stay in the tree and show their own datasets; a group
+    that is not a pandas key keeps its summary; Back returns to the table."""
+    sw = search_window
+    w, qtbot = sw.window, sw.qtbot
+    fid = sw.open("pandas_store.h5")
+    settings.set_dataset_tab("image")
+    panel = sw.table(fid, FIXED)
+    target = table_target(FIXED)
+    assert panel.current() == (fid, target)
+    assert w.table_shown() == (fid, FIXED)
+    # the Inspector's Table row counts rows and columns from the grid's open (5.4; gate 3)
+    counted = "pandas DataFrame (fixed format) · 10,000 rows × 6 columns"
+    qtbot.waitUntil(lambda: w.inspector().overview.value_text("Table") == counted, timeout=WAIT_MS)
+    tabs = w.center_tabs()
+    assert tabs.isVisible()
+    assert tabs.tabs() == ("data", "plot", "summary")
+    assert tabs.tab() == "data"
+    assert settings.dataset_tab() == "image"  # kept for the next image
+    ref = w.tree_view().current_ref()
+    assert ref is not None
+    assert (ref.kind, ref.path) == (Kind.GROUP, FIXED)
+    assert w.breadcrumb().location() == (fid, FIXED)
+    location = w.navigation().location()
+    assert location is not None
+    assert location.path == FIXED
+    assert "\x00" not in w.windowTitle()
+    assert not w.registry.action("view.center_image").isEnabled()
+    assert w.registry.action("view.center_plot").isEnabled()
+    # the table's Summary tab, then Data again (the choice is remembered)
+    trigger(w, "view.center_summary")
+    qtbot.waitUntil(lambda: w.center().page() == "summary", timeout=WAIT_MS)
+    assert settings.dataset_tab() == "summary"
+    trigger(w, "view.center_data")
+    sw.wait_shown(fid, target)
+    # a raw child of the key: its own dataset, as before (rule 66)
+    sw.show(fid, f"{FIXED}/axis0")
+    assert w.table_shown() is None
+    assert w.grid_panel().current() == (fid, f"{FIXED}/axis0")
+    # a group that is not a pandas key keeps its summary
+    sw.go(fid, "/variants")
+    qtbot.waitUntil(lambda: w.center().page() == "summary", timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: w.inspector().info() is not None, timeout=WAIT_MS)
+    assert w.table_shown() is None
+    assert not w.center_tabs().isVisible()
+    # a table-format key, then Back to the fixed one
+    sw.table(fid, "/table")
+    assert w.grid_panel().current() == (fid, table_target("/table"))
+    sw.go(fid, FIXED)
+    qtbot.waitUntil(lambda: w.table_shown() == (fid, FIXED), timeout=WAIT_MS)
+    wait_enabled(qtbot, w, "go.back")
+    trigger(w, "go.back")
+    qtbot.waitUntil(lambda: w.table_shown() == (fid, "/table"), timeout=WAIT_MS)
+    sw.wait_shown(fid, table_target("/table"))
+
+
+def test_plot_commands_on_a_table_never_send_a_table_target(
+    search_window: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rule 65 (8.2 W3-A, the NUL spy): on ``/fixed`` and ``/variants/blocks_table`` Plot with
+    the grid focused, Use Column as X Axis, Plot Selected and the statistics pane build every
+    ``ColumnRef`` through ``GridController.column_ref`` and ``services.tables.scale_ref``: the
+    series carry the table's column names, a values-block column is an element of its member,
+    the X is the frame's index; no ``"\\x00"`` reaches a ``PlotRequest``, a ``StatsRequest`` or
+    any ``ScanSpec`` built in this process; Plot Row stays disabled on a table."""
+    from tinyh5.services.plot_types import ScanSpec
+
+    sw = search_window
+    w, qtbot = sw.window, sw.qtbot
+    services = w.services
+    built: list[object] = []
+    real_post_init = ScanSpec.__post_init__
+
+    def recording_post_init(self: ScanSpec) -> None:
+        real_post_init(self)
+        built.append(self)
+
+    monkeypatch.setattr(ScanSpec, "__post_init__", recording_post_init)
+    requests: list[object] = []
+    for service, name in ((services.plot, "open"), (services.stats, "request")):
+        real = getattr(service, name)
+
+        def record(request: object, _real: Any = real) -> None:
+            requests.append(request)
+            _real(request)
+
+        monkeypatch.setattr(service, name, record)
+    routed: list[tuple[int, str]] = []
+    gc = w.grid_panel().controller
+    real_column_ref = gc.column_ref
+
+    def column_ref(logical: int, path: str) -> ColumnRef | None:
+        routed.append((logical, path))
+        return real_column_ref(logical, path)
+
+    monkeypatch.setattr(gc, "column_ref", column_ref)
+    scales: list[object] = []
+    real_scale_ref = tables_module.scale_ref
+
+    def scale_ref(scale: Any) -> ColumnRef | None:
+        scales.append(scale)
+        return real_scale_ref(scale)
+
+    monkeypatch.setattr(main_window_module, "scale_ref", scale_ref)
+
+    fid = sw.open("pandas_store.h5")
+    target = table_target(FIXED)
+    grid = sw.table(fid, FIXED)
+    # Plot (the grid focused): the column "value" against the frame's index
+    current_column(qtbot, grid, logical_of(gc, "value"))
+    wait_enabled(qtbot, w, "plot.plot")
+    assert not w.registry.action("plot.plot_row").isEnabled()
+    trigger(w, "plot.plot")
+    sw.wait_plotted(fid, target)
+    spec = sw.plot.spec
+    assert [ref.name for ref in spec.ys] == ["value"]
+    assert all(TABLE_SEP not in ref.path for ref in spec.ys)
+    assert spec.x is not None
+    assert TABLE_SEP not in spec.x.path
+    assert (fid, target) in {(fid, p) for _, p in routed}
+    assert scales, "the X was not built through services.tables.scale_ref"
+    # Use Column as X Axis while the Plot tab is not shown: the notice names the column
+    trigger(w, "view.center_data")
+    grid = sw.wait_shown(fid, target)
+    current_column(qtbot, grid, logical_of(gc, "id"))
+    wait_enabled(qtbot, w, "plot.use_as_x")
+    trigger(w, "plot.use_as_x")
+    wait_notice(qtbot, w, "'id' is the X axis of this dataset's plots.")
+    current_column(qtbot, grid, logical_of(gc, "value"))
+    trigger(w, "plot.plot")
+    sw.wait_plotted(fid, target)
+    x = sw.plot.spec.x
+    assert x is not None
+    assert x.name == "id"
+    assert TABLE_SEP not in x.path
+    # Plot Selected: every plottable column (the X left out, the pickled columns skipped)
+    trigger(w, "view.center_data")
+    grid = sw.wait_shown(fid, target)
+    gc.select_all()
+    wait_enabled(qtbot, w, "plot.plot_selected")
+    trigger(w, "plot.plot_selected")
+    sw.wait_plotted(fid, target)
+    names = [ref.name for ref in sw.plot.spec.ys]
+    assert "value" in names, names
+    assert "id" not in names, names
+    assert not {"label", "obj"} & set(names), names
+    w._plot_row()  # refused on a table even when called directly
+    assert [ref.name for ref in sw.plot.spec.ys] == names
+    # the statistics pane on the table's current column
+    trigger(w, "view.center_data")
+    grid = sw.wait_shown(fid, target)
+    current_column(qtbot, grid, logical_of(gc, "value"))
+    w.registry.action("view.column_stats").trigger()
+    qtbot.waitUntil(
+        lambda: any(type(r).__name__ == "StatsRequest" for r in requests), timeout=WAIT_MS
+    )
+    # a values-block column of a table-format frame: an element of its member
+    blocks = sw.table(fid, BLOCKS)
+    current_column(qtbot, blocks, logical_of(gc, "b2"))
+    trigger(w, "plot.plot")
+    sw.wait_plotted(fid, table_target(BLOCKS))
+    (b2,) = sw.plot.spec.ys
+    assert (b2.path, b2.member, b2.element, b2.name) == (
+        f"{BLOCKS}/table",
+        ("values_block_1",),
+        1,
+        "b2",
+    )
+    x = sw.plot.spec.x
+    assert x is not None
+    assert (x.path, x.member) == (f"{BLOCKS}/table", ("index",))
+    assert built, "no ScanSpec was built"
+    bad = nul_strings(requests, "request") + nul_strings(built, "ScanSpec")
+    assert bad == [], bad
+
+
+def test_the_command_palette_runs_commands_and_objects_also_from_text_fields(
+    search_window: Any,
+) -> None:
+    """3.4, 6.4, 8.2: ⌘K / Ctrl+K opens the in-window palette from the tree, runs a command
+    after it closed, opens it from the focused tree filter too (``PaletteShortcutFilter`` on the
+    application: a field that takes every ``ShortcutOverride`` still lets the palette's sequence
+    through) and closes it again; an object pick navigates and focuses the tree; the toolbar's
+    button toggles it. ``release()`` removes the application's filter."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtGui import QKeyEvent
+    from PySide6.QtWidgets import QLineEdit
+
+    from tinyh5.services.palette_types import CommandEntry
+    from tinyh5.ui.palette.sources import ObjectHit
+
+    class Greedy(QLineEdit):
+        """Takes every ShortcutOverride (as Linux's line edits take Ctrl+K)."""
+
+        def event(self, e: QEvent) -> bool:
+            if e.type() == QEvent.Type.ShortcutOverride:
+                e.accept()
+                return True
+            return super().event(e)
+
+    sw = search_window
+    w, qtbot = sw.window, sw.qtbot
+    zoo = sw.open("zoo.h5")
+    go(qtbot, w, zoo, "/dtypes/int32")
+    palette = w.command_palette()
+    action = w.registry.action("view.command_palette")
+    sequence = action.shortcut()
+    assert not sequence.isEmpty()
+    assert palette.parentWidget() is w
+    assert not palette.isWindow()
+    focus_on(qtbot, w.tree_view())
+    QTest.keySequence(w.tree_view(), sequence)
+    qtbot.waitUntil(palette.is_open, timeout=WAIT_MS)
+    field = palette.field()
+    qtbot.waitUntil(field.hasFocus, timeout=WAIT_MS)
+    QTest.keyClicks(field, "toggle inspector")
+
+    def first_is(action_id: str) -> bool:
+        results = palette.results()
+        first = results[0] if results else None
+        return (
+            not palette.scanning()
+            and isinstance(first, CommandEntry)
+            and first.action_id == action_id
+        )
+
+    qtbot.waitUntil(lambda: first_is("view.inspector"), timeout=WAIT_MS)
+    QTest.keyClick(field, Qt.Key.Key_Return)
+    qtbot.waitUntil(lambda: not w.pane_visible("inspector"), timeout=WAIT_MS)
+    assert not palette.is_open()
+    # from the focused tree filter
+    edit = w.tree_panel().filter_edit
+    focus_on(qtbot, edit)
+    QTest.keySequence(edit, sequence)
+    qtbot.waitUntil(palette.is_open, timeout=WAIT_MS)
+    QTest.keySequence(palette.field(), sequence)  # the same keys close it
+    qtbot.waitUntil(lambda: not palette.is_open(), timeout=WAIT_MS)
+    qtbot.waitUntil(edit.hasFocus, timeout=WAIT_MS)
+    greedy = Greedy(w)
+    try:
+        combo = sequence[0]
+        override = QKeyEvent(QEvent.Type.ShortcutOverride, combo.key(), combo.keyboardModifiers())
+        override.ignore()
+        QApplication.sendEvent(greedy, override)
+        assert not override.isAccepted()  # the filter let the window's shortcut have it
+        # an object: a loaded name navigates and the tree takes the focus
+        QTest.keySequence(edit, sequence)
+        qtbot.waitUntil(palette.is_open, timeout=WAIT_MS)
+        QTest.keyClicks(palette.field(), "uint16")
+
+        def object_row() -> int | None:
+            if palette.scanning():
+                return None
+            for i, item in enumerate(palette.results()):
+                if isinstance(item, ObjectHit) and item.entry.path == "/dtypes/uint16":
+                    return i
+            return None
+
+        qtbot.waitUntil(lambda: object_row() is not None, timeout=WAIT_MS)
+        row = object_row()
+        assert row is not None
+        palette.run_row(row)
+        wait_current(qtbot, w, zoo, "/dtypes/uint16")
+        qtbot.waitUntil(w.tree_view().hasFocus, timeout=WAIT_MS)
+        assert not palette.is_open()
+        # the toolbar's button toggles it
+        button = w.palette_button()
+        assert button.parent() is w.toolbar()
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(palette.is_open, timeout=WAIT_MS)
+        qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: not palette.is_open(), timeout=WAIT_MS)
+        w.release()
+        override = QKeyEvent(QEvent.Type.ShortcutOverride, combo.key(), combo.keyboardModifiers())
+        override.ignore()
+        QApplication.sendEvent(greedy, override)
+        assert override.isAccepted()  # released: the filter is gone
+        assert w.palette_objects().lease_bytes == 0
+    finally:
+        shiboken6.delete(greedy)
+
+
+def context_root(qtbot: QtBot, services: Any) -> Path | None:
+    """The I/O context's cache root (a job on the I/O thread, where the context lives)."""
+    from tinyh5.services.requests import Outcome, Priority
+
+    got: list[Outcome] = []
+    services.io.submit(
+        Priority.VISIBLE, ("w3a-test", 0), lambda ctx, _t: ctx.cache_root, got.append, label="root"
+    )
+    qtbot.waitUntil(lambda: bool(got), timeout=WAIT_MS)
+    assert got[0].ok, got[0].error
+    value = got[0].value
+    assert value is None or isinstance(value, Path), value
+    return value
+
+
+@pytest.mark.parametrize("case", ["accepted", "missing", "no answer"])
+def test_a_stored_cache_folder_is_checked_before_it_is_used(  # noqa: PLR0917
+    qtbot: QtBot,
+    app_paths: Any,
+    icons_theme: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    app_runtime: None,
+    case: str,
+) -> None:
+    """3.5.3, 5.3, 8.2: with a stored ``cache/dir`` the I/O context starts without a cache
+    folder and the window checks the folder on the I/O thread (no parent created): accepted,
+    the plot and statistics services move there (no former root, no notice); a folder whose
+    parent is missing (an unmounted volume), or a check that does not answer within
+    ``CACHE_CHECK_TIMEOUT_MS``, gives the default folder for the session with 5.3's notice, the
+    stored value kept and nothing created; a late answer moves nothing."""
+    from tinyh5.app import build_services
+    from tinyh5.core.budget import MemoryBudget
+    from tinyh5.core.util import MiB
+    from tinyh5.services import plot_jobs as plot_jobs_module
+    from tinyh5.services import plot_service as plot_service_module
+    from tinyh5.services.plot_cache import CACHE_SUBDIR
+    from tinyh5.services.preferences import CACHE_FALLBACK_TEXT
+    from tinyh5.services.settings import Settings
+    from tinyh5.ui.theme.fonts import fallback_data_font
+
+    stored = Settings(app_paths.settings_file)
+    folder = tmp_path / "chosen" if case == "accepted" else tmp_path / "unmounted" / "cache"
+    if case == "accepted":
+        folder.mkdir()
+    if case == "no answer":
+        monkeypatch.setattr(main_window_module, "CACHE_CHECK_TIMEOUT_MS", 150)
+        real_check = plot_jobs_module.job_cache_dir_check
+
+        def slow_check(ctx: Any, token: Any, **kwargs: Any) -> Any:
+            time.sleep(1.0)  # a hung volume (I/O thread)
+            return real_check(ctx, token, **kwargs)
+
+        monkeypatch.setattr(plot_service_module, "job_cache_dir_check", slow_check)
+    stored.set_cache_dir(str(folder))
+    services = build_services(
+        MemoryBudget(512 * MiB), app_paths, start_worker=False, check_payloads=True, settings=stored
+    )
+    assert services.cache_check == str(folder)
+    window = MainWindow(
+        services, icons_theme.theme, icons_theme.icons, stored, fallback_data_font()
+    )
+    default_root = app_paths.cache_dir / CACHE_SUBDIR
+    try:
+        if case == "accepted":
+            want = Path(os.path.realpath(folder)) / CACHE_SUBDIR
+            qtbot.waitUntil(lambda: context_root(qtbot, services) == want, timeout=WAIT_MS)
+            assert window.status().notice_text() is None
+        else:
+            notice = CACHE_FALLBACK_TEXT.format(path=str(folder))
+            qtbot.waitUntil(lambda: window.status().notice_text() == notice, timeout=WAIT_MS)
+            assert window.status().notice_severity() == "warning"
+            qtbot.waitUntil(lambda: context_root(qtbot, services) == default_root, timeout=WAIT_MS)
+            if case == "no answer":
+                time.sleep(1.2)  # the late answer arrives: it moves nothing
+                qtbot.wait(100)
+                assert context_root(qtbot, services) == default_root
+            assert not folder.exists()
+            assert not folder.parent.exists()
+        assert stored.cache_dir() == str(folder)  # the stored value stays
+        assert services.plot.former_roots() == ()
+        assert services.stats.former_roots() == ()
+    finally:
+        window.release()
+        window.close()
+        shiboken6.delete(window)
+        assert services.shutdown(2.0)
+
+
+def test_search_from_the_tree_and_the_shortcut_streams_stops_and_shows_results(
+    search_window: Any,
+) -> None:
+    """4.5 #6, 3.3, 6.3, 8.2: the tree filter's "Search whole file for “q”" shows the hidden
+    results pane and searches the selection's file; results stream into the list; Return on a
+    result selects it in the tree (a ``/wide`` child far beyond the first page, paged in
+    lazily) while the focus stays in the list; Copy with the list focused copies the selected
+    paths; Edit > Search Whole File… searches the filter's text, else focuses the pane's field;
+    Escape stops a running search; the pane's close button hides it."""
+    sw = search_window
+    w, qtbot = sw.window, sw.qtbot
+    pane = sw.search_pane
+    assert not w.registry.action("edit.search_file").isEnabled()  # no file open (6.3)
+    for action_id in ("view.command_palette", "view.search_results", "edit.settings"):
+        assert w.registry.action(action_id).isEnabled(), action_id
+    wide = sw.open("wide_group.h5")
+    wait_enabled(qtbot, w, "edit.search_file")
+    assert pane.isHidden()
+    # the tree's button
+    edit = w.tree_panel().filter_edit
+    focus_on(qtbot, edit)
+    QTest.keyClicks(edit, "c00195")
+    button = w.tree_panel().search_button
+    qtbot.waitUntil(button.isVisible, timeout=WAIT_MS)
+    qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(pane.isVisible, timeout=WAIT_MS)
+    assert w.registry.action("view.search_results").isChecked()
+    state = sw.wait_search()
+    assert (state.phase, state.matches) == ("done", 100), state
+    paths = [hit.path for hit in sw.results.hits()]
+    assert paths == [f"/wide/c00195{i:02d}" for i in range(100)]
+    # Return on a result: the tree selects it, the list keeps the focus
+    row = paths.index("/wide/c0019577")
+    view = pane.list
+    focus_on(qtbot, view)
+    view.setCurrentIndex(sw.results.index(row))
+    QTest.keyClick(view, Qt.Key.Key_Return)
+    wait_current(qtbot, w, wide, "/wide/c0019577")
+    assert view.hasFocus()
+    # Copy with the list focused: the selected results' paths
+    view.selectionModel().clearSelection()
+    view.setCurrentIndex(sw.results.index(row))
+    wait_enabled(qtbot, w, "edit.copy")
+    trigger(w, "edit.copy")
+    assert clipboard_text() == "/wide/c0019577"
+    # Edit > Search Whole File… without filter text: the field takes the focus
+    edit.clear()
+    trigger(w, "edit.search_file")
+    qtbot.waitUntil(pane.field.hasFocus, timeout=WAIT_MS)
+    # … with filter text: it searches for it
+    edit.setText("ü-c")
+    trigger(w, "edit.search_file")
+    state = sw.wait_search()
+    assert (state.phase, [h.path for h in sw.results.hits()]) == ("done", ["/wide/ü-c"])
+    # Escape in the field stops a running search
+    pane.field.setFocus(Qt.FocusReason.OtherFocusReason)
+    qtbot.waitUntil(pane.field.hasFocus, timeout=WAIT_MS)
+    pane.start("no such name anywhere")
+    assert sw.search.state().phase == "running"
+    QTest.keyClick(pane.field, Qt.Key.Key_Escape)
+    assert sw.search.state().phase == "stopped"
+    # the pane's close button hides it and clears it
+    qtbot.mouseClick(pane.close_button, Qt.MouseButton.LeftButton)
+    qtbot.waitUntil(pane.isHidden, timeout=WAIT_MS)
+    assert not w.registry.action("view.search_results").isChecked()
+    assert sw.results.rowCount() == 0
+    assert sw.results.nbytes == 0
+
+
+def test_the_results_pane_is_persisted_with_the_layout(
+    qtbot: QtBot, make_main_window: Callable[..., MainWindow], settings: Any
+) -> None:
+    """``sidebar/search_shown`` and ``sidebar/search_sizes`` (4.6): View > Show Search Results
+    shows the pane under the tree at the stored heights; the layout saves both; a window made
+    afterwards shows it again."""
+    w = make_main_window()
+    roomy(qtbot, w)
+    assert w.search_pane().isHidden()
+    trigger(w, "view.search_results")
+    qtbot.waitUntil(w.search_pane().isVisible, timeout=WAIT_MS)
+    assert settings.search_shown()
+    sidebar = w.sidebar()
+    total = sum(sidebar.sizes())
+    sidebar.setSizes([total - 300, 300])
+    qtbot.waitUntil(lambda: sidebar.sizes()[1] == 300, timeout=WAIT_MS)
+    w.save_layout()
+    assert settings.search_sizes() == (total - 300, 300)
+    again = make_main_window(settings=settings)
+    roomy(qtbot, again)
+    qtbot.waitUntil(again.search_pane().isVisible, timeout=WAIT_MS)
+    assert again.registry.action("view.search_results").isChecked()
+    trigger(again, "view.search_results")
+    qtbot.waitUntil(again.search_pane().isHidden, timeout=WAIT_MS)
+    assert not settings.search_shown()
+
+
+def test_settings_is_one_non_modal_dialog_whose_values_apply_live(
+    qtbot: QtBot,
+    main_window: MainWindow,
+    settings: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """3.5.1, 3.5.2, rule 73, 8.2: Edit > Settings… shows one non-modal dialog (a second ⌘,
+    raises the same one); a budget change is ``MemoryBudget.set_total`` on the UI thread, the
+    gauge shows the new total and the worker's PING its share; Automatic is
+    ``default_total()``; the theme, the prefetch margin and number formats apply live; the Data
+    menu's number formats and the View menu's theme reach an open dialog
+    (``SettingsApplier.changed``)."""
+    from tinyh5.core.budget import WORKER, default_total
+    from tinyh5.core.util import MiB
+    from tinyh5.services.worker_protocol import WOp, WReply
+    from tinyh5.ui.settings.apply import KEY_BUDGET, KEY_PREFETCH, KEY_THEME, NUMBER_FORMAT_KEYS
+    from tinyh5.ui.settings.dialog import SettingsDialog
+
+    w = main_window
+    activate(qtbot, w)
+    services = w.services
+    budget = services.budget
+    trigger(w, "edit.settings")
+    dialog = w.settings_dialog()
+    assert dialog is not None
+    qtbot.waitUntil(dialog.isVisible, timeout=WAIT_MS)
+    assert not dialog.isModal()
+    assert dialog.objectName() == "settingsDialog"
+    trigger(w, "edit.settings")
+    assert w.settings_dialog() is dialog
+    assert len(w.findChildren(SettingsDialog)) == 1
+    role = w.registry.action("edit.settings").menuRole()
+    assert role == (
+        QAction.MenuRole.PreferencesRole if sys.platform == "darwin" else QAction.MenuRole.NoRole
+    )
+    applier = w.settings_applier()
+    changed: list[str] = []
+    applier.changed.connect(changed.append)
+    # the memory budget
+    worker = services.worker
+    qtbot.waitUntil(lambda: getattr(worker, "state", "ready") == "ready", timeout=WAIT_MS)
+
+    def worker_total() -> int:
+        got: list[WReply] = []
+        worker.submit(WOp.PING, file_path="", file_key=(0, 0, 0, 0), on_reply=got.append)
+        qtbot.waitUntil(lambda: bool(got), timeout=WAIT_MS)
+        value = got[-1].value
+        assert isinstance(value, dict)
+        return int(value["budget_total"])
+
+    gauge = w.status().gauge()
+    assert applier.apply(KEY_BUDGET, 256 * MiB) is None
+    assert budget.total == 256 * MiB
+    assert settings.budget_bytes() == 256 * MiB
+    qtbot.waitUntil(
+        lambda: (snap := gauge.snapshot()) is not None and snap.total == 256 * MiB,
+        timeout=WAIT_MS,
+    )
+    qtbot.waitUntil(lambda: worker_total() == budget.limit(WORKER), timeout=WAIT_MS)
+    assert applier.apply(KEY_BUDGET, 0) is None  # Automatic
+    assert budget.total == default_total()
+    assert settings.budget_bytes() == 0
+    assert applier.apply(KEY_BUDGET, 512 * MiB) is None
+    # the theme: the View menu's radios follow, and the View menu reaches the dialog
+    assert applier.apply(KEY_THEME, "dark") is None
+    assert w._theme.preference() == "dark"
+    assert w.registry.action("view.theme_dark").isChecked()
+    changed.clear()
+    trigger(w, "view.theme_light")
+    assert KEY_THEME in changed
+    # the grid's prefetch margin (GridPanel.set_prefetch_screens)
+    margins: list[int] = []
+    monkeypatch.setattr(w.grid_panel(), "set_prefetch_screens", margins.append, raising=False)
+    assert applier.apply(KEY_PREFETCH, 2) is None
+    assert margins == [2]
+    assert settings.prefetch_screens() == 2
+    # the Data menu's number formats reach the dialog
+    changed.clear()
+    trigger(w, "data.cycle_float")
+    assert set(NUMBER_FORMAT_KEYS) <= set(changed)
+    # Escape closes it; ⌘, shows the same one again
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    qtbot.waitUntil(lambda: not dialog.isVisible(), timeout=WAIT_MS)
+    trigger(w, "edit.settings")
+    qtbot.waitUntil(dialog.isVisible, timeout=WAIT_MS)
+    assert w.settings_dialog() is dialog
+
+
+def test_a_cache_move_through_settings(
+    qtbot: QtBot, main_window: MainWindow, settings: Any, app_paths: Any, tmp_path: Path
+) -> None:
+    """3.5.3, rule 72, 8.2: a folder committed on the Cache page is checked on the I/O thread,
+    stored, and both caches move there (``<folder>/pyramids``); the default folder becomes a
+    former root of both and is cleared; Use Default moves them back."""
+    from tinyh5.services.plot_cache import CACHE_SUBDIR
+    from tinyh5.ui.settings.apply import KEY_CACHE_DIR
+
+    w = main_window
+    services = w.services
+    applier = w.settings_applier()
+    checks: list[object] = []
+    applier.cacheDirChecked.connect(checks.append)
+    default_root = app_paths.cache_dir / CACHE_SUBDIR
+    folder = tmp_path / "moved here"
+    with qtbot.waitSignal(
+        services.plot.cacheInfo, timeout=WAIT_MS, check_params_cb=lambda i: i.op == "clear_root"
+    ):
+        assert applier.apply(KEY_CACHE_DIR, str(folder)) is None
+    assert checks
+    assert getattr(checks[-1], "ok", False)
+    assert settings.cache_dir() == str(folder)
+    new_root = Path(os.path.realpath(folder)) / CACHE_SUBDIR
+    assert context_root(qtbot, services) == new_root
+    assert services.plot.former_roots() == (default_root,)
+    assert services.stats.former_roots() == (default_root,)
+    with qtbot.waitSignal(
+        services.plot.cacheInfo, timeout=WAIT_MS, check_params_cb=lambda i: i.op == "clear_root"
+    ):
+        assert applier.apply(KEY_CACHE_DIR, "") is None
+    assert settings.cache_dir() == ""
+    assert context_root(qtbot, services) == default_root
+    assert services.plot.former_roots() == (new_root,)
+
+
+def test_shutdown_during_a_search(search_window: Any) -> None:
+    """3.9, 4.5 #6: the window's release cancels a running search and gives its results'
+    lease back; ``AppServices.shutdown`` stops the search service first: in time, its task
+    finished, nothing emitted afterwards."""
+    sw = search_window
+    w, qtbot = sw.window, sw.qtbot
+    services = w.services
+    sw.open("wide_group.h5")
+    sw.start_search("no such name anywhere")
+    assert sw.search.state().phase == "running"
+    emitted: list[object] = []
+    for signal in (services.search.partReady, services.search.finished, services.search.failed):
+        signal.connect(emitted.append)
+    w.release()
+    assert sw.results.nbytes == 0
+    assert services.search.current() is None
+    assert services.shutdown(2.0)
+    assert services.tasks.tasks() == []
+    emitted.clear()
+    qtbot.wait(300)
+    assert emitted == []

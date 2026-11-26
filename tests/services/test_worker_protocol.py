@@ -4,17 +4,20 @@ WorkerPort fake used by the service tests) answers every job like the child does
 ``WProgress``, and the fake's ``spec``, ``on_progress`` and ``pid``. Milestone 5a (contract
 4.2.7, 3.7, 8.1.2): the step jobs ``EXPORT``, ``IMAGE_OVERVIEW`` and ``IMAGE_REGION``, their
 specs and progress records (toy stand-ins: the real records are other agents' modules), the
-reply table, and the fake running them through its generic step handlers."""
+reply table, and the fake running them through its generic step handlers. Milestone 5b (contract
+4.2.8, 3.7, rule 74): ``SEARCH`` as a step job, the real ``search_types`` records crossing the
+pipe as plain data, and the fake's ``StepJob.better_waiting`` / ``others_waiting``."""
 
 from __future__ import annotations
 
 import array
 import dataclasses
+import functools
 import inspect
 import os
 import pickle
 import shutil
-from collections.abc import Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -77,6 +80,7 @@ def test_wop_values() -> None:
         "count", "page", "locate", "badges", "storage_size", "read_attr", "attr_previews",
         "conventions", "locate_addrs", "read_cell", "scan", "m4_range",
         "export", "image_overview", "image_region",  # Milestone 5a (contract 4.2.7)
+        "search",  # Milestone 5b (contract 4.2.8)
         "close_file", "set_budget", "cancel", "ping", "shutdown",
     }  # fmt: skip
     assert WOp.ATTR_PREVIEWS in JOB_OPS
@@ -265,7 +269,7 @@ class ToyPartial:
 def test_step_ops_are_jobs() -> None:
     """``STEP_OPS`` ⊂ ``JOB_OPS``: a step job still gets exactly one reply."""
     assert {
-        WOp.SCAN, WOp.M4_RANGE, WOp.EXPORT, WOp.IMAGE_OVERVIEW, WOp.IMAGE_REGION
+        WOp.SCAN, WOp.M4_RANGE, WOp.EXPORT, WOp.IMAGE_OVERVIEW, WOp.IMAGE_REGION, WOp.SEARCH
     } == STEP_OPS  # fmt: skip
     assert STEP_OPS < JOB_OPS
     assert not STEP_OPS & CONTROL_OPS
@@ -439,7 +443,8 @@ def test_the_reply_table_names_every_job() -> None:
                    "export_types.DataExportProgress", "image_types.OverviewSpec",
                    "image_types.OverviewDone", "image_types.OverviewPart",
                    "image_types.RegionRequest", "image_types.RegionResult",
-                   "image_types.RegionPart"):  # fmt: skip
+                   "image_types.RegionPart", "search_types.SearchSpec",
+                   "search_types.SearchDone", "search_types.SearchPart"):  # fmt: skip
         assert record in doc, record
 
 
@@ -1251,3 +1256,168 @@ def test_fake_worker_unavailable_fails_step_jobs(worker: FakeWorker, wide: Path)
     assert got.last.rid == later
     assert got.last.error == WORKER_UNAVAILABLE
     assert worker.pid is None
+
+
+# ---------------------------------------------------------------------------------- Milestone 5b
+def _plain_tree(value: object, *, depth: int = 0) -> None:
+    """Rule 74: a search record holds only ``str``, ``int``, ``float``, ``bool``, tuples,
+    ``None`` and nested search records (frozen dataclasses of those)."""
+    assert depth < 8, "too deep"
+    if value is None or type(value) in (str, int, float, bool):
+        return
+    if type(value) is tuple:
+        for item in cast("tuple[object, ...]", value):
+            _plain_tree(item, depth=depth + 1)
+        return
+    assert dataclasses.is_dataclass(value), type(value)
+    assert not isinstance(value, type), value
+    for f in dataclasses.fields(value):
+        _plain_tree(getattr(value, f.name), depth=depth + 1)
+
+
+def test_m5b_search_is_a_step_job() -> None:
+    """Contract 4.2.8: ``SEARCH`` is a job and a resumable step job (never sent again to a new
+    process: ``WORKER_RESTARTED``), never a control operation."""
+    assert WOp.SEARCH.value == "search"
+    assert WOp("search") is WOp.SEARCH
+    assert WOp.SEARCH in JOB_OPS
+    assert WOp.SEARCH in STEP_OPS
+    assert WOp.SEARCH not in CONTROL_OPS
+    assert str(WOp.SEARCH) == "search"
+
+
+def test_search_requests_progress_and_replies_pickle_as_plain_records() -> None:
+    """The real records of 4.2.1 cross the pipe: a ``SearchSpec`` in ``WRequest.spec``, a
+    ``SearchPart`` in ``WProgress.value``, a ``SearchDone`` in ``WReply.value``, each equal
+    after the round trip, plain by the payload rule and by rule 74 (only str, int, float,
+    bool, tuples and None): unicode, undecodable (surrogate-escaped) and very long names
+    included."""
+    from tinyh5.services.search_types import (
+        SearchDone,
+        SearchFailed,
+        SearchHit,
+        SearchPart,
+        SearchSpec,
+    )
+
+    odd = b"caf\xe9".decode("utf-8", "surrogateescape")
+    long = "n" * 5_000
+    hits = (
+        SearchHit("/données/温度", int(Kind.DATASET), "name"),
+        SearchHit(f"/raw/{odd}", int(Kind.GROUP), "path"),
+        SearchHit("/cycle/self", int(Kind.GROUP), "name", "cycle"),
+        SearchHit(f"/{long}", int(Kind.SOFT), "attr_value", "units=m/s"),
+    )
+    spec = SearchSpec(2**40 + 1, "*temp?[0-9]", True, True)
+    part = SearchPart(spec.search_id, hits, 21_096, 1_028, 20_069, 3, "…" + "/l" * 512)
+    done = SearchDone(
+        spec.search_id,
+        hits[:2],
+        2**33,
+        2**31,
+        2**32,
+        101,
+        (("/bad", "Part of this file is damaged."), (f"…{long[-1023:]}", "unreadable")),
+        "results",
+        1234.5,
+    )
+    failed = SearchFailed(spec.search_id, plain_error("WorkerRestarted", "restarted"))
+    request = WRequest(1, WOp.SEARCH, "/x/données.h5", (1, 2, 3, 4), spec=spec,
+                       priority=int(Priority.METADATA))  # fmt: skip
+    progress = WProgress(rid=1, value=part, worker_used=17 * MiB, files_open=1)
+    reply = WReply(1, True, done, worker_used=3 * MiB, elapsed_ms=12.5)
+    clone_request = _roundtrip(request)
+    assert clone_request == request
+    clone_progress = _roundtrip(progress)
+    assert isinstance(clone_progress, WProgress)
+    assert (clone_progress.rid, clone_progress.value) == (1, part)
+    clone_reply = _roundtrip(reply)
+    assert isinstance(clone_reply, WReply)  # replies compare by identity: compare the fields
+    assert (clone_reply.ok, clone_reply.value, clone_reply.elapsed_ms) == (True, done, 12.5)
+    for message in (request, progress, reply):
+        assert_plain(message, max_items=None)
+    for record in (spec, part, done):
+        _plain_tree(record)
+        assert _roundtrip(record) == record
+    clone = _roundtrip(failed)
+    assert clone == failed
+    assert_plain(failed, max_items=None)
+    hit = _roundtrip(hits[1])
+    assert isinstance(hit, SearchHit)
+    assert hit.path == hits[1].path  # the surrogate escape survives the pipe
+
+
+def _waiting_probe(
+    seen: list[tuple[bool, bool, bool]], hooks: Sequence[Callable[[], None]]
+) -> StepHandler:
+    """A step handler that runs ``hooks[k]`` inside its step ``k`` (submitting and cancelling
+    other requests while it runs), then records ``(better_waiting(), better_waiting(METADATA +
+    1), others_waiting())``."""
+
+    def handler(request: WRequest, job: StepJob) -> Generator[object, None, object]:
+        for hook in hooks:
+            job.check()
+            hook()
+            seen.append(
+                (
+                    job.better_waiting(),
+                    job.better_waiting(int(Priority.METADATA) + 1),
+                    job.others_waiting(),
+                )
+            )
+            yield None
+        return request.rid
+
+    return handler
+
+
+@pytestmark_gui
+def test_fake_step_jobs_ask_who_waits_as_the_child_does(worker: FakeWorker, wide: Path) -> None:
+    """``StepJob.better_waiting`` / ``others_waiting`` (the fake's ``WorkerLoop`` counterparts,
+    3.7), asked inside a METADATA step job's steps: the job itself never counts, nor does a
+    request cancelled during the step, with or without ``keep_reply`` (one is dropped, the other
+    answered next, neither runs); a live METADATA request is "other" only, a live VISIBLE one is
+    better; once the job is cancelled both answer True (its step should end)."""
+    seen: list[tuple[bool, bool, bool]] = []
+    got = Replies()
+    rids: dict[str, int] = {}
+
+    def count(name: str, priority: Priority) -> None:
+        rids[name] = worker.submit(WOp.COUNT, file_path=str(wide), file_key=(0, 0, 0, 0),
+                                   group="/wide", priority=priority, on_reply=got)  # fmt: skip
+
+    def cancelled_ones() -> None:
+        count("dropped", Priority.VISIBLE)
+        count("kept", Priority.VISIBLE)
+        worker.cancel(rids["dropped"])
+        worker.cancel(rids["kept"], keep_reply=True)
+
+    def cancel_self() -> None:
+        worker.cancel(rids["search"])
+
+    hooks: list[Callable[[], None]] = [
+        cancelled_ones,
+        functools.partial(count, "other", Priority.METADATA),
+        functools.partial(count, "better", Priority.VISIBLE),
+        cancel_self,
+    ]
+    worker.set_step_job(WOp.SEARCH, _waiting_probe(seen, hooks))
+    rids["search"] = worker.submit(WOp.SEARCH, file_path=str(wide), file_key=(0, 0, 0, 0),
+                                   priority=Priority.METADATA, on_reply=got)  # fmt: skip
+    worker.run_pending(max_jobs=1)  # step 0
+    assert seen == [(False, False, False)]
+    worker.run_pending(max_jobs=1)  # the kept cancel's answer comes before the next step
+    assert [(r.rid, r.error) for r in got.items] == [(rids["kept"], STEP_CANCELLED)]
+    worker.run_pending(max_jobs=1)  # step 1: a METADATA count arrives during it
+    assert seen[-1] == (False, True, True)
+    worker.run_pending(max_jobs=1)  # the count (queued before the re-queued search)
+    assert got.last.rid == rids["other"]
+    worker.run_pending(max_jobs=1)  # step 2: a VISIBLE count arrives during it
+    assert seen[-1] == (True, True, True)
+    worker.run_pending(max_jobs=1)  # the VISIBLE count runs before the next step
+    assert got.last.rid == rids["better"]
+    worker.run_pending(max_jobs=1)  # step 3 cancels the job itself: both answer True
+    assert seen[-1] == (True, True, True)
+    assert worker.run_pending() == 0
+    assert rids["search"] not in [r.rid for r in got.items]  # a plain cancel drops its reply
+    assert rids["dropped"] not in [r.rid for r in got.items]

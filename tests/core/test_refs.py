@@ -24,8 +24,9 @@ from tinyh5.core.refs import LOCATE_CANCEL_EVERY, RefCell, locate_addresses, res
 from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.core.util import MiB
 
-#: Links under zoo.h5's root (H5Lvisit counts every link once, groups visited once).
-ZOO_LINKS = 5149
+#: Links under zoo.h5's root (H5Lvisit counts every link once, groups visited once); Milestone
+#: 5b's /netcdf_dsg added 7 (the group and its six datasets).
+ZOO_LINKS = 5156
 ZOO_OBJ_TARGETS = ("/dtypes/int32", "/groups/empty", "/types/compound_t")
 
 

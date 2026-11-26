@@ -103,6 +103,7 @@ def estimate_bytes(name: str, profile: Profile) -> int:
         case "pandas_store":
             # ci (10,000 rows): 4,968,118 B; medium (100,000): 24,315,440 B; full (10**6):
             # 218,691,113 B, i.e. 215-216 B/row plus about 2.8 MB of PyTables index arrays.
+            # Milestone 5b's /variants add 486,915 B at every profile (1,000 rows each).
             return 4 * _MIB + profile.pandas_rows * 240
         case "bad":
             # 7,248,120 B at every profile: bad_base.h5 and two damaged copies (1.7 MB each),

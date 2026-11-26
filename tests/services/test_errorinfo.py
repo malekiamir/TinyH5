@@ -29,6 +29,7 @@ from tinyh5.core.errors import (
     ObjectNotFoundError,
     ReadTooExpensiveError,
     SelectionError,
+    TableRefusedError,
     TinyH5Error,
     UnsupportedDtypeError,
 )
@@ -111,6 +112,10 @@ CASES: dict[str, tuple[Callable[[], TinyH5Error], dict[str, Any]]] = {
     "NotADatasetError": (lambda: NotADatasetError("/g", "group"), {"path": "/g"}),
     "FieldNotFoundError": (lambda: FieldNotFoundError("x", ("a", "b")), {}),
     "SelectionError": (lambda: SelectionError("out of range"), {}),
+    "TableRefusedError": (
+        lambda: TableRefusedError("its column labels take more than 4 MB.", path="/store/key"),
+        {"path": "/store/key", "reason": "its column labels take more than 4 MB."},
+    ),
 }
 
 

@@ -23,6 +23,7 @@ from typing import Any
 import h5py
 import pytest
 import shiboken6
+from PySide6.QtCore import QCoreApplication
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QScrollArea, QWidget
 from pytestqt.exceptions import TimeoutError as QtTimeoutError
@@ -555,6 +556,12 @@ def test_failed_opens_fit_the_default_window_layout(
     assert inspector.width() == 320
 
     def settled(check: Callable[[], list[str]]) -> list[str]:
+        # The panes' layout runs from posted events: a check made at once, before the splitter
+        # and the scroll area resized, saw no sideways scroll that was there a moment later (M5b
+        # wave 3 gate: a quoted 25-character file name scrolled the Inspector by 51 px).
+        for _ in range(3):
+            QCoreApplication.sendPostedEvents()
+            QCoreApplication.processEvents()
         with contextlib.suppress(QtTimeoutError):
             qtbot.waitUntil(lambda: not check(), timeout=2_000)
         return check()

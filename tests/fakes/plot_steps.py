@@ -57,11 +57,7 @@ def column_specs_of(handle: FileHandle, slicer: Slicer, path: str) -> tuple[Colu
     """The column specs of a dataset with every convention attribute read (the child reads
     variable-length ones too), and the root's convention attributes."""
     info = slicer.info(handle, path)
-    attrs = list_attrs(handle, info.path, read_vlen=True)
-    wanted = convention_names(info, (a.name for a in attrs))
-    values = {
-        a.name: a.value for a in attrs if a.name in wanted and not a.truncated and a.error is None
-    }
+    values = _conventions(handle, slicer, path)
     root = {
         a.name: a.value
         for a in list_attrs(handle, "/", value_limit=4_096, read_vlen=False)
@@ -70,10 +66,23 @@ def column_specs_of(handle: FileHandle, slicer: Slicer, path: str) -> tuple[Colu
     return column_specs(info, values, root)
 
 
-def _spec(specs: Sequence[ColumnSpec], ref: ColumnRef) -> ColumnSpec:
+def _conventions(handle: FileHandle, slicer: Slicer, path: str) -> dict[str, object]:
+    """The dataset's convention attributes, every one read (the child may)."""
+    info = slicer.info(handle, path)
+    attrs = list_attrs(handle, info.path, read_vlen=True)
+    wanted = convention_names(info, (a.name for a in attrs))
+    return {
+        a.name: a.value for a in attrs if a.name in wanted and not a.truncated and a.error is None
+    }
+
+
+def _spec(
+    specs: Sequence[ColumnSpec], ref: ColumnRef, attrs: Mapping[str, object] | None = None
+) -> ColumnSpec:
     for spec in specs:
         if spec.member_path == ref.member:
-            return spec
+            # an element of an array member (Milestone 5b): its own spec, as the child's
+            return ps.column_of_ref(ref, (spec,), attrs) if ref.element is not None else spec
     return specs[0]
 
 
@@ -83,7 +92,8 @@ def _specs_for(handle: FileHandle, slicer: Slicer, refs: Sequence[ColumnRef]) ->
     for ref in refs:
         if ref.path not in cache:
             cache[ref.path] = column_specs_of(handle, slicer, ref.path)
-        out.append(_spec(cache[ref.path], ref))
+        attrs = _conventions(handle, slicer, ref.path) if ref.element is not None else None
+        out.append(_spec(cache[ref.path], ref, attrs))
     return out
 
 
@@ -111,9 +121,7 @@ def _origin(
             block_axis=ref.axis,
         )
         with slicer.read(handle, request) as result:
-            data: Any = result.array
-            for name in ref.member:
-                data = data[name]
+            data: Any = ps.ref_values(result.array, ref)
             agg = numeric_block(np.array(data).reshape(-1), spec, ref.part)
         good = np.isfinite(agg) if agg.dtype.kind == "f" else agg != dm.NAT
         idx = np.flatnonzero(good)
@@ -124,9 +132,7 @@ def _origin(
         if left <= 0:
             break
     if fill is not None and fill.fill is not None:
-        leaf: Any = fill.fill
-        for name in ref.member:
-            leaf = leaf[name]
+        leaf: Any = ps.ref_values(fill.fill, ref)
         value = numeric_block(np.asarray(leaf).reshape(1), spec, ref.part)
         ok = np.isfinite(value) if value.dtype.kind == "f" else value != dm.NAT
         if bool(ok[0]):

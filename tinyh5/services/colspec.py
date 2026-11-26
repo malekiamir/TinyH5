@@ -20,22 +20,41 @@ variable-length ones, contract 3.5), so this module never touches HDF5:
 * ``numbers_for``: logical columns the user switched to "Show Times as Numbers".
 
 Time detection order (contract 4.2.4): NumPy datetime64/timedelta64 read dtypes; pandas fixed
-``value_type`` (and index ``kind``) on int64; pandas table ``<col>_dtype``; CF ``units`` /
-``calendar`` (``<field>_units`` / ``<field>_calendar`` for top-level compound fields); HDF5
-TIME of 8 bytes in a PyTables file (root ``PYTABLES_FORMAT_VERSION`` or node ``CLASS`` in
+``value_type`` (and index ``kind``) on int64; pandas table ``<col>_dtype`` (and, Milestone 5b,
+``index_kind`` for the ``index`` member of a pandas ``table``); CF ``units`` / ``calendar``
+(``<field>_units`` / ``<field>_calendar`` for top-level compound fields); HDF5 TIME of 8 bytes
+in a PyTables file (root ``PYTABLES_FORMAT_VERSION`` or node ``CLASS`` in
 TABLE/ARRAY/CARRAY/EARRAY) as Time64, any other TIME as unix seconds.
+
+:func:`element_spec` (Milestone 5b contract 4.1.5) describes one element of a 1-D array member
+(pandas' ``values_block_K`` fields) as a scalar column, with the kind and time hint
+:func:`column_specs` would give a top-level member of the element's type: plots and statistics
+read such an element through ``ColumnRef.element``.
+
+Milestone 5b wave 2 (contract 4.2.7, 3.6.4-3.6.5, 5.4): :func:`table_column_specs` and
+:func:`table_index_spec` describe the columns and the index of a pandas table target from its
+plan (``core.adapters.TablePlan``): each spec carries its source (``ColumnSpec.source``, so
+plots and statistics read the source dataset, rule 65), its kind from the plan's hints (pandas
+times in the stored unit, bools, bytes as text, categorical labels as an enum, pickled columns
+as ``"refused"``; values-block elements through :func:`element_spec`) and the tooltips of 5.4.
+A CF ``coordinates`` attribute adds the line "CF coordinates: {names}" to every column's header
+tooltip, and :func:`pytables_notes` gives the PyTables lines (column names, defaults, indexes)
+that ``grid_jobs`` appends to the matching columns.
 """
 
 from __future__ import annotations
 
+import dataclasses
+import operator
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal, NamedTuple
 
 import numpy as np
 
-from tinyh5.core.dtypes import DtypeInfo, FieldInfo
-from tinyh5.core.nodeinfo import NodeInfo
+from tinyh5.core.adapters import REFUSED_COLUMN_REASON, TableColumn, TablePlan, coordinate_names
+from tinyh5.core.dtypes import DtypeInfo, FieldInfo, describe_dtype
+from tinyh5.core.nodeinfo import NodeInfo, SourceRef
 from tinyh5.services.describe import display_text
 from tinyh5.services.timefmt import TimeAxis, parse_cf_units
 
@@ -45,6 +64,8 @@ __all__ = [
     "DEFAULT_WIDTH_CHARS",
     "HEADER_TOOLTIP_LINES",
     "PENDING_WIDTH_CHARS",
+    "PICKLED_ZONE_NOTE",
+    "REFUSED_TYPE_TEXT",
     "TIME_KINDS",
     "UNREAD_CONVENTION_NOTE",
     "ColumnKind",
@@ -53,7 +74,14 @@ __all__ = [
     "column_specs",
     "column_width",
     "convention_names",
+    "coordinates_line",
+    "element_spec",
+    "pytables_index_kind",
+    "pytables_notes",
     "scale_spec",
+    "table_column_specs",
+    "table_index_spec",
+    "with_notes",
 ]
 
 type ColumnKind = Literal[
@@ -79,6 +107,7 @@ type ColumnKind = Literal[
     "pickled",
     "vlunicode",
     "unsupported",
+    "refused",
 ]
 
 CONVENTION_NAMES: Final = frozenset(
@@ -97,6 +126,7 @@ CONVENTION_NAMES: Final = frozenset(
         "PYTABLES_FORMAT_VERSION",
         "TITLE",
         "pandas_type",
+        "coordinates",
     }
 )
 CONVENTION_SUFFIXES: Final = ("_units", "_calendar", "_dtype", "_kind")
@@ -143,6 +173,17 @@ _FLOAT64_AUTO_WIDTH: Final = 24
 _FILL_NAMES: Final = ("_FillValue", "missing_value")
 _MAX_FILL_VALUES: Final = 16
 _PICKLE_NOTE: Final = "pandas stores Python objects here as a pickle; TinyH5 does not run pickles."
+#: Header line 2 of a pickled pandas column (5.4; its cells read "not loaded").
+REFUSED_TYPE_TEXT: Final = "Python objects"
+#: A table column's (and the plan's) note when pandas stored its zone as a pickle (rule 75).
+PICKLED_ZONE_NOTE: Final = "Times are shown in UTC: pandas stored the time zone as a Python object."
+#: Index size of a PyTables index's ``indices`` array → the index kind PyTables names it.
+_PYTABLES_INDEX_KINDS: Final[Mapping[int, str]] = {
+    1: "ultralight",
+    2: "light",
+    4: "medium",
+    8: "full",
+}
 
 
 class Labels(Mapping[int, str]):
@@ -202,6 +243,9 @@ class ColumnSpec:
     #: Line the cell tooltips add for pandas time columns ("pandas datetime64[ns], tz …").
     time_note: str | None = None
     fill_names: tuple[str, ...] = field(default=())  #: attribute of each ``fill_values`` entry
+    #: Milestone 5b: where a table target's column (or index) is stored (rule 65); ``None`` for
+    #: a dataset's own columns.
+    source: SourceRef | None = None
 
 
 # ------------------------------------------------------------------------- attribute values
@@ -251,7 +295,7 @@ class _Leaf(NamedTuple):
     dotted: str
     member: str | None
     path: tuple[str, ...]
-    offset: int
+    offset: int | None  #: None: an element of an array member (no byte offset of its own)
     dtype: DtypeInfo
 
 
@@ -372,7 +416,12 @@ def _deps(leaf: _Leaf, top_level: bool) -> tuple[str, ...]:
     elif top_level:
         if numeric:
             names += [f"{leaf.member}_units", f"{leaf.member}_calendar", f"{leaf.member}_dtype"]
+            if leaf.member == "index":
+                names.append("index_kind")  # a pandas ``table``'s index (5b)
         if dti.is_bitfield and dti.size == 1:
+            names.append(f"{leaf.member}_dtype")
+        if _numeric_array(dti):
+            # an element of it is typed by ``<member>_dtype`` (``element_spec``, 5b)
             names.append(f"{leaf.member}_dtype")
     if dti.hdf5_class == "time" or (dti.is_bitfield and dti.size == 1):
         names.append("CLASS")
@@ -422,9 +471,14 @@ def _time_kind(
         units = _text(attrs.get("units"))
         calendar = _text(attrs.get("calendar"))
     else:
-        text = _text(attrs.get(f"{leaf.member}_dtype"))
-        if text is not None and is_int64:
-            built = _pandas(text, f"pandas {leaf.member}_dtype", tz=None, table=True)
+        markers = [f"{leaf.member}_dtype"]
+        if leaf.member == "index":
+            markers.append("index_kind")  # the index of a pandas ``table`` (5b, 4.1.5)
+        for marker in markers:
+            text = _text(attrs.get(marker))
+            if text is None or not is_int64:
+                continue
+            built = _pandas(text, f"pandas {marker}", tz=None, table=True)
             if built is not None:
                 return built
         units = _text(attrs.get(f"{leaf.member}_units"))
@@ -597,7 +651,7 @@ def _header_lines(leaf: _Leaf, dti: DtypeInfo) -> list[str]:
             lines.append(f"… {len(long_lines) - HEADER_TOOLTIP_LINES:,} more lines")
     else:
         lines.append(dti.long)
-    if leaf.member is not None:
+    if leaf.member is not None and leaf.offset is not None:
         lines.append(f"byte offset {leaf.offset:,}")
     if dti.conversion_note:
         lines.append(dti.conversion_note)
@@ -626,6 +680,17 @@ class _Context:
     unread: frozenset[str]  #: attributes given as ``None``: could not be read
     pending: frozenset[str]
     pytables: bool  #: root PYTABLES_FORMAT_VERSION or a PyTables node CLASS
+    coordinates: str | None = None  #: the "CF coordinates: …" tooltip line (5b, 5.4)
+
+
+def coordinates_line(value: object) -> str | None:
+    """5.4's header tooltip line "CF coordinates: {names}" of a CF ``coordinates`` attribute
+    value (its names split by ``adapters.coordinate_names``, at most 32, joined with ", "),
+    or ``None`` when it names none. Thread: any (pure)."""
+    names = coordinate_names(_text(value))
+    if not names:
+        return None
+    return "CF coordinates: " + ", ".join(display_text(n) for n in names)
 
 
 def _context(
@@ -637,7 +702,8 @@ def _context(
         _text(root_attrs.get("PYTABLES_FORMAT_VERSION")) is not None
         or _text(known.get("CLASS")) in _PYTABLES_CLASSES
     )
-    return _Context(known, unread, pending, pytables)
+    coordinates = coordinates_line(known.get("coordinates"))
+    return _Context(known, unread, pending, pytables, coordinates)
 
 
 def _spec(index: int, leaf: _Leaf, ctx: _Context, *, numbers: bool) -> ColumnSpec:
@@ -685,6 +751,8 @@ def _spec(index: int, leaf: _Leaf, ctx: _Context, *, numbers: bool) -> ColumnSpe
             kind = "bool"
             build.lines.append("Boolean stored as an 8-bit bitfield (PyTables, pandas).")
     lines += build.lines
+    if ctx.coordinates is not None:
+        lines.append(ctx.coordinates)
     if waiting:
         lines.append("The attributes that tell how to show this column are being read.")
     elif unread:
@@ -741,3 +809,485 @@ def scale_spec(info: NodeInfo, attrs: Mapping[str, object]) -> ColumnSpec:
     """The spec of a dimension scale's values (its first column; the root's attributes are
     not consulted)."""
     return column_specs(info, attrs, {})[0]
+
+
+# ------------------------------------------------------------------------- array elements
+def _numeric_array(dti: DtypeInfo) -> bool:
+    """A fixed-size array whose elements are plain integers or floats (pandas'
+    ``values_block_K``)."""
+    numpy = dti.numpy
+    sub = None if dti.hdf5_class != "array" or numpy is None else numpy.subdtype
+    return sub is not None and sub[0].kind in "iuf" and sub[0].fields is None
+
+
+def element_spec(
+    spec: ColumnSpec, element: int, attrs: Mapping[str, object], *, numbers: bool = False
+) -> ColumnSpec | None:
+    """Element ``element`` of the 1-D array member ``spec`` describes, as a scalar column
+    (Milestone 5b contract 4.1.5): its type is ``dtypes.describe_dtype`` of the array's element
+    type, its name ``"{member}[{element}]"`` (``spec.name`` is the member's dotted name), and
+    its kind and time hint those :func:`column_specs` gives a top-level member of that type
+    with ``attrs`` (the dataset's convention attributes, ``None`` values unread): pandas'
+    ``<member>_dtype`` makes an int64 element ``pandas_datetime`` / ``pandas_timedelta`` in
+    the stored unit, and ``"bool"`` makes a one-byte integer element ``bool``; a bytes element
+    is ``text``. ``numbers`` shows a time element as numbers (the grid's "Show Times as
+    Numbers").
+
+    ``None`` when ``spec`` is not a readable 1-D array member, or the array's element type is
+    not a scalar (a compound, a nested array). ``ValueError`` for an element outside the
+    array.
+    Thread: any (pure)."""
+    i = operator.index(element)
+    if isinstance(element, bool):
+        raise TypeError("an array element is an int, not a bool")
+    numpy = spec.dtype.numpy
+    readable = spec.dtype.read_dtype is not None and spec.dtype.unsupported_reason is None
+    sub = None if spec.dtype.hdf5_class != "array" or numpy is None else numpy.subdtype
+    if sub is None or not readable:
+        return None
+    base, shape = sub
+    if len(shape) != 1 or base.fields is not None or base.subdtype is not None:
+        return None
+    if not 0 <= i < int(shape[0]):
+        name = display_text(spec.name) or "the array"
+        raise ValueError(f"element {i:,} is outside the {int(shape[0]):,} elements of {name}")
+    dti = describe_dtype(base)
+    leaf = _Leaf(f"{spec.name}[{i}]", spec.member, spec.member_path, None, dti)
+    ctx = _context(attrs, {}, frozenset())
+    out = _spec(spec.index, leaf, ctx, numbers=numbers)
+    lines = out.tooltip.split("\n")
+    lines.insert(
+        1, f"element {i:,} of {display_text(spec.name) or 'the array'} ({spec.dtype.short})"
+    )
+    rd = dti.read_dtype
+    if (
+        out.kind in ("int", "bitfield")
+        and rd is not None
+        and rd.itemsize == 1
+        and spec.member is not None
+        and _text(ctx.attrs.get(f"{spec.member}_dtype")) == "bool"
+    ):
+        lines.append("Boolean stored as 8-bit integers (pandas).")
+        return dataclasses.replace(
+            out,
+            kind="bool",
+            tooltip="\n".join(lines),
+            width_chars=_kind_width("bool", rd, labels=None, time_unit=None, time_axis=None),
+        )
+    return dataclasses.replace(out, tooltip="\n".join(lines))
+
+
+# ------------------------------------------------------------------------- pandas tables
+_TABLE_KINDS_TABLE_FORMAT: Final = frozenset({"pandas_frame_table", "pandas_series_table"})
+
+
+def _table_first_line(column: TableColumn) -> str:
+    """5.4's first header tooltip line of a table column: where it is stored."""
+    name = display_text(column.name)
+    source = display_text(column.source)
+    if column.member:
+        member = display_text(".".join(column.member))
+        if column.sub is not None:
+            return f"{name} · element {column.sub:,} of field {member} of {source}"
+        return f"{name} · field {member} of {source}"
+    if column.sub is not None:
+        return f"{name} · column {column.sub:,} of {source}"
+    return f"{name} · {source}"
+
+
+def _table_source(plan: TablePlan, source: SourceRef) -> SourceRef | None:
+    """A column's source, or ``None`` for a table without rows: pandas keeps an empty fixed
+    frame's blocks as ``(1, 1)`` placeholders whose ``shape`` attribute holds the 0, so a ref
+    to the source would read one value the table does not have (``tables.column_ref`` then
+    offers nothing to plot or count; gate 2, cross test f)."""
+    return None if plan.rows == 0 else source
+
+
+def _source_of(column: TableColumn) -> SourceRef:
+    """``core.tables``' SourceRef of a column (as ``NodeInfo.sources`` holds it)."""
+    if column.member:
+        return SourceRef(column.source, column.member, 0, (0,), column.sub)
+    if column.sub is None or column.refused is not None:
+        return SourceRef(column.source, (), 0, (0,), None)
+    index = (column.sub, 0) if column.axis == 1 else (0, column.sub)
+    return SourceRef(column.source, (), column.axis, index, None)
+
+
+def _time_origin(column: TableColumn, table_format: bool, *, index: bool) -> str:
+    """The attribute a pandas time hint came from (the "(…)" of the time line)."""
+    if table_format:
+        if index:
+            return "pandas index_kind"
+        member = column.member[0] if column.member else column.name
+        return f"pandas {display_text(member)}_dtype"
+    return "pandas kind" if index else "pandas value_type"
+
+
+def _type_lines(dti: DtypeInfo) -> list[str]:
+    if "\n" in dti.long:
+        long_lines = dti.long.split("\n")
+        lines = long_lines[:HEADER_TOOLTIP_LINES]
+        if len(long_lines) > HEADER_TOOLTIP_LINES:
+            lines.append(f"… {len(long_lines) - HEADER_TOOLTIP_LINES:,} more lines")
+        return lines
+    return [dti.long]
+
+
+def _is_int64(dti: DtypeInfo) -> bool:
+    rd = dti.read_dtype
+    return (
+        rd is not None
+        and rd.kind == "i"
+        and rd.itemsize == 8
+        and dti.hdf5_class == "integer"
+        and dti.unsupported_reason is None
+    )
+
+
+def _table_build(
+    column: TableColumn, dti: DtypeInfo, *, table_format: bool, index: bool, numbers: bool
+) -> _Build:
+    """Kind, time interpretation and tooltip lines of a scalar table column from its hint."""
+    hint = column.hint
+    rd = dti.read_dtype
+    if hint is not None and hint.startswith(("datetime64", "timedelta64")) and _is_int64(dti):
+        origin = _time_origin(column, table_format, index=index)
+        built = _pandas(hint, origin, tz=column.tz, table=column.tz_note)
+        if built is not None:
+            return _as_numbers(built, dti) if numbers else built
+    if (
+        hint == "bool"
+        and rd is not None
+        and rd.itemsize == 1
+        and rd.kind in "iub"
+        and dti.unsupported_reason is None
+    ):
+        return _Build("bool", ["Boolean stored as 8 bits (pandas)."])
+    build = _Build(_base_kind(dti), [])
+    if build.kind == "unsupported" and dti.unsupported_reason:
+        build.lines.append(dti.unsupported_reason)
+    return build
+
+
+def _zone_lines(column: TableColumn, kind: ColumnKind) -> list[str]:
+    if kind not in ("pandas_datetime", "int") or not (
+        column.hint is not None and column.hint.startswith("datetime64")
+    ):
+        return []
+    if column.tz is not None:
+        return [f"Times in {display_text(column.tz)}"]
+    if column.tz_note:
+        return [PICKLED_ZONE_NOTE]
+    return []
+
+
+def _refused_spec(
+    index: int, column: TableColumn, dti: DtypeInfo, source: SourceRef | None
+) -> ColumnSpec:
+    name = column.name
+    return ColumnSpec(
+        index=index,
+        name=name,
+        member=name,
+        member_path=(name,),
+        kind="refused",
+        dtype=dti,
+        type_text=REFUSED_TYPE_TEXT,
+        tooltip=REFUSED_COLUMN_REASON,
+        width_chars=DEFAULT_WIDTH_CHARS,
+        source=source,
+    )
+
+
+def _array_spec(column: TableColumn, element: DtypeInfo, width: int) -> ColumnSpec | None:
+    """The spec of the values-block array member that holds ``column`` (``width`` elements of
+    ``element``), for :func:`element_spec`."""
+    base = element.numpy if element.numpy is not None else element.read_dtype
+    if base is None or not column.member:
+        return None
+    try:
+        array = describe_dtype(np.dtype((base, (max(1, width),))))
+    except (TypeError, ValueError):
+        return None
+    member = column.member[-1]
+    return ColumnSpec(
+        index=0,
+        name=member,
+        member=member,
+        member_path=(member,),
+        kind="array",
+        dtype=array,
+        type_text=array.short,
+        tooltip="",
+    )
+
+
+def _element_build(
+    column: TableColumn, element: DtypeInfo, width: int, *, numbers: bool
+) -> ColumnSpec | None:
+    """W1-D's :func:`element_spec` of a values-block element with the plan's hint as the
+    member's ``<member>_dtype`` (pandas' own attribute): its kind and time interpretation."""
+    spec = _array_spec(column, element, width)
+    if spec is None or column.sub is None:
+        return None
+    attrs: dict[str, object] = {}
+    hint = column.hint
+    if hint is not None and (hint.startswith(("datetime64", "timedelta64")) or hint == "bool"):
+        attrs[f"{spec.member}_dtype"] = hint
+    try:
+        return element_spec(spec, column.sub, attrs, numbers=numbers)
+    except (TypeError, ValueError):
+        return None
+
+
+def _category_labels(
+    column: TableColumn, labels: Mapping[str, Mapping[int, str]]
+) -> Mapping[int, str] | None:
+    if column.hint != "category" or column.categories is None:
+        return None
+    return labels.get(column.categories)
+
+
+def _table_spec(  # noqa: PLR0917 (one column's facts)
+    index: int,
+    column: TableColumn,
+    dti: DtypeInfo,
+    source: SourceRef | None,
+    labels: Mapping[str, Mapping[int, str]],
+    widths: Mapping[tuple[str, tuple[str, ...]], int],
+    *,
+    table_format: bool,
+    numbers: bool,
+    is_index: bool = False,
+) -> ColumnSpec:
+    if column.refused is not None:
+        return _refused_spec(index, column, dti, source)
+    lines = [_table_first_line(column), *_type_lines(dti)]
+    if dti.conversion_note:
+        lines.append(dti.conversion_note)
+    kind: ColumnKind
+    time_unit: str | None = None
+    time_note: str | None = None
+    type_text: str
+    enum_labels: Labels | None = None
+    built_element = None
+    if column.member and column.sub is not None:
+        built_element = _element_build(
+            column, dti, widths.get((column.source, column.member), column.sub + 1), numbers=numbers
+        )
+    if built_element is not None:
+        kind = built_element.kind
+        time_unit = built_element.time_unit
+        time_note = built_element.time_note
+        type_text = built_element.type_text
+        element_lines = _element_lines(built_element)
+        if kind in ("pandas_datetime", "pandas_timedelta") and column.hint is not None:
+            # element_spec's kind and unit; the zone wording follows the plan (a naive
+            # column says nothing of a pickled zone)
+            origin = _time_origin(column, table_format, index=is_index)
+            worded = _pandas(column.hint, origin, tz=column.tz, table=column.tz_note)
+            if worded is not None and worded.kind == kind:
+                element_lines = [*worded.lines, *element_lines[1:]]
+                time_note = worded.time_note
+        lines += element_lines
+    else:
+        build = _table_build(
+            column, dti, table_format=table_format, index=is_index, numbers=numbers
+        )
+        kind, time_unit, time_note = build.kind, build.time_unit, build.time_note
+        lines += build.lines
+        type_text = _type_text(kind, dti, time_unit)
+    lines += _zone_lines(column, kind)
+    if column.hint == "category":
+        cats = _category_labels(column, labels)
+        if cats is not None and kind == "int":
+            kind = "enum"
+            enum_labels = Labels(cats.items())
+            type_text = "category"
+            lines.append(f"pandas categorical with {len(cats):,} categories")
+        else:
+            lines.append("pandas categorical shown as its codes")
+    rd = dti.read_dtype
+    width = _kind_width(kind, rd, labels=enum_labels, time_unit=time_unit, time_axis=None)
+    member: str | None = None if is_index else column.name
+    path: tuple[str, ...] = () if is_index else (column.name,)
+    return ColumnSpec(
+        index=index,
+        name="" if is_index else column.name,
+        member=member,
+        member_path=path,
+        kind=kind,
+        dtype=dti,
+        type_text=type_text,
+        tooltip="\n".join(lines),
+        labels=enum_labels,
+        time_unit=time_unit,
+        width_chars=width,
+        time_note=time_note if kind in ("pandas_datetime", "pandas_timedelta") else None,
+        source=source,
+    )
+
+
+def _element_lines(spec: ColumnSpec) -> list[str]:
+    """The interpretation lines :func:`element_spec` wrote: its tooltip without the header it
+    starts with (the dotted name, its "element i of …" line, the type's lines and conversion
+    note), which this module writes in 5.4's form itself."""
+    dti = spec.dtype
+    header = 2 + len(_type_lines(dti)) + (1 if dti.conversion_note else 0)
+    return spec.tooltip.split("\n")[header:]
+
+
+def _member_widths(plan: TablePlan) -> dict[tuple[str, tuple[str, ...]], int]:
+    """Elements of each values-block member: one more than the largest element a column of
+    the plan names (pandas lists every element of a block as a column)."""
+    widths: dict[tuple[str, tuple[str, ...]], int] = {}
+    for column in plan.columns:
+        if column.member and column.sub is not None:
+            key = (column.source, column.member)
+            widths[key] = max(widths.get(key, 0), column.sub + 1)
+    return widths
+
+
+def table_column_specs(
+    plan: TablePlan,
+    info: NodeInfo,
+    labels: Mapping[str, Mapping[int, str]],
+    *,
+    numbers_for: frozenset[int] = frozenset(),
+) -> tuple[ColumnSpec, ...]:
+    """One :class:`ColumnSpec` per column of the pandas table ``plan`` describes (contract
+    4.2.7, 3.6.4), for the table target's synthetic NodeInfo ``info`` (``Slicer.info`` of
+    ``adapters.table_target(group)``: a 1-D compound whose members are the columns, by name,
+    with ``info.sources`` one per column).
+
+    Each spec reads its member of the synthetic compound (``name``, ``member`` and
+    ``member_path`` are the column's name) and carries its ``source`` (rule 65; none for a
+    table without rows, whose blocks pandas stores as one-value placeholders). Its kind comes
+    from the plan's hint: ``datetime64[unit]`` / ``timedelta64[unit]`` on int64 values give
+    ``pandas_datetime`` / ``pandas_timedelta`` in the stored unit (a plain zone adds "Times in
+    {zone}", a pickled one the UTC note of rule 75), ``bool`` on one byte gives ``bool``,
+    fixed-length bytes are ``text``; a values-block element is :func:`element_spec` of its
+    array member with the hint as ``<member>_dtype``; a categorical whose labels ``labels``
+    holds (by ``TableColumn.categories``, code → label) is an ``enum`` with type text
+    "category"; a pickled column is ``"refused"`` (5.4's tooltip, header line 2 "Python
+    objects"). Header tooltips start with 5.4's "{name} · column {j} of {source}" line.
+    ``numbers_for`` lists logical columns shown as numbers ("Show Times as Numbers").
+
+    A column whose element type is itself a compound of fields (pandas writes none) is
+    described as one spec. Raises ``ValueError`` when ``info`` is not the plan's compound.
+    Thread: any (pure)."""
+    dti = info.dtype_info
+    if dti is None or dti.hdf5_class != "compound":
+        raise ValueError(f"{info.path!r} is not the compound of a table target")
+    members = {f.name: f.type for f in dti.fields}
+    sources = info.sources if len(info.sources) == len(plan.columns) else ()
+    widths = _member_widths(plan)
+    table_format = plan.kind in _TABLE_KINDS_TABLE_FORMAT
+    out: list[ColumnSpec] = []
+    for i, column in enumerate(plan.columns):
+        element = members.get(column.name)
+        if element is None:
+            raise ValueError(f"the table compound has no member {column.name!r}")
+        source = _table_source(plan, sources[i] if sources else _source_of(column))
+        out.append(
+            _table_spec(
+                i,
+                column,
+                element,
+                source,
+                labels,
+                widths,
+                table_format=table_format,
+                numbers=i in numbers_for,
+            )
+        )
+    return tuple(out)
+
+
+def table_index_spec(
+    plan: TablePlan, info: NodeInfo, *, numbers: bool = False
+) -> ColumnSpec | None:
+    """The spec of a table's row labels (its index, 3.6.4): ``info`` is the NodeInfo of the
+    index's read path (a fixed frame's ``axis1`` dataset, or ``Slicer.info`` of the
+    table-format target ``"<group>\\x00index"``); the kind follows the index's hint (a pandas
+    time in its unit, bytes as text), its ``source`` is the index's SourceRef (none for a table
+    without rows). ``None`` when
+    the plan has no index (row numbers). Thread: any (pure)."""
+    column = plan.index
+    dti = info.dtype_info
+    if column is None or dti is None:
+        return None
+    return _table_spec(
+        0,
+        column,
+        dti,
+        _table_source(plan, _source_of(column)),
+        {},
+        {},
+        table_format=plan.kind in _TABLE_KINDS_TABLE_FORMAT,
+        numbers=numbers,
+        is_index=True,
+    )
+
+
+# ------------------------------------------------------------------------- PyTables
+def _fill_text(value: object) -> str:
+    if isinstance(value, (bytes, np.bytes_, str, np.str_)):
+        text = _text(value) or ""
+        return '"' + display_text(text) + '"'
+    if isinstance(value, np.ndarray) and value.size == 1:
+        return _fill_text(value.reshape(-1)[0])
+    if isinstance(value, (np.generic, int, float, bool)):
+        return display_text(str(value.item() if isinstance(value, np.generic) else value))
+    return display_text(repr(value))[:80]
+
+
+def pytables_index_kind(indices_itemsize: int | None, stored: object = None) -> str:
+    """The kind of a PyTables index: its ``kind`` attribute when it has one, else the kind
+    the size of its ``indices`` elements stands for (1 ultralight, 2 light, 4 medium, 8 full),
+    else "unknown". Thread: any (pure)."""
+    text = _text(stored)
+    if text:
+        return display_text(text)
+    if indices_itemsize is not None:
+        return _PYTABLES_INDEX_KINDS.get(int(indices_itemsize), "unknown")
+    return "unknown"
+
+
+def pytables_notes(
+    fields: Mapping[int, tuple[str, object]], indexed: Mapping[str, tuple[str, int]]
+) -> dict[str, str]:
+    """5.4's PyTables header tooltip lines by column name (contract 4.2.7, 3.6.5): ``fields``
+    maps ``n`` to ``(FIELD_n_NAME, FIELD_n_FILL)`` ("PyTables column {n} '{name}' · default
+    {fill}"; a text default is quoted), ``indexed`` maps an indexed column to ``(kind,
+    optlevel)`` of its ``_i_<table>`` index ("Indexed ({kind} index, optimisation level
+    {optlevel})"; a negative ``optlevel``, not stored, is left out). The lines of one column
+    are joined with a newline. Thread: any (pure)."""
+    lines: dict[str, list[str]] = {}
+    for n in sorted(fields):
+        name, fill = fields[n]
+        lines.setdefault(name, []).append(
+            f"PyTables column {n} '{display_text(name)}' · default {_fill_text(fill)}"
+        )
+    for name in sorted(indexed):
+        kind, optlevel = indexed[name]
+        level = f", optimisation level {optlevel}" if optlevel >= 0 else ""
+        lines.setdefault(name, []).append(f"Indexed ({display_text(kind)} index{level})")
+    return {name: "\n".join(text) for name, text in lines.items()}
+
+
+def with_notes(columns: tuple[ColumnSpec, ...], notes: Mapping[str, str]) -> tuple[ColumnSpec, ...]:
+    """``columns`` with the lines ``notes`` holds for their top-level member appended to their
+    header tooltips (:func:`pytables_notes`; ``AdapterFacts.column_notes`` keeps them for a
+    view that rebuilds its specs). A spec that already ends with its note is left as it is.
+    Thread: any (pure)."""
+    if not notes:
+        return columns
+    out: list[ColumnSpec] = []
+    for column in columns:
+        note = notes.get(column.member) if column.member is not None else None
+        if note is None or column.tooltip.endswith(note):
+            out.append(column)
+        else:
+            out.append(dataclasses.replace(column, tooltip=f"{column.tooltip}\n{note}"))
+    return tuple(out)

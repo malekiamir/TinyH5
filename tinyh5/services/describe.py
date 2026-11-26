@@ -12,6 +12,10 @@ thread and the worker child call :func:`format_value`, the UI thread the rest.
   characters plus one "…", with bounded work whatever the value's size;
 * :func:`chunk_warning`: the proactive "chunk too large for the memory budget" sentence;
 * :func:`kind_word`: "dataset", "soft link", "named datatype" ...
+* Milestone 5b (contract 4.2.7, 5.4): :func:`display_path` (a table target named by its
+  group's path, rule 64), the "Table" overview row and Summary card of pandas keys and PyTables
+  tables (:func:`table_text`, :func:`pytables_text`, :class:`AdapterFacts` from the I/O
+  thread), and the NetCDF "Coordinates" row (:func:`coordinates_text`).
 
 No text produced here mentions Settings: the Settings dialog arrives in M5.
 """
@@ -26,6 +30,7 @@ from typing import Any, Final, Literal
 
 import numpy as np
 
+from tinyh5.core.adapters import TablePlan, split_target, table_kind
 from tinyh5.core.dtypes import DtypeInfo, FieldInfo
 from tinyh5.core.filters import FilterInfo
 from tinyh5.core.nodeinfo import (
@@ -48,25 +53,32 @@ __all__ = [
     "CARD_GROUP",
     "CARD_LINK",
     "CARD_STORAGE",
+    "CARD_TABLE",
     "CARD_TYPE",
     "CARD_VIRTUAL_SOURCES",
     "FIELDS_MAX_LINES",
     "LONG_FORM_MIN_CHARS",
     "PREVIEW_CHARS",
+    "AdapterFacts",
     "Card",
     "CardBanner",
     "CardTable",
     "OverviewRow",
     "Severity",
     "chunk_warning",
+    "coordinates_text",
     "decode_bytes",
+    "display_path",
     "display_text",
     "format_value",
     "group_count_text",
     "kind_word",
     "link_target_path",
     "overview_rows",
+    "pytables_text",
     "summary_cards",
+    "table_kind_text",
+    "table_text",
 ]
 
 type Severity = Literal["normal", "warning", "error"]
@@ -90,6 +102,7 @@ CARD_VIRTUAL_SOURCES: Final = "virtual_sources"
 CARD_EXTERNAL_FILES: Final = "external_files"
 CARD_GROUP: Final = "group"
 CARD_LINK: Final = "link"
+CARD_TABLE: Final = "table"
 
 #: Action ids of card buttons (``Card.actions``); the summary page wires each to its handler.
 ACTION_EXPAND: Final = "expand"
@@ -157,6 +170,22 @@ class Card:
     actions: tuple[tuple[str, str], ...] = ()  #: (``ACTION_*`` id, button label)
 
 
+@dataclass(frozen=True, slots=True)
+class AdapterFacts:
+    """What the I/O thread found of a dataset's adapter metadata (Milestone 5b, 3.6.5; plain
+    values, ``grid_jobs.describe_columns``): a PyTables table's rows (``CLASS="TABLE"``;
+    ``None`` for anything else) and its indexed columns (from ``_i_<table>``), and the CF
+    ``coordinates`` a variable lists (at most 32) with the one that labels its rows."""
+
+    pytables_rows: int | None = None
+    indexed: tuple[str, ...] = ()
+    coordinates: tuple[str, ...] = ()
+    row_coordinate: str | None = None
+    #: ``(top-level member, PyTables tooltip lines)`` of the columns they annotate, so a view
+    #: that rebuilds its column specs re-applies them (``colspec.with_notes``)
+    column_notes: tuple[tuple[str, str], ...] = ()
+
+
 # ---------------------------------------------------------------------------- small helpers
 _UNSAFE_RE: Final = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 _UNSAFE_LONG_RE: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
@@ -192,6 +221,62 @@ def decode_bytes(raw: bytes, *, keep_lines: bool = False) -> str:
     Python callback runs only for control characters (1 MB of invalid UTF-8: 92 ms instead of
     231 ms, contract RN9)."""
     return display_text(raw.decode("utf-8", "backslashreplace"), keep_lines=keep_lines)
+
+
+def display_path(path: str) -> str:
+    """The path a user sees for ``path`` (5b rule 64): a table target
+    (``"<group>\\x00<part>"``, ``core.adapters.table_target``) is named by its group's path,
+    any other path is returned unchanged (callers still pass it through
+    :func:`display_text`)."""
+    target = split_target(path)
+    return path if target is None else target[0]
+
+
+_TABLE_KIND_TEXTS: Final[Mapping[str, str]] = {
+    "pandas_frame": "pandas DataFrame (fixed format)",
+    "pandas_frame_table": "pandas DataFrame (table format)",
+    "pandas_series": "pandas Series (fixed format)",
+    "pandas_series_table": "pandas Series (table format)",
+}
+_SERIES_KINDS: Final = frozenset({"pandas_series", "pandas_series_table"})
+_SOURCES_SHOWN: Final = 3
+
+
+def table_kind_text(kind: str | None) -> str | None:
+    """ "pandas DataFrame (fixed format)", "pandas Series (table format)" … of a table kind
+    (``adapters.TableKind``), or ``None``."""
+    return _TABLE_KIND_TEXTS.get(kind) if kind is not None else None
+
+
+def table_text(kind: str | None, rows: int | None = None, columns: int | None = None) -> str | None:
+    """5.4's "pandas DataFrame (fixed format) · {rows:,} rows × {cols:,} columns" (a Series:
+    "pandas Series (fixed format) · {rows:,} rows"); only the kind's words when ``rows`` is
+    not known; ``None`` for a kind that is not a table."""
+    words = table_kind_text(kind)
+    if words is None:
+        return None
+    if rows is None:
+        return words
+    if kind in _SERIES_KINDS or columns is None:
+        return f"{words} · {_plural(rows, 'row')}"
+    return f"{words} · {_plural(rows, 'row')} × {_plural(columns, 'column')}"
+
+
+def pytables_text(rows: int, indexed: Sequence[str]) -> str:
+    """5.4's "PyTables table · {rows:,} rows · indexed: {names}" ("· no index" without one)."""
+    head = f"PyTables table · {_plural(rows, 'row')}"
+    if not indexed:
+        return f"{head} · no index"
+    return f"{head} · indexed: " + ", ".join(display_text(n) for n in indexed)
+
+
+def coordinates_text(names: Sequence[str], row: str | None = None) -> str:
+    """5.4's Coordinates row: the names joined by ", ", then " · rows labelled by {name}"
+    when one of them labels the rows."""
+    text = ", ".join(display_text(n) for n in names)
+    if row is not None:
+        text += f" · rows labelled by {display_text(row)}"
+    return text
 
 
 def _plural(n: int, word: str, plural: str | None = None) -> str:
@@ -358,18 +443,34 @@ def _missing_externals(info: NodeInfo) -> list[str]:
 
 
 # ---------------------------------------------------------------------------- overview
-def overview_rows(info: NodeInfo, *, budget_total: int) -> list[OverviewRow]:
+def overview_rows(
+    info: NodeInfo,
+    *,
+    budget_total: int,
+    table: TablePlan | None = None,
+    adapter: AdapterFacts | None = None,
+) -> list[OverviewRow]:
     """The Inspector's Overview rows for ``info``, in this order: Path; Kind (with "Link to"
-    and "Broken link" rows); Shape; Max shape; Type; Fields; Elements; Logical size; Storage
-    size; Compression ratio; Layout; Chunk shape; Chunk size; one Filter row per filter; Fill
-    value; Dimension scales; Dimension labels; Virtual sources; External files; Attributes;
-    Children; Index; and the chunk warning. Rows that do not apply are left out."""
-    rows: list[OverviewRow] = [OverviewRow("Path", display_text(info.path), mono=True)]
+    and "Broken link" rows); Table and Coordinates (Milestone 5b, 5.4); Shape; Max shape; Type;
+    Fields; Elements; Logical size; Storage size; Compression ratio; Layout; Chunk shape; Chunk
+    size; one Filter row per filter; Fill value; Dimension scales; Dimension labels; Virtual
+    sources; External files; Attributes; Children; Index; and the chunk warning. Rows that do
+    not apply are left out.
+
+    The Table row describes a pandas key (``info.table_kind`` or a group's ``pandas_type``,
+    with ``table``, its plan, when known; a key shown as raw HDF5 gets its "Shown as raw
+    HDF5: …" note as the row's hint) or a PyTables table (``adapter.pytables_rows``); the
+    Coordinates row the CF ``coordinates`` of ``adapter``. A table target's path is shown as
+    its group's (rule 64)."""
+    rows: list[OverviewRow] = [
+        OverviewRow("Path", display_text(display_path(info.path)), mono=True)
+    ]
     rows.extend(_kind_rows(info))
     if info.kind in (NodeKind.BROKEN_LINK, NodeKind.UNKNOWN_LINK):
         return rows
     if info.link is not None and info.target_kind is None:
         return rows  # not resolved (its storage did not answer): nothing known of the target
+    rows.extend(_adapter_rows(info, table, adapter))
     dtype = info.dtype_info
     if info.is_dataset:
         rows.append(OverviewRow("Shape", _shape_text(info), mono=True))
@@ -463,7 +564,12 @@ def _dataset_rows(info: NodeInfo) -> list[OverviewRow]:
     if fill is not None:
         rows.append(OverviewRow("Fill value", fill, mono=True))
     rows.extend(
-        OverviewRow(f"Dimension {dim} scale", display_text(scale.name), mono=True, link=scale.path)
+        OverviewRow(
+            f"Dimension {dim} scale",
+            display_text(scale.name),
+            mono=True,
+            link=_navigable(scale.path),
+        )
         for dim, scales in enumerate(info.dim_scales)
         for scale in scales
     )
@@ -474,6 +580,59 @@ def _dataset_rows(info: NodeInfo) -> list[OverviewRow]:
         rows.append(_virtual_row(info))
     if info.external_files:
         rows.append(_external_row(info))
+    return rows
+
+
+def _navigable(path: str | None) -> str | None:
+    """``path`` as a link target: a table target leads nowhere in the tree (rule 64)."""
+    if path is None or split_target(path) is not None:
+        return None
+    return path
+
+
+def _info_table_text(info: NodeInfo, table: TablePlan | None) -> str | None:
+    if table is not None:
+        return table_text(table.kind, table.rows, len(table.columns))
+    kind = info.table_kind
+    if kind is None:
+        return None
+    if info.is_dataset and info.shape:
+        return table_text(kind, info.shape[0], len(info.sources))
+    return table_text(kind)
+
+
+def _refused_table(info: NodeInfo) -> str | None:
+    """The kind words of a pandas key the inspect could not show as a table (``None`` when it
+    is not one, or is a table)."""
+    if info.table_kind is not None or not info.table_notes:
+        return None
+    return table_kind_text(table_kind(info.pandas_type))
+
+
+def _adapter_rows(
+    info: NodeInfo, table: TablePlan | None, adapter: AdapterFacts | None
+) -> list[OverviewRow]:
+    rows: list[OverviewRow] = []
+    text = _info_table_text(info, table)
+    notes = table.notes if table is not None else info.table_notes
+    if text is not None:
+        hint = " ".join(display_text(n) for n in notes) or None
+        rows.append(OverviewRow("Table", text, hint=hint))
+    else:
+        refused = _refused_table(info)
+        if refused is not None:
+            hint = " ".join(display_text(n) for n in info.table_notes)
+            rows.append(OverviewRow("Table", refused, severity="warning", hint=hint))
+        elif adapter is not None and adapter.pytables_rows is not None:
+            rows.append(OverviewRow("Table", pytables_text(adapter.pytables_rows, adapter.indexed)))
+    if adapter is not None and adapter.coordinates:
+        rows.append(
+            OverviewRow(
+                "Coordinates",
+                coordinates_text(adapter.coordinates, adapter.row_coordinate),
+                mono=True,
+            )
+        )
     return rows
 
 
@@ -515,7 +674,13 @@ def _external_row(info: NodeInfo) -> OverviewRow:
 
 # ---------------------------------------------------------------------------- summary cards
 def summary_cards(
-    info: NodeInfo, stats: GroupStats | None, *, budget_total: int | None = None
+    info: NodeInfo,
+    stats: GroupStats | None,
+    *,
+    budget_total: int | None = None,
+    table: TablePlan | None = None,
+    index_type: str | None = None,
+    adapter: AdapterFacts | None = None,
 ) -> list[Card]:
     """The center summary's cards for ``info`` (the header with icon and name is the page's).
 
@@ -523,7 +688,14 @@ def summary_cards(
     Datasets: Dimensions, Type, Storage, then Virtual sources and External files when they
     apply; groups: Group (``stats`` from the tree, ``None`` when the tree knows nothing);
     named datatypes: Type. With ``budget_total`` the Storage card carries
-    :func:`chunk_warning` as an error banner."""
+    :func:`chunk_warning` as an error banner.
+
+    Milestone 5b (5.4): a pandas key (a group whose inspect set ``table_kind``, or its table
+    target; ``table`` its plan when known), a key shown as raw HDF5 (its note) and a PyTables
+    table (``adapter``) get a Table card first: the Table row, "Index" ({name} ({type}), a time
+    index "(time, {zone or UTC})"; ``index_type`` is the index column's type text), "Stored in"
+    ({k} datasets: the first three paths…) and every note as an info banner. A variable with CF
+    ``coordinates`` (``adapter``) gets a Coordinates row in its Dimensions card."""
     cards: list[Card] = []
     if info.link is not None or info.kind in (NodeKind.BROKEN_LINK, NodeKind.UNKNOWN_LINK):
         cards.append(_link_card(info))
@@ -531,8 +703,24 @@ def summary_cards(
         return cards
     if info.link is not None and info.target_kind is None:
         return cards  # not resolved: nothing is known about the target
+    card = _table_card(info, table, index_type, adapter)
+    if card is not None:
+        cards.append(card)
     if info.is_dataset:
-        cards.append(_dimensions_card(info))
+        dimensions = _dimensions_card(info)
+        if adapter is not None and adapter.coordinates:
+            row = OverviewRow(
+                "Coordinates",
+                coordinates_text(adapter.coordinates, adapter.row_coordinate),
+                mono=True,
+            )
+            dimensions = Card(
+                dimensions.title,
+                (*dimensions.rows, row),
+                dimensions.tables,
+                key=dimensions.key,
+            )
+        cards.append(dimensions)
         cards.append(_type_card(info.dtype_info))
         cards.append(_storage_card(info, budget_total))
         if info.is_virtual:
@@ -544,6 +732,60 @@ def summary_cards(
     elif info.object_kind is NodeKind.DATATYPE:
         cards.append(_type_card(info.dtype_info))
     return cards
+
+
+def _table_index_text(plan: TablePlan, index_type: str | None) -> str | None:
+    index = plan.index
+    if index is None:
+        return None
+    name = display_text(plan.index_name)
+    hint = index.hint
+    if hint is not None and hint.startswith("datetime64"):
+        return f"{name} (time, {display_text(index.tz) if index.tz else 'UTC'})"
+    if index_type is None:
+        if hint is not None and hint.startswith("timedelta64"):
+            index_type = "duration"
+        elif hint is not None and hint.startswith("bytes"):
+            index_type = "text"
+        elif hint == "bool":
+            index_type = "bool"
+    return f"{name} ({display_text(index_type)})" if index_type else name
+
+
+def _stored_text(plan: TablePlan) -> str:
+    paths = list(plan.sources)
+    if plan.index is not None and plan.index.source not in paths:
+        paths.append(plan.index.source)
+    shown = ", ".join(display_text(p) for p in paths[:_SOURCES_SHOWN])
+    more = "…" if len(paths) > _SOURCES_SHOWN else ""
+    return f"{_plural(len(paths), 'dataset')}: {shown}{more}"
+
+
+def _table_card(
+    info: NodeInfo, table: TablePlan | None, index_type: str | None, adapter: AdapterFacts | None
+) -> Card | None:
+    rows: list[OverviewRow] = []
+    notes: tuple[str, ...] = ()
+    text = _info_table_text(info, table)
+    if text is not None:
+        rows.append(OverviewRow("Table", text))
+        notes = table.notes if table is not None else info.table_notes
+        if table is not None:
+            index = _table_index_text(table, index_type)
+            if index is not None:
+                rows.append(OverviewRow("Index", index))
+            rows.append(OverviewRow("Stored in", _stored_text(table), mono=True))
+    else:
+        refused = _refused_table(info)
+        if refused is not None:
+            rows.append(OverviewRow("Table", refused))
+            notes = info.table_notes
+        elif adapter is not None and adapter.pytables_rows is not None:
+            rows.append(OverviewRow("Table", pytables_text(adapter.pytables_rows, adapter.indexed)))
+        else:
+            return None
+    banners = tuple(CardBanner("info", display_text(n)) for n in notes)
+    return Card("Table", tuple(rows), key=CARD_TABLE, banners=banners)
 
 
 def _link_card(info: NodeInfo) -> Card:
@@ -591,7 +833,7 @@ def _dimensions_card(info: NodeInfo) -> Card:
         label = info.dim_labels[dim] if dim < len(info.dim_labels) else ""
         scales = info.dim_scales[dim] if dim < len(info.dim_scales) else ()
         names = ", ".join(display_text(s.name) for s in scales)
-        first = next((s.path for s in scales if s.path is not None), None)
+        first = next((_navigable(s.path) for s in scales if _navigable(s.path) is not None), None)
         rows.append(
             (
                 str(dim),

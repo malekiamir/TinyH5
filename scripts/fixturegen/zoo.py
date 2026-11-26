@@ -44,6 +44,12 @@ storage:
 ``/images``   HDF5 Image spec grayscale and truecolor, an image stack, a large chunked image.
 ``/vds``      ``good`` and ``missing`` virtual datasets.
 ``/netcdf``   CF / netCDF-4 style variables with dimension scales.
+``/netcdf_dsg`` CF discrete sampling geometry (Milestone 5b): a phantom dimension ``obs``
+              (a netCDF dimension without a coordinate variable) of 50 rows, the auxiliary
+              coordinates ``time`` (CF time units), ``lat`` and ``lon`` along it, and the data
+              variables ``temperature`` (fixed-length ``coordinates = "time lat lon"``) and
+              ``pressure`` (variable-length ``coordinates = "lat lon"``). Every attribute but
+              ``pressure``'s ``coordinates`` is a fixed-length ASCII string.
 
 ``info["objects"]`` maps every created path to ``{"kind", "dtype", "shape", "layout",
 "filters", "note"}`` (links also carry ``"target"`` and ``"resolves"``). ``dtype`` is numpy's
@@ -387,6 +393,24 @@ NC_STATIONS: Final = 5
 NC_FILL: Final = -999.0
 #: Name netCDF-4 gives a dimension that has no coordinate variable (``"%s%10d"``).
 NC_DIM_WITHOUT_VARIABLE: Final = f"This is a netCDF dimension but not a netCDF variable.{2:10d}"
+#: /netcdf_dsg: observations along one phantom dimension (CF discrete sampling geometry).
+DSG_ROWS: Final = 50
+DSG_DIM_WITHOUT_VARIABLE: Final = (
+    f"This is a netCDF dimension but not a netCDF variable.{DSG_ROWS:10d}"
+)
+DSG_TIME_UNITS: Final = "seconds since 2020-01-01"
+DSG_TIME_STEP: Final = 600.0  # seconds between observations
+#: The coordinates attributes: (text, stored as a fixed-length string).
+DSG_COORDINATES: Final = {
+    "/netcdf_dsg/temperature": ("time lat lon", True),
+    "/netcdf_dsg/pressure": ("lat lon", False),
+}
+#: The coordinate that labels each data variable's rows (contract 3.6.5: the first listed 1-D
+#: coordinate along the row dimension that is time-like, else the first listed).
+DSG_ROW_LABELS: Final = {
+    "/netcdf_dsg/temperature": "/netcdf_dsg/time",
+    "/netcdf_dsg/pressure": "/netcdf_dsg/lat",
+}
 USERBLOCK_SIZE: Final = 512
 USERBLOCK_TEXT: Final = (
     b"TinyH5 fixture userblock.h5: the HDF5 data starts at byte 512, after this user block.\n"
@@ -2095,6 +2119,89 @@ def _build_netcdf(f: h5py.File, zoo: _Zoo) -> None:
     }
 
 
+def dsg_values() -> dict[str, np.ndarray[Any, Any]]:
+    """/netcdf_dsg's variables (all along ``obs``)."""
+    row = np.arange(DSG_ROWS)
+    return {
+        "time": (row * DSG_TIME_STEP).astype("<f8"),
+        "lat": (-10.0 + 0.5 * row).astype("<f4"),
+        "lon": (100.0 + 0.25 * row).astype("<f4"),
+        "temperature": (280.0 + 0.1 * row).astype("<f4"),
+        "pressure": (1000.0 - 0.5 * row).astype("<f4"),
+    }
+
+
+def _build_netcdf_dsg(f: h5py.File, zoo: _Zoo) -> None:
+    g = zoo.group(
+        f, "netcdf_dsg", note="CF discrete sampling geometry: auxiliary coordinates along obs"
+    )
+    utf8 = h5py.string_dtype("utf-8")
+
+    def fixed_attrs(obj: Any, path: str, **attrs: str) -> None:
+        zoo.set_attrs(
+            obj, path, [(k, np.bytes_(v.encode("ascii")), None) for k, v in attrs.items()]
+        )
+
+    obs = g.create_dataset("obs", shape=(DSG_ROWS,), dtype="<f4", track_times=False)
+    zoo.record(
+        "/netcdf_dsg/obs",
+        "dataset",
+        note="netCDF-4 dimension without a coordinate variable (phantom scale of 50 rows), "
+        "never written",
+        dtype="<f4",
+        shape=(DSG_ROWS,),
+        layout="contiguous",
+    )
+    values = dsg_values()
+    notes = {
+        "time": "auxiliary time coordinate along obs (CF units, fixed-length attributes)",
+        "lat": "auxiliary latitude coordinate along obs",
+        "lon": "auxiliary longitude coordinate along obs",
+        "temperature": "data variable along obs, fixed-length coordinates 'time lat lon'",
+        "pressure": "data variable along obs, variable-length coordinates 'lat lon'",
+    }
+    attrs = {
+        "time": {"units": DSG_TIME_UNITS, "standard_name": "time", "long_name": "observation time"},
+        "lat": {"units": "degrees_north", "standard_name": "latitude"},
+        "lon": {"units": "degrees_east", "standard_name": "longitude"},
+        "temperature": {"units": "K", "standard_name": "air_temperature"},
+        "pressure": {"units": "hPa", "standard_name": "air_pressure"},
+    }
+    variables = {}
+    for name, data in values.items():
+        path = f"/netcdf_dsg/{name}"
+        dset = zoo.dataset(g, name, data, note=notes[name], value=True)
+        fixed_attrs(dset, path, **attrs[name])
+        if path in DSG_COORDINATES:
+            text, fixed = DSG_COORDINATES[path]
+            if fixed:
+                fixed_attrs(dset, path, coordinates=text)
+            else:
+                zoo.set_attrs(dset, path, [("coordinates", text, utf8)])
+        variables[name] = dset
+    obs.make_scale(DSG_DIM_WITHOUT_VARIABLE)
+    for dset in variables.values():
+        dset.dims[0].attach_scale(obs)
+    zoo.formulas["/netcdf_dsg/time"] = f"row * {DSG_TIME_STEP} ({DSG_TIME_UNITS})"
+    zoo.formulas["/netcdf_dsg/lat"] = "float32(-10 + 0.5 * row)"
+    zoo.formulas["/netcdf_dsg/lon"] = "float32(100 + 0.25 * row)"
+    zoo.formulas["/netcdf_dsg/temperature"] = "float32(280 + 0.1 * row)"
+    zoo.formulas["/netcdf_dsg/pressure"] = "float32(1000 - 0.5 * row)"
+    zoo.sections["netcdf_dsg"] = {
+        "rows": DSG_ROWS,
+        "dimension": "/netcdf_dsg/obs",
+        "scale_name": DSG_DIM_WITHOUT_VARIABLE,
+        "dims": {f"/netcdf_dsg/{name}": ["/netcdf_dsg/obs"] for name in values},
+        "coordinates": {
+            path: {"text": text, "storage": "fixed" if fixed else "vlen"}
+            for path, (text, fixed) in DSG_COORDINATES.items()
+        },
+        "time_like": ["/netcdf_dsg/time"],
+        "row_labels": dict(DSG_ROW_LABELS),
+        "time_units": DSG_TIME_UNITS,
+    }
+
+
 def _build(f: h5py.File, zoo: _Zoo, ctx: FixtureContext) -> None:
     utf8 = h5py.string_dtype("utf-8")
     zoo.record("/", "group", note="root: Conventions = CF-1.8")
@@ -2111,6 +2218,7 @@ def _build(f: h5py.File, zoo: _Zoo, ctx: FixtureContext) -> None:
     _build_images(f, zoo, zoo.side)
     _build_vds(f, zoo)
     _build_netcdf(f, zoo)
+    _build_netcdf_dsg(f, zoo)
 
 
 # --- companion files ----------------------------------------------------------------------------
@@ -2638,6 +2746,34 @@ def _check_netcdf(f: h5py.File, zoo: _Zoo) -> None:
     _check(_text(temperature.attrs["coordinates"]) == section["coordinates"], "coordinates")
 
 
+def _check_netcdf_dsg(f: h5py.File, zoo: _Zoo) -> None:
+    section = zoo.sections["netcdf_dsg"]
+    obs = f[section["dimension"]]
+    _check(bool(h5py.h5ds.is_scale(obs.id)), "/netcdf_dsg/obs is not a dimension scale")
+    _check(_text(h5py.h5ds.get_scale_name(obs.id)) == section["scale_name"], "obs scale name")
+    _check(int(obs.id.get_storage_size()) == 0, "/netcdf_dsg/obs was written")
+    for path, scales in section["dims"].items():
+        dset = f[path]
+        _check(dset.shape == (DSG_ROWS,), f"{path} shape {dset.shape}")
+        attached = [_addr(s) for s in dset.dims[0].values()]
+        _check(attached == [_addr(f[s]) for s in scales], f"{path} dimension 0 scales")
+        _check(not h5py.h5ds.is_scale(dset.id), f"{path} is a dimension scale")
+        for name in dset.attrs:
+            if name in ("DIMENSION_LIST", "REFERENCE_LIST"):
+                continue
+            tid = h5a.open(dset.id, name.encode("utf-8")).get_type()
+            vlen = int(tid.get_class()) == h5t.STRING and bool(tid.is_variable_str())
+            text, fixed = DSG_COORDINATES.get(path, ("", True))
+            if name == "coordinates":
+                _check(_text(dset.attrs[name]) == text, f"{path} coordinates")
+                _check(vlen is not fixed, f"{path} coordinates storage")
+            else:
+                _check(int(tid.get_class()) == h5t.STRING and not vlen, f"{path}@{name} type")
+    for path, label in section["row_labels"].items():
+        names = _text(f[path].attrs["coordinates"]).split()
+        _check(label.rsplit("/", 1)[1] in names, f"{path} row label {label}")
+
+
 def _check_wide(f: h5py.File) -> None:
     tid = f["/dtypes/compound_wide"].id.get_type()
     count = int(tid.get_nmembers())
@@ -2675,6 +2811,7 @@ def _verify_zoo(path: Path, out: Path, zoo: _Zoo) -> dict[str, dict[str, Any]]:
             _check_images(f, zoo.side)
             _check_vds(f)
             _check_netcdf(f, zoo)
+            _check_netcdf_dsg(f, zoo)
             _check_wide(f)
             _check_renderer_cases(f)
             _check_no_timestamps(f, zoo)

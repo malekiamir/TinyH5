@@ -32,6 +32,16 @@ from ``describe.summary_cards(info, group_stats, budget_total=...)``:
 * **File** (the root): path, size on disk, mode (normal / SWMR read / no locking), the core
   notice as an info banner, and "Refresh" (``refreshRequested(file_id)``), then the root group.
 
+**Tables** (Milestone 5b, 5.4, 3.6.4): a pandas key's group (its ``NodeInfo.table_kind`` set
+by the I/O inspect) gets the Table card first: the Table row, "Index", "Stored in" and every
+plan note as a banner (a key shown as raw HDF5: its kind and the "Shown as raw HDF5: …" note).
+The page describes the key's table target itself (one more inspect: the rows, the columns,
+where they are stored and the index name); while the data grid holds that table (or a
+dataset) the page also uses what the grid's open found (:meth:`ObjectSummaryPage.
+set_grid_facts`: the plan's index type and zone, PyTables facts, CF coordinates) and builds
+its cards again when the grid opens it. A table target given to :meth:`show_object` is
+summarised as its group (rule 64: a path holding a NUL is never shown).
+
 Loading shows skeleton cards after 120 ms; a failed inspect (or a failed open:
 ``show_error``) fills the page with an ``ErrorState``. Tables stripe their rows. The shown
 ``NodeInfo`` reserves its producer-measured ``Inspected.nbytes`` in ``decoded_strings`` without
@@ -46,7 +56,8 @@ import dataclasses
 import ntpath
 import os
 import posixpath
-from typing import Final
+from collections.abc import Callable
+from typing import Final, cast
 
 from PySide6.QtCore import QEvent, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QKeyEvent, QPainter, QPaintEvent
@@ -66,7 +77,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tinyh5.core.adapters import (
+    TableColumn,
+    TableKind,
+    TablePlan,
+    split_target,
+    table_target,
+)
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
+from tinyh5.core.dtypes import DtypeInfo
 from tinyh5.core.nodeinfo import NodeInfo, NodeKind, normalize_path
 from tinyh5.core.util import fmt_bytes
 from tinyh5.services.describe import (
@@ -75,6 +94,7 @@ from tinyh5.services.describe import (
     ACTION_OPEN_TARGET_FILE,
     CARD_GROUP,
     CARD_STORAGE,
+    AdapterFacts,
     Card,
     CardBanner,
     CardTable,
@@ -84,6 +104,7 @@ from tinyh5.services.describe import (
     summary_cards,
 )
 from tinyh5.services.errorinfo import ErrorInfo
+from tinyh5.services.grid_types import GridOpened
 from tinyh5.services.ports import BrowsePort, WorkerState
 from tinyh5.services.requests import ViewKey
 from tinyh5.services.types import (
@@ -145,6 +166,7 @@ __all__ = [
     "SummaryCard",
     "file_card",
     "kind_icon",
+    "table_plan_of",
 ]
 
 VIEW: Final[ViewKey] = ("summary", 0)
@@ -158,6 +180,11 @@ TEXT_MAX_LINES: Final = 12
 TABLE_MAX_ROWS: Final = 12
 #: Debounce of the group card refresh after the tree loaded pages of the shown group (ms).
 STATS_REFRESH_MS: Final = 100
+#: Columns ``table_plan_of`` describes one by one; a wider table's are only counted.
+_PLAN_COLUMNS_MAX: Final = 4_096
+_TABLE_KINDS: Final = frozenset(
+    {"pandas_frame", "pandas_series", "pandas_frame_table", "pandas_series_table"}
+)
 _DETAILS: Final = "details"
 _LINK_ROLE: Final = int(Qt.ItemDataRole.UserRole) + 1
 _COLOR_ROLE: Final = int(Qt.ItemDataRole.UserRole) + 2
@@ -171,6 +198,86 @@ _KIND_ICONS: Final[dict[NodeKind, str]] = {
     NodeKind.BROKEN_LINK: "broken_link",
     NodeKind.UNKNOWN_LINK: "broken_link",
 }
+
+
+def _refused_member(field_type: DtypeInfo) -> bool:
+    """A table target's member holding a pickled column: the zero-byte opaque type of
+    ``core.tables`` (never read)."""
+    return field_type.hdf5_class == "opaque" and field_type.size == 0
+
+
+def table_plan_of(info: NodeInfo) -> TablePlan | None:
+    """What a table target's synthetic ``NodeInfo`` says of its plan, as a ``TablePlan`` for
+    ``describe.summary_cards`` (5.4's Table card): its kind, rows, columns (names, where each is
+    stored, pickled ones refused), its index (name and source), notes and source datasets. Kind
+    hints and zones are not in a NodeInfo, so its Index line names no type; the grid's own plan
+    replaces it when the grid has opened the table. ``None`` for anything but a table target."""
+    target = split_target(info.path)
+    dti = info.dtype_info
+    kind = info.table_kind
+    if target is None or kind is None or dti is None or not info.shape:
+        return None
+    fields = dti.fields
+    if len(fields) != len(info.sources):
+        return None
+    if len(fields) <= _PLAN_COLUMNS_MAX:
+        columns = tuple(
+            TableColumn(
+                name=f.name,
+                source=src.path,
+                member=tuple(src.member),
+                sub=src.sub,
+                hint=None,
+                tz=None,
+                tz_note=False,
+                categories=None,
+                refused="pickled" if _refused_member(f.type) else None,
+                axis=src.axis,
+            )
+            for f, src in zip(fields, info.sources, strict=True)
+        )
+    else:  # the card counts them only: one record stands for each (no 100,000 records here)
+        first = info.sources[0]
+        stand_in = TableColumn("", first.path, (), None, None, None, False, None, None)
+        columns = (stand_in,) * len(fields)
+    index: TableColumn | None = None
+    name = "index"
+    refs = info.dim_scales[0] if info.dim_scales else ()
+    if len(refs) == 1 and refs[0].name:
+        name = refs[0].name
+    source = info.index_source
+    if source is not None:
+        index = TableColumn(
+            name, source.path, tuple(source.member), source.sub, None, None, False, None, None,
+            axis=source.axis,
+        )  # fmt: skip
+    sources = tuple(dict.fromkeys(src.path for src in info.sources))
+    if kind not in _TABLE_KINDS:
+        return None
+    return TablePlan(
+        target[0],
+        cast("TableKind", kind),
+        int(info.shape[0]),
+        columns,
+        index,
+        name,
+        info.table_notes,
+        sources,
+    )
+
+
+def _shown_path(path: str) -> str:
+    """The path the page shows for ``path``: a table target's group (5b rule 64)."""
+    target = split_target(path)
+    return normalize_path(path) if target is None else target[0]
+
+
+def _index_type(opened: GridOpened) -> str | None:
+    """The type text of a table's index as the grid shows it (its row scale's column)."""
+    for scale in opened.scales:
+        if scale.source is not None and scale.column is not None:
+            return scale.column.type_text
+    return None
 
 
 def kind_icon(info: NodeInfo) -> str:
@@ -755,6 +862,12 @@ class ObjectSummaryPage(QWidget):
         self._count_requested = False
         self._waiting = False
         self._inspect = _Pending()
+        #: Milestone 5b: the inspect of a pandas key's table target (its synthetic NodeInfo)
+        self._table_inspect = _Pending()
+        self._table_info: NodeInfo | None = None
+        self._table_lease: BudgetLease | None = None
+        #: Milestone 5b: what the data grid's open found (``GridController.opened_payload``)
+        self._grid_facts: Callable[[], GridOpened | None] | None = None
         self._storage = _Pending()
         self._storage_failure: str | None = None
         self._info_lease: BudgetLease | None = None
@@ -802,12 +915,29 @@ class ObjectSummaryPage(QWidget):
 
     # ------------------------------------------------------------------ API
     def show_object(self, file_id: int, path: str) -> None:
-        """Summarise ``path`` of file ``file_id`` (bumps ``("summary", 0)`` and inspects)."""
-        self._select(file_id, normalize_path(path), None)
+        """Summarise ``path`` of file ``file_id`` (bumps ``("summary", 0)`` and inspects); a
+        table target is summarised as its group (5b rule 64)."""
+        self._select(file_id, _shown_path(path), None)
+
+    def set_grid_facts(self, source: Callable[[], GridOpened | None] | None) -> None:
+        """Where the page finds what the data grid's open of the shown object found (5b: a
+        table's plan with its index type and zone, PyTables and CF coordinate facts): the
+        grid's ``GridController.opened_payload`` (``CenterStack`` sets it); ``None`` uses
+        none. Nothing is kept: it is asked each time the cards are built."""
+        self._grid_facts = source
+
+    @guarded
+    def grid_opened(self, opened: object) -> None:
+        """The data grid opened ``opened`` (a ``GridOpened``): when it is the object shown,
+        or the shown pandas key's table, the cards are built again with its facts."""
+        if not isinstance(opened, GridOpened) or self._info is None or self._current is None:
+            return
+        if self._facts_path() == normalize_path(opened.path) and opened.file_id == self._current[0]:
+            self._build()
 
     def show_page_error(self, file_id: int, path: str, error: ErrorInfo) -> None:
         """A group whose page failed: its group card with the page error as a banner."""
-        self._select(file_id, normalize_path(path), error)
+        self._select(file_id, _shown_path(path), error)
 
     def show_error(
         self,
@@ -896,6 +1026,9 @@ class ObjectSummaryPage(QWidget):
 
     def _reset(self) -> None:
         self._inspect.clear()
+        self._table_inspect.clear()
+        self._table_info = None
+        self._hold_table(None)
         self._storage.clear()
         self._storage_failure = None
         self._hold(None)
@@ -933,6 +1066,9 @@ class ObjectSummaryPage(QWidget):
 
     @guarded
     def _on_inspected(self, ev: Inspected) -> None:
+        if ev.view == VIEW and self._table_inspect.matches(ev.token):
+            self._on_table_inspected(ev)
+            return
         if ev.view != VIEW or not self._inspect.matches(ev.token):
             return
         if not self._matches(ev.file_id, ev.path):
@@ -944,12 +1080,38 @@ class ObjectSummaryPage(QWidget):
         self.state.show_content()
         self._maybe_count()
         self._maybe_storage()
+        self._maybe_table()
+
+    def _maybe_table(self) -> None:
+        """Describe the shown pandas key's table target (5b 5.4: rows, columns, index, where
+        they are stored) unless the grid's open already says it."""
+        info, current = self._info, self._current
+        if info is None or current is None or not info.is_group or info.table_kind is None:
+            return
+        if self._grid_opened() is not None or self._table_inspect.active:
+            return
+        file_id, path = current
+        self._table_inspect.start()
+        self._table_inspect.started(self._browse.inspect(VIEW, file_id, table_target(path)))
+
+    def _on_table_inspected(self, ev: Inspected) -> None:
+        current = self._current
+        self._table_inspect.clear()
+        if current is None or self._info is None or ev.file_id != current[0]:
+            return
+        if normalize_path(ev.path) != self._facts_path():
+            return
+        self._hold_table(ev.nbytes)
+        self._table_info = ev.info
+        self._build()
 
     @guarded
     def _on_request_failed(self, ev: RequestFailed) -> None:
         if self._current is None or ev.file_id != self._current[0]:
             return
-        if ev.view == VIEW and ev.op == "inspect" and self._inspect.matches(ev.token):
+        if ev.view == VIEW and ev.op == "inspect" and self._table_inspect.matches(ev.token):
+            self._table_inspect.clear()  # the group's own card stays (kind and notes)
+        elif ev.view == VIEW and ev.op == "inspect" and self._inspect.matches(ev.token):
             self._inspect.clear()
             file_id, _path = self._current
             self._error = (file_id, ev.error, "object")
@@ -1041,6 +1203,49 @@ class ObjectSummaryPage(QWidget):
         else:  # shown, not charged (module notes)
             lease.release()
 
+    def _hold_table(self, nbytes: int | None) -> None:
+        """Reserve ``nbytes`` for the table target's NodeInfo (``None``: release)."""
+        old, self._table_lease = self._table_lease, None
+        if old is not None:
+            old.release()
+        if nbytes is None or self._budget is None:
+            return
+        lease = self._budget.reserve(DECODED_STRINGS, 0)
+        if lease.grow(max(0, nbytes)):
+            self._table_lease = lease
+        else:  # shown, not charged (as the shown NodeInfo)
+            lease.release()
+
+    def _facts_path(self) -> str | None:
+        """The path whose grid facts the shown object uses: a pandas key's table target, the
+        object's own path otherwise (None without an object)."""
+        info, current = self._info, self._current
+        if info is None or current is None:
+            return None
+        if info.is_group and info.table_kind is not None:
+            return normalize_path(table_target(current[1]))
+        return current[1]
+
+    def _grid_opened(self) -> GridOpened | None:
+        """The grid's ``GridOpened`` of the shown object (or of its table), else None."""
+        source, current = self._grid_facts, self._current
+        if source is None or current is None:
+            return None
+        opened = source()
+        if opened is None or opened.file_id != current[0]:
+            return None
+        return opened if normalize_path(opened.path) == self._facts_path() else None
+
+    def _facts(self) -> tuple[TablePlan | None, str | None, AdapterFacts | None]:
+        """``(table, index_type, adapter)`` for ``summary_cards``: the grid's open of the shown
+        object when it holds it, else what the table target's NodeInfo says (no type)."""
+        opened = self._grid_opened()
+        if opened is not None:
+            return opened.table, _index_type(opened) if opened.table else None, opened.adapter
+        if self._table_info is not None:
+            return table_plan_of(self._table_info), None, None
+        return None, None, None
+
     def _maybe_count(self) -> None:
         info = self._info
         if info is None or not info.is_group or self._current is None or self._count_requested:
@@ -1075,7 +1280,15 @@ class ObjectSummaryPage(QWidget):
         if self._count is not None:
             info = dataclasses.replace(info, child_count=self._count)
         budget_total = self._budget.total if self._budget is not None else None
-        cards: list[Card] = summary_cards(info, stats, budget_total=budget_total)
+        table, index_type, adapter = self._facts()
+        cards: list[Card] = summary_cards(
+            info,
+            stats,
+            budget_total=budget_total,
+            table=table,
+            index_type=index_type,
+            adapter=adapter,
+        )
         if self._count_failed and info.child_count is None:
             cards = [self._count_unavailable(c, stats) for c in cards]
         if info.storage_pending and self._storage_failure is not None:

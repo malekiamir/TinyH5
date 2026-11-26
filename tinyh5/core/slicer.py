@@ -64,6 +64,15 @@ Images plan theirs with :meth:`Slicer.plane_tiles` (Milestone 5a): for one 2-D p
 same listing, so overviews, detail regions and exports never read an unwritten tile (260 fill
 tiles of ``/sparse`` took 2.0 s through :meth:`read`).
 
+pandas tables (Milestone 5b) are read through *table targets*, ``"<group>\x00table"`` and
+``"<group>\x00index"`` (``core.adapters.table_target``; HDF5 names cannot hold a NUL, so no
+object of a file has such a path and no such path ever reaches HDF5). :meth:`Slicer.info`,
+:meth:`Slicer.read`, :meth:`Slicer.vlen_estimate` and :meth:`Slicer.fill_runs` resolve one with
+the key's plan (:meth:`Slicer.table_plan`, ``core.tables``), kept per file generation in an LRU
+of :data:`TABLE_PLAN_ENTRIES` within ``decoded_strings`` (never forced; refusals kept too);
+a target is read with one read of each source dataset it needs. :meth:`Slicer.plan`,
+:meth:`Slicer.iter_blocks` and :meth:`Slicer.plane_tiles` refuse a target (``ValueError``).
+
 A read that carries an approved temporary budget raise (``allow_temporary_budget``) fetches
 its dataset from the pool with that ``cache_allowance``: a filtered dataset whose chunks bypass
 the chunk cache then gets a one-chunk cache, reserved beyond the budget, so each chunk is
@@ -156,6 +165,13 @@ import numpy as np
 from h5py import h5d, h5f, h5i, h5p, h5s, h5t
 from numpy.typing import NDArray
 
+from tinyh5.core.adapters import (
+    TablePart,
+    TablePlan,
+    metadata_reason,
+    split_target,
+    table_kind,
+)
 from tinyh5.core.blockcache import ENTRY_OVERHEAD, BlockCache, BlockKey
 from tinyh5.core.budget import (
     DECODED_STRINGS,
@@ -186,6 +202,7 @@ from tinyh5.core.errors import (
     NotADatasetError,
     NotHDF5Error,
     SelectionError,
+    TableRefusedError,
     TinyH5Error,
     UnsupportedDtypeError,
     describe_exception,
@@ -242,6 +259,7 @@ __all__ = [
     "MAX_INDEXED_CHUNKS",
     "MAX_OPEN_SOURCES",
     "SLAB_SPAN_MAX_BYTES",
+    "TABLE_PLAN_ENTRIES",
     "VLEN_EMA_ALPHA",
     "VLEN_PROBE_ELEMENTS",
     "FillRuns",
@@ -302,6 +320,12 @@ _ESTIMATE_ENTRIES: Final = 1024
 #: Virtual-dataset mapping tables and inspected source datasets kept.
 _VMAP_ENTRIES: Final = 16
 _SOURCE_ENTRIES: Final = 65_536
+#: Plans of pandas tables kept (Milestone 5b, 3.6.2 #4), least recently used dropped first,
+#: within what ``decoded_strings`` lets them reserve (never forced), with their synthetic
+#: NodeInfos; refusals (``TableRefusedError``) are kept in the same cache.
+TABLE_PLAN_ENTRIES: Final = 64
+#: Bytes a kept refusal holds besides its reason text (key, entry, its slot in the cache).
+_REFUSAL_BYTES: Final = 160
 
 _ORIGIN: Final = b"${ORIGIN}"
 _UNLIMITED: Final = int(h5s.UNLIMITED)
@@ -326,6 +350,7 @@ type _InfoKey = tuple[FileKey, str, int]
 type _EstimateKey = tuple[FileKey, str, tuple[str, ...] | None]
 type _SourceKey = tuple[FileKey, str, int, _SourceRef]
 type _TypeKey = tuple[str, str, int]
+type _PlanKey = tuple[FileKey, str, int]
 
 
 # ------------------------------------------------------------------------------- records
@@ -1801,6 +1826,14 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
 
 
 # ----------------------------------------------------------------------- fill runs (plots)
+def _refuse_target(path: str) -> None:
+    """``ValueError`` for a table target where only datasets are read (plans, streams,
+    planes): no NUL path reaches HDF5, and a table is read with :meth:`Slicer.read`."""
+    target = split_target(path)
+    if target is not None:
+        raise ValueError(f"'{target[0]}' is a table, not a dataset")
+
+
 def _require_dataset(info: NodeInfo) -> None:
     """Refuse what is not a dataset, as reads do (:meth:`Slicer._recipe`)."""
     if info.kind is NodeKind.BROKEN_LINK:
@@ -2248,6 +2281,96 @@ class _InfoCache:
             self._evict_locked(None)
 
 
+class _Planned:
+    """A table plan with the synthetic NodeInfos of its target's parts."""
+
+    __slots__ = ("index", "plan", "table")
+
+    def __init__(self, plan: TablePlan, table: NodeInfo, index: NodeInfo | None) -> None:
+        self.plan = plan
+        self.table = table
+        self.index = index
+
+
+class _PlanCache:
+    """Table plans per (file key, group, generation), as :class:`_InfoCache` keeps NodeInfos:
+    at most ``entries``, and only as many measured bytes as ``decoded_strings`` lets it reserve
+    without ``force``; least recently used entries are dropped to make room, and a plan that
+    does not fit in an empty cache is not kept (the caller uses it once, the next call plans
+    again). A refusal is kept as its reason text. When that account's limit shrinks, the next
+    lookup trims the cache; a cache dropped without :meth:`clear` returns its bytes when it is
+    garbage-collected."""
+
+    def __init__(self, budget: MemoryBudget, entries: int) -> None:
+        self._budget = budget
+        self._max_entries = entries
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[_PlanKey, tuple[_Planned | str, int]] = OrderedDict()
+        self._held = [0]
+        finalizer = weakref.finalize(self, _release_held, budget, self._held)
+        finalizer.atexit = False
+
+    @property
+    def nbytes(self) -> int:
+        return self._held[0]
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def get(self, key: _PlanKey) -> _Planned | str | None:
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None:
+                self._entries.move_to_end(key)
+            limit = self._budget.limit(DECODED_STRINGS)
+            while self._held[0] > limit and self._entries:
+                self._evict_locked()
+            entry = self._entries.get(key)
+            return None if entry is None else entry[0]
+
+    def put(self, key: _PlanKey, value: _Planned | str) -> None:
+        if isinstance(value, str):
+            needed = measure_graph_bytes(value) + _REFUSAL_BYTES
+        else:
+            needed = measure_graph_bytes(value)
+        with self._lock:
+            self._drop_locked(key)
+            if needed > self._budget.limit(DECODED_STRINGS):
+                return  # it would not fit even in an empty cache: used once, never kept
+            while len(self._entries) >= self._max_entries:
+                self._evict_locked()
+            while not self._budget.try_reserve(DECODED_STRINGS, needed):
+                if not self._evict_locked():
+                    return
+            self._held[0] += needed
+            self._entries[key] = (value, needed)
+
+    def drop(self, matches: Callable[[FileKey], bool]) -> set[FileKey]:
+        with self._lock:
+            keys = [key for key in self._entries if matches(key[0])]
+            for key in keys:
+                self._drop_locked(key)
+            return {key[0] for key in keys}
+
+    def clear(self) -> None:
+        with self._lock:
+            for key in list(self._entries):
+                self._drop_locked(key)
+
+    def _evict_locked(self) -> bool:
+        victim = next(iter(self._entries), None)
+        if victim is None:
+            return False
+        self._drop_locked(victim)
+        return True
+
+    def _drop_locked(self, key: _PlanKey) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is not None and entry[1]:
+            self._held[0] -= entry[1]
+            self._budget.release(DECODED_STRINGS, entry[1])
+
+
 class _Watch:
     """The close and refresh listener of one handle for one Slicer. It holds the Slicer only
     weakly: handles used to keep every Slicer that ever read from them alive, with its block
@@ -2297,6 +2420,7 @@ class Slicer:
         self._lock = threading.Lock()
         self._closed = False
         self._infos = _InfoCache(budget, _INFO_ENTRIES)
+        self._plans = _PlanCache(budget, TABLE_PLAN_ENTRIES)
         self._member_types: OrderedDict[_InfoKey, bool] = OrderedDict()
         self._estimates: OrderedDict[_EstimateKey, float] = OrderedDict()
         self._vmaps: OrderedDict[_InfoKey, _VirtualMap] = OrderedDict()
@@ -2325,7 +2449,14 @@ class Slicer:
         snapshots. The stored size of datasets with more than
         :data:`~tinyh5.core.nodeinfo.STORAGE_SIZE_IO_MAX_CHUNKS` chunks is not computed (its
         walk of the chunk index holds the GIL: 37.9 ms at 400,000 chunks): such snapshots are
-        ``storage_pending``."""
+        ``storage_pending``.
+
+        A table target (``adapters.table_target``, Milestone 5b) gives the synthetic dataset
+        NodeInfo of its part (``core.tables.table_node_info``) from the cached plan
+        (:meth:`table_plan`)."""
+        target = split_target(path)
+        if target is not None:
+            return self._table_info(handle, *target)
         norm = normalize_path(path)
         key: _InfoKey = (handle.key, norm, handle.generation)
         self._watch(handle)
@@ -2338,6 +2469,9 @@ class Slicer:
     def peek_info(self, handle: FileHandle, path: str) -> NodeInfo | None:
         """The snapshot :meth:`info` keeps for ``path`` in the handle's current generation, or
         ``None``; makes no HDF5 call. Any thread."""
+        target = split_target(path)
+        if target is not None:
+            return self._peek_table(handle, *target)
         try:
             key: _InfoKey = (handle.key, normalize_path(path), handle.generation)
         except TinyH5Error:  # a handle that was never opened has nothing cached
@@ -2350,7 +2484,10 @@ class Slicer:
         stays. Returns the snapshot to use from now on (the kept one, or ``info`` with its fill
         value and type description possibly replaced by shared, equal ones), so that both users
         share one object. ``info`` must describe the dataset at ``path`` (``ValueError``
-        otherwise). Any thread; no HDF5 call."""
+        otherwise). Any thread; no HDF5 call. A table target's snapshot is the plan's own (it is
+        never replaced): the kept one, or ``info`` when its plan is not cached."""
+        if split_target(path) is not None:
+            return self.peek_info(handle, path) or info
         norm = normalize_path(path)
         given: object = info
         if not isinstance(given, NodeInfo):
@@ -2367,7 +2504,12 @@ class Slicer:
     def vlen_estimate(
         self, handle: FileHandle, path: str, fields: Iterable[str] | None = None
     ) -> float | None:
-        """Current estimate of Python-object bytes per element (``None``: not measured yet)."""
+        """Current estimate of Python-object bytes per element (``None``: not measured yet).
+        For a table target: the largest estimate of the sources of the requested columns, from
+        the cached plan only (``None`` while the plan or every estimate is unknown)."""
+        target = split_target(path)
+        if target is not None:
+            return self._table_vlen_estimate(handle, target[0], target[1], fields)
         key: _EstimateKey = (
             handle.key,
             normalize_path(path),
@@ -2397,6 +2539,7 @@ class Slicer:
         """Drop metadata, estimates, virtual-dataset maps and cached blocks recorded under
         ``file_key``."""
         self._infos.drop(lambda key: key == file_key)
+        self._plans.drop(lambda key: key == file_key)
         with self._lock:
             for info_key in [k for k in self._member_types if k[0] == file_key]:
                 del self._member_types[info_key]
@@ -2417,6 +2560,7 @@ class Slicer:
             return
         files: set[FileKey] = {current}
         files |= self._infos.drop(current.same_file)
+        files |= self._plans.drop(current.same_file)
         with self._lock:
             for info_key in [k for k in self._member_types if k[0].same_file(current)]:
                 files.add(info_key[0])
@@ -2451,6 +2595,7 @@ class Slicer:
         for watch in watches:
             watch.cancel()
         self._infos.clear()
+        self._plans.clear()
         if self._owns_cache:
             self._cache.clear()
             self._cache.close()
@@ -2459,11 +2604,18 @@ class Slicer:
     def plan(self, handle: FileHandle, request: ReadRequest) -> ReadPlan:
         """Every check :meth:`read` makes, raising the same errors, without reading values.
         For variable-length data never read before the cost uses
-        :data:`DEFAULT_OBJECT_BYTES` per object instead of a measured estimate."""
+        :data:`DEFAULT_OBJECT_BYTES` per object instead of a measured estimate. A table target
+        is refused with ``ValueError`` (its reads are planned per source dataset)."""
+        _refuse_target(request.path)
         return self._prepare(handle, request, probe=False, streaming=False).plan
 
     def read(self, handle: FileHandle, request: ReadRequest) -> ReadResult:
-        """Read the selection into a fresh array (see the module docstring)."""
+        """Read the selection into a fresh array (see the module docstring). A table target is
+        read by ``core.tables.read_table`` (one read per source dataset); its selection is a
+        slice, an int, a 1-tuple of either or ``None``, and ``fields`` name its columns."""
+        target = split_target(request.path)
+        if target is not None:
+            return self._read_table(handle, request, *target)
         prep = self._prepare(handle, request, probe=True, streaming=False)
         plan, recipe = prep.plan, prep.recipe
         lease = self._reserve(plan.cost.peak, request, plan.cost)
@@ -2503,8 +2655,10 @@ class Slicer:
 
         Planning and checks run (and raise) here; the budget holds one block (plus decode and
         conversion memory) from the first ``next()`` until the iterator ends or is closed.
-        ``values`` is a read-only view valid until the next ``next()`` call.
+        ``values`` is a read-only view valid until the next ``next()`` call. A table target is
+        refused with ``ValueError``.
         """
+        _refuse_target(request.path)
         prep = self._prepare(handle, request, probe=True, streaming=True)
         return self._stream(handle, prep)
 
@@ -2564,7 +2718,13 @@ class Slicer:
         but a dataset, :class:`UnsupportedDtypeError` when its datatype cannot be read at all;
         :class:`SelectionError` for a null or scalar dataspace (no axis), for an ``axis`` or
         ``index`` that does not fit, and for more than 2**63 - 1 rows. Thread: any (the I/O
-        thread and the worker)."""
+        thread and the worker).
+
+        A table target has every row written (``core.tables.table_fill_runs``; ``axis`` must be
+        0), its row size the target's itemsize."""
+        target = split_target(path)
+        if target is not None:
+            return self._table_fill_runs(handle, target[0], target[1], axis)
         norm = normalize_path(path)
         handle.check_alive()
         self._check_unchanged(handle, norm)
@@ -2648,7 +2808,9 @@ class Slicer:
         :class:`FileChangedError`, :class:`BrokenLinkError`, :class:`NotADatasetError`,
         :class:`UnsupportedDtypeError`), and :class:`SelectionError` for a null or scalar
         dataspace or one dimension, for ``dims``, ``channel_dim`` or ``index`` that do not fit,
-        and for plane sides beyond 2**63 - 1. Thread: any (the I/O thread and the worker)."""
+        and for plane sides beyond 2**63 - 1. Thread: any (the I/O thread and the worker). A
+        table target is refused with ``ValueError``."""
+        _refuse_target(path)
         norm = normalize_path(path)
         handle.check_alive()
         self._check_unchanged(handle, norm)
@@ -2711,6 +2873,115 @@ class Slicer:
         if not allocated and fill is None:
             return None
         return PlaneTiles(rows, cols, 0, 0, None, fill, name, 0, item_bytes, allocated)
+
+    # ------------------------------------------------------------------ pandas tables
+    @property
+    def plan_nbytes(self) -> int:
+        """Bytes the cached table plans hold in the ``decoded_strings`` account. Any thread."""
+        return self._plans.nbytes
+
+    def table_plan(self, handle: FileHandle, group: str) -> TablePlan:
+        """The plan of the pandas key at ``group`` (``core.tables.inspect_table``), cached per
+        (file key, group, generation) in an LRU of :data:`TABLE_PLAN_ENTRIES` within
+        ``decoded_strings`` (never forced). Raises :class:`TableRefusedError` when the key is
+        shown as raw HDF5 (cached until a refresh or eviction), and other :class:`TinyH5Error`
+        (never cached): file problems, :class:`BudgetExceededError` for labels that do not fit
+        now, :class:`ObjectNotFoundError` when nothing is at ``group``. Thread: any."""
+        return self._planned(handle, group).plan
+
+    def _planned(self, handle: FileHandle, group: str) -> _Planned:
+        from tinyh5.core import tables  # noqa: PLC0415 (tables imports this module's records)
+
+        norm = normalize_path(group)
+        key: _PlanKey = (handle.key, norm, handle.generation)
+        self._watch(handle)
+        cached = self._plans.get(key)
+        if isinstance(cached, _Planned):
+            return cached
+        if isinstance(cached, str):
+            raise TableRefusedError(cached, path=norm)
+        try:
+            group_info = self.info(handle, norm)
+            if not group_info.is_group:
+                raise TableRefusedError(metadata_reason("it is not a group"), path=norm)
+            kind = table_kind(group_info.pandas_type)
+            if kind is None:
+                raise TableRefusedError(metadata_reason("it is not a pandas key"), path=norm)
+            plan = tables.inspect_table(handle, self, norm, kind)
+        except TableRefusedError as exc:
+            self._plans.put(key, exc.reason)
+            raise
+        paths = [*plan.sources, *([plan.index.source] if plan.index is not None else [])]
+        infos = {path: self.info(handle, path) for path in dict.fromkeys(paths)}
+        table = tables.table_node_info(plan, "table", infos)
+        index = None
+        if plan.index is not None and plan.kind in ("pandas_frame_table", "pandas_series_table"):
+            index = tables.table_node_info(plan, "index", infos)
+        planned = _Planned(plan, table, index)
+        self._plans.put(key, planned)
+        return planned
+
+    def _part_info(self, planned: _Planned, part: TablePart) -> NodeInfo:
+        if part == "table":
+            return planned.table
+        if planned.index is None:
+            raise SelectionError(f"The table '{planned.plan.group}' has no separate index part.")
+        return planned.index
+
+    def _table_info(self, handle: FileHandle, group: str, part: TablePart) -> NodeInfo:
+        return self._part_info(self._planned(handle, group), part)
+
+    def _peek_table(self, handle: FileHandle, group: str, part: TablePart) -> NodeInfo | None:
+        try:
+            key: _PlanKey = (handle.key, group, handle.generation)
+        except TinyH5Error:
+            return None
+        cached = self._plans.get(key)
+        if not isinstance(cached, _Planned):
+            return None
+        return cached.table if part == "table" else cached.index
+
+    def _table_vlen_estimate(
+        self, handle: FileHandle, group: str, part: TablePart, fields: Iterable[str] | None
+    ) -> float | None:
+        from tinyh5.core import tables  # noqa: PLC0415 (tables imports this module's records)
+
+        try:
+            key: _PlanKey = (handle.key, group, handle.generation)
+        except TinyH5Error:
+            return None
+        cached = self._plans.get(key)
+        if not isinstance(cached, _Planned):
+            return None
+        plan = cached.plan
+        if part == "index":
+            if plan.index is None:
+                return None
+            return self.vlen_estimate(handle, plan.index.source, plan.index.member[:1] or None)
+        estimate: float | None = tables.table_vlen_estimate(self, handle, plan, fields)
+        return estimate
+
+    def _read_table(
+        self, handle: FileHandle, request: ReadRequest, group: str, part: TablePart
+    ) -> ReadResult:
+        from tinyh5.core import tables  # noqa: PLC0415 (tables imports this module's records)
+
+        planned = self._planned(handle, group)
+        self._part_info(planned, part)  # an index part the plan has not: SelectionError
+        result: ReadResult = tables.read_table(self, handle, planned.plan, part, request)
+        return result
+
+    def _table_fill_runs(
+        self, handle: FileHandle, group: str, part: TablePart, axis: int
+    ) -> FillRuns:
+        from tinyh5.core import tables  # noqa: PLC0415 (tables imports this module's records)
+
+        if operator.index(axis) != 0:
+            raise SelectionError(f"The table '{group}' has one axis, 0; axis {axis} was asked.")
+        planned = self._planned(handle, group)
+        info = self._part_info(planned, part)
+        runs: FillRuns = tables.table_fill_runs(planned.plan, part)
+        return replace(runs, row_bytes=max(1, info.itemsize))
 
     def _listed_chunks(self, handle: FileHandle, info: NodeInfo, key: _InfoKey) -> _Written:
         """The written chunks of a chunked dataset (:func:`_list_written`), listed once per

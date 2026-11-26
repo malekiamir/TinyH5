@@ -320,8 +320,8 @@ def _walk_every_job(ctx: IoContext, budget: MemoryBudget) -> None:
                         value.release()
     # Every UI holder was released; what stays charged is the NodeInfo cache of the I/O
     # thread's Slicer, which the dataset inspects share with the grid while the file is open
-    # (M3 contract 3.6, 4.2.8).
-    assert budget.used(DECODED_STRINGS) == ctx.slicer.info_nbytes
+    # (M3 contract 3.6, 4.2.8), and the table plans its inspects of pandas keys made (5b, 3.6.1).
+    assert budget.used(DECODED_STRINGS) == ctx.slicer.info_nbytes + ctx.slicer.plan_nbytes
 
 
 def test_open_failure_closes_on_this_thread(fixtures: FixtureStore, budget: MemoryBudget) -> None:
@@ -1437,4 +1437,66 @@ def test_pyramid_readers_are_an_lru_of_eight(budget: MemoryBudget, tmp_path: Pat
     finally:
         ctx.close_all()
     assert all(_closed(r) for r in held)  # close_all closes the readers (before the handles)
+    assert ctx.reader_paths() == []
+
+
+# ---------------------------------------------------------------------------------- M5b: cache root
+def _root_now(ctx: IoContext) -> Path | None:
+    """The context's root, read afresh (no narrowing from earlier asserts)."""
+    return ctx.cache_root
+
+
+def _cache_now(ctx: IoContext) -> object:
+    return ctx.plot_cache
+
+
+def test_set_plot_cache_root_closes_the_old_roots_readers(
+    budget: MemoryBudget, tmp_path: Path
+) -> None:
+    """Milestone 5b (4.2.5, 3.5.3): a new root closes the readers of the old root's files only,
+    later caches use the new root with the current cap (its first use cleans its own old
+    temporaries), ``None`` turns the disk cache off, a spelling of the current root is a no-op
+    and a relative root is refused. The old root's files are not touched."""
+    from tinyh5.services.plot_cache import TEMP_MAX_AGE_S, CacheKey
+
+    old_root = tmp_path / "old" / "pyramids"
+    new_root = tmp_path / "new" / "pyramids"
+    old_root.mkdir(parents=True)
+    new_root.mkdir(parents=True)
+    in_old = [_pyramid_file(old_root / f"o{k}.pyr") for k in range(2)]
+    elsewhere = _pyramid_file(tmp_path / "elsewhere.pyr")
+    key = CacheKey("/f.h5", 1, 2, "/d", "c", "<f8", (3,))
+    stale = new_root / f"{key.name()}.tmp.123.0badc0de"
+    stale.write_bytes(b"\0" * 10)
+    past = time.time() - TEMP_MAX_AGE_S - 60
+    os.utime(stale, (past, past))
+    ctx = IoContext(budget, cache_root=old_root)
+    try:
+        ctx.set_plot_cache_cap(64 * MiB)
+        first = ctx.plot_cache
+        assert first is not None
+        readers = [ctx.pyramid_reader(str(p)) for p in (*in_old, elsewhere)]
+        ctx.set_plot_cache_root(Path(str(old_root) + "/"))  # the same root: nothing happens
+        assert ctx.plot_cache is first
+        assert not any(_closed(r) for r in readers)
+        ctx.set_plot_cache_root(new_root)
+        assert ctx.cache_root == new_root
+        assert _closed(readers[0])
+        assert _closed(readers[1])
+        assert not _closed(readers[2])  # not a file of the old root
+        assert ctx.reader_paths() == [str(elsewhere)]
+        assert all(p.exists() for p in in_old)  # the old root is cleared by its own job
+        cache = ctx.plot_cache
+        assert cache is not None
+        assert cache is not first
+        assert (cache.root, cache.cap) == (new_root, 64 * MiB)
+        assert not stale.exists()  # the new root's first use cleaned it
+        ctx.set_plot_cache_root(None)
+        assert _root_now(ctx) is None
+        assert _cache_now(ctx) is None
+        with pytest.raises(ValueError, match="absolute"):
+            ctx.set_plot_cache_root(Path("relative/pyramids"))
+        assert _root_now(ctx) is None
+    finally:
+        ctx.close_all()
     assert ctx.reader_paths() == []

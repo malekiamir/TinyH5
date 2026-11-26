@@ -143,6 +143,17 @@ class TileStore:
         tile.release()
         return True
 
+    def discard_source(self, source: int) -> list[TileKey]:
+        """Release and forget every tile of ``source`` (``TileKey.source``) and its failures:
+        a row scale replaced by another (Milestone 5b, ``GridController.apply_row_labels``).
+        Returns the keys of the tiles released."""
+        keys = [key for key in self._tiles if key.source == source]
+        for key in keys:
+            self.discard(key)
+        for key in [key for key in self._failed if key.source == source]:
+            del self._failed[key]
+        return keys
+
     def clear(self) -> None:
         """Release every stored tile (failed keys stay; see :meth:`clear_failed`)."""
         tiles = list(self._tiles.values())

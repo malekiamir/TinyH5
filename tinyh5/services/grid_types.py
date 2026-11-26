@@ -19,6 +19,13 @@ Positions are Python ints (rule 0.12): rows, columns and indices given as NumPy 
 converted where they are stored (:class:`GridTile`, :class:`CellRequest`,
 :class:`CopyProgress`, :class:`LocatedAddrs`); a float raises ``TypeError``.
 
+Milestone 5b (contract 4.2.7, 3.6.4-3.6.5): a :class:`ScaleSpec` may carry its ``source`` (a
+table target's index, read as its source dataset by plots) and be ``auxiliary`` (a CF auxiliary
+coordinate labelling the rows); :class:`RowLabels` is a late row-label change (a
+variable-length ``coordinates`` read by the worker); :class:`GridOpened` carries the plan of a
+table target (``table``, its categorical labels) and the adapter facts of a dataset
+(``adapter``: PyTables, CF coordinates).
+
 Thread: built on the I/O thread or the UI thread, read on the UI thread; immutable.
 """
 
@@ -31,10 +38,12 @@ from typing import Any, Literal
 
 import numpy as np
 
+from tinyh5.core.adapters import TablePlan
 from tinyh5.core.budget import BudgetLease
-from tinyh5.core.nodeinfo import NodeInfo
+from tinyh5.core.nodeinfo import NodeInfo, SourceRef
 from tinyh5.core.refs import RefCell
 from tinyh5.services.colspec import ColumnSpec
+from tinyh5.services.describe import AdapterFacts
 from tinyh5.services.errorinfo import ErrorInfo
 from tinyh5.services.gridgeom import (
     CellRange,
@@ -59,6 +68,7 @@ __all__ = [
     "GridTile",
     "GridTiles",
     "LocatedAddrs",
+    "RowLabels",
     "ScaleSpec",
     "TileFailure",
     "TileRequest",
@@ -92,6 +102,12 @@ class ScaleSpec:
     length: int
     phantom: bool  #: a netCDF dimension that is not a variable: its name only, no values
     column: ColumnSpec | None  #: how its values render; None for a phantom scale
+    #: Milestone 5b: where a table target's row labels (its index) are stored, so plots read
+    #: the source dataset (rule 65; ``services.tables.scale_ref``); None for a dataset's scale
+    source: SourceRef | None = None
+    #: Milestone 5b: a CF auxiliary coordinate (``coordinates``) labels the rows, not a
+    #: dimension scale (3.6.5)
+    auxiliary: bool = False
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -113,7 +129,32 @@ class GridOpened:
     root_attrs: tuple[tuple[str, object], ...]
     #: ``(path, names)`` of variable-length conventions left to ``WOp.CONVENTIONS``
     pending: tuple[tuple[str, tuple[str, ...]], ...]
-    nbytes: int  #: ``measure_graph_bytes((columns, scales))``
+    #: ``measure_graph_bytes((columns, scales))``, plus ``measure_graph_bytes((table,
+    #: table_labels, adapter))`` when any of them is set (5b)
+    nbytes: int
+    #: Milestone 5b: a table target's plan (``core.adapters.TablePlan``), else None
+    table: TablePlan | None = None
+    #: Milestone 5b: categorical labels of the plan's columns, by categories dataset path
+    #: (code -> label, display text), as ``colspec.table_column_specs`` takes them
+    table_labels: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
+    #: Milestone 5b: PyTables and CF coordinate facts of a dataset (Inspector and summary)
+    adapter: AdapterFacts | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RowLabels:
+    """A late change of a grid's row labels (Milestone 5b, 3.6.5): the CF auxiliary
+    coordinate that labels the rows of the dataset at ``path`` once the worker read its
+    variable-length ``coordinates`` (``job_grid_row_labels``). ``scale`` is the new row scale
+    (``auxiliary`` set), ``None`` when no listed coordinate can label the rows (the rows keep
+    their numbers or dimension scale); ``coordinates`` are every listed name (resolved or
+    not), for the header tooltips and the Inspector. Applies only to ``gen`` of ``view``."""
+
+    view: ViewKey
+    gen: int
+    path: str
+    scale: ScaleSpec | None
+    coordinates: tuple[str, ...]
 
 
 # ================================================================================ tiles

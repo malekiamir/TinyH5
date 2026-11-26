@@ -42,6 +42,10 @@ start it (``ExportPort.start`` raising ``ValueError``: another export of that ta
 first) calls :meth:`ExportDialog.refuse` with the text before it returns, and the dialog stays
 open with that text under its buttons.
 
+A pandas table target (Milestone 5b, ``"<group>\x00table"``) is exported like any dataset (the
+worker's Slicer reads it); the dialog names it by its group (``describe.display_path``, rule
+64): the heading "Export '{group name}'", the proposed ``{group name}.csv`` and the task label.
+
 No file-system call on the UI thread (rule 60) beyond the one ``stat`` of the remembered folder
 when the save dialog opens (``Settings.data_export_dir``) and Qt's own dialog. Colours are the
 theme's tokens, read through the application style (``TinyStyle.tokens``) again on every
@@ -53,6 +57,7 @@ from __future__ import annotations
 import itertools
 import operator
 import os
+import posixpath
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -79,8 +84,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tinyh5.core.adapters import split_target
 from tinyh5.services.colspec import ColumnSpec
-from tinyh5.services.describe import display_text
+from tinyh5.services.describe import display_path, display_text
 from tinyh5.services.export_jobs import npy_refusal
 from tinyh5.services.export_service import busy_text, target_key, task_label
 from tinyh5.services.export_types import ExportFormat, ExportScope, ExportSpec, part_path
@@ -126,6 +132,7 @@ __all__ = [
     "ExportContext",
     "ExportDialog",
     "ExportRequest",
+    "dataset_name",
     "default_file_name",
     "shape_text",
 ]
@@ -236,15 +243,24 @@ def shape_text(shape: Iterable[int]) -> str:
 
 def default_file_name(dataset: str, fmt: ExportFormat) -> str:
     """``{dataset}.csv`` / ``{dataset}.npy`` (5.3) with M4's ``default_name`` sanitising: the
-    last component of a path, runs of characters outside ``[A-Za-z0-9._-]`` become one ``_``,
-    no leading dot (never a hidden file), at most :data:`NAME_MAX` characters; an empty result
-    is ``data``."""
+    last component of a path (a table target's group, 5b rule 64), runs of characters outside
+    ``[A-Za-z0-9._-]`` become one ``_``, no leading dot (never a hidden file), at most
+    :data:`NAME_MAX` characters; an empty result is ``data``."""
     if fmt not in _FORMATS:
         raise ValueError(f"unknown export format {fmt!r}")
-    base = dataset.rstrip("/").rsplit("/", 1)[-1]
+    base = display_path(dataset).rstrip("/").rsplit("/", 1)[-1]  # a table target: its group
     stem = _NAME_BAD.sub("_", base).strip("._-") or _NAME_FALLBACK
     stem = stem[: NAME_MAX - len(fmt) - 1].rstrip("._-") or _NAME_FALLBACK
     return f"{stem}.{fmt}"
+
+
+def dataset_name(ctx: ExportContext) -> str:
+    """The name the dialog shows for ``ctx``'s dataset (heading, proposed file, task label):
+    ``ctx.name``, or for a pandas table target (5b) its group's last component, never a NUL."""
+    if split_target(ctx.path) is None and "\x00" not in ctx.name:
+        return ctx.name
+    group = display_path(ctx.path) if split_target(ctx.path) is not None else display_path(ctx.name)
+    return posixpath.basename(group.rstrip("/")) or "/"
 
 
 def _tokens() -> Palette:
@@ -406,7 +422,7 @@ class ExportDialog(QDialog):
     # ------------------------------------------------------------------ construction
     def _build(self) -> None:
         ctx = self._context
-        shown = display_text(ctx.name)
+        shown = display_text(dataset_name(ctx))
         self.heading = QLabel(
             HEADING_TEXT.format(dataset=_shorten(shown, _HEADING_NAME_CHARS)), self
         )
@@ -736,7 +752,7 @@ class ExportDialog(QDialog):
         dialog.setDefaultSuffix(fmt)
         if folder:
             dialog.setDirectory(folder)
-        dialog.selectFile(default_file_name(self._context.name, fmt))
+        dialog.selectFile(default_file_name(dataset_name(self._context), fmt))
         dialog.fileSelected.connect(self._on_file_selected)
         self._save = dialog
         dialog.open()
@@ -763,7 +779,7 @@ class ExportDialog(QDialog):
             self._set_refusal(busy_text(out))
             return False
         spec = self._spec(out)
-        request = ExportRequest(spec, task_label(display_text(ctx.name), spec.fmt))
+        request = ExportRequest(spec, task_label(display_text(dataset_name(ctx)), spec.fmt))
         self._refused_now = False
         self._emitting = True
         try:

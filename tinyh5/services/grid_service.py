@@ -43,6 +43,13 @@ carrying a ``grid_types`` record:
   more than ``COPY_MAX_CELLS`` copied cells is refused at once without any read. The copy's
   ``decoded_strings`` lease is created here, so a cancelled copy returns it at once.
 
+* **Late row labels** (Milestone 5b, 3.6.5): a CONVENTIONS reply that carries the variable-length
+  CF ``coordinates`` of a view's dataset submits ``job_grid_row_labels`` (VISIBLE, on the grid
+  view, so a bump drops it) and emits ``rowLabelsReady`` with its ``RowLabels``. The view's
+  owner asks again after a bump of its own (``request_row_labels``, gate 3 review finding 5);
+  a bump keeps the view's dataset paths under the new generation, so conventions asked again
+  after it still lead to row labels.
+
 Results that need no I/O (a refused copy, a popover the worker cannot take) are delivered on
 the next event-loop pass, never inside the call; ``cancel_cell``/``cancel_copy`` and the
 conventions of an unavailable worker answer at once, as ``GridPort`` documents.
@@ -63,6 +70,7 @@ from PySide6.QtCore import QObject, QTimer, Signal
 
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
 from tinyh5.core.errors import BudgetExceededError
+from tinyh5.services.describe import display_path
 from tinyh5.services.errorinfo import ErrorInfo, error_info, plain_error
 from tinyh5.services.grid_jobs import (
     CELL_TEXT_IO_MAX,
@@ -74,6 +82,7 @@ from tinyh5.services.grid_jobs import (
     job_grid_copy,
     job_grid_end_raise,
     job_grid_open,
+    job_grid_row_labels,
     job_grid_tiles,
     merged_spans,
 )
@@ -88,6 +97,7 @@ from tinyh5.services.grid_types import (
     GridOpened,
     GridTiles,
     LocatedAddrs,
+    RowLabels,
     TileRequest,
 )
 from tinyh5.services.io_context import attr_text_nbytes
@@ -134,7 +144,9 @@ _MISSING: Final = ""
 
 
 def _label(prefix: str, path: str) -> str:
-    """``prefix + path`` of at most :data:`LABEL_CHARS` characters (the path's end kept)."""
+    """``prefix + path`` of at most :data:`LABEL_CHARS` characters (the path's end kept; a
+    table target named by its group, rule 64)."""
+    path = display_path(path)
     room = LABEL_CHARS - len(prefix)
     if len(path) > room:
         path = "..." + path[-(room - 3) :]
@@ -253,6 +265,7 @@ class GridService(QObject):
     copyProgress = Signal(object)  # noqa: N815  CopyProgress
     copyReady = Signal(object)  # noqa: N815  CopyText
     failed = Signal(object)  # GridFailed
+    rowLabelsReady = Signal(object)  # noqa: N815  RowLabels (Milestone 5b, 3.6.5)
 
     def __init__(  # noqa: PLR0917  (the signature is contract 4.3's)
         self,
@@ -280,6 +293,11 @@ class GridService(QObject):
         self._convs: dict[int, _ConvReq] = {}
         self._conv_ids = 0
         self._addrs: dict[int, _Addrs] = {}
+        #: view -> (generation, dataset paths) of its newest open: the requested path and
+        #: the opened NodeInfo's (a CONVENTIONS row of either is the dataset's own)
+        self._view_paths: dict[ViewKey, tuple[int, frozenset[str]]] = {}
+        #: view -> its outstanding ``job_grid_row_labels``
+        self._row_labels: dict[ViewKey, RequestHandle] = {}
         self._connections: list[tuple[Any, Callable[..., None]]] = []
         for name, slot in (
             ("fileClosed", self._on_file_closed),
@@ -300,7 +318,11 @@ class GridService(QObject):
         """Make every earlier open and tile request of ``view`` stale (their tasks finish);
         returns the new generation. Popover reads and copies are not touched."""
         gen = self._io.bump(view)
+        known = self._view_paths.get(view)
+        if known is not None:  # the same dataset under the new generation (open() replaces it)
+            self._view_paths[view] = (gen, known[1])
         self._opens.pop(view, None)
+        self._row_labels.pop(view, None)  # IoService drops what the old generation returns
         for key, req in list(self._tiles.items()):
             if req.view == view:
                 self._forget_tiles(key)
@@ -316,6 +338,7 @@ class GridService(QObject):
         if self._closed:
             return gen
         self._view_files[view] = file_id
+        self._view_paths[view] = (gen, frozenset({path}))
         if not self._live(file_id):
             return gen
         self._opens[view] = self._io.submit(
@@ -638,6 +661,10 @@ class GridService(QObject):
         for handle in self._opens.values():
             self._io.cancel(handle)
         self._opens.clear()
+        for handle in self._row_labels.values():
+            self._io.cancel(handle)
+        self._row_labels.clear()
+        self._view_paths.clear()
         for key, req in list(self._tiles.items()):
             self._io.cancel(req.handle)
             self._forget_tiles(key)
@@ -675,6 +702,7 @@ class GridService(QObject):
         for view, fid in list(self._view_files.items()):
             if fid == file_id:
                 self.bump(view)
+                self._view_paths.pop(view, None)
         for view, cell in list(self._cells.items()):
             if cell.request.file_id == file_id:
                 self._drop_cell(view)
@@ -774,6 +802,9 @@ class GridService(QObject):
                 _release(out.value)
                 return
             if out.ok and isinstance(out.value, GridOpened):
+                known = self._view_paths.get(view)
+                paths = known[1] if known is not None and known[0] == gen else frozenset({path})
+                self._view_paths[view] = (gen, paths | {out.value.info.path})
                 self.opened.emit(out.value)
                 return
             _release(out.value)
@@ -871,8 +902,84 @@ class GridService(QObject):
                 self._emit_conventions(conv.view, conv.gen, conv.file_id, conv.wanted, kind)
                 return
             self.conventionsReady.emit(Conventions(conv.view, conv.gen, conv.file_id, values))
+            self._request_row_labels(conv, values)
         except Exception:
             log.exception("delivering grid conventions failed")
+
+    def request_row_labels(
+        self, view: ViewKey, gen: int, file_id: int, path: str, coordinates: str
+    ) -> None:
+        """Resolve the CF ``coordinates`` text of the view's dataset ``path`` again
+        (``job_grid_row_labels``): ``rowLabelsReady``. For the view's owner after a bump of its
+        own made an outstanding answer stale (gate 3, review finding 5). A request for an older
+        generation, another dataset of the view, a closed file or an empty text is dropped."""
+        if self._closed or gen != self._io.generation(view) or not coordinates:
+            return
+        known = self._view_paths.get(view)
+        if known is None or known[0] != gen or path not in known[1] or not self._live(file_id):
+            return
+        self._submit_row_labels(view, gen, file_id, path, coordinates)
+
+    # ================================================================== internals: row labels
+    def _request_row_labels(
+        self, conv: _ConvReq, values: tuple[tuple[str, str, str | None, str | None], ...]
+    ) -> None:
+        """Submit ``job_grid_row_labels`` when the reply carries the CF ``coordinates`` of the
+        view's own dataset (3.6.5); a newer request of the view replaces it."""
+        if self._closed:
+            return
+        known = self._view_paths.get(conv.view)
+        if known is None or known[0] != conv.gen:
+            return
+        found = next(
+            (
+                (p, t)
+                for p, n, t, e in values
+                if n == "coordinates" and p in known[1] and t and e is None
+            ),
+            None,
+        )
+        if found is None:
+            return
+        path, text = found
+        self._submit_row_labels(conv.view, conv.gen, conv.file_id, path, text)
+
+    def _submit_row_labels(
+        self, view: ViewKey, gen: int, file_id: int, path: str, text: str
+    ) -> None:
+        self._row_labels[view] = self._io.submit(
+            Priority.VISIBLE,
+            view,
+            functools.partial(
+                job_grid_row_labels,
+                view=view,
+                gen=gen,
+                file_id=file_id,
+                path=path,
+                coordinates=text,
+            ),
+            functools.partial(self._on_row_labels, view, gen, file_id),
+            key=("grid-row-labels", view),
+            label=_label("grid row labels ", path),
+        )
+
+    def _on_row_labels(self, view: ViewKey, gen: int, file_id: int, out: Outcome) -> None:
+        try:
+            self._row_labels.pop(view, None)
+            if self._closed or not self._live(file_id):
+                return
+            if self._io.generation(view) != gen:
+                return
+            if out.ok and isinstance(out.value, RowLabels):
+                self.rowLabelsReady.emit(out.value)
+                return
+            error = out.error
+            if error is not None and error.internal:
+                log.error("grid row labels failed: %s\n%s", error.detail, error.technical)
+            elif error is not None:
+                log.debug("grid row labels failed: %s", error.detail)
+        except Exception:
+            log.exception("delivering grid row labels failed")
 
     @staticmethod
     def _convention_values(
@@ -1129,7 +1236,7 @@ class GridService(QObject):
                     DECODED_STRINGS, nbytes, force=request.allow_temporary_budget > 0
                 )
             except BudgetExceededError as exc:
-                self._fail_cell(cell, error_info(exc, object_path=request.path))
+                self._fail_cell(cell, error_info(exc, object_path=display_path(request.path)))
                 return
             self._cells.pop(request.view, None)
             cell.done = True

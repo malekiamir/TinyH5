@@ -27,12 +27,24 @@ Only files whose names match the two patterns above are ever counted, renamed or
 Measured on 400 entries [SC20]: folder scan 0.96 ms, lookup with touch 0.013 ms, evicting 300
 17.9 ms, clearing 100 5.7 ms.
 
+**Moving the cache** (Milestone 5b contract 3.5.3, 4.2.5). :func:`check_cache_dir` checks a
+folder the user chose (I/O thread, rule 71): it normalises it (``os.path.realpath``), refuses
+an empty, relative or NUL-holding path with ``preferences.cache_dir_problem``'s text, a file, a
+folder inside the current cache folder (``os.path.normcase`` of the real paths and, where both
+exist, ``os.path.samefile`` of the folder and each of its ancestors with the current one: case
+changes on a case-insensitive volume are seen), creates it, writes and deletes
+``.tinyh5-write-test-<pid>`` in it and warns below :data:`CACHE_MIN_FREE_BYTES` free.
+:meth:`PlotCache.clear_root` empties a former root (committed files, temporaries not touched
+within :data:`TEMP_LIVE_S`) and removes the folder when it is empty; :meth:`PlotCache.drop`
+deletes one cache file a scan committed into a former root.
+
 Threads: any. A :class:`PlotCache` holds no state but its folder, cap and free-space floor; the
 I/O thread looks up, decides and clears, the worker commits and evicts.
 """
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -44,7 +56,7 @@ import shutil
 import stat
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
@@ -52,6 +64,14 @@ import numpy as np
 
 from tinyh5.core.pyramidfile import FORMAT_VERSION
 from tinyh5.core.util import GiB
+from tinyh5.services.preferences import (
+    CACHE_FILE_TEXT,
+    CACHE_INSIDE_TEXT,
+    CACHE_LOW_SPACE_TEXT,
+    CACHE_WRITE_TEXT,
+    cache_dir_problem,
+    mb_text,
+)
 
 __all__ = [
     "CACHE_CAP_DEFAULT",
@@ -61,8 +81,13 @@ __all__ = [
     "ENTRY_SUFFIX",
     "TEMP_LIVE_S",
     "TEMP_MAX_AGE_S",
+    "WRITE_TEST_PREFIX",
+    "CacheDirCheck",
     "CacheKey",
     "PlotCache",
+    "check_cache_dir",
+    "is_cache_file",
+    "same_folder",
 ]
 
 log = logging.getLogger(__name__)
@@ -81,6 +106,8 @@ _KEY_HEX: Final = 24
 _ENTRY_RE: Final = re.compile(r"[0-9a-f]{16}-[0-9a-f]{24}\.pyr")
 _TEMP_RE: Final = re.compile(r"[0-9a-f]{16}-[0-9a-f]{24}\.pyr\.tmp\.([0-9]+)\.[0-9a-f]{8}")
 _KEY_FIELDS: Final = ("path", "size", "mtime_ns", "dataset", "column", "dtype", "shape")
+#: The probe file :func:`check_cache_dir` writes and deletes (``<prefix><pid>``).
+WRITE_TEST_PREFIX: Final = ".tinyh5-write-test-"
 
 
 def _digest(parts: list[object]) -> str:
@@ -379,29 +406,49 @@ class PlotCache:
                 freed += entry.size
         return freed
 
+    def clear_root(self, root: Path) -> int:
+        """Empty ``root``, a former cache folder (Milestone 5b, 3.5.3): its committed files and
+        its temporaries not modified within :data:`TEMP_LIVE_S` (a scan still writing there
+        keeps its file; its later commit is deleted with :meth:`drop`), then the folder itself
+        when nothing else is left in it (``os.rmdir``; a folder holding other files stays).
+        Only files of the two cache patterns are deleted. The bytes freed; never raises
+        ``OSError``."""
+        folder = Path(root)
+        now = time.time()
+        freed = 0
+        for entry in _list(folder):
+            if entry.pid is not None and now - entry.mtime < TEMP_LIVE_S:
+                continue
+            if self._remove(entry.path) == "removed":
+                freed += entry.size
+        try:
+            os.rmdir(folder)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:  # not empty (a live temporary, the user's files) or not allowed
+            log.debug("plot cache: %s is kept (%s)", folder, exc)
+        return freed
+
+    def drop(self, path: Path) -> bool:
+        """Delete the one cache file ``path`` (a committed file or a temporary of the two cache
+        patterns, a regular file: anything else is left alone), e.g. a scan's commit into a
+        former cache folder (rule 72). ``True`` when it was deleted; never raises
+        ``OSError``."""
+        target = Path(path)
+        if not is_cache_file(target.name):
+            log.warning("plot cache: %s is not a cache file; it is not deleted", target)
+            return False
+        try:
+            st = os.lstat(target)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            return False
+        return self._remove(str(target)) == "removed"
+
     def _files(self) -> list[_File]:
         """Committed files and temporaries in the folder now (others are never touched)."""
-        out: list[_File] = []
-        try:
-            with os.scandir(self.root) as it:
-                for item in it:
-                    temp = _TEMP_RE.fullmatch(item.name)
-                    if temp is None and _ENTRY_RE.fullmatch(item.name) is None:
-                        continue
-                    try:
-                        st = item.stat(follow_symlinks=False)
-                    except OSError:  # vanished (another instance) or unreadable
-                        continue
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
-                    pid = None if temp is None else int(temp.group(1))
-                    out.append(_File(item.name, item.path, int(st.st_size), st.st_mtime, pid))
-        except (FileNotFoundError, NotADirectoryError):
-            return []
-        except OSError as exc:
-            log.warning("plot cache: cannot list %s (%s)", self.root, exc)
-            return []
-        return out
+        return _list(self.root)
 
     @staticmethod
     def _remove(path: str) -> str:
@@ -415,3 +462,218 @@ class PlotCache:
             log.warning("plot cache: cannot delete %s (%s)", path, exc)
             return "failed"
         return "removed"
+
+
+def is_cache_file(name: str) -> bool:
+    """Whether ``name`` (a file name, no folder) is a committed cache file's or a temporary's
+    (the only names :class:`PlotCache` ever deletes)."""
+    return _ENTRY_RE.fullmatch(name) is not None or _TEMP_RE.fullmatch(name) is not None
+
+
+def _list(root: Path) -> list[_File]:
+    """Committed files and temporaries in ``root`` now (others are never touched)."""
+    out: list[_File] = []
+    try:
+        with os.scandir(root) as it:
+            for item in it:
+                temp = _TEMP_RE.fullmatch(item.name)
+                if temp is None and _ENTRY_RE.fullmatch(item.name) is None:
+                    continue
+                try:
+                    st = item.stat(follow_symlinks=False)
+                except OSError:  # vanished (another instance) or unreadable
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                pid = None if temp is None else int(temp.group(1))
+                out.append(_File(item.name, item.path, int(st.st_size), st.st_mtime, pid))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    except OSError as exc:
+        log.warning("plot cache: cannot list %s (%s)", root, exc)
+        return []
+    return out
+
+
+# ---------------------------------------------------------------------------------- folders
+@dataclass(frozen=True, slots=True)
+class CacheDirCheck:
+    """The answer of :func:`check_cache_dir` (Milestone 5b contract 4.2.5): ``path`` the folder
+    normalised (``os.path.realpath``; the text as given when it is not an absolute path),
+    ``ok`` whether it can be the cache folder, ``problem`` the 5.3 text when not, ``warning``
+    the low-space text of 5.3 (``ok`` stays true), ``free_bytes`` the volume's free bytes (0
+    when not measured). ``same`` (an addition) says the folder is the current cache folder
+    itself: nothing moves. ``requested`` (an addition, outside equality) is the text the check
+    was asked for, as given, so a caller can tell its own answer from another caller's: the
+    window's start-time check and the Settings dialog's both answer through
+    ``PlotService.cacheDirChecked`` (gate 2, review finding 4); "" when unknown.
+    ``create_parents`` (an addition, outside equality) is the check's own flag: false only for
+    the window's start-time check of a stored folder, so that answer is never taken for a
+    user's check of the same text (gate 3, review finding 4)."""
+
+    path: str
+    ok: bool
+    problem: str | None
+    warning: str | None
+    free_bytes: int
+    same: bool = False
+    requested: str = field(default="", compare=False)
+    create_parents: bool = field(default=True, compare=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "free_bytes", _int(self.free_bytes, "free_bytes", minimum=0))
+        if self.ok == (self.problem is not None):
+            raise ValueError("a cache folder check has a problem exactly when it is not ok")
+
+
+def _real(path: str | os.PathLike[str]) -> str:
+    return os.path.normcase(os.path.realpath(path))
+
+
+def same_folder(a: str | os.PathLike[str], b: str | os.PathLike[str]) -> bool:
+    """Whether ``a`` and ``b`` name one folder: equal ``os.path.normcase`` of their real paths,
+    or (both existing) the same file-system object (``os.path.samefile``: a case-changed
+    spelling on a case-insensitive volume). Never raises."""
+    try:
+        if _real(a) == _real(b):
+            return True
+        return os.path.samefile(a, b)
+    except (OSError, ValueError):
+        return False
+
+
+def _current_folder(current_root: str) -> str:
+    """The cache folder the user chose for ``current_root`` (``<folder>/pyramids``: its
+    parent; any other root is its own folder)."""
+    root = os.path.normpath(current_root)
+    return os.path.dirname(root) if os.path.basename(root) == CACHE_SUBDIR else root
+
+
+def _relation(path: str, folder: str) -> str | None:
+    """``"same"`` when ``path`` is ``folder``, ``"inside"`` when it lies within it, else
+    ``None``: by the real paths' text (``normcase``), then by the file system's identity of
+    ``path`` and each of its existing ancestors (``os.path.samestat``)."""
+    real_path, real_folder = _real(path), _real(folder)
+    if real_path == real_folder:
+        return "same"
+    base = real_folder if real_folder.endswith(os.sep) else real_folder + os.sep
+    if real_path.startswith(base):
+        return "inside"
+    try:
+        target = os.stat(folder)
+    except (OSError, ValueError):
+        return None
+    current = os.path.realpath(path)
+    first = True
+    while True:
+        try:
+            if os.path.samestat(os.stat(current), target):
+                return "same" if first else "inside"
+        except (OSError, ValueError):
+            pass  # not there yet (it is created later) or not readable
+        parent = os.path.dirname(current)
+        if parent == current:
+            return None
+        current = parent
+        first = False
+
+
+def _os_text(exc: BaseException) -> str:
+    """The operating system's words for ``exc`` ("Permission denied")."""
+    if isinstance(exc, OSError) and exc.strerror:
+        return str(exc.strerror)
+    return str(exc) or type(exc).__name__
+
+
+def _write_problem(exc: BaseException) -> str:
+    return CACHE_WRITE_TEXT.format(error=_os_text(exc))
+
+
+def _probe(folder: str) -> None:
+    """Write and delete ``.tinyh5-write-test-<pid>`` in ``folder``; raises ``OSError`` when the
+    folder cannot be written. A probe left by an earlier check (or a link of that name) is
+    removed first; the probe never follows a link and is never left behind."""
+    probe = os.path.join(folder, f"{WRITE_TEST_PREFIX}{os.getpid()}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    try:
+        fd = os.open(probe, flags, 0o600)
+    except FileExistsError:
+        if stat.S_ISDIR(os.lstat(probe).st_mode):
+            raise
+        os.unlink(probe)
+        fd = os.open(probe, flags, 0o600)
+    try:
+        try:
+            os.write(fd, b"\0")
+        finally:
+            os.close(fd)
+    finally:
+        try:
+            os.unlink(probe)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log.warning("plot cache: cannot delete the probe %s (%s)", probe, exc)
+
+
+def check_cache_dir(
+    path: str, current_root: str | None, *, create_parents: bool = True
+) -> CacheDirCheck:
+    """Whether the folder ``path`` can hold the plot cache (Milestone 5b contract 3.5.3), with
+    ``current_root`` the cache root in use (``<folder>/pyramids``, ``None``: none). IO (the
+    file system): runs on the I/O thread (rule 71), never raises.
+
+    In order: an empty, relative or NUL-holding path is refused with
+    ``preferences.cache_dir_problem``'s text ("Enter an absolute folder path."); the path is
+    normalised (``os.path.realpath``); a folder inside the current cache folder (or the current
+    root) is refused ("This folder is inside the current cache folder."), the current cache
+    folder itself is accepted with ``same`` (nothing moves); a file is refused ("This is a
+    file, not a folder."); the folder is created (``mkdir``, its missing parents too unless
+    ``create_parents`` is false: the start-time check of a stored folder, so an unmounted
+    volume is not recreated on the root file system), a probe file is written and deleted in
+    it ("TinyH5 cannot write in this folder: {os error}."), and less than
+    :data:`CACHE_MIN_FREE_BYTES` free on its volume is a warning ("Only {free} free on this
+    volume; …")."""
+    given: object = path  # a caller may hand anything (a stored value, a widget's text)
+    text = given if isinstance(given, str) else ""
+    answer = functools.partial(CacheDirCheck, requested=text, create_parents=create_parents)
+    problem = cache_dir_problem(path)
+    if problem is not None:
+        return answer(text, False, problem, None, 0)
+    try:
+        real = os.path.realpath(path)
+    except (OSError, ValueError) as exc:
+        return answer(text, False, _write_problem(exc), None, 0)
+    same = False
+    if current_root:
+        relation = _relation(real, _current_folder(current_root))
+        if relation == "inside":
+            return answer(real, False, CACHE_INSIDE_TEXT, None, 0)
+        same = relation == "same"
+    try:
+        found = os.stat(real)
+    except FileNotFoundError:
+        found = None
+    except OSError as exc:
+        return answer(real, False, _write_problem(exc), None, 0)
+    if found is not None and not stat.S_ISDIR(found.st_mode):
+        return answer(real, False, CACHE_FILE_TEXT, None, 0)
+    try:
+        Path(real).mkdir(parents=create_parents, exist_ok=True)
+    except FileExistsError:  # a file appeared under that name meanwhile
+        return answer(real, False, CACHE_FILE_TEXT, None, 0)
+    except OSError as exc:
+        return answer(real, False, _write_problem(exc), None, 0)
+    try:
+        _probe(real)
+    except OSError as exc:
+        return answer(real, False, _write_problem(exc), None, 0)
+    try:
+        free = int(shutil.disk_usage(real).free)
+    except OSError as exc:
+        log.warning("plot cache: cannot read the free space of %s (%s)", real, exc)
+        return answer(real, True, None, None, 0, same=same)
+    warning = (
+        CACHE_LOW_SPACE_TEXT.format(free=mb_text(free)) if free < CACHE_MIN_FREE_BYTES else None
+    )
+    return answer(real, True, None, warning, free, same=same)

@@ -45,6 +45,10 @@ h5py 3.16 hands back the elements of variable-length sequences of big-endian num
 swapping their bytes (``/dtypes/be_vlen_i4``: 1 reads as 16,777,216, labelled native); the
 snippet swaps them back after the read, with a comment saying why.
 
+A pandas table target (``"<group>\\x00table"``, Milestone 5b) gets the pandas snippet of 5.4
+(``services.tables.pandas_snippet``: ``pd.read_hdf`` of the key, the grid's rows and selected
+columns); TinyH5 never imports pandas itself, the snippet is text (rule 63).
+
 String literals are double-quoted with escapes; a path or name that is not valid UTF-8
 (surrogate-escaped bytes) becomes a bytes literal, which h5py accepts. Integers of 10,000 and
 more are written with underscores. Thread: any (no state).
@@ -59,9 +63,11 @@ from typing import TYPE_CHECKING, Any, Final
 
 import numpy as np
 
+from tinyh5.core.adapters import split_target
 from tinyh5.core.dtypes import DtypeInfo, swapped_vlen_paths
 from tinyh5.core.nodeinfo import NodeInfo, NodeKind
 from tinyh5.core.util import MiB, fmt_bytes, iprod
+from tinyh5.services.tables import pandas_snippet
 
 if TYPE_CHECKING:
     from tinyh5.services.gridgeom import GridSelection
@@ -717,7 +723,11 @@ def snippet_for(
     only. ``info`` should be inspected with links resolved, so a link's snippet can read what it
     reaches. ``selection`` (the data grid's, for a dataset) makes the snippet read exactly that
     selection in the grid's orientation (module notes); it is ignored for other objects and
-    with ``attr``."""
+    with ``attr``. A pandas table target's snippet is ``tables.pandas_snippet`` (5.4): the
+    selection's rows and, unless every column is selected, its columns."""
+    target = split_target(info.path)
+    if target is not None and attr is None:
+        return _table_snippet(file_path, info, target[0], selection)
     out = _Snippet()
     path = info.path
     if attr is not None:
@@ -740,3 +750,18 @@ def snippet_for(
         *(_INDENT + line for line in out.lines),
     ]
     return "\n".join(lines) + "\n"
+
+
+def _table_snippet(
+    file_path: str, info: NodeInfo, group: str, selection: GridSelection | None
+) -> str:
+    """The pandas snippet of a table target (5.4): the grid selection's rows and selected
+    columns (``fields``: the synthetic compound's members are the table's column names)."""
+    kind = info.table_kind or "pandas_frame"
+    rows: tuple[int, int] | None = None
+    columns: list[str] | None = None
+    if selection is not None:
+        rows = (int(selection.rows[0]), int(selection.rows[1]))
+        if selection.fields is not None:
+            columns = list(selection.fields)
+    return pandas_snippet(file_path, group, kind, rows, columns)

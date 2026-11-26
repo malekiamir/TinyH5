@@ -48,6 +48,12 @@ are the plot coordinates. Range M4 points (``LinePoints``) carry linear plot coo
 ``to_coords`` of the series' own ``AxisSpec`` (rows as float64 for the row index), never log10;
 the controller maps log axes as it does for levels.
 
+**Array elements** (Milestone 5b contract 4.1.5). A ``ColumnRef`` with an ``element`` names one
+element of a 1-D array member (pandas' ``values_block_K``): the read names only the top-level
+member, and the ref's values are ``[..., element]`` of the member's (:func:`ref_values`); its
+column spec is ``colspec.element_spec`` of the member's (:func:`column_of_ref`, which also
+accepts the element's spec itself).
+
 Threads: everything here may run on the I/O thread or in the worker, one thread per state
 object. Histograms and the density call ``np.bincount`` and run in the worker only (rule 29);
 the rest makes no GIL-holding call on more than ``decimate.GIL_CALL_MAX`` elements.
@@ -73,7 +79,7 @@ from tinyh5.core.filehandle import FileHandle
 from tinyh5.core.nodeinfo import Layout, NodeInfo
 from tinyh5.core.slicer import FillRuns, ReadRequest, Slicer
 from tinyh5.core.util import MiB, fmt_bytes
-from tinyh5.services.colspec import ColumnSpec
+from tinyh5.services.colspec import ColumnSpec, element_spec
 from tinyh5.services.plot_axes import AxisSpec, agg_dtype_for, numeric_block, plottable, x_capable
 from tinyh5.services.plot_axes import to_coords as _to_coords
 from tinyh5.services.plot_types import (
@@ -109,6 +115,7 @@ __all__ = [
     "close_range",
     "close_scan",
     "coarse_step",
+    "column_of_ref",
     "decode_estimate",
     "detach_sink",
     "plan_coarse",
@@ -116,6 +123,7 @@ __all__ = [
     "plan_scan",
     "range_points",
     "range_step",
+    "ref_values",
     "scan_partial",
     "scan_result",
     "scan_step",
@@ -309,16 +317,52 @@ def _grow(lease: BudgetLease, budget: MemoryBudget, nbytes: int, allowance: int)
 
 def _spec_for(ref: ColumnRef, columns: Sequence[ColumnSpec], position: int | None) -> ColumnSpec:
     """The column spec of ``ref``: ``columns[position]`` when it describes ``ref``'s member,
-    else the first spec of ``columns`` with that member path."""
+    else the first spec of ``columns`` with that member path; an element ref's spec through
+    :func:`column_of_ref` (no attributes: the element's own spec is passed by the callers
+    that know them)."""
     if position is not None and position < len(columns):
         candidate = columns[position]
         if candidate.member_path == ref.member:
-            return candidate
+            return column_of_ref(ref, (candidate,))
+    return column_of_ref(ref, columns)
+
+
+def column_of_ref(
+    ref: ColumnRef,
+    columns: Sequence[ColumnSpec],
+    attrs: Mapping[str, object] | None = None,
+) -> ColumnSpec:
+    """The column spec of ``ref`` among ``columns`` (one dataset's specs, or the ref's own):
+    the first whose member path is ``ref.member``. For an element ref (5b) an array member's
+    spec becomes ``colspec.element_spec(spec, ref.element, attrs)`` (``attrs``: the dataset's
+    convention attributes, which give a time element its unit; without them it is a number),
+    and an element's own spec is returned as it is. ``ValueError`` when no spec describes the
+    ref, or its element cannot be described. Thread: any."""
     for spec in columns:
-        if spec.member_path == ref.member:
+        if spec.member_path != ref.member:
+            continue
+        if ref.element is None or spec.dtype.hdf5_class != "array":
             return spec
+        element = element_spec(spec, ref.element, attrs if attrs is not None else {})
+        if element is None:
+            name = ".".join(ref.member) or ref.path
+            raise ValueError(f"element {ref.element:,} of '{name}' of '{ref.path}' is not a value")
+        return element
     name = ".".join(ref.member) or ref.path
     raise ValueError(f"no column spec describes '{name}' of '{ref.path}'")
+
+
+def ref_values(values: Any, ref: ColumnRef) -> NDArray[Any]:
+    """``ref``'s values within ``values`` (a read of its dataset's top-level member, or of the
+    plain dataset): its member path looked up, then ``[..., element]`` for an element ref.
+    Thread: any."""
+    data: Any = values
+    for name in ref.member:
+        data = data[name]
+    out: NDArray[Any] = np.asarray(data)
+    if ref.element is not None:
+        out = out[..., ref.element]
+    return out
 
 
 def _check_series(info: NodeInfo, ref: ColumnRef) -> int:
@@ -345,11 +389,9 @@ def _fill_value(fill: FillRuns | None, ref: ColumnRef, spec: ColumnSpec) -> np.g
     compound's record fill, through ``numeric_block``); ``None`` when undefined."""
     if fill is None or fill.fill is None:
         return None
-    leaf: Any = fill.fill
     try:
-        for name in ref.member:
-            leaf = leaf[name]
-        agg = numeric_block(np.asarray(leaf).reshape(1), spec, ref.part)
+        leaf = ref_values(fill.fill, ref)
+        agg = numeric_block(leaf.reshape(1), spec, ref.part)
         value: np.generic = agg[0]
     except (ValueError, TypeError, KeyError, IndexError, OverflowError):
         return None
@@ -390,6 +432,7 @@ class _Group:
     axis_pos: int
     offsets: tuple[tuple[int, ...], ...]  # per ref: offset in each output dimension (axis: 0)
     members: tuple[tuple[str, ...], ...]  # per ref: its member path
+    elements: tuple[int | None, ...]  # per ref: its element of an array member (5b), or None
     runs: IntArray  # rows that are read; the others are fill
     chunk_rows: int  # 0 when not chunked
     chunk_bytes: int
@@ -428,6 +471,9 @@ class _Group:
         v: NDArray[Any] = values[tuple(idx)]
         for name in self.members[k]:
             v = v[name]
+        element = self.elements[k]
+        if element is not None:
+            v = v[..., element]
         return v
 
 
@@ -541,6 +587,7 @@ def _build_groups(
                 axis_pos=out_dims.index(axis),
                 offsets=offsets,
                 members=tuple(refs[i].ref.member for i in members),
+                elements=tuple(refs[i].ref.element for i in members),
                 runs=runs_of[key],
                 chunk_rows=chunk_rows,
                 chunk_bytes=chunk_bytes,

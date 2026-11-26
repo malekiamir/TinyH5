@@ -781,3 +781,79 @@ def test_scan_specs_of_both_routes(rig: Rig, series: Path) -> None:
     assert io.emit_from == io.ui_from == info.ui_from
     assert worker.pyramid
     assert io.pyramid
+
+
+# ---------------------------------------------------------------------------------- 5b: folders
+def _move_context(rig: Rig, root: Path) -> None:
+    """The I/O context's root moved as ``PlotService.set_cache_root`` moves it."""
+    from tinyh5.services.plot_jobs import job_plot_set_root
+
+    done: list[Outcome] = []
+    rig.io.submit(
+        Priority.VISIBLE,
+        ("plot-aux", 0),
+        functools.partial(job_plot_set_root, root=str(root)),
+        done.append,
+    )
+    rig.io.run_pending()
+    assert done
+    assert done[0].ok
+
+
+def test_a_scan_committed_into_a_former_root_is_deleted(
+    make: Callable[..., Rig], big_table: Path, tmp_path: Path
+) -> None:
+    """Contract 4.3.3, rule 72: a worker scan submitted with the old folder commits there after
+    the move; the statistics service deletes that file (``op="drop"``, keyed per path) and the
+    column is exact as before; the root left is a former root."""
+    old = tmp_path / "cache0" / "pyramids"
+    rig = make(io_scan_max_bytes=0, cache_root=old)
+    fid = rig.open_file(big_table)
+    req = rig.ask(fid, [VALUE], run=False)
+    rig.io.run_pending()  # the open answers; the SCAN waits in the worker's queue
+    (scan,) = rig.scans()
+    spec = cast(ScanSpec, scan.spec)
+    assert spec.cache_dir == str(old)
+    assert spec.cache_final is not None
+    new = tmp_path / "moved" / "pyramids"
+    rig.stats.set_cache_root(new)
+    assert rig.stats.former_roots() == (old,)
+    _move_context(rig, new)
+    rig.run()
+    assert rig.last(req.gen).columns[0].phase == "exact"
+    assert not Path(spec.cache_final).exists()
+    assert not old.exists()
+    assert any(label.startswith("stats cache drop ") for label in rig.labels())
+    # the same root again changes nothing; a former root chosen again is not former
+    rig.stats.set_cache_root(Path(str(new) + "/"))
+    assert rig.stats.former_roots() == (old,)
+    rig.stats.set_cache_root(old)
+    assert rig.stats.former_roots() == (new,)
+    with pytest.raises(ValueError, match="absolute"):
+        rig.stats.set_cache_root(Path("relative"))
+
+
+def test_a_scan_opened_before_the_move_writes_into_the_new_root(
+    make: Callable[..., Rig], big_table: Path, tmp_path: Path
+) -> None:
+    """``set_cache_root`` before the open's answer: the worker scan is retargeted to the new
+    root (its cache file lands there and serves the next request, flow A)."""
+    old = tmp_path / "cache0" / "pyramids"
+    rig = make(io_scan_max_bytes=0, cache_root=old)
+    fid = rig.open_file(big_table)
+    rig.ask(fid, [VALUE], run=False)
+    new = tmp_path / "moved" / "pyramids"
+    rig.stats.set_cache_root(new)
+    rig.io.run_pending()  # the open (it saw the old root) answers; the SCAN is retargeted
+    _move_context(rig, new)
+    rig.run()
+    (scan,) = rig.scans()
+    spec = cast(ScanSpec, scan.spec)
+    assert spec.cache_dir == str(new)
+    assert spec.cache_final is not None
+    assert Path(spec.cache_final).parent == new
+    assert Path(spec.cache_final).exists()
+    req = rig.ask(fid, [VALUE])
+    (cached,) = rig.of(req.gen)
+    assert cached.columns[0].phase == "exact"
+    assert len(rig.scans()) == 1  # flow A from the new root's file

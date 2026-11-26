@@ -19,7 +19,12 @@ ways with no trap.
 Milestone 5a (8.2, 5.4): the Image tab's parts and the Column Statistics pane are named and show
 their focus; Tab follows 5.4's focus order (tree → tab bar → canvas → controls → banners →
 Inspector) both ways with no trap; an image is shown, zoomed, a pixel selected, its colormap
-changed and its data exported from the keyboard alone."""
+changed and its data exported from the keyboard alone.
+
+Milestone 5b (5.5, 8.2): the Search Results pane, the tree's "Search whole file" button, the
+command palette (its toolbar button and its overlay) and the Settings dialog carry 5.5's names;
+the pane's parts and the palette's button pass the window's focus check; every focusable field
+of every Settings page has a spoken name."""
 
 from __future__ import annotations
 
@@ -794,3 +799,68 @@ def test_an_image_from_the_keyboard_alone(image_window: ImageWindow) -> None:
     assert save.windowTitle() == "Export Data as CSV"
     save.reject()
     dialog.reject()
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5b (5.5)
+# ---------------------------------------------------------------------------------------------
+def test_search_pane_and_palette_are_named_and_show_focus(
+    qtbot: QtBot, window: MainWindow, ci_fixture_path: Callable[[str], Path]
+) -> None:
+    zoo = open_file(qtbot, window, ci_fixture_path("zoo.h5"))
+    go(qtbot, window, zoo, "/dtypes")
+    settle(qtbot, window)
+    edit = window.tree_panel().filter_edit
+    edit.setText("int")
+    button = window.tree_panel().search_button
+    qtbot.waitUntil(button.isVisible, timeout=WAIT_MS)
+    assert button.accessibleName() == "Search whole file for int"
+    edit.clear()
+    window.registry.action("view.search_results").trigger()
+    pane = window.search_pane()
+    qtbot.waitUntil(pane.isVisible, timeout=WAIT_MS)
+    pane.start("int32")
+    controller = pane.controller
+    qtbot.waitUntil(
+        lambda: controller.state().phase == "done" and controller.pending() == 0, timeout=WAIT_MS
+    )
+    assert pane.accessibleName() == "Search results"
+    assert pane.field.accessibleName() == "Search whole file"
+    assert pane.list.accessibleName() == "Search results list"
+    assert pane.stop_button.accessibleName() == "Stop search"
+    assert pane.options_button.accessibleName() == "Search options"
+    assert pane.close_button.accessibleName() == "Close search results"
+    assert window.palette_button().accessibleName() == "Command palette"
+    assert check_window(qtbot, window) == []
+    palette = window.command_palette()
+    palette.open_palette()
+    qtbot.waitUntil(palette.field().hasFocus, timeout=WAIT_MS)
+    assert palette.accessibleName() == "Command palette"
+    assert palette.field().accessibleName() == "Command palette query"
+    assert palette.results_view().accessibleName() == "Command palette results"
+    palette.close_palette()
+
+
+def test_every_settings_field_is_named(qtbot: QtBot, window: MainWindow) -> None:
+    from PySide6.QtWidgets import QListWidget, QTableWidget
+
+    from tinyh5.ui.settings.apply import PAGES
+
+    window.registry.action("edit.settings").trigger()
+    dialog = window.settings_dialog()
+    assert dialog is not None
+    qtbot.waitUntil(dialog.isVisible, timeout=WAIT_MS)
+    assert dialog.accessibleName() == "Settings"
+    pages = dialog.findChild(QListWidget, "settingsPages")
+    assert pages is not None
+    assert pages.accessibleName() == "Settings pages"
+    tables = [t.accessibleName() for t in dialog.findChildren(QTableWidget)]
+    assert "Memory accounts" in tables
+    problems: list[str] = []
+    for page in PAGES:
+        dialog.show_page(page)
+        shown = dialog.page_widget(page)
+        qtbot.waitUntil(shown.isVisible, timeout=WAIT_MS)
+        problems += [f"{page}: {describe(w)}" for w in focusable(dialog) if not spoken_name(w)]
+    assert problems == []
+    dialog.close()

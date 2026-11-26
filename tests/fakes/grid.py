@@ -452,12 +452,14 @@ class FakeGrid(QObject):
     """GridPort fake with GridService's signals (each a ``Signal(object)``): ``opened``
     (``GridOpened``), ``tilesReady`` (``GridTiles``, partial and final), ``conventionsReady``
     (``Conventions``), ``pathsReady`` (``LocatedAddrs``), ``cellReady`` (``CellValue``),
-    ``copyProgress`` (``CopyProgress``), ``copyReady`` (``CopyText``) and ``failed``
-    (``GridFailed``). Thread: UI."""
+    ``copyProgress`` (``CopyProgress``), ``copyReady`` (``CopyText``), ``rowLabelsReady``
+    (``RowLabels``, Milestone 5b 3.6.5: the fake never emits it; a test emits it to drive a
+    consumer) and ``failed`` (``GridFailed``). Thread: UI."""
 
     opened = Signal(object)
     tilesReady = Signal(object)  # noqa: N815
     conventionsReady = Signal(object)  # noqa: N815
+    rowLabelsReady = Signal(object)  # noqa: N815
     pathsReady = Signal(object)  # noqa: N815
     cellReady = Signal(object)  # noqa: N815
     copyProgress = Signal(object)  # noqa: N815
@@ -747,6 +749,19 @@ class FakeGrid(QObject):
             lambda: self._conventions_done(view, gen, file_id, pending, wanted),
             file_id=file_id,
             view=view,
+        )
+
+    def request_row_labels(
+        self, view: ViewKey, gen: int, file_id: int, path: str, coordinates: str
+    ) -> None:
+        """Logged only (as ``rowLabelsReady``, the fake never answers it: a test emits)."""
+        self._log(
+            "request_row_labels",
+            view=view,
+            gen=gen,
+            file_id=file_id,
+            path=path,
+            coordinates=coordinates,
         )
 
     def locate(self, file_id: int, addrs: Collection[int]) -> None:

@@ -36,6 +36,13 @@ The panel follows its file: a refresh or a change on disk (``fileRefreshed``,
 ``fileStateChanged`` "changed"/"gone") re-opens the view under a new epoch
 (``GridController.refresh``), a closed file drops its saved states.
 
+Milestone 5b (contract 4.5 #3): a pandas table target (``"<group>\x00table"``) is shown like
+any dataset (its path is only ever shown as its group's, rule 64); :meth:`GridPanel.
+set_prefetch_screens` passes Settings > Data > Prefetch to the controller (the panel starts
+with ``grid/prefetch_screens``); :meth:`GridPanel.apply_row_labels` applies a late row-label
+change (``GridPort.rowLabelsReady``, a CF auxiliary coordinate read by the worker): the panel
+listens to the port's signal itself, and a second delivery of the same labels changes nothing.
+
 Everything here runs on the UI thread; the panel never reads HDF5 (rule 0.13): reads go through
 the controller to the :class:`~tinyh5.services.ports.GridPort`.
 """
@@ -43,6 +50,7 @@ the controller to the :class:`~tinyh5.services.ports.GridPort`.
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import logging
 import operator
@@ -69,6 +77,7 @@ from tinyh5.services.codegen import snippet_for
 from tinyh5.services.describe import display_text
 from tinyh5.services.errorinfo import ErrorInfo
 from tinyh5.services.goto import GotoTarget
+from tinyh5.services.grid_types import RowLabels
 from tinyh5.services.gridgeom import CellRange, LayoutState, SliceSpec
 from tinyh5.ui import errors
 from tinyh5.ui.errors import ErrorPresenter, Presentation, budget_raise, guarded
@@ -366,6 +375,8 @@ class GridPanel(QWidget):
         #: One dataset view's state and requests.
         self.controller = GridController(grid, browse, budget, metrics=metrics.cell, parent=self)
         self.controller.set_number_format(settings.number_format())
+        with contextlib.suppress(AttributeError, ValueError, TypeError):  # an older Settings
+            self.controller.set_prefetch_screens(settings.prefetch_screens())
         #: Saved view states (Back/Forward, returning to a dataset).
         self.states = GridState(budget)
 
@@ -497,6 +508,7 @@ class GridPanel(QWidget):
             (browse, "fileRefreshed", self._on_file_refreshed),
             (browse, "fileStateChanged", self._on_file_state),
             (grid, "pathsReady", self._on_paths),
+            (grid, "rowLabelsReady", self._on_row_labels),
         ):
             signal = getattr(source, name, None)
             if signal is not None:
@@ -655,6 +667,22 @@ class GridPanel(QWidget):
         read (no I/O)."""
         self.controller.set_number_format(fmt)
         self._update_card(force=True)
+
+    def set_prefetch_screens(self, n: int) -> None:
+        """Settings > Data > Prefetch (5b 3.5.4): read ``n`` screens of rows ahead in the
+        scroll direction (0, 1, 2 or 4; 0 turns prefetch off); ``ValueError`` for another
+        value. Applies to the next scroll."""
+        self.controller.set_prefetch_screens(n)
+
+    def prefetch_screens(self) -> int:
+        """The prefetch screens in use."""
+        return self.controller.prefetch_screens
+
+    def apply_row_labels(self, labels: RowLabels) -> None:
+        """A late row-label change for the dataset shown (``GridService.rowLabelsReady``, 5b
+        3.6.5): ``GridController.apply_row_labels`` (its view and generation only); the label
+        column appears without a re-open."""
+        self.controller.apply_row_labels(labels)
 
     def has_focus_within(self) -> bool:
         """The keyboard focus is on a part of the grid or on the value card (not on the go
@@ -1496,6 +1524,11 @@ class GridPanel(QWidget):
         self._fatal = None
         self._clear_late()
         self.controller.refresh()
+
+    @guarded
+    def _on_row_labels(self, labels: object) -> None:
+        if isinstance(labels, RowLabels):
+            self.controller.apply_row_labels(labels)
 
     @guarded
     def _on_paths(self, located: object) -> None:

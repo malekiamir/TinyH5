@@ -786,6 +786,10 @@ class DataGrid(QFrame):
 
     @guarded
     def _on_headers_dirty(self) -> None:
+        scales = getattr(self._controller, "scales", None)
+        if scales is not None and getattr(self._controller, "phase", None) in ("ready", "empty"):
+            # a late row-label change (5b GridController.apply_row_labels) replaces the scales
+            self._scales = tuple(scales.values())
         scale = self._find_row_scale()
         if (self._controller.row_label_width if scale is not None else 0) != self._labels_px:
             self._relayout(request=False)  # a number-format change widened the row labels
@@ -1490,6 +1494,11 @@ class DataGrid(QFrame):
             labels = self._controller.row_labels(row, row + 1) if row is not None else None
             if labels is not None and labels.texts and labels.texts[0]:
                 text = labels.texts[0]
+        elif part == "corner":
+            # the row labels' header: their spec's tooltip (an auxiliary coordinate's names it)
+            widget = self.corner
+            tooltip = getattr(self._controller, "row_scale_tooltip", None)
+            text = tooltip() if tooltip is not None else None
         if text:
             QToolTip.showText(global_pos, text[:TOOLTIP_CHARS], widget)
         else:

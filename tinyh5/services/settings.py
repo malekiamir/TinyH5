@@ -37,6 +37,17 @@ Milestone 5a (contract 4.6): ``center/dataset_tab`` gains ``image``, and the key
 ``export/dir``, the data export's folder, is read by :meth:`Settings.data_export_dir`:
 :meth:`Settings.export_dir` stays Milestone 4's ``plot/export_dir``, the folder of the PNG
 exports of plots and images.
+
+Milestone 5b (contract 4.6): ``memory/budget_bytes`` (0 = automatic, else a total within
+``preferences.budget_bounds`` of this computer's memory ceiling, looked up at each call),
+``cache/dir`` (``""`` = the default folder, else an absolute path; whether it can be used is
+checked on the I/O thread, never here), ``grid/prefetch_screens`` (0, 1, 2 or 4 screens,
+``preferences.PREFETCH_CHOICES``), ``search/attr_names``, ``search/attr_values``,
+``sidebar/search_sizes`` (a two-item list, as ``plot/below_sizes``), ``sidebar/search_shown``
+and ``settings/page`` (the Settings dialog's page). Every bound comes from the Qt-free
+:mod:`tinyh5.services.preferences`, which also holds ``DENSITY_THRESHOLD_MIN``/``MAX`` and
+``CACHE_CAP_MAX_BYTES`` (this module re-exports them): one copy of each, shared with the
+Settings dialog. ``SETTINGS_VERSION`` stays 1 (new keys only).
 """
 
 from __future__ import annotations
@@ -52,15 +63,28 @@ from typing import Final, Literal, SupportsIndex, get_args
 
 from PySide6.QtCore import QByteArray, QSettings
 
+from tinyh5.core import sysmem
 from tinyh5.core.stats import BIN_CHOICES, snap_bins
 from tinyh5.services.cells import SEPARATORS, NumberFormat
+from tinyh5.services.preferences import (
+    CACHE_CAP_MAX_BYTES,
+    DENSITY_THRESHOLD_MAX,
+    DENSITY_THRESHOLD_MIN,
+    PREFETCH_CHOICES,
+    budget_bounds,
+    cache_dir_problem,
+    validate_budget,
+    validate_prefetch_screens,
+)
 from tinyh5.services.recent import MAX_RECENT
 
 __all__ = [
     "BELOW_SIZE_MAX",
     "CACHE_CAP_MAX_BYTES",
     "DEFAULT_BELOW_SIZES",
+    "DEFAULT_BUDGET_BYTES",
     "DEFAULT_CACHE_CAP_BYTES",
+    "DEFAULT_CACHE_DIR",
     "DEFAULT_DATASET_TAB",
     "DEFAULT_DATA_BELOW",
     "DEFAULT_DENSITY_THRESHOLD",
@@ -80,7 +104,13 @@ __all__ = [
     "DEFAULT_PIN_INDEX",
     "DEFAULT_PLOT_GRID_LINES",
     "DEFAULT_PLOT_LEGEND",
+    "DEFAULT_PREFETCH_SCREENS",
+    "DEFAULT_SEARCH_ATTR_NAMES",
+    "DEFAULT_SEARCH_ATTR_VALUES",
+    "DEFAULT_SEARCH_SHOWN",
+    "DEFAULT_SEARCH_SIZES",
     "DEFAULT_SERIES_PANEL",
+    "DEFAULT_SETTINGS_PAGE",
     "DEFAULT_STATS_PANE",
     "DEFAULT_STATS_SIZES",
     "DEFAULT_THOUSANDS_SEPARATOR",
@@ -101,6 +131,7 @@ __all__ = [
     "IntFormat",
     "Preference",
     "Settings",
+    "SettingsPage",
     "ThousandsSeparator",
     "snap_hist_bins",
 ]
@@ -135,6 +166,8 @@ ImageColormap = Literal["viridis", "magma", "gray", "diverging"]
 ImageContrast = Literal["auto", "minmax"]
 #: The data export's file formats (the values of ``export_types.ExportFormat``).
 ExportFileFormat = Literal["csv", "npy"]
+#: The Settings dialog's pages, in the order of its page list (5b contract 4.4.3, 5.3).
+SettingsPage = Literal["general", "memory", "cache", "data", "plot", "image", "export", "search"]
 _FLOAT_FORMATS: Final[tuple[str, ...]] = get_args(FloatFormat)
 _INT_FORMATS: Final[tuple[str, ...]] = get_args(IntFormat)
 _SEPARATORS: Final[tuple[str, ...]] = get_args(ThousandsSeparator)
@@ -142,6 +175,9 @@ _DATASET_TABS: Final[tuple[str, ...]] = get_args(DatasetTab)
 _IMAGE_COLORMAPS: Final[tuple[str, ...]] = get_args(ImageColormap)
 _IMAGE_CONTRASTS: Final[tuple[str, ...]] = get_args(ImageContrast)
 _EXPORT_FORMATS: Final[tuple[str, ...]] = get_args(ExportFileFormat)
+_SETTINGS_PAGES: Final[tuple[str, ...]] = get_args(SettingsPage)
+#: Stored page name -> the typed name (the stored text is checked exactly, case-sensitively).
+_PAGE_BY_NAME: Final[dict[str, SettingsPage]] = {name: name for name in get_args(SettingsPage)}
 #: Separator character -> its stored name (``cells.SEPARATORS`` inverted).
 _SEPARATOR_NAMES: Final[dict[str, str]] = {char: name for name, char in SEPARATORS.items()}
 DEFAULT_FLOAT_FORMAT: Final[FloatFormat] = "auto"
@@ -157,9 +193,8 @@ DEFAULT_DATASET_TAB: Final[DatasetTab] = "data"
 # -- plot (Milestone 4, contract 4.2.8) ----------------------------------------------------------
 #: Drawn points (rows x visible series) above which a scatter becomes a density plot; the
 #: accepted range is a product decision, the default PROMPT's (contract 7 #10).
+#: ``DENSITY_THRESHOLD_MIN`` / ``MAX`` live in ``preferences`` (re-exported here).
 DEFAULT_DENSITY_THRESHOLD: Final = 200_000
-DENSITY_THRESHOLD_MIN: Final = 1_000
-DENSITY_THRESHOLD_MAX: Final = 10_000_000
 #: Histogram display bins: ``core.stats.BIN_CHOICES``, the divisors of 72,000 in 10..2,400, so
 #: changing the bins re-bins the 72,000 fine counts exactly [DC16].
 HIST_BIN_CHOICES: Final[tuple[int, ...]] = BIN_CHOICES
@@ -168,9 +203,9 @@ DEFAULT_HIST_LOG_Y: Final = False
 DEFAULT_PLOT_GRID_LINES: Final = True
 DEFAULT_PLOT_LEGEND: Final = True
 DEFAULT_DATA_BELOW: Final = False
-#: The disk cache's cap; 0 turns the disk cache off (contract 3.9, 11.3 #1).
+#: The disk cache's cap; 0 turns the disk cache off (contract 3.9, 11.3 #1); its largest value,
+#: ``CACHE_CAP_MAX_BYTES`` (64 GiB), lives in ``preferences`` (re-exported here).
 DEFAULT_CACHE_CAP_BYTES: Final = 1 << 30
-CACHE_CAP_MAX_BYTES: Final = 64 << 30
 #: The series panel beside the plot: (width in pixels, collapsed).
 DEFAULT_SERIES_PANEL: Final[tuple[int, bool]] = (240, False)
 SERIES_PANEL_WIDTH_MIN: Final = 160
@@ -199,6 +234,23 @@ DEFAULT_STATS_SIZES: Final[tuple[int, int]] = (600, 160)
 DEFAULT_EXPORT_FORMAT: Final[ExportFileFormat] = "csv"
 DEFAULT_EXPORT_ROW_NUMBERS: Final = True
 DEFAULT_EXPORT_HEADER: Final = True
+
+# -- memory, cache folder, prefetch, search and the dialog (Milestone 5b, contract 4.6) ---------
+#: ``memory/budget_bytes``: 0 is "automatic" (``budget.default_total()``, PROMPT 1.2's rule).
+DEFAULT_BUDGET_BYTES: Final = 0
+#: ``cache/dir``: ``""`` is the default folder (``AppPaths.cache_dir``).
+DEFAULT_CACHE_DIR: Final = ""
+#: ``grid/prefetch_screens``: M3's margin of one screen.
+DEFAULT_PREFETCH_SCREENS: Final = 1
+#: The Search Results pane's options (off: matching attributes costs 5-10x, 5b 7 #1).
+DEFAULT_SEARCH_ATTR_NAMES: Final = False
+DEFAULT_SEARCH_ATTR_VALUES: Final = False
+#: The sidebar's splitter between the tree and the Search Results pane: (tree, results) heights.
+DEFAULT_SEARCH_SIZES: Final[tuple[int, int]] = (420, 240)
+#: View > Show Search Results (the pane is hidden until first used).
+DEFAULT_SEARCH_SHOWN: Final = False
+#: The Settings dialog's page shown first.
+DEFAULT_SETTINGS_PAGE: Final[SettingsPage] = "general"
 
 _K_GEOMETRY: Final = "window/geometry"
 _K_STATE: Final = "window/state"
@@ -235,6 +287,14 @@ _K_DATA_EXPORT_DIR: Final = "export/dir"
 _K_EXPORT_FORMAT: Final = "export/format"
 _K_EXPORT_ROW_NUMBERS: Final = "export/row_numbers"
 _K_EXPORT_HEADER: Final = "export/header"
+_K_BUDGET: Final = "memory/budget_bytes"
+_K_CACHE_DIR: Final = "cache/dir"
+_K_PREFETCH: Final = "grid/prefetch_screens"
+_K_SEARCH_ATTR_NAMES: Final = "search/attr_names"
+_K_SEARCH_ATTR_VALUES: Final = "search/attr_values"
+_K_SEARCH_SIZES: Final = "sidebar/search_sizes"
+_K_SEARCH_SHOWN: Final = "sidebar/search_shown"
+_K_SETTINGS_PAGE: Final = "settings/page"
 
 
 def _panel_key(name: str) -> str:
@@ -838,6 +898,116 @@ class Settings:
 
     def set_export_header(self, v: bool) -> None:
         self._qs.setValue(_K_EXPORT_HEADER, bool(v))
+
+    # -- memory, cache folder, prefetch, search and the dialog (Milestone 5b) ---------------
+
+    def budget_bytes(self) -> int:
+        """The memory budget chosen on the Memory page, in bytes: 0 (automatic, the default)
+        or a custom total within ``preferences.budget_bounds`` of this computer's memory
+        ceiling (``core.sysmem.memory_ceiling_bytes()``, looked up at each call). A stored total
+        outside them (written on a computer with more memory, or under a lower cgroup limit
+        now) reads as 0, so ``MemoryBudget(settings.budget_bytes() or None)`` is always safe."""
+        n = _as_int(self._read(_K_BUDGET, str))
+        if n is None or n == 0:
+            return DEFAULT_BUDGET_BYTES
+        lo, hi = budget_bounds(sysmem.memory_ceiling_bytes())
+        return n if lo <= n <= hi else DEFAULT_BUDGET_BYTES
+
+    def set_budget_bytes(self, v: int) -> None:
+        """Store 0 (automatic) or a custom total; ``ValueError`` for anything else: a value that
+        is not an integer, or one outside ``preferences.budget_bounds`` of this computer's
+        memory ceiling (the message is 5.3's "Enter a budget between {lo} and {hi}.")."""
+        n = _integer(v, "memory budget")
+        if n != 0:
+            n = validate_budget(n, sysmem.memory_ceiling_bytes())
+        self._qs.setValue(_K_BUDGET, n)
+
+    def cache_dir(self) -> str:
+        """The plot cache's folder chosen on the Cache page: ``""`` (the default folder,
+        ``AppPaths.cache_dir``) or an absolute path as stored. A stored value that is not an
+        absolute path (``preferences.cache_dir_problem``) reads as ``""``. No file-system call:
+        whether the folder can be used is checked on the I/O thread at start (3.5.3)."""
+        value = self._read(_K_CACHE_DIR, str)
+        if not isinstance(value, str) or not value:
+            return DEFAULT_CACHE_DIR
+        text = str(value)  # a plain str, also for str subclasses
+        return text if cache_dir_problem(text) is None else DEFAULT_CACHE_DIR
+
+    def set_cache_dir(self, v: str) -> None:
+        """Store the cache folder: an absolute path, or ``""`` for the default folder;
+        ``ValueError`` for anything else (a relative path or one holding NUL: 5.3's "Enter an
+        absolute folder path.")."""
+        if not isinstance(v, str):
+            raise ValueError(f"invalid cache folder {v!r}")
+        text = str(v)  # a plain str, also for str subclasses such as numpy.str_
+        if text:
+            problem = cache_dir_problem(text)
+            if problem is not None:
+                raise ValueError(problem)
+        self._qs.setValue(_K_CACHE_DIR, text)
+
+    def prefetch_screens(self) -> int:
+        """Screens of rows the grid reads ahead in the scroll direction: 0 (off), 1, 2 or 4
+        (``preferences.PREFETCH_CHOICES``); 1 by default."""
+        n = _as_int(self._read(_K_PREFETCH, str))
+        if n is None or n not in PREFETCH_CHOICES:
+            return DEFAULT_PREFETCH_SCREENS
+        return n
+
+    def set_prefetch_screens(self, v: int) -> None:
+        """Store 0, 1, 2 or 4; ``ValueError`` for anything else."""
+        n = _integer(v, "prefetch screens")
+        self._qs.setValue(_K_PREFETCH, validate_prefetch_screens(n))
+
+    def search_attr_names(self) -> bool:
+        """The Search Results pane's "Match Attribute Names"; False by default."""
+        return self._bool(_K_SEARCH_ATTR_NAMES, DEFAULT_SEARCH_ATTR_NAMES)
+
+    def set_search_attr_names(self, v: bool) -> None:
+        self._qs.setValue(_K_SEARCH_ATTR_NAMES, bool(v))
+
+    def search_attr_values(self) -> bool:
+        """The Search Results pane's "Match Attribute Text Values"; False by default."""
+        return self._bool(_K_SEARCH_ATTR_VALUES, DEFAULT_SEARCH_ATTR_VALUES)
+
+    def set_search_attr_values(self, v: bool) -> None:
+        self._qs.setValue(_K_SEARCH_ATTR_VALUES, bool(v))
+
+    def search_sizes(self) -> tuple[int, int]:
+        """Heights of the tree and of the Search Results pane under it in the sidebar: two
+        plausible positive ints, (420, 240) by default."""
+        sizes = _widths(self._list(_K_SEARCH_SIZES), 2)
+        if sizes is None:
+            return DEFAULT_SEARCH_SIZES
+        return sizes[0], sizes[1]
+
+    def set_search_sizes(self, tree: int, results: int) -> None:
+        """Store the two heights, each clamped to 1..:data:`BELOW_SIZE_MAX` (a collapsed pane
+        is kept as 1 px); ``ValueError`` when either is not an integer."""
+        heights = [
+            _clamp(_integer(tree, "tree height"), 1, BELOW_SIZE_MAX),
+            _clamp(_integer(results, "search results height"), 1, BELOW_SIZE_MAX),
+        ]
+        self._qs.setValue(_K_SEARCH_SIZES, heights)
+
+    def search_shown(self) -> bool:
+        """View > Show Search Results; False by default (the pane is hidden until first
+        used)."""
+        return self._bool(_K_SEARCH_SHOWN, DEFAULT_SEARCH_SHOWN)
+
+    def set_search_shown(self, v: bool) -> None:
+        self._qs.setValue(_K_SEARCH_SHOWN, bool(v))
+
+    def settings_page(self) -> SettingsPage:
+        """The Settings dialog's page shown last: ``general`` (default), ``memory``, ``cache``,
+        ``data``, ``plot``, ``image``, ``export`` or ``search`` (exact names)."""
+        value = self._name(_K_SETTINGS_PAGE, _SETTINGS_PAGES)
+        if value is None:
+            return DEFAULT_SETTINGS_PAGE
+        return _PAGE_BY_NAME[value]
+
+    def set_settings_page(self, v: SettingsPage) -> None:
+        self._qs.setValue(_K_SETTINGS_PAGE, _choice(v, _SETTINGS_PAGES, "settings page"))
 
     def sync(self) -> None:
         """Write pending changes to disk now (also done by Qt on its own schedule)."""

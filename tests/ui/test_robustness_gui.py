@@ -37,7 +37,19 @@ sources, ``zoo_external.h5`` and its raw file too), then walks the file under te
    per row, a row-number field and one per column), the NPY through
    ``np.load(mmap_mode="r")`` (its shape or fields), the numeric columns of both compared value
    by value, and both files are deleted at once.
-6. Close every file.
+6. Milestone 5b (8.5): every GROUP row whose ``Inspected`` NodeInfo has ``table_kind`` (a
+   pandas key: the window shows its table target) gets the table steps: its Data tab (the
+   first viewport filled, or the designed state of the table without rows), its Plot tab (the
+   first painted curve or the empty state) and a CSV export of its first :data:`EXPORT_ROWS` ×
+   :data:`EXPORT_COLS` cells, read back and compared value by value with the h5py oracle of
+   ``tests.core.table_oracle`` (read before the window opens the file) for every numeric
+   column, then deleted. A file with pandas keys is walked in a 1200 × 800 window (at the
+   796 px default a table's row labels leave its cells no width). Then every other file is
+   closed and the file is searched for "a" through the Search Results pane (names; zoo.h5 also
+   with attribute names and values), waited to its end or its designed state ("No file to
+   search" for a file the window could not open): the matches, links, groups, errors and stop
+   reason are pinned (:data:`EXPECTED_SEARCH`) and equal the in-process search of the file.
+7. Close every file.
 
 Pass: the visited links equal a core walk's (``child_entries`` breadth first, pages of 1,000,
 hard-link cycles counted once and not entered, as the tree detects them from ancestor
@@ -58,8 +70,11 @@ in the error state, and the image meets exactly the refusals of ``EXPECTED_IMAGE
 the statistics and the exports meet exactly those of ``EXPECTED_STATS_REFUSALS`` and
 ``EXPECTED_EXPORT_REFUSALS``, every other export finishing with its file in place; no
 ``*.tinyh5-part`` file is left; the worker's pid is the one it started with and its PING
-reports no Qt module loaded; after closing, every handle is closed and ``hdf5_caches`` is back
-to 0. The walk's runtime per file
+reports no Qt module loaded; Milestone 5b: the pandas keys h5py finds are exactly the tables
+shown (13 in pandas_store.h5, none elsewhere), each ending ready (or empty) with a plot and a
+CSV export done, and no ``ScanSpec`` built in this process nor any scan request sent to the
+worker names a table target (rule 65); after closing, every handle is closed and
+``hdf5_caches`` is back to 0. The walk's runtime per file
 is printed and attached to the JUnit XML (``robustness_walk_s``).
 
 The walk runs from a 1 ms ``PreciseTimer`` inside one ``qtbot.waitUntil``: each step starts as
@@ -92,11 +107,13 @@ from tests.ui.test_responsiveness import (
     WAIT_MS,
     Rig,
     ci_files,
+    holds_nul,
     join,
     make_rig,
     selection_loaded,
     viewport_filled,
 )
+from tinyh5.core.adapters import is_table_target, split_target, table_target
 from tinyh5.core.budget import HDF5_CACHES, MemoryBudget
 from tinyh5.core.errors import TinyH5Error
 from tinyh5.core.filehandle import LocalH5File
@@ -285,7 +302,14 @@ def core_walk(path: Path) -> CoreWalk:
 class Walker(QObject):
     """Expands, then selects, from a 1 ms timer (UI thread); see the module docstring."""
 
-    def __init__(self, rig: Rig, fid: int, file_name: str, export_dir: Path) -> None:
+    def __init__(
+        self,
+        rig: Rig,
+        fid: int,
+        file_name: str,
+        export_dir: Path,
+        oracles: dict[str, Any] | None = None,
+    ) -> None:
         # a Qt child of the window: destroyed with it on the UI thread (rule [C3]), never left
         # to a cyclic GC pass that an I/O thread might run (the wave-3b deadlock)
         super().__init__(rig.window)
@@ -345,6 +369,24 @@ class Walker(QObject):
             self._export_step,
         )
         self._stage_i = 0
+        #: Milestone 5b 8.5: a pandas key's group (``table_kind`` in its NodeInfo) shows its
+        #: table: its Data tab (the first viewport), its Plot tab and a CSV export of its first
+        #: cells, read back and compared with the h5py oracle's values (``oracles``: group ->
+        #: ``tests.core.table_oracle.OracleTable``, read before the window opened the file).
+        self.oracles = dict(oracles or {})
+        self.tables_shown: list[str] = []
+        self.table_grid_outcomes: list[GridOutcome] = []
+        self.table_plot_outcomes: list[PlotOutcome] = []
+        self.table_export_outcomes: list[ExportOutcome] = []
+        #: group -> numeric columns of its CSV compared value by value with the oracle
+        self.table_compared: dict[str, int] = {}
+        self._table: str | None = None  #: the current row's table target
+        self._table_stages: tuple[Callable[[str], bool], ...] = (
+            self._table_grid_step,
+            self._plot_step,
+            self._export_step,
+        )
+        self._row_stages: tuple[Callable[[str], bool], ...] | None = None
         self._next = 0
         self._current: str | None = None
         self._attrs: list[str] | None = None
@@ -392,11 +434,11 @@ class Walker(QObject):
     # its failures are recorded from the selection on (the first viewport's kinds), and from
     # Ctrl/⌘+End on for the end's.
     def _on_tiles(self, delivery: Any) -> None:
-        if delivery.path == self._current:
+        if delivery.path == self._shown():
             self._stage_kinds.update(f.error.kind for f in delivery.failed)
 
     def _on_failed(self, failed: Any) -> None:
-        if failed.path == self._current and failed.error.kind != "Cancelled":
+        if failed.path == self._shown() and failed.error.kind != "Cancelled":
             self._stage_kinds.add(failed.error.kind)
 
     def _on_plot_points(self, _series: object) -> None:
@@ -538,13 +580,16 @@ class Walker(QObject):
                 return
             if not self._show_more_step():
                 return
-            if self.kinds.get(current) == Kind.DATASET:
-                while self._stage_i < len(self._stages):
-                    if not self._stages[self._stage_i](current) or self.failure is not None:
-                        return
-                    self._stage_i += 1
+            if self._row_stages is None:
+                self._row_stages = self._stages_for(current)
+            while self._stage_i < len(self._row_stages):
+                if not self._row_stages[self._stage_i](current) or self.failure is not None:
+                    return
+                self._stage_i += 1
             self.selected += 1
             self._current = None
+            self._row_stages = None
+            self._table = None
         if self._next >= len(self.to_select):
             self.phase = "done"
             return
@@ -561,6 +606,24 @@ class Walker(QObject):
         rig.view.select_flat(flat)
         self._attrs = None
         self._wait_for(f"the inspector and summary of {path}")
+
+    def _shown(self) -> str | None:
+        """The path the center shows for the current row: its table target or itself."""
+        return self._table if self._table is not None else self._current
+
+    def _stages_for(self, path: str) -> tuple[Callable[[str], bool], ...]:
+        """The steps of the selected row: a dataset's, a pandas key's table steps (its group's
+        NodeInfo has ``table_kind``, 5b 3.6.1), else none."""
+        kind = self.kinds.get(path)
+        if kind == Kind.DATASET:
+            return self._stages
+        if kind == Kind.GROUP:
+            info = self.rig.window.inspector().info()
+            if info is not None and info.table_kind is not None:
+                self._table = table_target(path)
+                self.tables_shown.append(path)
+                return self._table_stages
+        return ()
 
     def _show_more_step(self) -> bool:
         """Show more for every truncated attribute of the current row; True when done."""
@@ -654,6 +717,49 @@ class Walker(QObject):
         self._grid_stage = None
         return True
 
+    def _table_grid_step(self, path: str) -> bool:
+        """A pandas key's Data tab (5b 8.5): wait until the center shows its table's grid with
+        the first viewport filled, or its designed state. True when done."""
+        window = self.rig.window
+        panel = window.grid_panel()
+        c = panel.controller
+        target = self._table
+        if self._grid_stage is None:
+            self._grid_stage = "table"
+            self._has_grid = False
+            if window.center().page() != "data":
+                action = window.registry.action("view.center_data")
+                if not action.isEnabled():
+                    self._fail(f"{path}: View > Show Data is disabled on its table")
+                    return False
+                action.trigger()
+            self._wait_for(f"the table of {path}")
+        if not (
+            window.table_shown() == (self.fid, path)
+            and window.center().page() == "data"
+            and panel.current() == (self.fid, target)
+            and c.phase not in ("idle", "opening")
+            and viewport_filled(c, panel.grid)
+        ):
+            self._what = (
+                f"the table of {path} ({_grid_state(window)}; table shown "
+                f"{window.table_shown()}, viewport filled {viewport_filled(c, panel.grid)})"
+            )
+            self._overdue()
+            return False
+        grid = panel.grid
+        self.table_grid_outcomes.append(
+            GridOutcome(path, "first", str(c.phase), frozenset(self._stage_kinds))
+        )
+        self._has_grid = (
+            c.phase == "ready"
+            and not grid.isHidden()
+            and c.rows.count > 0
+            and c.layout.visual_count > 0
+        )
+        self._grid_stage = None
+        return True
+
     def _plot_step(self, path: str) -> bool:
         """The Plot tab of the selected dataset (M4 8.7): View > Show Plot, wait for the first
         painted curve, the empty state or the error state (:meth:`_plot_outcome`), then the
@@ -683,7 +789,10 @@ class Walker(QObject):
                 error = c.error if c.error is not None else panel._inspect_error
                 if error is not None:
                     kinds.add(error.kind)
-            self.plot_outcomes.append(PlotOutcome(path, outcome, str(c.phase), frozenset(kinds)))
+            plotted = PlotOutcome(path, outcome, str(c.phase), frozenset(kinds))
+            (self.plot_outcomes if self._table is None else self.table_plot_outcomes).append(
+                plotted
+            )
             self._plot_stage = "back"
             action = window.registry.action("view.center_data")
             if not action.isEnabled():
@@ -693,7 +802,8 @@ class Walker(QObject):
             self._wait_for(f"the Data tab of {path} again")
             return False
         if not (
-            window.center().page() == "data" and window.grid_panel().current() == (self.fid, path)
+            window.center().page() == "data"
+            and window.grid_panel().current() == (self.fid, self._shown())
         ):
             self._what = f"the Data tab of {path} again ({_plot_state(window)})"
             self._overdue()
@@ -701,13 +811,14 @@ class Walker(QObject):
         self._plot_stage = None
         return True
 
-    def _plot_outcome(self, path: str) -> str | None:
-        """``"curve"``, ``"empty"`` or ``"error"`` once the Plot tab shows ``path``'s plot
-        that way (its page applied); None while it is still loading or has drawn nothing."""
+    def _plot_outcome(self, _path: str) -> str | None:
+        """``"curve"``, ``"empty"`` or ``"error"`` once the Plot tab shows the plot of the
+        current row (its table target for a pandas key) that way (its page applied); None while
+        it is still loading or has drawn nothing."""
         window = self.rig.window
         panel = window.plot_panel()
         c = panel.controller
-        if window.center().page() != "plot" or panel.current() != (self.fid, path):
+        if window.center().page() != "plot" or panel.current() != (self.fid, self._shown()):
             return None
         if panel.sync_pending() or panel.state.loading_pending():
             return None
@@ -873,7 +984,8 @@ class Walker(QObject):
             gc.selection.click(0, 0)
             if rows * cols > 1:
                 gc.selection.shift_click(rows - 1, cols - 1)
-            self._export_formats = ["csv", "npy"]
+            # a table: CSV only (5b 8.5; NPY refuses its object columns, M5a's rules)
+            self._export_formats = ["csv", "npy"] if self._table is None else ["csv"]
             self._export_stage = "open"
             self._wait_for(f"Data > Export Data… of {path}")
         if self._export_stage == "open":
@@ -937,7 +1049,10 @@ class Walker(QObject):
             if problem is not None:
                 self._fail(problem)
                 return False
-        self.export_outcomes.append(ExportOutcome(path, suffix, kind, text, self._export_shape))
+        exported = ExportOutcome(path, suffix, kind, text, self._export_shape)
+        (self.export_outcomes if self._table is None else self.table_export_outcomes).append(
+            exported
+        )
         with contextlib.suppress(FileNotFoundError):
             written.unlink()  # at once (13 L-4)
         self._export_out = None
@@ -967,6 +1082,8 @@ class Walker(QObject):
             if bad:
                 return f"{path}: CSV records of {sorted(set(bad))} fields, not {cols + 1}"
             self._last_csv = records
+            if self._table is not None:
+                return self._compare_table_csv(path, records, spec)
             return None
         arr = np.load(out, mmap_mode="r")
         try:
@@ -1006,6 +1123,40 @@ class Walker(QObject):
                 )
                 if not same:
                     return f"{path}: row {i} column {j}: CSV {text!r} but NPY {want!r}"
+        return None
+
+    def _compare_table_csv(self, path: str, records: list[list[str]], spec: Any) -> str | None:
+        """A table's CSV against the h5py oracle (5b 8.5's round trip): each numeric column
+        whose header names one column of the oracle exactly once, value by value."""
+        oracle = self.oracles.get(path)
+        if oracle is None:
+            return f"{path}: no oracle was read for its table"
+        header = records[0][1:]
+        rows = len(records) - 1
+        compared = 0
+        for j, name in enumerate(header):
+            column = spec.columns[j] if j < len(spec.columns) else None
+            values = oracle.columns.get(name)
+            if column is None or column.kind not in NUMBER_KINDS or header.count(name) != 1:
+                continue
+            if values is None or values.ndim != 1 or values.dtype.kind not in "iuf":
+                continue
+            if oracle.order.count(name) != 1:
+                continue
+            for i in range(rows):
+                text = records[i + 1][j + 1]
+                want = values[i]
+                try:
+                    got = values.dtype.type(text)
+                except ValueError:
+                    return f"{path}: row {i} column {name!r}: CSV {text!r} is no number"
+                same = got == want or (
+                    values.dtype.kind == "f" and math.isnan(float(got)) and math.isnan(float(want))
+                )
+                if not same:
+                    return f"{path}: row {i} column {name!r}: CSV {text!r} but h5py {want!r}"
+            compared += 1
+        self.table_compared[path] = compared
         return None
 
     def export_refusals(self) -> set[tuple[str, str, str]]:
@@ -1128,6 +1279,164 @@ def _panes(window: MainWindow) -> str:
 
 
 # ---------------------------------------------------------------------------------------------
+# Milestone 5b 8.5: the tables, the search and the spies
+# ---------------------------------------------------------------------------------------------
+#: The pandas keys each file holds (every one plans as a table: ``table_kind`` is set).
+EXPECTED_TABLES: Final[dict[str, int]] = {"pandas_store.h5": 13}
+#: The whole-file search after each walk (the file alone open, so the selection's file is
+#: searched; a file the window could not open leaves no file to search): ``(phase, matches,
+#: links, groups, errors, stopped)`` per (file, attribute names and values matched). The
+#: in-process search of the same file (``tests.fakes.search.run_search``, before the window
+#: opens it) gives the same numbers for every file core opens.
+SEARCH_QUERY: Final = "a"
+_NO_FILE: Final = ("idle", 0, 0, 0, 0, None)
+EXPECTED_SEARCH: Final[dict[tuple[str, bool], tuple[str, int, int, int, int, str | None]]] = {
+    ("bad_base.h5", False): ("done", 7, 15, 6, 0, None),
+    ("bad_corrupt.h5", False): ("done", 7, 15, 6, 0, None),
+    ("bad_corrupt_header.h5", False): ("done", 7, 15, 6, 1, None),
+    ("bad_empty.h5", False): _NO_FILE,
+    ("bad_filter.h5", False): ("done", 1, 2, 1, 0, None),
+    ("bad_hdf4.hdf", False): _NO_FILE,
+    ("bad_matv5.mat", False): _NO_FILE,
+    ("bad_netcdf3.nc", False): _NO_FILE,
+    ("bad_not_hdf5.bin", False): _NO_FILE,
+    ("bad_truncated.h5", False): ("done", 7, 15, 6, 0, None),
+    ("bad_truncated_noopen.h5", False): _NO_FILE,
+    ("big_table.h5", False): ("done", 1, 1, 1, 0, None),
+    ("huge_contig.h5", False): ("done", 0, 3, 1, 0, None),
+    ("huge_sparse.h5", False): ("done", 1, 5, 1, 0, None),
+    ("pandas_store.h5", False): ("done", 102, 203, 30, 0, None),
+    ("wide_group.h5", False): ("done", 3, 21_096, 1_028, 0, None),
+    ("mat73.mat", False): ("done", 0, 1, 1, 0, None),
+    ("userblock.h5", False): ("done", 1, 1, 1, 0, None),
+    ("vds_src_0.h5", False): ("done", 1, 1, 1, 0, None),
+    ("vds_src_1.h5", False): ("done", 1, 1, 1, 0, None),
+    ("vds_src_2.h5", False): ("done", 1, 1, 1, 0, None),
+    ("vds_src_3.h5", False): ("done", 1, 1, 1, 0, None),
+    ("zoo.h5", False): ("done", 55, 5_156, 5_022, 0, None),
+    ("zoo.h5", True): ("done", 448, 5_156, 5_022, 0, None),
+    ("zoo_external.h5", False): ("done", 1, 1, 1, 0, None),
+    ("zoo_external.raw", False): _NO_FILE,
+}
+
+
+def search_options(file_name: str) -> tuple[bool, ...]:
+    """Names only, and for zoo.h5 also attribute names and values (8.5)."""
+    return (False, True) if file_name == "zoo.h5" else (False,)
+
+
+def core_search(path: Path, attrs: bool) -> tuple[str, int, int, int, int, str | None] | None:
+    """The search of :data:`SEARCH_QUERY` run in this process (None: core cannot open it)."""
+    from tests.fakes.search import run_search
+    from tinyh5.services.search_types import SearchSpec
+
+    try:
+        run = run_search(path, SearchSpec(1, SEARCH_QUERY, attrs, attrs))
+    except TinyH5Error:
+        return None
+    done = run.done
+    return ("done", len(run.hits()), done.links, done.groups, done.errors, done.stopped)
+
+
+def table_oracles(path: Path) -> dict[str, Any]:
+    """Every pandas key of ``path`` (a group with a ``pandas_type`` attribute) and its h5py
+    oracle (``tests.core.table_oracle``), read before the window opens the file."""
+    import h5py
+
+    from tests import guard
+    from tests.core.table_oracle import oracle_table
+
+    keys: list[str] = []
+    out: dict[str, Any] = {}
+    with guard.allow_direct_reads(), h5py.File(path, "r") as f:
+
+        def visit(name: str, obj: object) -> None:
+            if isinstance(obj, h5py.Group) and "pandas_type" in obj.attrs:
+                keys.append("/" + name)
+
+        f.visititems(visit)
+        for key in sorted(keys):
+            out[key] = oracle_table(f, key)
+    return out
+
+
+def spy_scan_specs(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Every ``ScanSpec`` built in this process from now on (rule 65)."""
+    from tinyh5.services.plot_types import ScanSpec
+
+    built: list[Any] = []
+    real = ScanSpec.__post_init__
+
+    def recording(spec: ScanSpec) -> None:
+        real(spec)
+        built.append(spec)
+
+    monkeypatch.setattr(ScanSpec, "__post_init__", recording)
+    return built
+
+
+def spy_scan_requests(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """The keywords of every scan-type request sent to the worker (``SCAN``, ``M4_RANGE``,
+    ``IMAGE_OVERVIEW``, ``IMAGE_REGION``, ``EXPORT``... named by :data:`SCAN_OPS`)."""
+    worker = rig.services.worker
+    real = worker.submit
+    sent: list[Any] = []
+
+    def submit(op: WOp, *args: Any, **kwargs: Any) -> Any:
+        if op in SCAN_OPS:
+            sent.append(kwargs)
+        return real(op, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "submit", submit)
+    return sent
+
+
+#: The worker requests that read a column or an image: none may name a table target (rule 65).
+SCAN_OPS: Final = frozenset({WOp.SCAN, WOp.M4_RANGE, WOp.IMAGE_OVERVIEW, WOp.IMAGE_REGION})
+
+
+def search_through_window(
+    rig: Rig, fid: int, attrs: bool
+) -> tuple[str, int, int, int, int, str | None]:
+    """The file row selected, :data:`SEARCH_QUERY` typed into the Search Results pane's field
+    with attribute names and values matched or not (its Options menu), Return; waited to the
+    end or the designed state: ``(phase, matches, links, groups, errors, stopped)``."""
+    window = rig.window
+    action = window.registry.action("view.search_results")
+    if not action.isChecked():
+        action.trigger()
+    pane = window.search_pane()
+    rig.qtbot.waitUntil(pane.isVisible, timeout=WAIT_MS)
+    pane.attr_names_action.setChecked(attrs)
+    pane.attr_values_action.setChecked(attrs)
+    rig.view.select_flat(rig.flat(fid, "/"))
+    rig.qtbot.waitUntil(
+        lambda: (ref := rig.view.current_ref()) is not None and ref.file_id == fid,
+        timeout=WAIT_MS,
+    )
+    controller = pane.controller
+    pane.field.setText(SEARCH_QUERY)
+    QTest.keyClick(pane.field, Qt.Key.Key_Return)
+    rig.qtbot.waitUntil(
+        lambda: controller.state().phase != "running" and controller.pending() == 0,
+        timeout=WAIT_MS,
+    )
+    state = controller.state()
+    got = (
+        str(state.phase),
+        int(state.matches),
+        int(state.links),
+        int(state.groups),
+        int(state.errors),
+        state.stopped,
+    )
+    assert controller.model.rowCount() == state.matches, state
+    assert state.attributes == attrs or state.phase == "idle", state
+    assert state.has_file == (state.phase != "idle"), state
+    return got
+
+
+# ---------------------------------------------------------------------------------------------
 # tests
 # ---------------------------------------------------------------------------------------------
 def test_ci_file_list_matches_the_manifest(fixtures: FixtureStore) -> None:
@@ -1144,20 +1453,29 @@ def test_ci_file_list_matches_the_manifest(fixtures: FixtureStore) -> None:
 
 @pytest.mark.timeout(WALK_TIMEOUT_S)
 @pytest.mark.parametrize("file_name", [name for _fixture, name in CI_FILES])
-def test_walk_every_object(
+def test_walk_every_object(  # noqa: PLR0917  (pytest passes fixtures positionally)
     make_rig: Callable[..., Rig],
     fixtures: FixtureStore,
     file_name: str,
     record_property: Callable[[str, object], None],
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     export_dir = tmp_path / "exports"
     export_dir.mkdir()
     require_free_disk(export_dir, EXPORT_WRITE_BYTES, what="the walk's exports", export=True)
     paths = ci_files(fixtures)
     target = next(p for p in paths if p.name == file_name)
-    expected = core_walk(target)  # before the window opens anything
-    rig = make_rig()
+    # before the window opens anything (HDF5 shares one file object per process)
+    expected = core_walk(target)
+    searches = {attrs: core_search(target, attrs) for attrs in search_options(file_name)}
+    oracles = table_oracles(target) if file_name in EXPECTED_TABLES else {}
+    scans = spy_scan_specs(monkeypatch)
+    # a file with pandas keys is walked in a 1200 x 800 window: at the 796 px default the
+    # center is 202 px wide and a table's index and row labels (53 + 161 px for /fixed) leave
+    # its cells no width, so no tile would be read
+    rig = make_rig(plot_ready=file_name in EXPECTED_TABLES)
+    worker_requests = spy_scan_requests(rig, monkeypatch)
     grid_opens: list[str] = []
     service = rig.services.grid
     real_open = service.open
@@ -1185,7 +1503,7 @@ def test_walk_every_object(
     fid = fids[target]
     model = rig.model
     assert (model.file_kind(fid) == Kind.FILE) == expected.opens, model.file_kind(fid)
-    walker = Walker(rig, fid, file_name, export_dir)
+    walker = Walker(rig, fid, file_name, export_dir, oracles)
     try:
         walker.run(rig.qtbot)
     finally:
@@ -1206,7 +1524,12 @@ def test_walk_every_object(
         f"{len(walker.stats_outcomes):,} statistics panes (refusals "
         f"{sorted(walker.stats_refusals())}), {len(walker.export_outcomes):,} exports "
         f"({dict(sorted(exported.items()))}; {len(walker.npy_refused):,} NPY refused by the "
-        f"dialog), {len(rig.errors):,} errors delivered, {walked_s:.1f} s"
+        f"dialog), {len(walker.tables_shown):,} pandas tables (grids "
+        f"{Counter(o.phase for o in walker.table_grid_outcomes)}, plots "
+        f"{Counter(o.outcome for o in walker.table_plot_outcomes)}, CSV exports "
+        f"{Counter(o.kind for o in walker.table_export_outcomes)}, oracle columns compared "
+        f"{sum(walker.table_compared.values())}), {len(rig.errors):,} errors delivered, "
+        f"{walked_s:.1f} s"
     )
     record_property("robustness_walk_s", round(walked_s, 2))
     record_property("robustness_walk", summary)
@@ -1222,6 +1545,15 @@ def test_walk_every_object(
     assert walker.selected == len(walker.to_select)
     internal = rig.internal_errors()
     assert not internal, [f"{e.kind}: {e.detail}" for e in internal[:10]]
+
+    # Milestone 5b (4.5 #6): a pandas key's group row shows its table (a table target) on the
+    # tab last chosen; only table targets of GROUP rows the walk selected, compared apart from
+    # the datasets' views (the table views themselves are 8.5's additions)
+    groups = {p for p in walker.to_select if walker.kinds.get(p) == Kind.GROUP}
+    tables = [split_target(p) for p in [*grid_opens, *plot_shows]]
+    assert {target[0] for target in tables if target is not None} <= groups, tables
+    grid_opens = [p for p in grid_opens if not is_table_target(p)]
+    plot_shows = [p for p in plot_shows if not is_table_target(p)]
 
     # the data grid (M3 8.7): one grid view per DATASET row the walk selected, the expected
     # designed refusals only
@@ -1267,8 +1599,40 @@ def test_walk_every_object(
     csv_paths = [o.path for o in walker.export_outcomes if o.fmt == "csv"]
     assert len(csv_paths) == walker.grids, (len(csv_paths), walker.grids)  # one per grid
     assert len(walker.stats_outcomes) == math.ceil(walker.grids / STATS_EVERY)
+    # Milestone 5b 8.5: every pandas key's table (h5py finds the keys), its Data tab, its Plot
+    # tab and its CSV, the designed states only; no ScanSpec or scan request names a target
+    assert sorted(walker.tables_shown) == sorted(oracles), (walker.tables_shown, sorted(oracles))
+    assert len(walker.tables_shown) == EXPECTED_TABLES.get(file_name, 0), walker.tables_shown
+    for table_grid in walker.table_grid_outcomes:  # "empty": the table without rows
+        assert not table_grid.kinds, table_grid
+        assert table_grid.phase in ("ready", "empty"), table_grid
+    assert [o.path for o in walker.table_plot_outcomes] == walker.tables_shown
+    for table_plot in walker.table_plot_outcomes:
+        assert table_plot.outcome in ("curve", "empty"), table_plot
+        assert not table_plot.kinds, table_plot
+    for table_export in walker.table_export_outcomes:
+        assert (table_export.fmt, table_export.kind) == ("csv", "done"), table_export
+    assert len(walker.table_export_outcomes) == len(walker.table_compared)
+    if walker.tables_shown:
+        assert sum(walker.table_compared.values()) > 0, walker.table_compared
+    assert not [s for s in scans if holds_nul(s)], "a ScanSpec names a table target (rule 65)"
+    assert not [r for r in worker_requests if holds_nul(r)], "a scan request names a target"
     assert not list(export_dir.iterdir()), sorted(p.name for p in export_dir.iterdir())
     assert not list(export_dir.glob(f"*{EXPORT_PART_SUFFIX}"))
+
+    # Milestone 5b 8.5: a whole-file search for "a" through the window, the file alone open
+    for open_id, _name in model.files():
+        if open_id != fid:
+            rig.browse.close_file(open_id)
+    rig.qtbot.waitUntil(lambda: [f for f, _n in model.files()] == [fid], timeout=WAIT_MS)
+    for attrs, in_process in searches.items():
+        got = search_through_window(rig, fid, attrs)
+        record_property(f"robustness_search_{int(attrs)}", repr(got))
+        sys.stdout.write(f"{file_name}: search 'a' (attributes {attrs}): {got}\n")
+        assert got == EXPECTED_SEARCH[(file_name, attrs)], got
+        if in_process is not None:  # the worker's search equals the in-process one
+            assert got == in_process, (got, in_process)
+    assert rig.internal_errors() == [], [f"{e.kind}: {e.detail}" for e in rig.internal_errors()]
     assert worker.pid == pid, (pid, worker.pid)
     replies: list[Any] = []
     worker.submit(WOp.PING, file_path="", file_key=(0, 0, 0, 0), on_reply=replies.append)

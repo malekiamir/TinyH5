@@ -19,6 +19,10 @@ Styles (low nibble, :data:`STYLE_MASK`): :data:`NORMAL`, :data:`SPECIAL` (NaN, I
 :data:`F_TRUNC` (the tooltip or popover has more), :data:`F_ESC` (escapes shown) and
 :data:`F_NUM` (a number text: :func:`fit_number` instead of an ellipsis).
 
+Milestone 5b (contract 4.2.7, 5.4): a ``"refused"`` column (a pandas column stored as pickles,
+never read) renders :data:`REFUSED_TEXT` ("not loaded") in the MUTED style, its tooltip says
+why, and Copy (and the CSV export) writes it as an empty field.
+
 References arrive resolved: the I/O thread replaces reference values with ``None`` and passes
 one record per cell (``core.refs.RefCell``; this module reads its fields duck-typed through
 :class:`RefLike`). Their target paths come from the UI's address cache as a mapping
@@ -68,6 +72,7 @@ __all__ = [
     "NORMAL",
     "NO_PATH",
     "PREVIEW_ELEMS",
+    "REFUSED_TEXT",
     "SEPARATORS",
     "SPECIAL",
     "STYLE_MASK",
@@ -115,6 +120,8 @@ FORMAT_PAUSE_S: Final = 0.0002
 SEPARATORS: Final[Mapping[str, str]] = MappingProxyType(
     {"comma": ",", "underscore": "_", "space": " ", "apostrophe": "'", "thin_space": "\u2009"}
 )
+#: Cells of a ``"refused"`` column: pandas pickles are never read (5.4).
+REFUSED_TEXT: Final = "not loaded"
 #: ``paths`` value of an address no link leads to (LOCATE found none).
 NO_PATH: Final = ""
 #: ``paths`` value of an address that cannot be located (background worker unavailable).
@@ -1017,6 +1024,11 @@ def _block_unsupported(values: _Arr, spec: ColumnSpec, ctx: _Ctx) -> _Block:
     return ["(not readable)"] * values.shape[0], bytearray([MUTED]) * values.shape[0]
 
 
+def _block_refused(values: _Arr, spec: ColumnSpec, ctx: _Ctx) -> _Block:
+    del spec, ctx
+    return [REFUSED_TEXT] * values.shape[0], bytearray([MUTED]) * values.shape[0]
+
+
 _BLOCKS: Final[Mapping[str, Callable[[_Arr, ColumnSpec, _Ctx], _Block]]] = {
     "float": _block_float,
     "int": _block_int,
@@ -1040,6 +1052,7 @@ _BLOCKS: Final[Mapping[str, Callable[[_Arr, ColumnSpec, _Ctx], _Block]]] = {
     "pickled": _block_pickled,
     "vlunicode": _block_vlunicode,
     "unsupported": _block_unsupported,
+    "refused": _block_refused,
 }
 
 
@@ -1144,6 +1157,8 @@ def format_cell(
         return _ref_cell(ref, path, located=True)
     elif kind == "unsupported":
         return "(not readable)", MUTED
+    elif kind == "refused":
+        return REFUSED_TEXT, MUTED
     lengths = None if length is None else np.array([length], dtype=np.int64)
     texts, styles = format_column(
         _one_array(value, spec),
@@ -1330,6 +1345,8 @@ def _tooltip_body(
         return format_value(text, None, max_chars=TOOLTIP_CHARS), [_plural(total, "character")]
     if kind == "pickled":
         return _PICKLE_TOOLTIP, [f"{_pickled_bytes(value, length):,} bytes"]
+    if kind == "refused":
+        return REFUSED_TEXT, [spec.tooltip]
     if kind == "opaque":
         data = bytes(value) if isinstance(value, np.void) else bytes(np.asarray(value).tobytes())
         return data[: TOOLTIP_CHARS // 2].hex(" ", -4), [f"{len(data):,} bytes"]
@@ -1540,6 +1557,8 @@ def _copy_slice(
         ]
     if kind == "pickled":
         return [f"<pickled object, {_pickled_bytes(e, None)} bytes>" for e in values.tolist()]
+    if kind == "refused":
+        return [""] * n
     if kind == "opaque":
         pacer.take(n)
         size = values.dtype.itemsize

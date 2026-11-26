@@ -6,9 +6,338 @@ cut, if anything, so nothing is left as a silent gap.
 
 ## [Unreleased]
 
+### Milestone 5b: Whole-file search, command palette, Settings and adapters
+
+The second part of Milestone 5 ("Breadth"); Milestone 5a is below.
+
+#### Added
+
+- **Whole-file search** (Edit > Search Whole File… ⇧⌘F / Ctrl+Shift+F; the row
+  "Search whole file for “q”" under the tree's filter field, or ⇧Return in the filter; the tree's
+  context menu): the **Search Results** pane under the tree (View > Show Search Results ⌥⌘4 /
+  Alt+4; hidden until first used, its height remembered) searches the whole file of the current
+  selection in the background worker, groups the tree has not loaded included, and lists the
+  results as they are found, at most 10 updates a second. Each row shows its kind's icon, the name
+  with the matched characters highlighted, the parent path and what matched. Link names are matched
+  case-insensitively as a substring, or as a glob when the query holds `*`, `?` or `[`; a query
+  holding `/` is matched against the whole path. The pane's Options menu (remembered, off at first)
+  also matches attribute names and fixed-length text attribute values of at most 4,096 bytes.
+- **Every hard link is a result**, so two links to one dataset are two results. Soft and external
+  links are found by their own names (" → soft link", " → external link") and never followed; the
+  search never opens another file. A link back to an ancestor (" (cycle)") and a group already
+  searched through another hard link (" (already searched)") are listed and not walked again, so
+  hard-link cycles never repeat. Groups of millions of links are searched in steps that resume at
+  the link reached; the search holds only link names (at most 4,096 levels deep, 16 MiB of walk
+  state and 100,000 recorded addresses of multiply-linked objects) and never reads a dataset value
+  or a variable-length attribute value.
+- Results are capped at 10,000 (or 8 MiB) with a banner asking to refine the search. Stop, Escape
+  or the task's Cancel ends a search at once and keeps its results; groups that cannot be read are
+  counted in a banner with Details and Copy; closing the file clears its results, and a refresh, a
+  change on disk or a worker restart ends the search with a message and Search Again, keeping its
+  results. Return or a click on a result selects it in the tree, loading groups and pages on the
+  way (a link deep in a group of millions included), and keeps the focus in the list, so Down and
+  Return walk through the results; the list's menu has Show in Tree and Copy Path, and Copy (⌘C /
+  Ctrl+C) copies the selected paths. Tree pages and other urgent background requests are answered
+  during a search (25.5 ms median while wide_group.h5 is searched).
+- **Command palette** (⌘K / Ctrl+K, View > Command Palette…, or the "Search commands and objects"
+  button at the right end of the toolbar): a panel inside the window with a query field and a
+  ranked list of every enabled menu command (with its menu, shortcut and check mark) and Open
+  Recent entry, and of every object name the tree has loaded in every open file (with its parent
+  path, and its file when several are open). Fuzzy matching ranks prefixes, word starts and
+  consecutive characters first; `>` lists commands only, and a leading `/` matches objects by their
+  paths. It is driven from the keyboard: arrows, Page Up/Down and Home/End move, Return runs the
+  command or selects the object in the tree, and Escape, ⌘K again or a click outside closes it and
+  gives the focus back. An empty query lists the session's last 8 picks, then every enabled
+  command. ⌘K / Ctrl+K also opens it from text fields, on Linux too, where Qt binds Ctrl+K to
+  deleting to the end of the line. Its work runs in turns of about 8 ms, so typing never waits: at
+  202,004 loaded names the first results appear 10-18 ms after a keystroke and "t" is fully ranked
+  in 66 ms.
+- **Settings dialog** (⌘, in the application menu on macOS, where TinyH5 gives the item Qt names
+  "Preferences..." the text "Settings…"; Edit > Settings…, Ctrl+, elsewhere; non-modal, one
+  window) with the pages General (theme), Memory (Automatic or a custom budget from
+  128 MB up to the larger of 512 MB and 75 % of this computer's memory, a warning above half of it,
+  and each account's limit and use), Cache (the plot cache's folder with Choose… and Use Default,
+  its size limit, its use and Clear Cache…), Data (number formats, and the prefetch: Off, 1, 2 or 4
+  screens), Plot (the density threshold and the histogram bins), Image (colormap, contrast, colour
+  bar), Export (format, row numbers, column names, folder) and Search (attribute matching). Every
+  value is validated, with its message under the field, and applied and stored when the field
+  commits it (Return, leaving the field, a toggle); Restore Defaults resets the page shown, and
+  values changed elsewhere (the theme, the Data menu, the search options, the plot's bins, the
+  image controls, the Export dialog) follow in the open dialog.
+- **Settings apply live.** A budget change re-splits the accounts at once, and the block cache, the
+  HDF5 chunk caches and the worker shrink to their new limits (2 GiB to 256 MB with 717 MiB of
+  block cache trimmed in 11 ms); the status bar's gauge follows. A lower cache limit evicts at
+  once, and 0 turns the disk cache off. A new cache folder is checked in the background (created,
+  probed for writing, its free space measured); the old folder's cache files are then deleted,
+  while files that running scans still write are kept and deleted once committed. Clear Cache… asks
+  first. A stored cache folder that is not available at start (an unmounted volume), or whose check
+  does not answer within 10 s, gives way to the default folder for the session with a notice.
+- **pandas tables** (`pandas.HDFStore` keys in fixed and table format, DataFrames and Series):
+  selecting a key's group shows the Data, Plot and Summary tabs for the whole frame as one table,
+  with the frame's column names (MultiIndex columns joined with " / "), its index as row labels
+  (integers, strings, or timestamps in their time zone), datetime and timedelta columns as times
+  and durations in their stored unit, categoricals by label (up to 4,096 categories), and columns
+  that pandas pickled as Python objects shown as "not loaded" with the reason (never read, never
+  unpickled). The table is read chunk-aligned from the frame's own datasets. Copy, Copy as Code (a
+  `pd.read_hdf` snippet), Export (CSV and NPY), Go to Row, column statistics and plots work on it,
+  values-block columns included, with the frame's column names in legends, readouts and statistics
+  and its index as the default X axis (a time axis for a datetime index). The tree's badge names
+  the key ("pandas DataFrame", "pandas Series" or "pandas table", then the count), and the raw
+  datasets stay in the tree, one click away. pandas' column-name lists, stored as protocol-0
+  pickles, are read by a decoder that accepts literal values only. A key that cannot be shown as a
+  table says why on its Summary ("Shown as raw HDF5: …").
+- **PyTables tables** (`CLASS=TABLE`): the header tooltips gain each column's PyTables name and
+  default (`FIELD_n_NAME`, `FIELD_n_FILL`) and "Indexed (…)" with the index's kind and optimisation
+  level; the Inspector and the Summary show "PyTables table · N rows · indexed: …". The raw columns
+  and their order are unchanged.
+- **NetCDF auxiliary coordinates** (CF `coordinates`): when the row dimension of a 1-D or 2-D
+  variable has no coordinate variable, a 1-D auxiliary coordinate of its length labels the rows, a
+  time-like one first (`axis` T, `standard_name` time or CF time `units`); every listed coordinate
+  is named in the header tooltip ("CF coordinates: …") and in the Inspector ("Coordinates", with
+  " · rows labelled by …"). A variable-length `coordinates` attribute is read by the worker, and
+  its labels arrive without reopening the grid.
+- Settings: `memory/budget_bytes` (0 is Automatic), `cache/dir`, `grid/prefetch_screens`,
+  `search/attr_names`, `search/attr_values`, `sidebar/search_sizes`, `sidebar/search_shown` and
+  `settings/page`; Milestone 4's `plot/density_threshold` and `plot/cache_cap_bytes` get their
+  controls.
+- 4 new actions (145 in all): Command Palette… (⌘K / Ctrl+K), Search Whole File… (⇧⌘F /
+  Ctrl+Shift+F), Show Search Results (⌥⌘4 / Alt+4) and Settings… (⌘, / Ctrl+,), checked
+  conflict-free on macOS, Windows and Linux; ⌘K and ⌘, are no longer reserved. The palette's and
+  the results pane's keys belong to them and are not window shortcuts.
+- Core: `core.linkwalk` (the resumable link walk of a whole file), `core.adapters` (pure: table
+  targets, the literal-only protocol-0 decoder, pandas table plans, CF coordinates) and
+  `core.tables` (plans and reads of a table through the Slicer); the Slicer resolves table targets
+  and keeps at most 64 plans within the memory budget. Services: the Qt-free `search_types`,
+  `search_scan`, `fuzzy`, `palette_types`, `preferences` (every setting's validation) and `tables`;
+  `SearchService`; the worker's step job `SEARCH`. UI: `ui/search/`, `ui/palette/`, `ui/settings/`.
+  Architecture rule R17: nothing under `tinyh5/` imports pandas, PyTables or a pickle loader, or
+  passes `allow_pickle=True`.
+- Fixtures: eight pandas variants in `pandas_store.h5` (time zones across a DST change, a table
+  without data columns, a categorical, a string index, a table-format Series, MultiIndex rows,
+  MultiIndex columns whose blocks are not in column order, an empty frame) and `/netcdf_dsg` in
+  `zoo.h5` (fixed- and variable-length auxiliary coordinates); +0.49 MB.
+- System tests: the responsiveness scenarios F1 (search while browsing, its tree pages served by
+  the worker that the search keeps busy), F2 (the palette at 200,000 loaded names), F3 (a live
+  budget change) and F4 (pandas tables); the robustness walk searches every ci file and opens every
+  pandas table's Data and Plot tabs with a small CSV export; the memory session gains step 11
+  "search whole file" (the worker's search memory back to 0 once it ends, by PING) and step 12
+  "pandas table" and checks that the worker grows by at most 64 MB. CI gains an optional
+  `perf-m5b` job.
+- Tests: **12,876 in CI's selection (12,868 passed, 6 skipped on this OS, 2 strict xfails)**, all
+  run as CI's three steps in the review run of 2026-11-26 (10,403, 2,437 and 28 passed; ui 13.5 min,
+  peak 1.08 GB). The final integration (2026-11-25) ran 12,314 of them as CI's three steps in 6.8 min (core, services,
+  fixtures, system), 12.0 min (ui) and 3.6 min (slow), peaking at 638, 758 and 704 MB (two ui tests
+  timed out while the Mac slept on battery and passed when run again), the 553 tests of the
+  integration cross-test files separately (2.1 min; 1,006 MB for the one that fills a block cache on
+  purpose) and its own 6 new tests in targeted runs. New: the link walk against an independent
+  oracle on every ci fixture and on random trees with cycles, soft and external links, plus a
+  4,100-level chain and seeded properties (a walk resumed at random points equals an uninterrupted
+  one); restart costs modelled up to 10^7 links; the protocol-0 decoder on every pickled attribute
+  of the fixtures, every refused opcode, hostile memo references and fuzzing; every pandas key read
+  through the Slicer equal to an h5py oracle, also in spawned processes; the palette's prefilter
+  never dropping a match (property) and its turns under 16 ms; the search, palette, Settings and
+  table views with their exact texts; the real worker's search, cancel and pages; cache moves while
+  scans write.
+- `scripts/measure_m5b.py` and the Milestone 5b section of `docs/PERFORMANCE.md`, measured on the
+  real services and widgets (macOS arm64, offscreen): whole-file searches of wide_group.h5 in
+  106 ms (target 1 s) and zoo.h5 in 91.7 ms (0.5 s; 142 ms with attribute names and values, 1 s); a
+  Stop answered by the worker in at most 32.1 ms (median per point; 200 ms); a tree page during a
+  search in 25.5 ms (50 ms); dense groups at 73,581 links/s (30,000); the palette's first results
+  9.85 ms after a keystroke at 202,004 names (50 ms), "t" ranked in 66.1 ms (250 ms) and its masks
+  complete in 194 ms (500 ms); a budget change from 2 GiB to 256 MB in 10.6 ms (50 ms); a
+  cache-folder move in 3.89 ms (500 ms); table plans in at most 5.31 ms (20 ms) and the first tiles
+  of `/fixed` and `/table` in 10.8 and 6.96 ms (300 ms). Three memory sessions with Milestone 5a's
+  steps peaked at 0.693-0.740 × the budget above their baselines (allowed 1.15). Old-style search
+  throughput through the worker and one palette turn missed their strict targets (*Known
+  limitations*).
+- Final integration (2026-11-25, alone on the machine, swap 3.4 of 5.0 GiB used, load
+  0.95-2.7): the strict responsiveness scenarios F1-F4, I1, I2, S1, E1 and P1-P6 three times each,
+  every limit met except Milestone 4's known P2 miss (118-124 ms against 100 ms). F1: first search
+  results painted within 175 ms of Return (300 ms), a Stop answered by the worker within 29.1 ms
+  (200 ms), tree pages asked during a search, all served by the busy worker, within 49.8 ms
+  (150 ms); F2: first results within 16.5 ms of each key at 202,004 names (50 ms), palette turns at
+  most 9.06 ms (16 ms); F3: `set_total` at most 0.54 ms, the gauge within 111 ms and the worker
+  within 123 ms; F4: first tiles within 60.6 ms (300 ms) and the first plot frame within 93.0 ms
+  (1,000 ms). The robustness walk passed. Three memory sessions with all twelve steps peaked at
+  0.635-0.721 × the budget above their baselines (allowed 1.15); the search stopped at 10,000
+  results after 11,261 links in 97-114 ms with the pane holding 1.68 MB, and the worker's search
+  memory was back at 0; the worker grew by 27.4-30.8 MB from step 1 to the end (64 MB allowed).
+  A 10-minute soak of searches and table reads through one worker: RSS slope −1.50 MB per minute
+  (+1 MB allowed). Measured in `docs/PERFORMANCE.md`, *Milestone 5b notes*.
+
+#### Changed from the specification
+
+- **A search covers one file**, the file of the current selection (the results header names it),
+  and a new search replaces the previous one; several files, a part of a file, regular expressions
+  and dataset values are not searched. It matches link names (substrings or globs; whole paths when
+  the query holds `/`); attribute names and short text values are matched only when asked.
+- **Results are capped at 10,000 matches (or 8 MiB)**, with a banner asking to refine the search.
+- **Every hard link is a result**: groups are walked once (PROMPT:
+  "hard-link cycles are never walked twice"), but each link to them is listed. Soft and external
+  links are found by their own names and never followed, so a dataset reachable only through one is
+  found by that link's name, not by its target's path.
+- **A search shows no percentage**: the number of links in a file is unknown until it is walked, so
+  the pane shows the links and groups searched so far.
+- **Attribute matching is opt-in** (the pane's Options, or the Search page of Settings) and reads
+  attribute names and fixed-length text values of at most 4,096 bytes holding one value;
+  variable-length text (h5py's default for `str` attributes) and numbers are not searched.
+- **Cancelling a search takes longer than 200 ms** (PROMPT 3) when it resumes deep in a large
+  old-style group: the cancel waits for the restart of that group's iteration, 0.2 µs per link
+  before the resume point (about 0.4 s at 2,000,000 links, 2 s at 10,000,000).
+- **The command palette searches loaded objects only** (like the tree's filter; its empty state
+  points to Search Whole File) and **lists enabled commands only** (disabled ones are left out, not
+  greyed). It is a panel inside the window, not a separate popup window, so it needs no input grab
+  and an input method's candidate window cannot close it.
+- **The Settings dialog applies each change as it is made** (no OK or Cancel; Restore Defaults per
+  page) and also holds the image, export and search defaults. The memory budget accepts 128 MB up
+  to the larger of 512 MB and 75 % of this computer's memory.
+- **Moving the cache folder deletes the old folder's cache files** (derived data); files of scans
+  running at the move are kept until they are committed, then deleted.
+- **pandas tables open on the key's group**; the raw datasets stay in the tree, so the raw view
+  needs no switch.
+- **Time zones that pandas stores as Python objects are shown as UTC** with the note "Times are
+  shown in UTC: pandas stored the time zone as a Python object."; the stored instants are UTC, so
+  the times are exact. pandas 3.1 stores every zone of a table-format column that way.
+- **A pandas MultiIndex row index, or an index stored as Python objects, is shown as row numbers**
+  with a note; MultiIndex columns are named by their levels joined with " / " (a missing level is
+  empty). A table-format frame with several index columns uses the first as row labels and shows
+  the others as columns.
+- **Columns that pandas pickled as Python objects are refused, not decoded**: CSV writes their
+  fields empty and NPY refuses them.
+- **Categorical labels are shown for at most 4,096 categories** of numbers or fixed-width strings;
+  larger or variable-length category sets show their codes with a note.
+- **Frames of more than 100,000 columns or 256 block datasets, frames whose label datasets exceed
+  4 MB, and key groups of more than 1,024 links are shown as raw HDF5**, and the Summary says why.
+- **PyTables tables are annotated, not reshaped**: their columns and order stay; PyTables
+  attributes other than `CLASS`, `FIELD_n_NAME`, `FIELD_n_FILL`, `NROWS` and the index group appear
+  only in the attribute list.
+- **Auxiliary coordinates label rows only** (not columns or sliders), and only 1-D ones; 2-D
+  auxiliary coordinates (curvilinear grids) are listed, not drawn. Coordinate variables (dimension
+  scales) stay the first choice.
+- **An idle worker is not recycled** (deferred since Milestone 2 for lack of a measured need): the
+  memory session checks that the worker grows by at most 64 MB (it grew by 27-31 MB), and a
+  10-minute soak of `measure_m5b.py` measures its growth rate (−1.50 MB per minute against the
+  +1 MB that would reopen the question).
+- Repeated or empty pandas column names are told apart by their position ("u", "u (2)",
+  "column (3)").
+- A pandas table without rows (pandas keeps one-value placeholder datasets for it) offers nothing
+  to plot and no statistics.
+- The lookup of a variable's CF coordinates makes at most 512 link checks and stops after 50 ms;
+  names still unresolved then label nothing (real files take about 1 ms).
+- The Plot tab's series panel lists the first 1,024 columns of a wider table; the grid's Plot
+  Column and Plot Selected reach every column.
+- Prefetch (Settings > Data) sets how many screens of rows are read ahead; columns keep
+  Milestone 3's one screen, and Off turns both off.
+- The budget field switches to Custom only when it was edited: leaving it untouched keeps
+  Automatic, while typing the value shown and pressing Return sets it as a custom budget.
+- Error states wrap long names and paths inside their text (with zero-width break points; Copy and
+  the accessible texts keep the original text, a label's own right-click Copy keeps the break
+  points), so a long path no longer widens a narrow panel.
+- The palette leaves the field it was opened from as it was (its selection, or an edit in the
+  breadcrumb). ⌘K pressed while the palette's list has the focus moves the focus to its field
+  without selecting the query.
+
+#### Fixed
+
+- A status-bar notice could vanish when a hover status tip arrived just after it (for example
+  "Open... (⌘O)" from the toolbar under the pointer when the Export Data dialog closed and a
+  small export finished within milliseconds): Qt hides the status bar's notice area while it shows
+  a tip, and the notice stayed hidden until the pointer moved; a tip that arrived just before a
+  notice was painted under it. A shown notice now keeps the message area and the tip is dropped,
+  whichever comes first; with no notice shown, the tips show as before. This made
+  `test_the_export_context_of_every_kind_of_grid` fail about half the time when run alone (since
+  Milestone 5a); three status-bar tests cover both orders.
+
+#### Deferred
+
+- Installers, file associations, the PyInstaller spec, signing, the performance report as a release
+  artifact and README screenshots: Milestone 6.
+- **Non-standard CF calendars** (`noleap`, `all_leap`, `360_day`, `julian`), which Milestone 3
+  deferred to "Milestone 5 with the adapters": not in Milestone 5b; such time variables still show
+  their numbers. They need dates that `datetime64` cannot hold ("2020-02-30" in `360_day`), so they
+  would be shown as text, not on a time axis; the user decides which milestone takes them.
+- Matching variable-length attribute values in a search: not in Milestone 5b. HDF5 cannot size such
+  a value before reading it; a bound by the file's size (searching them only in files under, say,
+  64 MiB) would make it safe.
+- Not planned: searching several files at once, a search scope narrower than the file (a
+  "this group" search would be cheap to add), regular-expression queries, searching dataset values,
+  and keeping settings anywhere but the INI file (no import or export).
+- Waiting for the user's decision: the Milestone 3 and 4 reviews, shortening `docs/ARCHITECTURE.md`
+  to two pages, the one-time CJK fallback-font pause, the 100,000-column copy pause, P2's strict
+  miss, the overlapping plot X ticks and Milestone 5a's known limits (the 256 MiB `/sparse`
+  worker-view refusal, one overview level, no overview disk cache, one CSV dialect); from
+  Milestone 5b, the worker's metadata cache during searches, memory messages that name the
+  Settings dialog, the 10,000-result cap, attribute matching
+  by default, UTC zones read from pickled metadata without unpickling, and grouping several links
+  to one dataset in the results.
+
+#### Known limitations
+
+- **Search throughput through the background worker.** Old-style (symbol-table) groups are searched
+  at about 120,000-130,000 links per second on this Mac, against strict targets of 200,000 for a
+  walk and 150,000 for a search with matches: the worker caps each file's metadata cache at 4 MiB,
+  which a large group's name heap outgrows (the same search in process runs at 218,000 links per
+  second with HDF5's default 32 MiB). Dense (new-style) groups are searched at about 60,000-80,000
+  links per second, because HDF5 looks up every object header by name, so a 2,000,000-link dense
+  group takes about half a minute. Raising the worker's cap during searches would trade worker
+  memory for speed; the user decides.
+- While a search walks deep in a large old-style group, a tree page or another urgent background
+  request can wait for one restart of that group's iteration (0.2 µs per link before the resume
+  point: about 0.4 s at 2,000,000 links) plus at most 50 ms of walking, so the search still
+  progresses under a stream of tree pages (at 400,000 links: 79.5 ms median, 97.8 ms at most).
+- In a single old-style group of more than about 15,000,000 links, a Stop that arrives during a
+  resume skip (then over 3 s) reaches the worker's 3 s kill: the worker restarts, and other
+  background jobs running then (an export, a plot scan) fail with the restart message.
+- Groups deeper than 4,096 levels are not entered (they are listed as unreadable: "more than 4,096
+  levels deep; not searched"), and a path query with a glob costs time in proportion to each path's
+  length.
+- Matching attribute names makes a search up to about 5 times slower, because every object is
+  opened (1.6 × on zoo.h5, 4.8 × on pandas_store.h5), and with text values up to 11 times;
+  variable-length attribute values are never searched.
+- The palette knows only the names the tree has loaded, and matches within the first 256 characters
+  of a name (with `/`, the last 256 characters of its parent path and the first 256 of the name).
+- Palette turns take 8 ms (median), but on this Mac under heavy swap one turn in about 1,100 took
+  13-17 ms (16.8 ms once against the strict 16 ms).
+- The first Plot of a pandas key (`/fixed` in the F4 scenario) pauses the window once for 55-59 ms,
+  within the 100 ms limit but over the 50 ms the scenarios report as stalls; the cause is not
+  identified.
+- A NetCDF auxiliary coordinate whose `axis`, `standard_name` or `units` is a variable-length
+  string is not recognised as time-like; the first listed coordinate labels the rows instead.
+- A pandas column whose labels are stored as variable-length strings, or a frame whose metadata
+  attributes exceed 1 MB (64 KiB per attribute), is shown as raw HDF5. A key group of more than
+  1,024 links is refused only after its links are counted: a hostile group of millions of links
+  holds the I/O thread for about 0.4 s, once per file version.
+- The PyTables "Table" row and the NetCDF "Coordinates" row appear once the Data tab's grid has
+  opened the dataset: a dataset shown first on its Summary tab gets them when Data is shown.
+- Memory messages still do not name the Settings dialog: the hint
+  "or raise the memory budget in Settings" is shown as the offer of a temporary raise (or left
+  out); the budget itself is changed on the Memory page.
+- On macOS the application menu's "Settings…" comes from a one-string translation of Qt's own
+  "Preferences..." (Qt 6.9.3 holds no other text for that item); it was checked through Qt's
+  translation call, not on a screen.
+- Cosmetic: the empty frame's integer column shows the placeholder's float64 type (0 rows); the
+  plot's X picker shows a pandas time column's stored type (`int64`) while its axis is a time axis.
+- A fixed pandas Series whose values and index are both pickled shows as a table of 0 rows rather
+  than a refusal (its raw datasets stay in the tree).
+- Moving the cache folder clears the old folder in one background job, as Clear Cache… clears the
+  current one (about 57 µs per file: 0.6 s for 10,000 files, while other background reads wait);
+  temporaries that a crashed worker left in an old cache folder stay there (at most one per scan
+  running at the move).
+- Conventions that are still being read when a granted raise, its end or Discard Result restarts a
+  grid view are not asked for again (from Milestone 3), so such a variable-length attribute (CF
+  `units`, `coordinates`) can stay unread until the dataset is selected again.
+- Every timing is from macOS arm64 (an 8 GB Apple M1), offscreen; the Linux `memory-cap` and
+  Windows `memory` CI jobs have still never run (no remote). Not verified: the palette with a real
+  input method typed by a person (the check sent Qt's input-method events), VoiceOver on the search
+  pane, the palette and the Settings dialog, and the shortcuts as key events from the operating
+  system.
+- Architecture rule R17 checks spellings, not behaviour: dynamic forms such as
+  `sys.modules["pickle"].loads` or a computed `importlib.import_module` name would pass it (none
+  occurs in the code).
+
 ### Milestone 5a: Image view, column statistics and data export
 
-Milestone 5 ("Breadth") is built in two parts: 5a, below, and 5b (see *Deferred*).
+Milestone 5 ("Breadth") is built in two parts: 5a, below, and 5b (above).
 
 #### Added
 
@@ -191,9 +520,10 @@ Milestone 5 ("Breadth") is built in two parts: 5a, below, and 5b (see *Deferred*
 
 - Milestone 5b: whole-file search, the command palette (⌘K / Ctrl+K stays reserved), the Settings
   dialog (⌘, stays reserved: memory budget, cache folder and cap, density threshold, image
-  defaults) and the pandas, PyTables and NetCDF adapters.
+  defaults) and the pandas, PyTables and NetCDF adapters (delivered in Milestone 5b, above).
 - Recycling an idle worker (moved from Milestone 4): still no measured need (the worker's
-  footprint stayed at 67-68 MB through Milestone 4's memory session); Milestone 5b decides.
+  footprint stayed at 67-68 MB through Milestone 4's memory session); Milestone 5b decides
+  (decided there: not built).
 - Installers, file associations, the PyInstaller spec and signing: Milestone 6.
 - The Milestone 3 and 4 reviews, shortening `docs/ARCHITECTURE.md` to two pages, the one-time CJK
   fallback-font pause, the 100,000-column copy pause, P2's strict miss and the overlapping plot X

@@ -31,7 +31,16 @@ registry actions only; the 6.3 enablement table over a matrix of image contexts;
 values and checked states; the shortcut check of ``$M5/probes/sh1_shortcuts.py`` folded in (0
 problems on darwin, win32 and linux for the 11 new shortcuts, and no image key of 6.4 is a window
 sequence) [SH1], also on a real ``ImageCanvas``: a focused canvas takes the ``ShortcutOverride``
-of no window sequence, so every menu key reaches its action while it has focus."""
+of no window sequence, so every menu key reaches its action while it has focus.
+
+Milestone 5b (section 6, 8.2 "test_actions.py"): ``EXPECTED`` gains 6.1's four actions with
+shortcuts (Command Palette…, Search Whole File…, Show Search Results, Settings…): 145 actions;
+``RESERVED_LATER`` is empty, ``MAC_RESERVED`` keeps ⌘, with Settings… as its one permitted owner;
+Settings… has ``PreferencesRole`` on darwin only; the menus of 6.2 (View: Command Palette…
+first, Show Search Results after Toggle Inspector; Edit: Search Whole File… after Filter Tree,
+Settings… last after a separator; the tree's context menu: Search Whole File… after Copy Path);
+the 6.3 enablement (``search_focus``, ``search_selection``); the shortcut check of
+``$P5B/sh2_shortcuts.py`` folded in (0 problems on darwin, win32 and linux) [SH2]."""
 
 from __future__ import annotations
 
@@ -60,6 +69,7 @@ from tinyh5.services.settings import (
     DEFAULT_IMAGE_COLORBAR,
     DEFAULT_IMAGE_COLORMAP,
     DEFAULT_IMAGE_CONTRAST,
+    DEFAULT_SEARCH_SHOWN,
     DEFAULT_STATS_PANE,
     FLOAT_DECIMALS_MAX,
 )
@@ -236,6 +246,11 @@ MAC: dict[str, tuple[str, ...]] = {
     "image.contrast_visible": (),
     "image.contrast_custom": (),
     "image.square_pixels": (),
+    # Milestone 5b, 6.1
+    "view.command_palette": ("Ctrl+K",),
+    "edit.search_file": ("Ctrl+Shift+F",),
+    "view.search_results": ("Ctrl+Alt+4",),
+    "edit.settings": ("Ctrl+,",),
 }
 OTHER: dict[str, tuple[str, ...]] = {
     **MAC,
@@ -298,6 +313,8 @@ OTHER: dict[str, tuple[str, ...]] = {
     "image.show_in_data": ("Ctrl+Shift+Return",),
     "image.export_png": ("Ctrl+Shift+I",),
     "image.cycle_complex": ("Alt+Shift+Q",),
+    # Milestone 5b, 6.1
+    "view.search_results": ("Alt+4",),
 }
 #: The 21 actions M3 adds with a shortcut (6.1, without the changed edit.copy/edit.copy_code,
 #: the renamed view.focus_center and the exempt radios): what shortcuts_rev.py checked [V7].
@@ -458,6 +475,22 @@ M5A_TEXTS = {
 }
 #: The checkable M5a actions (6.1), radios and Square Pixels included.
 M5A_CHECKABLE = ("view.column_stats", "image.colorbar", *M5A_EXEMPT)
+#: The four actions 5b adds, all with a shortcut (6.1): what sh2_shortcuts.py checked [SH2].
+M5B_SHORTCUT_IDS = (
+    "view.command_palette",
+    "edit.search_file",
+    "view.search_results",
+    "edit.settings",
+)
+#: 6.1's menu texts of the 5b actions.
+M5B_TEXTS = {
+    "view.command_palette": "Command Palette…",
+    "edit.search_file": "Search Whole File…",
+    "view.search_results": "Show Search Results",
+    "edit.settings": "Settings…",
+}
+#: The checkable 5b action (6.1; the window persists it as ``sidebar/search_shown``).
+M5B_CHECKABLE = ("view.search_results",)
 #: The Number Format radio ids of 6.1, in menu order.
 FORMAT_IDS = (
     "data.float_auto",
@@ -624,13 +657,15 @@ def test_every_action_has_a_shortcut_unless_exempt(
 def test_reserved_keys_stay_unbound(
     registry_for: Callable[[str], ActionRegistry], platform: str
 ) -> None:
-    """Ctrl/Cmd+K (palette, M5), Cmd+, (Settings, M5); Backspace is deliberately not Back;
-    Ctrl+F4, Ctrl+Ins, Alt+Enter and Shift+Backspace are not used. Ctrl/Cmd+G, reserved in M2,
-    is Go to Row now (M3 6.1)."""
+    """Backspace is deliberately not Back; Ctrl+F4, Ctrl+Ins, Alt+Enter and Shift+Backspace are
+    not used. Ctrl/Cmd+G, reserved in M2, is Go to Row now (M3 6.1); Ctrl/Cmd+K and Cmd+,,
+    reserved since M2 for the palette and Settings, are theirs now (5b 6.1)."""
     registry = registry_for(platform)
     bound = {s for a in registry.all().values() for s in shortcuts(a)}
-    for seq in ("Ctrl+K", "Ctrl+,", "Backspace", "Ctrl+F4", "Ctrl+Ins", "Alt+Return"):
+    for seq in ("Backspace", "Ctrl+F4", "Ctrl+Ins", "Alt+Return"):
         assert portable(seq) not in bound, seq
+    assert shortcuts(registry.action("view.command_palette")) == [portable("Ctrl+K")]
+    assert shortcuts(registry.action("edit.settings")) == [portable("Ctrl+,")]
     assert portable("Shift+Backspace") not in bound
     assert shortcuts(registry.action("data.goto_row")) == [portable("Ctrl+G")]
 
@@ -650,6 +685,12 @@ def test_contexts_roles_tooltips_and_texts(
         role = {
             "file.quit": QAction.MenuRole.QuitRole,
             "help.about": QAction.MenuRole.AboutRole,
+            # 5b 6.1: the TinyH5 menu's Settings… on macOS only
+            "edit.settings": (
+                QAction.MenuRole.PreferencesRole
+                if platform == "darwin"
+                else QAction.MenuRole.NoRole
+            ),
         }.get(action_id, QAction.MenuRole.NoRole)
         assert action.menuRole() == role, action_id
         assert action.objectName() == action_id
@@ -691,6 +732,13 @@ def test_mac_menus_show_command_symbols(registry_for: Callable[[str], ActionRegi
     assert registry.action("image.cycle_colormap").shortcut().toString(native) == "⌥⇧⌘K"
     assert registry.action("image.export_png").shortcut().toString(native) == "⌥⇧⌘I"
     assert registry.action("image.square_pixels").toolTip() == "Square Pixels"  # exempt
+    # 5b 6.1 (8.2: native shortcut text, "⇧⌘F" on darwin)
+    assert registry.action("edit.search_file").shortcut().toString(native) == "⇧⌘F"
+    assert registry.action("view.command_palette").shortcut().toString(native) == "⌘K"
+    assert registry.action("view.search_results").shortcut().toString(native) == "⌥⌘4"
+    assert registry.action("edit.settings").shortcut().toString(native) == "⌘,"
+    assert registry.action("view.command_palette").toolTip() == "Command Palette… (⌘K)"
+    assert registry.action("edit.settings").toolTip() == "Settings… (⌘,)"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -749,10 +797,13 @@ def test_theme_items_are_an_exclusive_radio_group(
         *DATA_FORMAT_IDS,
         *M4_CHECKABLE,
         *M5A_CHECKABLE,
+        *M5B_CHECKABLE,
     ):
         assert registry.action(action_id).isCheckable(), action_id
-    unchecked = (set(M4_SHORTCUT_IDS) - set(M4_CHECKABLE)) | (
-        set(M5A_SHORTCUT_IDS) - set(M5A_CHECKABLE)
+    unchecked = (
+        (set(M4_SHORTCUT_IDS) - set(M4_CHECKABLE))
+        | (set(M5A_SHORTCUT_IDS) - set(M5A_CHECKABLE))
+        | (set(M5B_SHORTCUT_IDS) - set(M5B_CHECKABLE))
     )
     assert not any(registry.action(i).isCheckable() for i in unchecked)
 
@@ -815,6 +866,7 @@ CONTEXT_ENTRIES: dict[Kind, list[str]] = {
         "tree.toggle",
         "edit.copy_name",
         "edit.copy_path",
+        "edit.search_file",  # 5b 6.2: after Copy Path
         "edit.copy_code",
         "file.refresh",
         "file.reveal",
@@ -827,15 +879,29 @@ CONTEXT_ENTRIES: dict[Kind, list[str]] = {
         "tree.toggle",
         "edit.copy_name",
         "edit.copy_path",
+        "edit.search_file",  # 5b 6.2: after Copy Path
         "edit.copy_code",
         "view.collapse_all",
     ],
-    Kind.DATASET: ["edit.copy_name", "edit.copy_path", "edit.copy_code", "view.collapse_all"],
-    Kind.DATATYPE: ["edit.copy_name", "edit.copy_path", "edit.copy_code", "view.collapse_all"],
+    Kind.DATASET: [
+        "edit.copy_name",
+        "edit.copy_path",
+        "edit.search_file",
+        "edit.copy_code",
+        "view.collapse_all",
+    ],
+    Kind.DATATYPE: [
+        "edit.copy_name",
+        "edit.copy_path",
+        "edit.search_file",
+        "edit.copy_code",
+        "view.collapse_all",
+    ],
     Kind.SOFT: [
         "go.target",
         "edit.copy_name",
         "edit.copy_path",
+        "edit.search_file",  # 5b 6.2: after Copy Path
         "edit.copy_code",
         "view.collapse_all",
     ],
@@ -844,13 +910,38 @@ CONTEXT_ENTRIES: dict[Kind, list[str]] = {
         "file.open_target",
         "edit.copy_name",
         "edit.copy_path",
+        "edit.search_file",  # 5b 6.2: after Copy Path
         "edit.copy_code",
         "view.collapse_all",
     ],
-    Kind.BROKEN: ["edit.copy_name", "edit.copy_path", "edit.copy_code", "view.collapse_all"],
-    Kind.USER_LINK: ["edit.copy_name", "edit.copy_path", "edit.copy_code", "view.collapse_all"],
-    Kind.CYCLE: ["edit.copy_name", "edit.copy_path", "edit.copy_code", "view.collapse_all"],
-    Kind.UNKNOWN: ["edit.copy_name", "edit.copy_path", "edit.copy_code", "view.collapse_all"],
+    Kind.BROKEN: [
+        "edit.copy_name",
+        "edit.copy_path",
+        "edit.search_file",
+        "edit.copy_code",
+        "view.collapse_all",
+    ],
+    Kind.USER_LINK: [
+        "edit.copy_name",
+        "edit.copy_path",
+        "edit.search_file",
+        "edit.copy_code",
+        "view.collapse_all",
+    ],
+    Kind.CYCLE: [
+        "edit.copy_name",
+        "edit.copy_path",
+        "edit.search_file",
+        "edit.copy_code",
+        "view.collapse_all",
+    ],
+    Kind.UNKNOWN: [
+        "edit.copy_name",
+        "edit.copy_path",
+        "edit.search_file",
+        "edit.copy_code",
+        "view.collapse_all",
+    ],
     Kind.MORE_BEFORE: ["tree.activate"],
     Kind.MORE_AFTER: ["tree.activate"],
 }
@@ -987,13 +1078,28 @@ def expected_image_enabled(action_id: str, ctx: ActionContext) -> bool | None:
     return rules.get(action_id)
 
 
+def expected_search_enabled(action_id: str, ctx: ActionContext) -> bool | None:
+    """5b 6.3's enablement table for the actions 5b adds, written out again; ``None`` for an
+    action it does not name (Copy's widening is in :func:`expected_enabled`)."""
+    rules: dict[str, bool] = {
+        "view.command_palette": True,
+        "view.search_results": True,
+        "edit.settings": True,
+        "edit.search_file": ctx.files >= 1,  # _NEEDS_FILES
+    }
+    return rules.get(action_id)
+
+
 def expected_enabled(action_id: str, ctx: ActionContext) -> bool:
-    """The enablement table of M2 4.16, M3 4.7 and M4 4.5.4, written out again (the test is
-    the arbiter of the implementation's table)."""
+    """The enablement table of M2 4.16, M3 4.7, M4 4.5.4, M5a 6.3 and 5b 6.3, written out again
+    (the test is the arbiter of the implementation's table)."""
     sel = ctx.selected
     kind = sel.kind if sel is not None else None
     more = kind in (Kind.MORE_BEFORE, Kind.MORE_AFTER)
     row_of_open = sel is not None and ctx.file_open and not more
+    search = expected_search_enabled(action_id, ctx)
+    if search is not None:
+        return search
     image = expected_image_enabled(action_id, ctx)
     if image is not None:
         return image
@@ -1030,7 +1136,8 @@ def expected_enabled(action_id: str, ctx: ActionContext) -> bool:
     if action_id == "data.time_as_number":
         return ctx.grid_time_column
     if action_id == "edit.copy":  # M2 rule, or the grid has focus, or the plot's selection (M4),
-        # or the focused image's selected pixel, or the focused statistics pane (M5a 6.3)
+        # or the focused image's selected pixel, or the focused statistics pane (M5a 6.3), or the
+        # selected results of the focused search results list (5b 6.3)
         return (
             ctx.text_focus
             or sel is not None
@@ -1038,6 +1145,7 @@ def expected_enabled(action_id: str, ctx: ActionContext) -> bool:
             or (ctx.plot_focus and (ctx.plot_point or ctx.plot_bin))
             or (ctx.image_focus and ctx.image_pixel)
             or ctx.stats_focus
+            or (ctx.search_focus and ctx.search_selection)
         )
     if action_id == "edit.copy_code":  # M2 rule or the Data tab shows a grid
         return row_of_open or ctx.grid_shown
@@ -1444,13 +1552,19 @@ def test_data_menu_follows_section_6_1(
         "data.select_all",
         "-",
         "edit.filter",
+        "edit.search_file",  # 5b 6.2: after Filter Tree
         "edit.goto_path",
+        "-",
+        "edit.settings",  # 5b 6.2: last, after a separator
     ]
     assert menu_ids(submenu(bar, "menuGo"))[-2:] == ["-", "data.goto_row"]
     view = menu_ids(submenu(bar, "menuView"))
-    assert view[:11] == [  # M4 4.5.4: Show Plot after Show Data, Show Data Below Plot after it
+    assert view[:14] == [  # M4 4.5.4: Show Plot after Show Data, Show Data Below Plot after it
+        "view.command_palette",  # 5b 6.2: first, then a separator
+        "-",
         "view.sidebar",
         "view.inspector",
+        "view.search_results",  # 5b 6.2: after Show Inspector
         "-",
         "view.center_data",
         "view.center_plot",
@@ -1887,8 +2001,12 @@ def test_m3_shortcuts_pass_the_os_and_layout_checks(
     assert all(i not in M3_SHORTCUT_IDS for i in takeovers.values())  # M3 adds no grid key
 
 
-#: Reserved for later milestones (M5 command palette ⌘K / Ctrl+K, M5 Settings ⌘,) [RV3].
-RESERVED_LATER = ("Ctrl+K", "Ctrl+,")
+#: Reserved for later milestones: none since 5b, whose command palette (⌘K / Ctrl+K) and Settings
+#: (⌘, / Ctrl+,) took the two sequences M2-M5a kept free [RV3][SH2].
+RESERVED_LATER: tuple[str, ...] = ()
+#: OS-reserved sequences an action may own because the OS reserves them for exactly it: macOS
+#: keeps ⌘, for an app's Settings… (5b 6.1) [SH2].
+RESERVED_OWNERS: dict[str, dict[str, str]] = {"darwin": {"Ctrl+,": "edit.settings"}}
 #: Keys the plot view handles itself while it has focus (6.2), and the series list's Delete and
 #: Backspace (rule 0.20, rv03_shortcuts.py's PLOT_KEYS).
 PLOT_KEYS = (
@@ -1910,6 +2028,7 @@ def _shortcut_problems(
     problem too (the grid takes over M2's override list only)."""
     reserved = {portable(r) for r in RESERVED[platform]}
     later = {portable(r) for r in RESERVED_LATER}
+    permitted = {portable(k): v for k, v in RESERVED_OWNERS.get(platform, {}).items()}
     grid = grid_keys()
     owners: dict[str, list[str]] = {}
     for action_id, action in registry.all().items():
@@ -1925,7 +2044,7 @@ def _shortcut_problems(
                 problems.append(f"{action_id} does not parse")
             if len(owners[seq]) > 1:
                 problems.append(f"{action_id} {seq} collides with {owners[seq]}")
-            if seq in reserved:
+            if seq in reserved and permitted.get(seq) != action_id:
                 problems.append(f"{action_id} {seq} is reserved by the OS")
             if seq in later:
                 problems.append(f"{action_id} {seq} is reserved for a later milestone")
@@ -1959,7 +2078,7 @@ def test_m4_shortcuts_pass_the_os_and_layout_checks(
     and linux; only Zoom In and Zoom Out use layout-dependent punctuation (11.2); no menu
     sequence is a grid key beyond M3's override list."""
     registry = registry_for(platform)
-    assert len(ACTION_IDS) == 89 + len(M4_SHORTCUT_IDS) + len(M4_EXEMPT) + 20 == 141
+    assert len(ACTION_IDS) == 89 + len(M4_SHORTCUT_IDS) + len(M4_EXEMPT) + 20 + 4 == 145
     assert _shortcut_problems(registry, platform) == []
     punctuation = sorted(
         action_id
@@ -2031,7 +2150,7 @@ def test_m5a_shortcuts_pass_the_os_and_layout_checks(
     plot key; no image key of 6.4 is a window sequence; 0 problems on each platform. The M5a
     actions add no layout-dependent punctuation and nothing to the grid's override list."""
     registry = registry_for(platform)
-    assert len(ACTION_IDS) == 121 + len(M5A_SHORTCUT_IDS) + len(M5A_EXEMPT) == 141
+    assert len(ACTION_IDS) == 121 + len(M5A_SHORTCUT_IDS) + len(M5A_EXEMPT) + 4 == 145
     assert len([i for i in ACTION_IDS if i in SHORTCUT_EXEMPT]) == 9 + 29 + 9 + 5 == 52
     assert _shortcut_problems(registry, platform, M5A_SHORTCUT_IDS) == []
     assert _image_key_problems(registry) == []
@@ -2680,3 +2799,185 @@ def test_menu_key_and_shift_f10_open_the_context_menu(
     assert abs(menu.pos().x() - max(anchor.x(), left)) <= 2
     assert abs(menu.pos().y() - anchor.y()) <= 2
     menu.close()
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5b: the four actions of 6.1, the menus of 6.2, the enablement of 6.3 and the shortcut
+# check of sh2_shortcuts.py [SH2]
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_m5b_shortcuts_pass_the_os_and_layout_checks(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """sh2_shortcuts.py folded in [SH2]: the four 5b actions against the live table (145
+    actions): no collision, no OS-reserved sequence (⌘, is macOS's own Settings… key, owned by
+    ``edit.settings`` only), no later-reserved one left, no Ctrl+Alt on Windows/Linux, no
+    shifted digit, no plain key, no macOS Zoom key, no grid or plot key; no image key is a
+    window sequence; 0 problems on each platform. The grid's override list is unchanged."""
+    registry = registry_for(platform)
+    assert len(ACTION_IDS) == 141 + len(M5B_SHORTCUT_IDS) == 145
+    assert len([i for i in ACTION_IDS if i in SHORTCUT_EXEMPT]) == 52  # 5b adds no exempt id
+    assert RESERVED_LATER == ()
+    assert _shortcut_problems(registry, platform, M5B_SHORTCUT_IDS) == []
+    assert _image_key_problems(registry) == []
+    for action_id in M5B_SHORTCUT_IDS:
+        seqs = shortcuts(registry.action(action_id))
+        assert len(seqs) == 1, (action_id, seqs)
+        assert seqs == [portable(s) for s in EXPECTED[platform][action_id]]
+        assert registry.action(action_id).text() == M5B_TEXTS[action_id]
+    # ⌘, stays in macOS's reserved list, with Settings… its one permitted owner (6.1)
+    assert ("Ctrl+," in MAC_RESERVED) is True
+    assert RESERVED_OWNERS == {"darwin": {"Ctrl+,": "edit.settings"}}
+    takeovers = {
+        seq: action_id for seq, action_id in menu_sequences(registry).items() if seq in grid_keys()
+    }
+    assert takeovers == {portable(k): v for k, v in GRID_OVERRIDES[platform].items()}
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_the_m5b_shortcut_check_finds_planted_problems(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """The folded SH2 check is not vacuous: a collision, an OS-reserved sequence, AltGr (a
+    macOS Zoom key there) and a grid key on the 5b actions are each reported, and ⌘, owned by
+    anything but Settings… is reserved on macOS."""
+    registry = registry_for(platform)
+    planted = {
+        "view.command_palette": "Ctrl+O",  # collides with file.open
+        "view.search_results": RESERVED[platform][0],
+        "edit.search_file": "Shift+PgDown",  # the grid extends its selection with it
+        "edit.settings": "Ctrl+Alt+K" if platform != "darwin" else "Ctrl+Alt+=",
+    }
+    for action_id, seq in planted.items():
+        registry.action(action_id).setShortcuts([QKeySequence(seq)])
+    problems = _shortcut_problems(registry, platform, M5B_SHORTCUT_IDS)
+    for action_id in planted:
+        assert any(p.startswith(action_id) for p in problems), (action_id, problems)
+    registry.action("view.command_palette").setShortcuts([QKeySequence("Ctrl+,")])
+    problems = _shortcut_problems(registry, platform, M5B_SHORTCUT_IDS)
+    reserved = f"view.command_palette {portable('Ctrl+,')} is reserved by the OS"
+    assert (reserved in problems) == (platform == "darwin"), problems
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_m5b_menus_follow_section_6_2(
+    registry_for: Callable[[str], ActionRegistry], host: QMainWindow, platform: str
+) -> None:
+    """View: Command Palette… first and a separator, Show Search Results after Toggle
+    Inspector; Edit: Search Whole File… after Filter Tree, Settings… last after a separator
+    (``PreferencesRole`` on darwin only: cocoa moves it to the TinyH5 menu); the tree's context
+    menu: Search Whole File… after Copy Path for every row of an open file. Show Search Results
+    is checkable and starts unchecked (``DEFAULT_SEARCH_SHOWN``); the others are not."""
+    registry = registry_for(platform)
+    bar = registry.build_menu_bar(host)
+    view = menu_ids(submenu(bar, "menuView"))
+    assert view[:6] == [
+        "view.command_palette",
+        "-",
+        "view.sidebar",
+        "view.inspector",
+        "view.search_results",
+        "-",
+    ]
+    edit = menu_ids(submenu(bar, "menuEdit"))
+    assert edit[edit.index("edit.filter") :] == [
+        "edit.filter",
+        "edit.search_file",
+        "edit.goto_path",
+        "-",
+        "edit.settings",
+    ]
+    settings = registry.action("edit.settings")
+    want = QAction.MenuRole.PreferencesRole if platform == "darwin" else QAction.MenuRole.NoRole
+    assert settings.menuRole() == want
+    roles = {
+        action_id: action.menuRole()
+        for action_id, action in registry.all().items()
+        if action.menuRole() != QAction.MenuRole.NoRole
+    }
+    expected_roles = {
+        "file.quit": QAction.MenuRole.QuitRole,
+        "help.about": QAction.MenuRole.AboutRole,
+    }
+    if platform == "darwin":
+        expected_roles["edit.settings"] = QAction.MenuRole.PreferencesRole
+    assert roles == expected_roles
+    results = registry.action("view.search_results")
+    assert results.isCheckable()
+    assert results.isChecked() is DEFAULT_SEARCH_SHOWN is False
+    for action_id in ("view.command_palette", "edit.search_file", "edit.settings"):
+        assert not registry.action(action_id).isCheckable(), action_id
+    for kind in (Kind.FILE, Kind.GROUP, Kind.DATASET, Kind.SOFT, Kind.EXTERNAL, Kind.CYCLE):
+        ref = ref_of(kind)
+        registry.update_state(context(selected=ref, file_open=True, files=1))
+        menu = registry.context_menu(ref, host)
+        try:
+            ids = [a.objectName() for a in walk_menu(menu)]
+            at = ids.index("edit.copy_path")
+            assert ids[at + 1] == "edit.search_file", (kind, ids)
+            assert registry.action("edit.search_file").isEnabled()
+        finally:
+            shiboken6.delete(menu)
+    for kind in (Kind.FILE_OPENING, Kind.FILE_ERROR, Kind.MORE_AFTER):
+        menu = registry.context_menu(ref_of(kind), host)
+        try:
+            assert "edit.search_file" not in [a.objectName() for a in walk_menu(menu)], kind
+        finally:
+            shiboken6.delete(menu)
+
+
+SEARCH_FLAGS = (
+    "search_focus",
+    "search_selection",
+    "text_focus",
+    "grid_focus",
+    "plot_focus",
+    "plot_point",
+    "image_focus",
+    "image_pixel",
+    "stats_focus",
+)
+
+
+def search_matrix() -> Iterator[ActionContext]:
+    """5b's two fields with every Copy flag of M3-M5a, over the file counts 0, 1 and 3 and a
+    few tree selections: the full product of the nine flags (512 contexts) per selection and
+    count."""
+    selections: list[RowRef | None] = [None, ref_of(Kind.DATASET)]
+    for sel, files in itertools.product(selections, (0, 1, 3)):
+        for bits in itertools.product((False, True), repeat=len(SEARCH_FLAGS)):
+            fields = dict(zip(SEARCH_FLAGS, bits, strict=True))
+            yield context(selected=sel, file_open=sel is not None, files=files, **fields)
+
+
+@pytest.mark.parametrize("platform", PLATFORMS)
+def test_enablement_table_of_the_search_fields(
+    registry_for: Callable[[str], ActionRegistry], platform: str
+) -> None:
+    """5b 6.3 over the search matrix, every action checked against the full table (M2-M5b);
+    the corners spelled out: the palette, Show Search Results and Settings… are always enabled,
+    Search Whole File… needs an open file, and Copy is enabled by the focused results list only
+    while a result is selected."""
+    registry = registry_for(platform)
+    checked = 0
+    for ctx in search_matrix():
+        registry.update_state(ctx)
+        for action_id, action in registry.all().items():
+            assert action.isEnabled() == expected_enabled(action_id, ctx), (action_id, ctx)
+            checked += 1
+    assert checked > 400_000
+    a = registry.action
+    registry.update_state(context())
+    for action_id in ("view.command_palette", "view.search_results", "edit.settings"):
+        assert a(action_id).isEnabled(), action_id
+    assert not a("edit.search_file").isEnabled()
+    registry.update_state(context(files=1))
+    assert a("edit.search_file").isEnabled()
+    registry.update_state(context(search_focus=True))
+    assert not a("edit.copy").isEnabled()
+    registry.update_state(context(search_selection=True))
+    assert not a("edit.copy").isEnabled()
+    registry.update_state(context(search_focus=True, search_selection=True))
+    assert a("edit.copy").isEnabled()
+    defaults = ActionContext(None, False, None, 0, 0, 0, False, False, False, False)
+    assert (defaults.search_focus, defaults.search_selection) == (False, False)

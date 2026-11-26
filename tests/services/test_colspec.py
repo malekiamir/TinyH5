@@ -1,7 +1,8 @@
 """``services.colspec``: the renderer kind of every column of every ci fixture (a golden table),
 the pandas / PyTables / CF markers, the default widths of contract 5.2, pending and unreadable
 conventions, "Show Times as Numbers", header texts and tooltips, fill values, and the cost of
-the 2,340-field compound's specs."""
+the 2,340-field compound's specs. Milestone 5b (W1-D, contract 4.1.5): ``element_spec`` of an
+array member's element and ``index_kind`` typing a pandas ``table``'s index."""
 
 from __future__ import annotations
 
@@ -36,8 +37,10 @@ from tinyh5.services.colspec import (
     column_specs,
     column_width,
     convention_names,
+    element_spec,
     scale_spec,
 )
+from tinyh5.services.plot_axes import plottable
 
 # ---------------------------------------------------------------------------- golden table
 #: Kinds of the columns of every dataset (runs written ``kind*count``), then their default
@@ -130,6 +133,12 @@ ZOO_GOLDEN: Mapping[str, tuple[str, str]] = {
     "/netcdf/temperature": ("float", "19"),
     "/netcdf/time": ("cf_time", "26"),
     "/netcdf/time_bnds": ("float", "24"),
+    "/netcdf_dsg/lat": ("float", "19"),
+    "/netcdf_dsg/lon": ("float", "19"),
+    "/netcdf_dsg/obs": ("float", "19"),
+    "/netcdf_dsg/pressure": ("float", "19"),
+    "/netcdf_dsg/temperature": ("float", "19"),
+    "/netcdf_dsg/time": ("cf_time", "26"),
     "/shapes/compound_2d": ("int,float,text", "11,24,8"),
     "/shapes/five_d": ("int", "6"),
     "/shapes/null_f4": ("float", "19"),
@@ -182,6 +191,59 @@ PANDAS_GOLDEN: Mapping[str, tuple[str, str]] = {
     "/series/index": ("int", "20"),
     "/series/values": ("float", "24"),
     "/table/table": ("int*2,float,bool,pandas_datetime,text", "20*2,24,5,29,8"),
+    # Milestone 5b's /variants (before the table adapters); index_kind types the index (W1-D)
+    "/variants/blocks_table/table": ("pandas_datetime,array*6", "26,32*6"),
+    "/variants/cat_table/meta/cat/meta/table": ("int,text", "20,4"),
+    "/variants/cat_table/table": ("int*3", "20*2,4"),
+    "/variants/empty_fixed/axis0": ("text", "1"),
+    "/variants/empty_fixed/axis1": ("float", "24"),
+    "/variants/empty_fixed/block0_items": ("text", "1"),
+    "/variants/empty_fixed/block0_values": ("float", "24"),
+    "/variants/empty_fixed/block1_items": ("text", "1"),
+    "/variants/empty_fixed/block1_values": ("float", "24"),
+    "/variants/multicol_fixed/axis0_label0": ("int", "4"),
+    "/variants/multicol_fixed/axis0_label1": ("int", "4"),
+    "/variants/multicol_fixed/axis0_level0": ("text", "1"),
+    "/variants/multicol_fixed/axis0_level1": ("text", "1"),
+    "/variants/multicol_fixed/axis1": ("int", "20"),
+    "/variants/multicol_fixed/block0_items_label0": ("int", "4"),
+    "/variants/multicol_fixed/block0_items_label1": ("int", "4"),
+    "/variants/multicol_fixed/block0_items_level0": ("text", "1"),
+    "/variants/multicol_fixed/block0_items_level1": ("text", "1"),
+    "/variants/multicol_fixed/block0_values": ("float", "24"),
+    "/variants/multicol_fixed/block1_items_label0": ("int", "4"),
+    "/variants/multicol_fixed/block1_items_label1": ("int", "4"),
+    "/variants/multicol_fixed/block1_items_level0": ("text", "1"),
+    "/variants/multicol_fixed/block1_items_level1": ("text", "1"),
+    "/variants/multicol_fixed/block1_values": ("int", "20"),
+    "/variants/multirow_fixed/axis0": ("text", "1"),
+    "/variants/multirow_fixed/axis1_label0": ("int", "4"),
+    "/variants/multirow_fixed/axis1_label1": ("int", "6"),
+    "/variants/multirow_fixed/axis1_level0": ("text", "1"),
+    "/variants/multirow_fixed/axis1_level1": ("int", "20"),
+    "/variants/multirow_fixed/block0_items": ("text", "1"),
+    "/variants/multirow_fixed/block0_values": ("float", "24"),
+    "/variants/multirow_fixed/block1_items": ("text", "1"),
+    "/variants/multirow_fixed/block1_values": ("int", "20"),
+    "/variants/series_table/table": ("int,float", "20,24"),
+    "/variants/strindex_fixed/axis0": ("text", "1"),
+    "/variants/strindex_fixed/axis1": ("text", "7"),
+    "/variants/strindex_fixed/block0_items": ("text", "1"),
+    "/variants/strindex_fixed/block0_values": ("float", "24"),
+    "/variants/tz_fixed/axis0": ("text", "7"),
+    "/variants/tz_fixed/axis1": ("pandas_datetime", "26"),
+    "/variants/tz_fixed/block0_items": ("text", "1"),
+    "/variants/tz_fixed/block0_values": ("int", "20"),
+    "/variants/tz_fixed/block1_items": ("text", "2"),
+    "/variants/tz_fixed/block1_values": ("float", "24"),
+    "/variants/tz_fixed/block2_items": ("text", "1"),
+    "/variants/tz_fixed/block2_values": ("float", "19"),
+    "/variants/tz_fixed/block3_items": ("text", "5"),
+    "/variants/tz_fixed/block3_values": ("pandas_datetime", "26"),
+    "/variants/tz_fixed/block4_items": ("text", "7"),
+    "/variants/tz_fixed/block4_values": ("pandas_datetime", "26"),
+    "/variants/tz_fixed/block5_items": ("text", "1"),
+    "/variants/tz_fixed/block5_values": ("pandas_timedelta", "20"),
 }
 BIG_TABLE_GOLDEN: Mapping[str, tuple[str, str]] = {
     "/table": ("int,float,bool,enum,text*2,cf_time", "20,24,5,3,8,24,29"),
@@ -298,7 +360,7 @@ def test_pandas_store_kinds_golden(
     store: LocalH5File, slicer: Slicer, fixtures: FixtureStore
 ) -> None:
     paths = dataset_paths(str(fixtures.path("pandas_store", "pandas_store.h5")))
-    assert len(paths) == 102
+    assert len(paths) == 174  # 102 before Milestone 5b's /variants
     check_golden(store, slicer, PANDAS_GOLDEN, paths)
 
 
@@ -712,7 +774,8 @@ def test_convention_names(zoo: LocalH5File, slicer: Slicer) -> None:
     assert CONVENTION_SUFFIXES == ("_units", "_calendar", "_dtype", "_kind")
     info = slicer.info(zoo, "/netcdf/temperature")
     attrs = [a.name for a in list_attrs(zoo, "/netcdf/temperature", read_vlen=False)]
-    assert convention_names(info, attrs) == {"_FillValue", "units"}
+    # Milestone 5b: CF ``coordinates`` is a convention (auxiliary row coordinates, 3.6.5)
+    assert convention_names(info, attrs) == {"_FillValue", "units", "coordinates"}
 
 
 def test_specs_are_hashable_and_picklable(zoo: LocalH5File, slicer: Slicer) -> None:
@@ -761,3 +824,142 @@ def test_the_2340_field_specs_are_cheap(zoo: LocalH5File, slicer: Slicer) -> Non
         times.append((time.perf_counter() - start) * 1e3)
     assert len(specs) == 2340
     assert statistics.median(times) <= ui_limit(10), times
+
+
+# ---------------------------------------------------------------------------- 5b: array elements
+BLOCKS_TABLE = "/variants/blocks_table/table"
+
+
+def blocks_specs(
+    store: LocalH5File, slicer: Slicer
+) -> tuple[dict[str, ColumnSpec], dict[str, object]]:
+    info = slicer.info(store, BLOCKS_TABLE)
+    attrs, pending = conventions(store, info)
+    assert pending == frozenset()
+    specs = column_specs(info, attrs, root_conventions(store))
+    return {s.name: s for s in specs}, attrs
+
+
+def test_element_spec_matrix_on_blocks_table(store: LocalH5File, slicer: Slicer) -> None:
+    """Every ``values_block_K`` element of ``/variants/blocks_table/table`` as a scalar column:
+    float, int and float32 elements are numbers; ``values_block_3_dtype`` / ``_4_dtype`` make
+    the int64 elements pandas times in ``us``; the bytes element is text (4.6 then says so)."""
+    specs, attrs = blocks_specs(store, slicer)
+    expected = {
+        ("values_block_0", 0): ("int", None, "int64"),
+        ("values_block_1", 0): ("float", None, "float64"),
+        ("values_block_1", 1): ("float", None, "float64"),
+        ("values_block_2", 0): ("float", None, "float32"),
+        ("values_block_3", 0): ("pandas_datetime", "us", "datetime (UTC)"),
+        ("values_block_4", 0): ("pandas_timedelta", "us", "timedelta (us)"),
+        ("values_block_5", 0): ("text", None, "string[4] (ascii)"),
+    }
+    for (member, i), (kind, unit, type_text) in expected.items():
+        array = specs[member]
+        assert array.kind == "array"
+        got = element_spec(array, i, attrs)
+        assert got is not None, member
+        assert (got.kind, got.time_unit) == (kind, unit), member
+        assert got.type_text == type_text, member
+        assert got.name == f"{member}[{i}]"
+        assert (got.member, got.member_path, got.index) == (member, (member,), array.index)
+        assert f"element {i} of {member}" in got.tooltip
+        assert "byte offset" not in got.tooltip
+        assert (plottable(got) is None) == (kind != "text"), member
+    with pytest.raises(ValueError, match="outside the 2 elements"):
+        element_spec(specs["values_block_1"], 2, attrs)
+    with pytest.raises(ValueError, match="outside"):
+        element_spec(specs["values_block_1"], -1, attrs)
+    with pytest.raises(TypeError):
+        element_spec(specs["values_block_1"], True, attrs)
+    assert element_spec(specs["index"], 0, attrs) is None  # not an array member
+    # without the attributes an int64 element is a number; shown as numbers on request
+    plain = element_spec(specs["values_block_3"], 0, {})
+    assert plain is not None
+    assert plain.kind == "int"
+    numbers = element_spec(specs["values_block_3"], 0, attrs, numbers=True)
+    assert numbers is not None
+    assert numbers.kind == "int"
+    assert numbers.time_unit == "us"
+    unread = element_spec(specs["values_block_3"], 0, {"values_block_3_dtype": None})
+    assert unread is not None
+    assert unread.kind == "int"
+    assert UNREAD_CONVENTION_NOTE in unread.tooltip
+    b2 = element_spec(specs["values_block_1"], 1, attrs)
+    assert pickle.loads(pickle.dumps(b2)) == b2  # noqa: S301  (our own bytes)
+
+
+def test_element_spec_of_synthetic_arrays() -> None:
+    """A bool element (``<member>_dtype = bool`` on 8-bit integers), a float32 element of a
+    big-endian array, and the arrays whose elements are not values: a nested array, a 2-D
+    array, an array of compounds, a member that is no array."""
+    dtype = describe_dtype(
+        np.dtype(
+            [
+                ("flags", "u1", (3,)),
+                ("be", ">f4", (2,)),
+                ("grid", "<f8", (2, 3)),
+                ("pairs", [("a", "<i4"), ("b", "<i4")], (2,)),
+                ("x", "<f8"),
+            ]
+        )
+    )
+    specs = {s.member: s for s in column_specs(dataset_info(dtype), {}, {})}
+    flags = element_spec(specs["flags"], 2, {"flags_dtype": b"bool"})
+    assert flags is not None
+    assert (flags.kind, flags.width_chars, flags.name) == ("bool", 5, "flags[2]")
+    assert plottable(flags) is None
+    as_int = element_spec(specs["flags"], 2, {})
+    assert as_int is not None
+    assert as_int.kind == "int"
+    be = element_spec(specs["be"], 1, {})
+    assert be is not None
+    assert be.kind == "float"
+    assert be.dtype.byte_order == "big"
+    assert element_spec(specs["grid"], 0, {}) is None  # a 2-D array member
+    assert element_spec(specs["x"], 0, {}) is None  # not an array
+    pairs = [s for s in column_specs(dataset_info(dtype), {}, {}) if s.member == "pairs"]
+    assert all(element_spec(s, 0, {}) is None for s in pairs if s.kind == "array")
+
+
+def test_array_members_depend_on_their_dtype_attribute() -> None:
+    """A top-level array member of numbers waits for (and notes) ``<member>_dtype``, which
+    types its elements (``convention_names`` already lists it)."""
+    dtype = describe_dtype(np.dtype([("index", "<i8"), ("values_block_0", "<i8", (2,))]))
+    info = dataset_info(dtype)
+    assert "values_block_0_dtype" in convention_names(info, ("values_block_0_dtype",))
+    pending = column_specs(info, {}, {}, pending=frozenset({"values_block_0_dtype"}))
+    assert [s.pending for s in pending] == [False, True]
+    unread = column_specs(info, {"values_block_0_dtype": None}, {})
+    assert UNREAD_CONVENTION_NOTE in unread[1].tooltip
+    assert UNREAD_CONVENTION_NOTE not in unread[0].tooltip
+
+
+def test_index_kind_types_the_index_of_a_pandas_table(store: LocalH5File, slicer: Slicer) -> None:
+    """``index_kind = datetime64[us]`` (pandas ``table`` format) makes the ``index`` member a
+    pandas time in ``us``, as ``<member>_dtype`` does; ``integer`` leaves it an int; only the
+    member named ``index`` reads it."""
+    specs, _attrs = blocks_specs(store, slicer)
+    index = specs["index"]
+    assert (index.kind, index.time_unit, index.width_chars) == ("pandas_datetime", "us", 26)
+    assert "pandas index_kind" in index.tooltip
+    assert index.time_note == "pandas datetime64[us], time zone not stored outside the pickle"
+    table = slicer.info(store, "/table/table")
+    attrs, _ = conventions(store, table)
+    by_name = {s.name: s for s in column_specs(table, attrs, root_conventions(store))}
+    assert by_name["index"].kind == "int"  # index_kind = integer
+    dtype = compound(("index", "<i8"), ("other", "<i8"))
+    synthetic = column_specs(
+        dataset_info(dtype), {"index_kind": b"timedelta64[ns]", "other_kind": b"x"}, {}
+    )
+    assert [s.kind for s in synthetic] == ["pandas_timedelta", "int"]
+    first = column_specs(
+        dataset_info(dtype), {"index_kind": b"datetime64[ns]", "index_dtype": b"int64"}, {}
+    )
+    assert first[0].kind == "pandas_datetime"  # a non-time _dtype does not hide index_kind
+    pending = column_specs(dataset_info(dtype), {}, {}, pending=frozenset({"index_kind"}))
+    assert pending[0].pending
+    numbers = column_specs(
+        dataset_info(dtype), {"index_kind": b"datetime64[ns]"}, {}, numbers_for=frozenset({0})
+    )
+    assert numbers[0].kind == "int"

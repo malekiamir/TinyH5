@@ -5,13 +5,14 @@ gigabytes, on a laptop with 4 GB of RAM; browse it, inspect it, plot its columns
 and export its data, and the application never freezes, never runs out of memory and never
 crashes.
 
-**Status: pre-alpha.** Milestone 5a (image view, column statistics, data export) is done: the
-window opens files, browses them in a lazy tree, shows each object's metadata, attributes and an
-h5py snippet, shows any dataset's values in a grid that scrolls through 10^10 rows and 10^6
-columns, plots columns of 10^9 points and more (a preview in well under a second, refined in the
+**Status: pre-alpha.** Milestone 5 (5a: image view, column statistics, data export; 5b: whole-file
+search, the command palette, the Settings dialog and the pandas, PyTables and NetCDF adapters) is
+done: the window opens files, browses them in a lazy tree, searches a whole file in the
+background, shows each object's metadata, attributes and an h5py snippet, shows any dataset's
+values in a grid that scrolls through 10^10 rows and 10^6 columns, shows pandas frames as tables,
+plots columns of 10^9 points and more (a preview in well under a second, refined in the
 background), shows images of any size, computes column statistics and exports selections, row
-ranges or whole datasets to CSV or NPY. Whole-file search, the command palette, the Settings
-dialog and the pandas, PyTables and NetCDF adapters come in Milestone 5b. The design is in
+ranges or whole datasets to CSV or NPY. Installers come in Milestone 6. The design is in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), measurements in
 [docs/PERFORMANCE.md](docs/PERFORMANCE.md), and progress in [CHANGELOG.md](CHANGELOG.md).
 
@@ -38,7 +39,19 @@ What it shows:
   as you scroll (10,000 per page, from the background worker, deep in a large group), at most
   100,000 at a time ("Show links N–M" rows move the window), so a group with millions of links
   opens at once. Type to jump to a sibling; the filter field (⌘F / Ctrl+F) searches the names
-  already loaded.
+  already loaded, and its "Search whole file for “…”" row searches everywhere.
+- **Search Results** (left, under the tree; Edit > Search Whole File… ⇧⌘F / Ctrl+Shift+F, View >
+  Show Search Results ⌥⌘4 / Alt+4): a search of the whole file in the background worker, groups
+  the tree has not loaded included, with results listed as they are found. It matches link names
+  as substrings (case-insensitive), as globs (`*`, `?`, `[`) or, when the query holds `/`, whole
+  paths; its Options also match attribute names and short text attribute values. Every hard link
+  is a result; soft and external links are found by name and never followed, and hard-link cycles
+  are walked once. Stop or Escape ends it at once; at most 10,000 results are kept. Return or a
+  click selects a result in the tree, however deep in a large group it is.
+- **Command palette** (⌘K / Ctrl+K, or "Search commands and objects" at the right of the
+  toolbar): type to find any enabled command or any object name the tree has loaded, ranked by a
+  fuzzy match; `>` lists commands only and a leading `/` matches object paths. Return runs the
+  command or selects the object, Escape closes it.
 - **Data** (center, for datasets; ⌥⌘1 / Alt+1, and Summary ⌥⌘0 / Alt+0): the values in a grid
   that reads only what is on screen, so a 10^10 × 10^6 dataset scrolls like a small one. The
   index column shows 0-based row numbers; headers show each column's name and type, and the
@@ -91,6 +104,14 @@ What it shows:
   chunk with progress and Cancel and hold bounded memory whatever their size (CSV at 30-84 MB/s
   on an M1); each writes a part file that is renamed when complete, and the free disk is checked
   first.
+- **pandas, PyTables and NetCDF.** Selecting a pandas `HDFStore` key (fixed or table format)
+  shows the frame as one table in Data, Plot and Summary: its column names, its index as row
+  labels (timestamps in their time zone), times, durations and categorical labels; columns that
+  pandas stored as Python pickles are shown as not loaded and are never unpickled. Copy, Copy as
+  Code (a `pd.read_hdf` snippet), Export, statistics and plots (against the index) work on it, and
+  the raw datasets stay in the tree. PyTables tables gain their column names, defaults and index
+  notes in the header tooltips and the Inspector; a NetCDF variable without a coordinate variable
+  gets its rows labelled by a CF auxiliary coordinate (`coordinates`), a time-like one first.
 - **Summary** (center) and **Inspector** (right): shape, type with compound fields expanded,
   logical and stored size, layout, chunks, filters (with an install hint when one is missing),
   fill value, dimension scales, virtual sources, attributes with "Show more" (previews of
@@ -104,6 +125,10 @@ What it shows:
 - Light and dark themes follow the OS (View > Theme overrides it). ⌘⇧D / Ctrl+Shift+D shows the
   responsiveness overlay.
 
+**Settings** (⌘, in the application menu on macOS, Edit > Settings… / Ctrl+, elsewhere) change
+the theme, the memory budget, the plot cache's folder, size limit and clearing, number formats,
+prefetch, the density threshold, histogram bins and the image, export and search defaults. Each
+value is checked and applies at once, without OK or Cancel; Restore Defaults resets a page.
 Settings and logs live in the platform folders (`~/Library/Logs/TinyH5` on macOS,
 `%LOCALAPPDATA%\TinyH5\Logs` on Windows, `~/.local/state/TinyH5/log` on Linux);
 `TINYH5_APP_DIR=DIR` moves config, logs and cache under `DIR`. Help > About TinyH5 shows the
@@ -113,7 +138,8 @@ library versions, the log folder and the third-party licences.
 
 - Every read is a bounded, chunk-aligned hyperslab whose memory cost is estimated before it
   runs. Reads that would not fit are split, downsampled or refused with a clear message.
-- One global memory budget (25 % of RAM by default, clamped to 256 MB-2 GB) covers the block
+- One global memory budget (25 % of RAM by default, clamped to 256 MB-2 GB; Settings accepts
+  128 MB up to the larger of 512 MB and 75 % of RAM, and a change applies at once) covers the block
   cache, HDF5 caches, the tree's names and badges, the grid's tiles and formatted cells,
   decoded strings, plot levels and image layers, and is shown live in the status bar. A chunk
   too large for the budget gets a clear message and, when this computer can hold it, an offer to
@@ -121,7 +147,8 @@ library versions, the log folder and the third-party licences.
 - HDF5 is touched only from one I/O thread and from a separate worker process; the UI thread
   never waits on I/O. Calls that would hold Python's GIL long (counting or listing deep into
   huge groups, very large or variable-length attribute values, including the previews of
-  string attributes) run in the worker process.
+  string attributes) run in the worker process, and so do whole-file searches, which hold only
+  link names and stop at 10,000 results.
 
 ## Development
 
@@ -132,7 +159,7 @@ uv run pytest                                 # also regenerates stale ci fixtur
 uv run ruff check . && uv run ruff format --check . && uv run mypy
 ```
 
-The whole suite (about 10,600 tests) peaks near 1 GB in one process; CI runs it as three
+The whole suite (about 12,900 tests) peaks above 1 GB in one process; CI runs it as three
 processes, which is also the way to run it on a small machine:
 
 ```sh
@@ -175,8 +202,12 @@ skips a file when the disk would keep less than 3 GiB free, and deletes them) an
 `MallocLargeCache=0 uv run python scripts/measure_m5a.py` (images, statistics and export, about
 3 minutes; it writes an 8192² image of about 160 MB and a 1 GB CSV only when the disk keeps at
 least 3 GiB free, and deletes them; `--render-only --results DIR` rewrites its section from an
-earlier run's results) rewrite their sections of `docs/PERFORMANCE.md`. Run them on a quiet
-machine: each part reports the swap and load around it and is flagged noisy when they moved.
+earlier run's results) and `MallocLargeCache=0 uv run python scripts/measure_m5b.py` (search,
+palette, Settings and pandas tables, about 5 minutes; it writes two files of 400,000 links, about
+62 MB, only with at least 2 GiB free and deletes them; `--only soak` runs the 10-minute
+idle-worker soak, `--render-only --results DIR` as above) rewrite their sections of
+`docs/PERFORMANCE.md`. Run them on a quiet machine: each part reports the swap and load around
+it and is flagged noisy when they moved.
 
 ## License
 

@@ -837,3 +837,335 @@ def test_a_histogram_task_cancel_stops_its_scan(rig: Rig, series: Path) -> None:
     rig.run()
     assert len(rig.events) == n
     assert len(rig.tasks) == 0
+
+
+# ---------------------------------------------------------------------------------- 5b: folders
+VALUE = ColumnRef("/table", ("value",))
+
+
+def context_root(rig: Rig) -> Path | None:
+    """The I/O context's root, read afresh."""
+    return rig.contexts[0].cache_root
+
+
+def cache_infos(rig: Rig) -> list[CacheInfo]:
+    return cast(list[CacheInfo], rig.of("cacheInfo"))
+
+
+def last_result(rig: Rig) -> ScanResult:
+    """The newest scan result delivered (later updates may carry rebuilt column specs)."""
+    found = [u.result for u in rig.updates() if u.result is not None]
+    assert found, [f.error.full_text() for f in rig.failures()]
+    return found[-1]
+
+
+def test_check_cache_dir_answers_through_its_signal(
+    make: Callable[..., Rig], tmp_path: Path
+) -> None:
+    """Contract 4.3.3: ``check_cache_dir`` runs ``job_cache_dir_check`` on the I/O thread,
+    coalesced to the latest path, and answers ``cacheDirChecked``; the current root is the
+    context's."""
+    from tinyh5.services.plot_cache import CacheDirCheck
+    from tinyh5.services.preferences import ABSOLUTE_FOLDER_TEXT, CACHE_INSIDE_TEXT
+
+    rig = make()
+    checks: list[CacheDirCheck] = []
+
+    def got(check: object) -> None:
+        assert_plain(check, max_items=None)
+        assert isinstance(check, CacheDirCheck)
+        checks.append(check)
+
+    rig.plots.cacheDirChecked.connect(got)
+    rig.plots.check_cache_dir(str(tmp_path / "first"))
+    rig.plots.check_cache_dir(str(tmp_path / "second"))
+    assert checks == []  # never inside the call
+    rig.run()
+    assert [c.path for c in checks] == [os.path.realpath(tmp_path / "second")]
+    assert checks[-1].ok
+    assert not (tmp_path / "first").exists()
+    rig.plots.check_cache_dir(str(rig.cache_root / "sub"))
+    rig.run()
+    inside = checks[-1]
+    assert (inside.ok, inside.problem) == (False, CACHE_INSIDE_TEXT)
+    rig.plots.check_cache_dir(str(rig.cache_root.parent))
+    rig.run()
+    same = checks[-1]
+    assert same.same
+    rig.plots.check_cache_dir(str(tmp_path / "unmounted" / "x"), create_parents=False)
+    rig.run()
+    start = checks[-1]
+    assert not start.ok
+    assert not (tmp_path / "unmounted").exists()
+    rig.plots.check_cache_dir(cast(str, None))
+    rig.run()
+    assert checks[-1].problem == ABSOLUTE_FOLDER_TEXT
+    assert rig.failures() == []
+
+
+def test_a_start_time_check_and_a_users_check_both_answer(
+    make: Callable[..., Rig], tmp_path: Path
+) -> None:
+    """Review finding 4 (gate 2): the window's start-time check (``create_parents=False``)
+    and the Settings dialog's checks coalesce only among themselves, and every answer names
+    the text it was asked for (``CacheDirCheck.requested``), so neither caller loses its
+    answer or takes the other's."""
+    rig = make()
+    checks: list[object] = []
+    rig.plots.cacheDirChecked.connect(checks.append)
+    stored = tmp_path / "stored"
+    stored.mkdir()
+    rig.plots.check_cache_dir(str(stored), create_parents=False)  # the window, at start
+    rig.plots.check_cache_dir(str(tmp_path / "first"))  # the user, meanwhile
+    rig.plots.check_cache_dir(str(tmp_path / "second"))  # replaces the user's first only
+    rig.run()
+    got = sorted((c.requested, c.path) for c in checks)  # type: ignore[attr-defined]
+    assert got == sorted([
+        (str(stored), os.path.realpath(stored)),
+        (str(tmp_path / "second"), os.path.realpath(tmp_path / "second")),
+    ])  # fmt: skip
+    assert not (tmp_path / "first").exists()
+    # gate 3, review finding 4: each answer carries its own create_parents, so a start-time
+    # answer and a user's answer of the same text are told apart too
+    flags = {c.requested: c.create_parents for c in checks}  # type: ignore[attr-defined]
+    assert flags == {str(stored): False, str(tmp_path / "second"): True}
+    checks.clear()
+    rig.plots.check_cache_dir(str(stored), create_parents=False)
+    rig.plots.check_cache_dir(str(stored))
+    rig.run()
+    assert sorted(c.create_parents for c in checks) == [False, True]  # type: ignore[attr-defined]
+    assert {c.requested for c in checks} == {str(stored)}  # type: ignore[attr-defined]
+    assert rig.failures() == []
+
+
+def test_set_cache_root_moves_the_cache_and_clears_the_old_root(
+    make: Callable[..., Rig], big_table: Path, tmp_path: Path
+) -> None:
+    """Contract 3.5.3: ``set_cache_root`` submits ``job_plot_set_root``, then the old root's
+    ``clear_root`` (its committed file deleted, the empty folder removed), the old root is a
+    former root, ``cacheInfo`` answers ``set_root`` then ``clear_root`` (the bytes freed), and
+    later opens and scans use the new root. The same root again does nothing."""
+    old = tmp_path / "cache0" / "pyramids"
+    rig = make(io_scan_max_bytes=0, cache_root=old)
+    assert rig.cache_root == old
+    fid = rig.open_file(big_table)
+    rig.plot(fid, [VALUE])
+    first = last_result(rig)
+    assert first.cache_path is not None
+    committed = Path(first.cache_path)
+    assert committed.parent == old
+    size = committed.stat().st_size
+    new = tmp_path / "moved" / "pyramids"
+    rig.plots.set_cache_root(new)
+    assert rig.plots.former_roots() == (old,)
+    rig.run()
+    assert not committed.exists()
+    assert not old.exists()
+    assert rig.contexts[0].cache_root == new
+    infos = cache_infos(rig)
+    assert [i.op for i in infos] == ["set_root", "clear_root"]
+    assert (infos[0].nbytes, infos[0].files) == (0, 0)
+    assert infos[1].freed == size
+    labels = rig.labels()  # (labels keep the end of a long path)
+    root_at = next(i for i, t in enumerate(labels) if t.startswith("plot cache root "))
+    clear_at = next(i for i, t in enumerate(labels) if t.startswith("plot cache clear "))
+    assert root_at < clear_at
+    assert labels[clear_at].endswith(str(old)[-40:])
+    req = rig.plot(fid, [VALUE])
+    opened = rig.opened(req.gen)
+    assert opened.flow == "worker_scan"  # a miss: the new folder is empty
+    assert opened.cache_dir == str(new)
+    spec = rig.scans()[-1].spec
+    assert isinstance(spec, ScanSpec)
+    assert spec.cache_dir == str(new)
+    again = last_result(rig)
+    assert again.cache_path is not None
+    assert Path(again.cache_path).parent == new
+    assert Path(again.cache_path).exists()
+    before = len(rig.io.trace())
+    rig.plots.set_cache_root(Path(str(new) + os.sep))
+    rig.plots.set_cache_root(new)
+    rig.run()
+    assert len(rig.io.trace()) == before
+    with pytest.raises(ValueError, match="absolute"):
+        rig.plots.set_cache_root(Path("relative"))
+    assert rig.failures() == []
+
+
+def test_a_root_chosen_again_is_not_cleared(
+    make: Callable[..., Rig], big_table: Path, tmp_path: Path
+) -> None:
+    """A → B → A before the I/O thread runs: ``set_root`` coalesces to A, A's files stay, B
+    becomes the one former root; a later move clears every root left since the last answer."""
+    old = tmp_path / "cache0" / "pyramids"
+    rig = make(io_scan_max_bytes=0, cache_root=old)
+    fid = rig.open_file(big_table)
+    rig.plot(fid, [VALUE])
+    result = last_result(rig)
+    assert result.cache_path is not None
+    kept = Path(result.cache_path)
+    other = tmp_path / "other" / "pyramids"
+    rig.plots.set_cache_root(other)
+    rig.plots.set_cache_root(old)
+    assert rig.plots.former_roots() == (other,)
+    rig.run()
+    assert kept.exists()
+    assert rig.contexts[0].cache_root == old
+    third = tmp_path / "third" / "pyramids"
+    fourth = tmp_path / "fourth" / "pyramids"
+    rig.plots.set_cache_root(third)
+    rig.plots.set_cache_root(fourth)  # set_root(third) coalesces: both left roots are cleared
+    rig.run()
+    assert not kept.exists()
+    assert rig.contexts[0].cache_root == fourth
+    assert rig.plots.former_roots() == (other, old, third)
+    cleared = [label for label in rig.labels() if label.startswith("plot cache clear ")]
+    assert len(cleared) == 3  # (labels keep the end of a long path)
+    for folder in (other, old, third):
+        assert sum(label.endswith(str(folder)[-40:]) for label in cleared) == 1, folder
+    files = sorted(fourth.iterdir()) if fourth.exists() else []
+    rig.plots.set_cache_root(None)  # the disk cache off: nothing is cleared, nothing former
+    rig.run()
+    assert context_root(rig) is None
+    assert rig.plots.former_roots() == (other, old, third)
+    assert (sorted(fourth.iterdir()) if fourth.exists() else []) == files
+    rig.plots.set_cache_root(fourth)  # on again from None: nothing to clear
+    rig.run()
+    assert rig.contexts[0].cache_root == fourth
+    assert rig.plots.former_roots() == (other, old, third)
+
+
+def test_a_scan_committed_into_a_former_root_is_deleted(
+    make: Callable[..., Rig], big_table: Path, tmp_path: Path
+) -> None:
+    """Rule 72: the worker's scan was submitted with the old folder; it commits there after the
+    move, so the service deletes that file (``op="drop"``, keyed per path) and delivers the
+    result without its ``cache_path``; the folder goes once empty."""
+    old = tmp_path / "cache0" / "pyramids"
+    rig = make(io_scan_max_bytes=0, cache_root=old)
+    fid = rig.open_file(big_table)
+    req = rig.plot(fid, [VALUE], run=False)
+    rig.io.run_pending()  # the open answers: the SCAN waits in the worker's queue
+    (scan,) = rig.scans()
+    assert cast(ScanSpec, scan.spec).cache_dir == str(old)
+    new = tmp_path / "moved" / "pyramids"
+    rig.plots.set_cache_root(new)
+    rig.io.run_pending()  # set_root, clear_root (nothing there yet)
+    rig.run()  # the scan commits into the former folder; the service drops it
+    final = next(u for u in reversed(rig.updates()) if u.result is not None)
+    assert final.gen == req.gen
+    assert final.result is not None
+    assert final.result.cache_path is None
+    assert final.phase == "complete"
+    assert not old.exists()
+    assert any(label.startswith("plot cache drop ") for label in rig.labels())
+    st = rig.plots._views[VIEW]
+    assert st.cache_paths == set()
+    assert cache_infos(rig)[-1].op == "clear_root"  # drops are silent
+    assert rig.failures() == []
+
+
+def test_a_scan_opened_before_the_move_writes_into_the_new_root(
+    make: Callable[..., Rig], big_table: Path, tmp_path: Path
+) -> None:
+    """An open that ran before the move names the old folder; its worker scan is submitted
+    after the move, so it writes into the new root instead (``retarget_spec``)."""
+    old = tmp_path / "cache0" / "pyramids"
+    rig = make(io_scan_max_bytes=0, cache_root=old)
+    fid = rig.open_file(big_table)
+    rig.plot(fid, [VALUE], run=False)
+    new = tmp_path / "moved" / "pyramids"
+    rig.plots.set_cache_root(new)  # queued after the open: the open still sees the old root
+    rig.run()
+    (scan,) = rig.scans()
+    spec = cast(ScanSpec, scan.spec)
+    assert spec.cache_dir == str(new)
+    assert spec.cache_final is not None
+    assert Path(spec.cache_final).parent == new
+    result = last_result(rig)
+    assert result.cache_path == spec.cache_final
+    assert Path(spec.cache_final).exists()
+    assert not old.exists()
+
+
+def test_a_former_roots_view_falls_back_and_rescans_on_zoom(
+    make: Callable[..., Rig], series: Path, tmp_path: Path
+) -> None:
+    """M4's Clear Cache fallback for former roots (3.5.3, Minor 10): the view forgets the old
+    folder's file at once; the next view request naming it gets it in ``dropped_paths`` and is
+    refined by the worker (``M4_RANGE``), as after Clear Cache."""
+    old = tmp_path / "cache0" / "pyramids"
+    rig = make(cache_root=old)
+    fid = rig.open_file(series)
+    rig.plot(fid, [ColumnRef("/series_1e9")])
+    req = rig.plot(fid, [ColumnRef("/series_1e9")])
+    opened = rig.opened(req.gen)
+    assert opened.flow == "cached"
+    path = opened.ys[0].cache_path
+    assert path is not None
+    st = rig.plots._views[VIEW]
+    assert path in st.cache_paths
+    rig.plots.set_cache_root(tmp_path / "moved" / "pyramids")
+    assert st.cache_paths == set()
+    rig.run()
+    assert not Path(path).exists()
+    ranges = len([r for r in rig.worker.requests if r.op == WOp.M4_RANGE])
+    rig.plots.request_view(view_request(opened, 0.0, SERIES_N / 2, seq=1, cache=True))
+    rig.run()
+    views = cast(list[ViewResult], rig.of("viewReady"))
+    assert views[0].dropped_paths == (path,)
+    assert not views[0].served
+    assert len([r for r in rig.worker.requests if r.op == WOp.M4_RANGE]) == ranges + 1
+    assert views[-1].exact
+    assert views[-1].served
+
+
+def test_a_lower_cap_evicts_at_once(make: Callable[..., Rig], big_table: Path) -> None:
+    """3.5.3: ``set_cache_cap`` also submits ``job_plot_cache(op="evict")``: a lower cap
+    frees disk now (``cacheInfo`` with ``op="evict"``)."""
+    rig = make(io_scan_max_bytes=0)
+    fid = rig.open_file(big_table)
+    rig.plot(fid, [VALUE])
+    result = last_result(rig)
+    assert result.cache_path is not None
+    size = Path(result.cache_path).stat().st_size
+    rig.plots.set_cache_cap(size)  # fits: nothing evicted
+    rig.run()
+    assert cache_infos(rig)[-1].op == "evict"
+    assert cache_infos(rig)[-1].freed == 0
+    rig.plots.set_cache_cap(size - 1)
+    rig.run()
+    evicted = cache_infos(rig)[-1]
+    assert (evicted.op, evicted.freed, evicted.files) == ("evict", size, 0)
+    assert not Path(result.cache_path).exists()
+
+
+def test_the_cache_jobs_coalescing_keys(make: Callable[..., Rig], tmp_path: Path) -> None:
+    """3.5.3: drops are keyed per path and clear_roots per root (none is coalesced away);
+    ``set_root`` and the folder check coalesce to the latest."""
+    from tinyh5.services.plot_cache import CacheKey
+
+    rig = make(cache_root=tmp_path / "cache0" / "pyramids")
+    former = tmp_path / "former" / "pyramids"
+    former.mkdir(parents=True)
+    files = []
+    for k in range(3):
+        path = former / CacheKey("/x.h5", 1, 2, "/d", f"c{k}", "<f8", (5,)).name()
+        path.write_bytes(b"\0" * 10)
+        files.append(path)
+    for path in files[:2]:
+        rig.plots._drop(str(path))
+    rig.plots._drop(str(files[0]))  # the same path again: coalesced with the first
+    rig.run()
+    assert [p.exists() for p in files] == [False, False, True]
+    drops = [t for t in rig.labels() if t.startswith("plot cache drop ")]
+    assert len(drops) == 2
+    roots = [tmp_path / f"r{k}" / "pyramids" for k in range(3)]
+    for root in roots:
+        rig.plots.set_cache_root(root)
+    rig.run()
+    sets = [t for t in rig.labels() if t.startswith("plot cache root ")]
+    clears = [t for t in rig.labels() if t.startswith("plot cache clear ")]
+    assert len(sets) == 1  # coalesced to the latest
+    assert len(clears) == 3  # cache0, r0, r1: one each
+    assert context_root(rig) == roots[-1]

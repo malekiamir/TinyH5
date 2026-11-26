@@ -1,5 +1,7 @@
 """TreePanel (contract 4.6 panel, 8.2): filter field, state page around the view, footer; the
-"No files open" empty state with the Open action, partial and degraded footer texts, focus."""
+"No files open" empty state with the Open action, partial and degraded footer texts, focus.
+Milestone 5b (contract 4.5 #1, 8.2): the "Search whole file for “q”" button under the filter,
+``searchRequested`` on its click and on Shift+Return, ``set_search_available``."""
 
 from __future__ import annotations
 
@@ -25,6 +27,8 @@ from tinyh5.ui.tree.panel import (
     NO_FILES_TITLE,
     WORKER_STOPPED_NOTE,
     TreePanel,
+    search_file_name,
+    search_file_text,
 )
 from tinyh5.ui.tree.view import FlatTreeView
 
@@ -231,4 +235,128 @@ def test_panel_with_its_own_model_and_view(qtbot: QtBot, icons_theme: Any) -> No
         rig.view.setParent(None)  # Rig.close deletes the view itself
         shiboken6.delete(panel)
     finally:
+        rig.close()
+
+
+# ---------------------------------------------------------------------------- 5b: whole-file search
+def test_search_button_follows_the_filter_text_and_open_files(prig: PanelRig) -> None:
+    """Contract 4.5 #1: the flat button under the filter, shown while the filter has text and
+    a file is open; its text (the query clipped to 60 characters) and accessible name (5.5)."""
+    panel = prig.panel
+    button = panel.search_button
+    assert button.objectName() == "searchFileButton"
+    assert button.isFlat()
+    assert button.isHidden()
+    panel.filter_edit.setText("temp")
+    assert button.isHidden()  # no file open
+    rig = prig.rig
+    rig.fake.add_synthetic("/virtual/a.h5", SGroup({"temp": SDataset(), "y": SDataset()}))
+    fid = rig.open("/virtual/a.h5")
+    assert not button.isHidden()
+    assert button.text() == search_file_text("temp") == "Search whole file for “temp”"
+    assert button.accessibleName() == search_file_name("temp") == "Search whole file for temp"
+    assert button.toolTip() == button.text()
+    assert button.isEnabled()
+    panel.filter_edit.setText("   ")
+    assert button.isHidden()
+    panel.filter_edit.setText("q" * 70)
+    assert button.text() == f"Search whole file for “{'q' * 60}…”"
+    assert button.accessibleName() == f"Search whole file for {'q' * 60}…"
+    panel.filter_edit.setText("")
+    assert button.isHidden()
+    panel.filter_edit.setText("y")
+    rig.fake.close_file(fid)
+    assert button.isHidden()
+
+
+def test_search_requested_by_click_and_shift_return(prig: PanelRig, qtbot: QtBot) -> None:
+    panel = prig.panel
+    rig = prig.rig
+    rig.fake.add_synthetic("/virtual/a.h5", SGroup({"temp": SDataset(), "y": SDataset()}))
+    rig.open("/virtual/a.h5")
+    seen: list[str] = []
+    panel.searchRequested.connect(seen.append)
+    panel.filter_edit.setText("  te ")
+    qtbot.mouseClick(panel.search_button, Qt.MouseButton.LeftButton)
+    assert seen == ["te"]
+    panel.activateWindow()
+    qtbot.waitUntil(panel.isActiveWindow, timeout=WAIT_MS)
+    panel.focus_filter()
+    qtbot.waitUntil(panel.filter_edit.hasFocus, timeout=WAIT_MS)
+    qtbot.keyClick(panel.filter_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    qtbot.keyClick(panel.filter_edit, Qt.Key.Key_Enter, Qt.KeyboardModifier.ShiftModifier)
+    assert seen == ["te", "te", "te"]
+    assert panel.filter_edit.hasFocus()
+    qtbot.keyClick(panel.filter_edit, Qt.Key.Key_Return)  # plain Return: to the tree
+    qtbot.waitUntil(prig.view.hasFocus, timeout=WAIT_MS)
+    assert seen == ["te", "te", "te"]
+
+
+def test_search_unavailable_disables_the_button(prig: PanelRig, qtbot: QtBot) -> None:
+    panel = prig.panel
+    rig = prig.rig
+    rig.fake.add_synthetic("/virtual/a.h5", SGroup({"temp": SDataset()}))
+    rig.open("/virtual/a.h5")
+    seen: list[str] = []
+    panel.searchRequested.connect(seen.append)
+    panel.filter_edit.setText("temp")
+    assert panel.search_available()
+    panel.set_search_available(False)
+    assert not panel.search_available()
+    assert not panel.search_button.isHidden()
+    assert not panel.search_button.isEnabled()
+    qtbot.mouseClick(panel.search_button, Qt.MouseButton.LeftButton)
+    qtbot.keyClick(panel.filter_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    panel._request_search()
+    assert seen == []
+    panel.set_search_available(True)
+    assert panel.search_button.isEnabled()
+    panel._request_search()
+    assert seen == ["temp"]
+
+
+def test_shift_return_without_a_query_keeps_the_old_keys(prig: PanelRig, qtbot: QtBot) -> None:
+    panel = prig.panel
+    rig = prig.rig
+    seen: list[str] = []
+    panel.searchRequested.connect(seen.append)
+    rig.fake.add_synthetic("/virtual/a.h5", SGroup({"x": SDataset()}))
+    rig.open("/virtual/a.h5")
+    panel.activateWindow()
+    qtbot.waitUntil(panel.isActiveWindow, timeout=WAIT_MS)
+    panel.focus_filter()
+    qtbot.waitUntil(panel.filter_edit.hasFocus, timeout=WAIT_MS)
+    qtbot.keyClick(panel.filter_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier)
+    qtbot.waitUntil(prig.view.hasFocus, timeout=WAIT_MS)  # empty filter: Return's old move
+    assert seen == []
+
+
+def test_tab_reaches_the_search_button_between_filter_and_tree(
+    qtbot: QtBot, icons_theme: Any
+) -> None:
+    rig = Rig(qtbot, view=False, delay_ms=0)
+    host = QWidget()
+    try:
+        panel = TreePanel(rig.model, FlatTreeView(), icons_theme.theme, parent=host)
+        layout = QVBoxLayout(host)
+        layout.addWidget(panel)
+        host.resize(300, 600)
+        host.show()
+        qtbot.waitExposed(host)
+        rig.fake.add_synthetic("/virtual/a.h5", SGroup({"x": SDataset()}))
+        rig.open("/virtual/a.h5")
+        panel.filter_edit.setText("x")
+        assert panel.search_button.isVisible()
+        assert panel.search_button.width() <= panel.width()  # never widens the sidebar
+        focus_in_window(qtbot, panel.filter_edit)
+        qtbot.keyClick(panel.filter_edit, Qt.Key.Key_Tab)
+        assert QApplication.focusWidget() is panel.search_button
+        qtbot.keyClick(panel.search_button, Qt.Key.Key_Tab)
+        assert QApplication.focusWidget() is panel.view
+        panel.search_button.repaint()  # the elided label paints without errors
+        panel.filter_edit.setText("x" * 200)
+        panel.search_button.repaint()
+    finally:
+        host.close()
+        shiboken6.delete(host)
         rig.close()

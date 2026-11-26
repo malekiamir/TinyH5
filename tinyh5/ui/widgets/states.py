@@ -12,7 +12,12 @@ message, hint, one button per action, a collapsed "Details" text and a "Copy" bu
 any object with the attributes of ``tinyh5.ui.errors.Presentation`` (``PresentationLike``). Its
 buttons sit in a :class:`FlowLayout`, so they wrap onto more rows in a narrow pane: in one row
 the four buttons of a failed open needed about 400 px, and the 320 px Inspector scrolled
-sideways with Copy out of view.
+sideways with Copy out of view. Its title, message and hint are shown with break opportunities
+(:func:`wrappable`) after each ``/`` and inside runs of more than 12 characters: a quoted file
+name of 25 characters ("Cannot open 'bad_truncated_noopen.h5'") made the error 291 px wide, so
+at the default layout of a 796 px window the Inspector scrolled sideways by 51 px (M5b wave 3
+gate). ``title()``, ``message()``, ``hint()``, the accessible texts and Copy keep the text as
+given.
 
 The pages are :class:`StatePane`s (panels use one for their content too): a hidden pane reports
 no height-for-width. ``QStackedLayout.heightForWidth`` takes the largest of all its pages,
@@ -26,12 +31,21 @@ switch needs no rebuild.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from typing import Final, Literal, Protocol
 
 import shiboken6
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QFont, QGuiApplication, QPainter, QPaintEvent, QPalette
+from PySide6.QtGui import (
+    QAction,
+    QFont,
+    QGuiApplication,
+    QKeyEvent,
+    QPainter,
+    QPaintEvent,
+    QPalette,
+)
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -59,6 +73,43 @@ LOADING_DELAY_MS: Final = 120
 DETAILS_LINES: Final = 12
 #: The action id whose handler is the Copy button itself (contract 4.11, 7.5).
 COPY_DETAILS: Final = "copy_details"
+#: Zero-width space: a line-break opportunity that is not shown.
+_ZWSP: Final = "\u200b"
+#: Longest run of an error text without a break opportunity: the Inspector's values use the
+#: same 12 characters (``tinyh5.ui.inspector.overview.breakable``, which imports this module).
+_BREAK_RUN: Final = 12
+_LONG_RUN: Final = re.compile(rf"[^\s/{_ZWSP}]{{{_BREAK_RUN}}}")
+
+
+def wrappable(text: str) -> str:
+    """``text`` with zero-width spaces after each ``/`` and inside runs of more than 12
+    characters, so a long file name or path in an error wraps instead of widening its pane."""
+    if len(text) <= _BREAK_RUN and "/" not in text:
+        return text
+    text = text.replace("/", "/" + _ZWSP)
+    return _LONG_RUN.sub(lambda m: m.group() + _ZWSP, text)
+
+
+class _WrappableLabel(QLabel):
+    """A label showing :func:`wrappable` text: Ctrl+C (Cmd+C on macOS) copies its selection
+    without the break opportunities, as the Inspector's values do (``TokenLabel``)."""
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        try:
+            if (
+                event.key() == Qt.Key.Key_C
+                and event.modifiers() & Qt.KeyboardModifier.ControlModifier
+                and self.hasSelectedText()
+            ):
+                clipboard = QGuiApplication.clipboard()
+                if clipboard is not None:
+                    clipboard.setText(self.selectedText().replace(_ZWSP, ""))
+                event.accept()
+                return
+        except Exception:
+            log_override_error(self, "keyPressEvent")
+        super().keyPressEvent(event)
+
 
 StateName = Literal["content", "loading", "empty", "error"]
 
@@ -428,10 +479,10 @@ class ErrorState(StatePane):
         self._copy_emits = False
 
         self._icon = IconLabel(icons, "error", "error", Space.ICON_LARGE, self)
-        self._title = QLabel(self)
+        self._title = _WrappableLabel(self)
         self._title.setFont(scaled_font(self.font(), Type.TITLE_DELTA))
-        self._message = QLabel(self)
-        self._hint = QLabel(self)
+        self._message = _WrappableLabel(self)
+        self._hint = _WrappableLabel(self)
         self._hint.setForegroundRole(QPalette.ColorRole.PlaceholderText)  # secondary_text
         for label in (self._title, self._message, self._hint):
             label.setWordWrap(True)
@@ -489,10 +540,10 @@ class ErrorState(StatePane):
         role = severity_role(p.severity)
         name = p.icon if self._icons.has(p.icon) else ("warning" if role == "warning" else "error")
         self._icon.set_icon(name, role)
-        self._title.setText(p.title)
-        self._message.setText(p.message)
+        self._title.setText(wrappable(p.title))
+        self._message.setText(wrappable(p.message))
         self._message.setVisible(bool(p.message))
-        self._hint.setText(p.hint or "")
+        self._hint.setText(wrappable(p.hint or ""))
         self._hint.setVisible(bool(p.hint))
         self._details.setPlainText(p.details)
         self._details_button.setVisible(bool(p.details))
@@ -523,13 +574,14 @@ class ErrorState(StatePane):
         self.setAccessibleDescription(" ".join(x for x in (p.message, p.hint or "") if x))
 
     def title(self) -> str:
-        return self._title.text()
+        """The title as given (the label shows it with break opportunities)."""
+        return self._title.text().replace(_ZWSP, "")
 
     def message(self) -> str:
-        return self._message.text()
+        return self._message.text().replace(_ZWSP, "")
 
     def hint(self) -> str:
-        return self._hint.text()
+        return self._hint.text().replace(_ZWSP, "")
 
     def action_buttons(self) -> list[QPushButton]:
         """The buttons of the presentation's actions, in order (Details and Copy excluded)."""

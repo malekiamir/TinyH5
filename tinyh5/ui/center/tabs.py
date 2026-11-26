@@ -17,11 +17,16 @@ Show Image). ``set_tab("image")`` while the Image tab is hidden is refused with 
 the Image tab while it is shown moves the bar to Data without emitting ``tabChosen``: hiding is
 the window's decision, never a user's choice. The window hides the bar for every row that is not
 a dataset. UI thread only.
+
+Milestone 5b (4.5 #5): a pandas key's group is shown as a table with the tabs Data, Plot and
+Summary: :meth:`CenterTabs.set_tabs_for` ``("table")`` hides the Image tab (moving the bar to
+Data when it was shown, without ``tabChosen``) and keeps it hidden whatever
+:meth:`set_image_available` is told until ``set_tabs_for("dataset")``.
 """
 
 from __future__ import annotations
 
-from typing import Final
+from typing import Final, Literal
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QTabBar, QWidget
@@ -29,7 +34,10 @@ from PySide6.QtWidgets import QTabBar, QWidget
 from tinyh5.services.settings import DatasetTab
 from tinyh5.ui.errors import guarded
 
-__all__ = ["IMAGE_TAB_TIP", "TAB_TEXTS", "TAB_TIPS", "CenterTabs"]
+__all__ = ["IMAGE_TAB_TIP", "TAB_TEXTS", "TAB_TIPS", "CenterTabs", "TabsKind"]
+
+#: What the tab bar is shown for (5b): a dataset, or a pandas table (no Image tab).
+type TabsKind = Literal["dataset", "table"]
 
 _TABS: Final[tuple[DatasetTab, ...]] = ("data", "plot", "summary", "image")
 #: The visible text of each tab, in order.
@@ -70,6 +78,9 @@ class CenterTabs(QTabBar):
         # a tab bar otherwise takes focus only with Full Keyboard Access turned on.
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._setting = False
+        self._kind: TabsKind = "dataset"
+        #: what ``set_image_available`` was told last (kept while a table is shown)
+        self._image_wanted = False
         for tab in _TABS:
             index = self.addTab(TAB_TEXTS[tab])
             self.setTabToolTip(index, TAB_TIPS[tab])
@@ -91,9 +102,31 @@ class CenterTabs(QTabBar):
         """The Image tab is shown (:meth:`set_image_available`)."""
         return self.isTabVisible(_IMAGE_INDEX)
 
+    def tabs_kind(self) -> TabsKind:
+        """What the bar is shown for (:meth:`set_tabs_for`)."""
+        return self._kind
+
+    def set_tabs_for(self, kind: TabsKind) -> None:
+        """The tabs of a dataset (Data, Plot, Summary and Image when it qualifies) or of a
+        pandas table (5b 4.5 #5: Data, Plot, Summary; the Image tab never shows for a table).
+        Hiding the Image tab while it is shown moves the bar to Data without ``tabChosen``;
+        back to ``"dataset"``, the Image tab shows again if :meth:`set_image_available` last
+        said so. ``ValueError`` for another kind."""
+        if kind not in ("dataset", "table"):
+            raise ValueError(f"unknown tab set {kind!r}")
+        if kind == self._kind:
+            return
+        self._kind = kind
+        self._apply_image(self._image_wanted and kind == "dataset")
+
     def set_image_available(self, on: bool) -> None:
         """Show or hide the fourth tab, Image (M5a 4.5 #1). Hiding it while it is the tab shown
-        moves the bar to Data first; neither emits ``tabChosen``."""
+        moves the bar to Data first; neither emits ``tabChosen``. While a table is shown
+        (:meth:`set_tabs_for`) the tab stays hidden."""
+        self._image_wanted = bool(on)
+        self._apply_image(self._image_wanted and self._kind == "dataset")
+
+    def _apply_image(self, on: bool) -> None:
         on = bool(on)
         if on == self.isTabVisible(_IMAGE_INDEX):
             return

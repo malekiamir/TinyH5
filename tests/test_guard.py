@@ -262,6 +262,21 @@ def test_code_compiled_as_other_modules_is_refused(h5: h5py.File, parts: tuple[s
         other["read"](h5["num"], 0)
 
 
+@pytest.mark.parametrize("module", ["tables.py", "linkwalk.py"])
+def test_a_non_reader_beneath_the_slicer_is_refused(h5: h5py.File, module: str) -> None:
+    """Milestone 5b rule 64 (gate 1 (f)): ``core/tables.py`` runs beneath ``Slicer.info`` and
+    ``Slicer.read``, so a read its own code makes has the Slicer further up the stack; the
+    nearer non-reader frame makes it a violation. The Slicer's own reads made beneath a
+    non-reader frame (``Slicer.read`` called by ``read_table``) stay allowed."""
+    slicer = _compile_as(SLICER_FILE, SLICER_SOURCE)
+    other = _compile_as(str(REPO_ROOT / "tinyh5" / "core" / module), SLICER_SOURCE)
+    with pytest.raises(ReadPathViolation):
+        slicer["call"](other["read"], h5["num"], 0)
+    with pytest.raises(ReadPathViolation):
+        slicer["call"](other["as_array"], h5["num"])
+    assert other["call"](slicer["read"], h5["num"], 3) == 3
+
+
 def test_read_counts_count_refused_and_allowed_calls(h5: h5py.File) -> None:
     dset = h5["num"]
     reset_read_counts()

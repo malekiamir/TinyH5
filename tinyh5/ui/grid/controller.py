@@ -42,6 +42,24 @@ current one, counted before listed) and :meth:`GridController.export_selection` 
 columns as ``ColumnLayout.logical_runs`` runs and one shared spec for a matrix), so 10^6 matrix
 columns cost O(runs), never a per-column tuple on the UI thread.
 
+Milestone 5b (contract 4.5 #3, 3.6.4, 3.6.5):
+
+* **Table targets** (``"<group>\x00table"``, a pandas key shown as one table) open like any
+  1-D compound: ``GridOpened.table`` holds the plan, and the specs are rebuilt (Show Times as
+  Numbers) with ``colspec.table_column_specs`` / ``table_index_spec``, so every column keeps its
+  ``source``, its kind hint and its name. :meth:`GridController.column_ref` builds every series
+  through ``services.tables.column_ref`` (rule 65): a table column is a ref of its source dataset
+  named by the column, a pickled ("refused") column and every column of a table without rows
+  have none, and no ref ever names a target. A PyTables table's header notes
+  (``GridOpened.adapter.column_notes``) survive a rebuild (``colspec.with_notes``).
+* :meth:`GridController.set_prefetch_screens` (``grid/prefetch_screens``, 3.5.4): the prefetch
+  margin is ``max(PREFETCH_MIN_ROWS, n × visible rows)`` for ``n`` ≥ 1; 0 turns prefetch off.
+* :meth:`GridController.apply_row_labels` (``GridService.rowLabelsReady``, 3.6.5): the CF
+  auxiliary coordinate the worker found for a variable-length ``coordinates`` becomes the row
+  scale of the open view (same view and generation) unless a dimension scale labels the rows;
+  the old row-label tiles are dropped and the new ones requested. :meth:`row_scale_tooltip` is
+  the corner's tooltip (the row labels' spec: "Row labels from the auxiliary coordinate …").
+
 The controller never touches HDF5 and never formats more than a chunk per column per paint.
 
 Thread: UI only.
@@ -65,6 +83,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication
 
+from tinyh5.core.adapters import split_target
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
 from tinyh5.core.decimate import Selector
 from tinyh5.core.errors import BudgetExceededError
@@ -72,9 +91,17 @@ from tinyh5.core.nodeinfo import NodeInfo, NodeKind
 from tinyh5.core.refs import RefCell
 from tinyh5.core.scrollmap import Axis
 from tinyh5.core.util import fmt_bytes
-from tinyh5.services import cells, timefmt
+from tinyh5.services import cells, tables, timefmt
 from tinyh5.services.cells import NumberFormat
-from tinyh5.services.colspec import DEFAULT_WIDTH_CHARS, TIME_KINDS, ColumnSpec, column_specs
+from tinyh5.services.colspec import (
+    DEFAULT_WIDTH_CHARS,
+    TIME_KINDS,
+    ColumnSpec,
+    column_specs,
+    table_column_specs,
+    table_index_spec,
+    with_notes,
+)
 from tinyh5.services.describe import display_text
 from tinyh5.services.errorinfo import ErrorInfo, error_info, plain_error
 from tinyh5.services.goto import GotoTarget
@@ -89,6 +116,7 @@ from tinyh5.services.grid_types import (
     GridTile,
     GridTiles,
     LocatedAddrs,
+    RowLabels,
     ScaleSpec,
     TileFailure,
     TileRequest,
@@ -115,6 +143,7 @@ from tinyh5.services.io_context import attr_text_nbytes
 from tinyh5.services.plot_axes import plottable
 from tinyh5.services.plot_types import MAX_SERIES, ColumnRef
 from tinyh5.services.ports import BrowsePort, GridPort
+from tinyh5.services.preferences import validate_prefetch_screens
 from tinyh5.services.requests import Priority, ViewKey
 from tinyh5.services.stats_types import STATS_MAX_COLUMNS
 from tinyh5.ui.errors import guarded
@@ -176,6 +205,9 @@ _TIME_TEXT_KINDS: Final = frozenset(
 _ERROR_TEXT: Final = "⚠"
 #: What a popover read stopped by a slice change ends with (as ``GridPort.cancel_cell``'s).
 _CANCELLED: Final = plain_error("Cancelled", "The request was cancelled.")
+#: A table of at most this many columns is described whole again when its specs are rebuilt
+#: (Show Times as Numbers); a wider one only in its switched columns (5b).
+_TABLE_REBUILD_ALL: Final = 256
 #: Sources of scale tiles (``TileKey.source``).
 _ROW_SCALE: Final = 1
 _COL_SCALE: Final = 2
@@ -448,6 +480,9 @@ class GridController(QObject):
         self._vis_key: Hashable = ("grid-vis", view)
         self._pre_key: Hashable = ("grid-pre", view)
         self._fmt = NumberFormat()
+        #: Screens of rows read ahead in the scroll direction (``grid/prefetch_screens``, 5b
+        #: 3.5.4): 0 none, else the prefetch margin is that many visible screens.
+        self._prefetch_screens = 1
         self._store = TileStore()
         self._text = TextCache(budget)
         self._trace = PaintTrace()
@@ -509,6 +544,10 @@ class GridController(QObject):
         self._root_attrs: dict[str, object] = {}
         self._pending: dict[str, frozenset[str]] = {}
         self._conventions_wanted = False
+        #: (path, coordinates) of the late row labels the service was asked for (3.6.5) and
+        #: has not answered for the current generation: asked again after a bump of this view
+        #: (gate 3, review finding 5)
+        self._labels_wanted: tuple[str, str] | None = None
         self._scales: dict[int, ScaleSpec] = {}
         self._scales_version = 0
         self._sources_memo: (
@@ -630,6 +669,11 @@ class GridController(QObject):
     def times_as_numbers(self) -> frozenset[int]:
         """Logical columns switched to "Show Times as Numbers" (session only)."""
         return frozenset(self._times)
+
+    @property
+    def prefetch_screens(self) -> int:
+        """Screens of rows read ahead in the scroll direction (0: no prefetch)."""
+        return self._prefetch_screens
 
     @property
     def store(self) -> TileStore:
@@ -849,6 +893,13 @@ class GridController(QObject):
         if self._phase != "ready":
             self._schedule_slice_shown()
 
+    def set_prefetch_screens(self, n: int) -> None:
+        """Read ``n`` screens of rows ahead in the scroll direction (Settings > Data >
+        Prefetch, 3.5.4): one of ``preferences.PREFETCH_CHOICES`` (0, 1, 2, 4), else
+        ``ValueError``. The next scroll uses it; nothing is read or dropped now. 0 turns
+        prefetch off (visible tiles are still read)."""
+        self._prefetch_screens = validate_prefetch_screens(n)
+
     def set_number_format(self, fmt: NumberFormat) -> None:
         """New number formats: texts are formatted again from the stored tiles and the default
         widths of the columns the user has not resized follow (5.2). No value is read again."""
@@ -974,7 +1025,12 @@ class GridController(QObject):
         """The series of logical column ``logical`` along the grid's row dimension at the
         grid's slice, as a :class:`ColumnRef` of the dataset at ``path`` (the window's
         ``_grid_ref`` rule, M4 7 #6): a compound's field, a matrix column or a 1-D dataset.
-        None without an open dataset, for a scalar or a column outside the grid."""
+        None without an open dataset, for a scalar or a column outside the grid.
+
+        Built by ``services.tables.column_ref`` (5b rule 65): a table target's column is the
+        ref of its source dataset (a block column, a ``table`` field, an element of a values
+        block) named by the column; a pickled column and a column of a table without rows
+        give None (nothing to plot or count). A ref never names a table target."""
         spec, columns = self._spec, self._columns
         if spec is None or self._info is None or not columns or not path or spec.row_dim < 0:
             return None
@@ -988,11 +1044,15 @@ class GridController(QObject):
         else:
             column = columns[0]
         index = list(spec.index)
-        if not column.member_path and spec.col_dim is not None:
+        if not column.member_path and column.source is None and spec.col_dim is not None:
             if not 0 <= logical < spec.shape[spec.col_dim]:
                 return None
             index[spec.col_dim] = logical
-        return ColumnRef(path, column.member_path, spec.row_dim, tuple(index))
+        try:
+            return tables.column_ref(path, column, spec.row_dim, tuple(index))
+        except ValueError:  # a malformed source (a hostile plan): nothing to plot or count
+            log.warning("no series for column %d of %r", logical, path, exc_info=True)
+            return None
 
     def stats_selection(self, limit: int = STATS_MAX_COLUMNS) -> StatsSelection:
         """The columns the statistics pane computes (:class:`StatsSelection`, M5a 4.5 #3): the
@@ -1278,6 +1338,57 @@ class GridController(QObject):
         if text is None:
             return None
         return f"{display_text(self._scales[dim].name)} = {text}"
+
+    def row_scale_tooltip(self) -> str:
+        """The corner's tooltip while the rows have labels: the row scale's spec tooltip (an
+        auxiliary coordinate's starts with "Row labels from the auxiliary coordinate {name}",
+        5.4; a table's index names its column), "" without row labels."""
+        found = self._sources().get(_ROW_SCALE)
+        if found is None or found[0].column is None:
+            return ""
+        scale, _geometry = found
+        tooltip = scale.column.tooltip if scale.column is not None else ""
+        return tooltip or display_text(scale.name)
+
+    def apply_row_labels(self, labels: RowLabels) -> None:
+        """A late row-label change (``GridService.rowLabelsReady``, 5b 3.6.5): the CF
+        auxiliary coordinate the worker found for a variable-length ``coordinates`` becomes the
+        row scale of the open view. Applied only to this view's current generation and path,
+        to a scale of the dataset's row-dimension length, and never over a dimension scale with
+        values (M3's rows keep their labels); a phantom dimension (a netCDF name without
+        values) is replaced. Row-label tiles of a replaced auxiliary coordinate are dropped
+        (the view takes a new generation so none of them lands late), the headers repaint and
+        the new labels' tiles are requested. ``labels.scale`` None changes nothing (the
+        coordinate names are in the header tooltips once the conventions are applied)."""
+        if labels.view != self._view or labels.gen != self._gen or labels.path != self._path:
+            return
+        info, spec, scale = self._info, self._spec, labels.scale
+        if info is None or spec is None or self._phase not in ("ready", "empty"):
+            return  # still wanted: asked again after the next bump of this view
+        self._labels_wanted = None
+        if scale is None:
+            return
+        shape = info.shape or ()
+        if not 0 <= scale.dim < len(shape) or shape[scale.dim] != scale.length:
+            return
+        if scale.phantom or scale.column is None:
+            return
+        if scale.column.pending:
+            # the coordinate's own variable-length conventions are not read for a late label
+            # (11.2): its stored numbers are shown rather than placeholders that never fill
+            scale = replace(scale, column=replace(scale.column, pending=False))
+        old = self._scales.get(scale.dim)
+        if old is not None and not old.phantom and old.column is not None:
+            if not old.auxiliary or old == scale:
+                return  # a dimension scale labels these rows (M3), or it is applied already
+            self._new_generation()  # a former coordinate's tiles in flight become stale
+        self._scales[scale.dim] = scale
+        self._scales_version += 1
+        for key in self._store.discard_source(_ROW_SCALE):
+            self._text.drop_tile(key)
+        self.headersDirty.emit()
+        self._dirty_all()
+        self.viewport_changed(jump=True)
 
     def scalar_tile(self) -> GridTile | None:
         """The value of a scalar dataset (the value card shows it), once delivered."""
@@ -2001,19 +2112,84 @@ class GridController(QObject):
 
     def _rebuild_specs(self) -> None:
         """Column specs again from the attributes known now (UI thread, ≤ about 7 ms for the
-        2,340-field compound [RN11])."""
+        2,340-field compound [RN11]); a table target's from its plan (5b)."""
         info = self._info
         if info is None:
             return
-        attrs, pending = self._dataset_attrs(), self._dataset_pending()
-        plain = column_specs(info, attrs, self._root_attrs, pending=pending)
+        plain = self._specs_now(frozenset())
         self._plain_columns = plain
         self._columns = plain
         if self._multi() and self._times:
-            self._columns = column_specs(
-                info, attrs, self._root_attrs, pending=pending, numbers_for=frozenset(self._times)
-            )
+            self._columns = self._specs_now(frozenset(self._times))
         self._numbers_spec = None
+
+    def _table_part(self) -> str | None:
+        """``"table"`` or ``"index"`` while a table target with its plan is open, else None."""
+        opened, path = self._opened_payload, self._path
+        if opened is None or opened.table is None or path is None:
+            return None
+        target = split_target(path)
+        return None if target is None else target[1]
+
+    @staticmethod
+    def _table_specs(
+        opened: GridOpened, info: NodeInfo, numbers_for: frozenset[int]
+    ) -> tuple[ColumnSpec, ...]:
+        """A table's column specs with ``numbers_for`` shown as numbers: the open's own specs
+        (the plan has no convention to read later), and each switched column described again
+        from the plan. A table of at most :data:`_TABLE_REBUILD_ALL` columns is described
+        whole (``colspec.table_column_specs``, exactly as the open); a wider one only in its
+        switched columns (a one-column plan each: about 10 µs a column on this thread, so a
+        100,000-column frame is never described whole here)."""
+        plan = opened.table
+        base = opened.columns
+        if plan is None or not numbers_for:
+            return base
+        if len(plan.columns) <= _TABLE_REBUILD_ALL or len(base) != len(plan.columns):
+            return table_column_specs(plan, info, opened.table_labels, numbers_for=numbers_for)
+        out = list(base)
+        for i in sorted(numbers_for):
+            if not 0 <= i < len(plan.columns):
+                continue
+            one = replace(plan, columns=(plan.columns[i],))
+            (spec,) = table_column_specs(one, info, opened.table_labels, numbers_for=frozenset({0}))
+            out[i] = replace(spec, index=base[i].index, source=base[i].source)
+        return tuple(out)
+
+    def _column_notes(self) -> dict[str, str]:
+        """The PyTables header lines of the open dataset's columns (``AdapterFacts``)."""
+        opened = self._opened_payload
+        adapter = opened.adapter if opened is not None else None
+        return dict(adapter.column_notes) if adapter is not None else {}
+
+    def _specs_now(self, numbers_for: frozenset[int]) -> tuple[ColumnSpec, ...]:
+        """The open dataset's column specs as the attributes known now give them, with
+        ``numbers_for`` shown as numbers: a table target's from its plan (sources, kind hints,
+        names and categorical labels kept, 5b 3.6.4), a dataset's from ``colspec.column_specs``
+        with its PyTables notes (3.6.5). The specs shown stay when a plan cannot describe the
+        synthetic NodeInfo (logged)."""
+        info, opened = self._info, self._opened_payload
+        if info is None:
+            return self._plain_columns
+        part = self._table_part()
+        if part is not None and opened is not None and opened.table is not None:
+            try:
+                if part == "index":
+                    spec = table_index_spec(opened.table, info, numbers=0 in numbers_for)
+                    return (spec,) if spec is not None else self._plain_columns
+                return self._table_specs(opened, info, numbers_for)
+            except ValueError:
+                log.warning("the table specs of %r cannot be rebuilt", self._path, exc_info=True)
+                return self._plain_columns
+        specs = column_specs(
+            info,
+            self._dataset_attrs(),
+            self._root_attrs,
+            pending=self._dataset_pending(),
+            numbers_for=numbers_for,
+        )
+        notes = self._column_notes()
+        return with_notes(specs, notes) if notes else specs
 
     def _base_spec_of(self, logical: int) -> ColumnSpec:
         """The spec of a column without "Show Times as Numbers"."""
@@ -2029,16 +2205,9 @@ class GridController(QObject):
             return columns[min(max(logical, 0), len(columns) - 1)]
         if logical in self._times:
             if self._numbers_spec is None:
-                info = self._info
-                if info is None:
+                if self._info is None:
                     return self._plain_columns[0]
-                self._numbers_spec = column_specs(
-                    info,
-                    self._dataset_attrs(),
-                    self._root_attrs,
-                    pending=self._dataset_pending(),
-                    numbers_for=frozenset({0}),
-                )[0]
+                self._numbers_spec = self._specs_now(frozenset({0}))[0]
             return self._numbers_spec
         return self._plain_columns[0]
 
@@ -2052,11 +2221,13 @@ class GridController(QObject):
                 attrs[name] = None
             elif text is not None:
                 attrs[name] = text
+                if name == "coordinates" and text and path == self._path:
+                    self._labels_wanted = (path, text)  # GridService asks for the row labels
         self._pending = {}
         self._rebuild_specs()
         for dim, scale in list(self._scales.items()):
-            if scale.column is None:
-                continue
+            if scale.column is None or scale.source is not None:
+                continue  # a table's index keeps its plan's spec (no convention of its own)
             scale_info = NodeInfo(
                 scale.path,
                 posixpath.basename(scale.path) or "/",
@@ -2066,6 +2237,9 @@ class GridController(QObject):
                 dtype_info=scale.column.dtype,
             )
             column = column_specs(scale_info, dict(self._attrs.get(scale.path, {})), {})[0]
+            if scale.auxiliary:  # keep "Row labels from the auxiliary coordinate …" (5.4)
+                line = scale.column.tooltip.split("\n", 1)[0]
+                column = replace(column, tooltip=f"{line}\n{column.tooltip}")
             self._scales[dim] = replace(scale, column=column)
         self._scales_version += 1
         self._text.clear()
@@ -2104,6 +2278,8 @@ class GridController(QObject):
         for dim, scale in self._scales.items():
             if scale.phantom or scale.column is None:
                 continue
+            if scale.auxiliary and dim != spec.row_dim:
+                continue  # a CF auxiliary coordinate labels rows only (5b cut 1.3 #12)
             if dim == spec.row_dim:
                 source = _ROW_SCALE
             elif dim == spec.col_dim and geometry.kind == "matrix":
@@ -2427,12 +2603,17 @@ class GridController(QObject):
         self, vis: _Visible, direction: Literal["down", "up", "right", "left"]
     ) -> list[TileKey]:
         """The next tile row (or column) in the scroll direction, with the row-scale tiles of
-        the prefetched rows (3.3 #4)."""
+        the prefetched rows (3.3 #4), once the viewport is within the margin of its tile's edge:
+        ``max(PREFETCH_MIN_ROWS, n × visible rows)`` for ``n`` prefetch screens (5b 3.5.4);
+        nothing with prefetch off."""
         geometry, spec = self._open_state()
         r0, r1 = vis.rows
         if r1 <= r0 or not vis.runs or geometry.kind == "scalar":
             return []
-        margin_rows = max(PREFETCH_MIN_ROWS, r1 - r0)
+        screens = self._prefetch_screens
+        if screens <= 0:
+            return []  # Settings > Data > Prefetch: Off (5b 3.5.4)
+        margin_rows = max(PREFETCH_MIN_ROWS, screens * (r1 - r0))
         margin_cols = len(vis.columns)
         keys: list[TileKey] = []
         if direction in ("down", "up"):
@@ -2793,6 +2974,10 @@ class GridController(QObject):
         self._quiet.stop()
         self._vis_inflight.clear()
         self._pre_inflight.clear()
+        wanted = self._labels_wanted
+        if wanted is not None and self._file_id is not None and self._gen is not None:
+            # the bump made the outstanding row-label answer stale (the service drops it)
+            self._grid.request_row_labels(self._view, self._gen, self._file_id, *wanted)
 
     def _drop_raise(self) -> bool:
         """End a held raise (``GridPort.end_raise``) without a signal; True when one was held

@@ -6,7 +6,8 @@ failed open; ``"object"``: inspecting or summarising an object; ``"attr"``: read
 attribute value; ``"page"``: listing a group's links; ``"data"``: reading a dataset's values
 for the data grid, M3; ``"plot"``: reading or scanning a dataset's values for its plot, M4;
 ``"image"``: reading a dataset's pixels for the Image tab, ``"export"``: exporting its values to
-a file, ``"stats"``: scanning a column for its statistics, M5a) to a :class:`Presentation`.
+a file, ``"stats"``: scanning a column for its statistics, M5a; ``"search"``: searching a whole
+file in the background worker, 5b) to a :class:`Presentation`.
 Panels show it with ``ErrorState`` or a ``Banner`` and wire each action id to exactly one
 handler:
 
@@ -26,11 +27,12 @@ A failed open of a damaged file gets :data:`CORRUPT_OPEN_HINT` instead of core's
 ``CorruptFileError`` hint, which is for one object of an open file ("Other objects in the file
 may still be readable."); Copy carries the hint shown.
 
-No presented text mentions Settings: the Settings dialog arrives in M5b. Core hints that send
-the user there (``BUDGET_HINT``, ``cost.OUTPUT_HINT``, the virtual-dataset hint) end in
-", or raise the memory budget in Settings."; the presenter rewrites that ending to ", or read it
-once with a temporary budget raise." when it offers ``raise_budget``, else to ".". M5 removes
-the rewrite.
+No presented text mentions Settings. The Settings dialog exists since Milestone 5b (its Memory
+page sets the budget), but core hints that send the user there (``BUDGET_HINT``,
+``cost.OUTPUT_HINT``, the virtual-dataset hint) end in ", or raise the memory budget in
+Settings."; the presenter still rewrites that ending to ", or read it once with a temporary
+budget raise." when it offers ``raise_budget``, else to ".", until the user decides whether
+memory messages should name the dialog (CHANGELOG, Milestone 5b, Known limitations).
 
 The data context (M3 contract 4.5.5 and lead note 13 L-1): ``ChunkTooLargeError`` and
 ``BudgetExceededError`` offer [raise_budget] with :func:`budget_raise`'s amount in three bands
@@ -61,6 +63,13 @@ context     generic title                        [raise_budget] label
 ``export``  "Cannot export these values"         "Export with a temporary {size} raise"
 ``stats``   "Cannot compute these statistics"    "Compute with a temporary {size} raise"
 ==========  ===================================  ===========================================
+
+Milestone 5b (contract 4.5 #2, 5.1) adds the ``"search"`` context: generic title "Cannot search
+this file", and every [retry] it offers is labelled "Search Again" (the pane starts the search
+again; a file the worker cannot open offers "Close" and "Search Again"). It is not a value
+context: a search reads no values and is never refused for memory with a raise (5b 3.8), so no
+[raise_budget] is offered in it, not even for a ``ChunkTooLargeError`` (which the other contexts
+answer with a raise) or a ``BudgetExceededError`` (answered with "Search Again").
 
 Also here: :func:`guarded`, the decorator that keeps a UI slot's exception from escaping into
 Qt (logged once per class and method, contract 3.7). Thread: UI (the presenter itself is pure).
@@ -111,7 +120,9 @@ __all__ = [
     "without_settings",
 ]
 
-type Context = Literal["file", "object", "attr", "page", "data", "plot", "image", "export", "stats"]
+type Context = Literal[
+    "file", "object", "attr", "page", "data", "plot", "image", "export", "stats", "search"
+]
 
 #: Contexts that read a dataset's values: the raise bands of 13 L-1 and a raise offered for a
 #: ``BudgetExceededError`` (M3 4.5.5, M4 4.5.4, M5a 4.5 #5).
@@ -125,6 +136,11 @@ _RAISE_VERBS: Final[dict[str, str]] = {
     "export": "Export",
     "stats": "Compute",
 }
+#: Contexts that never offer [raise_budget]: a search reads no dataset values and is never
+#: refused for memory with a raise (5b contract 3.8, 4.5 #2).
+_NO_RAISE_CONTEXTS: Final[frozenset[str]] = frozenset({"search"})
+#: The [retry] label per context ("Retry" for the others): the search pane's "Search Again" (5.1).
+_RETRY_LABELS: Final[dict[str, str]] = {"search": "Search Again"}
 
 #: A temporary raise is offered while the budget plus the raise stays within this share of the
 #: computer's memory ceiling (M3 lead note 13 L-1: "unless the read would need more than 90 %").
@@ -286,7 +302,6 @@ class _Text:
 
 
 _COPY: Final = ((COPY_DETAILS, "Copy Details"),)
-_RETRY: Final = ((RETRY, "Retry"),)
 _OPEN_FAILED: Final = ((REMOVE, "Close"), (RETRY, "Try Again"))
 _GENERIC_TITLES: Final[dict[Context, str]] = {
     "file": "Cannot open the file",
@@ -298,6 +313,7 @@ _GENERIC_TITLES: Final[dict[Context, str]] = {
     "image": "Cannot show this image",
     "export": "Cannot export these values",
     "stats": "Cannot compute these statistics",
+    "search": "Cannot search this file",
 }
 
 
@@ -332,16 +348,22 @@ def _text(error: ErrorInfo, context: Context) -> _Text:
     actions: tuple[tuple[str, str], ...]
     message = error.user_message
     hint = error.hint
+    # [retry] with the context's label: "Search Again" in the search pane (5b 5.1)
+    retry: tuple[tuple[str, str], ...] = ((RETRY, _RETRY_LABELS.get(context, "Retry")),)
+    may_raise = context not in _NO_RAISE_CONTEXTS
     if error.internal:
         actions = (*_OPEN_FAILED, *_COPY) if context == "file" else _COPY
         return _Text("Internal error", INTERNAL_PRESENTED, None, "error", "error", actions)
     if context == "file" or kind in ("NotHDF5Error", "FileOpenError"):
         if kind == "CorruptFileError" and hint in (None, _CORRUPT_OBJECT_HINT):
             hint = CORRUPT_OPEN_HINT  # nothing of the file is open: no other objects to read
-        return _Text(f"Cannot open '{name}'", message, hint, "error", "error", _OPEN_FAILED)
+        actions = _OPEN_FAILED
+        if context in _RETRY_LABELS:  # the worker could not open it for a search: "Search Again"
+            actions = (_OPEN_FAILED[0], *retry)
+        return _Text(f"Cannot open '{name}'", message, hint, "error", "error", actions)
     if kind == "CorruptFileError":
         hint = hint or "Other objects in the file may still be readable."
-        return _Text("Part of this file is damaged", message, hint, "error", "error", _RETRY)
+        return _Text("Part of this file is damaged", message, hint, "error", "error", retry)
     if kind == "FileChangedError":
         hint = hint or "Use Refresh to read the file again."
         actions = ((REFRESH, "Refresh File"), (CLOSE, "Close File"))
@@ -364,32 +386,35 @@ def _text(error: ErrorInfo, context: Context) -> _Text:
     if kind == "BrokenLinkError":
         return _Text("Broken link", message, hint, "warning", "broken_link", _COPY)
     if kind == "LinkedFileError":
-        return _Text("A linked file cannot be used", message, hint, "error", "error", _RETRY)
+        return _Text("A linked file cannot be used", message, hint, "error", "error", retry)
     if kind == "ObjectNotFoundError":
         actions = ((GOTO_PARENT, "Go to Enclosing Group"),)
         return _Text("Nothing at this path", message, hint, "error", "error", actions)
     if kind == "FilterUnavailableError":
         return _Text("Filter not available", message, hint, "warning", "warning", _COPY)
     if kind == "ChunkTooLargeError":
-        amount = budget_raise(error)
-        actions = ((RAISE_BUDGET, raise_label(amount, verb)),) if amount is not None else _COPY
+        amount = budget_raise(error) if may_raise else None
+        if amount is not None:
+            actions = ((RAISE_BUDGET, raise_label(amount, verb)),)
+        else:
+            actions = _COPY if may_raise else retry
         return _Text("Chunk too large for memory budget", message, hint, "error", "error", actions)
     if kind == "BudgetExceededError":
         amount = budget_raise(error) if context in ("attr", *_VALUE_CONTEXTS) else None
-        actions = ((RAISE_BUDGET, raise_label(amount, verb)),) if amount is not None else _RETRY
+        actions = ((RAISE_BUDGET, raise_label(amount, verb)),) if amount is not None else retry
         return _Text("Not enough memory budget", message, hint, "error", "error", actions)
     if kind == "UnsupportedDtypeError":
         return _Text("Values cannot be displayed", message, hint, "warning", "warning", _COPY)
     if kind == "WorkerCrashed":
         hint = hint or "TinyH5 restarted it. Try again."
-        return _Text("Background worker stopped", message, hint, "error", "error", _RETRY)
+        return _Text("Background worker stopped", message, hint, "error", "error", retry)
     if kind == "WorkerUnavailable":
         hint = hint or "Restart it, or reopen the file."
         actions = ((RESTART_WORKER, "Restart Background Worker"),)
         return _Text("Background work stopped", message, hint, "warning", "warning", actions)
     if kind == "UnreadableAttribute":
         return _Text("Cannot read this attribute", message, hint, "error", "error", _COPY)
-    return _Text(_GENERIC_TITLES[context], message, hint, "error", "error", _RETRY)
+    return _Text(_GENERIC_TITLES[context], message, hint, "error", "error", retry)
 
 
 def _details(error: ErrorInfo) -> str:
@@ -414,8 +439,9 @@ class ErrorPresenter:
     ) -> Presentation:
         """The presentation of ``error`` raised in ``context`` (table of contract 7.5; the
         data context of M3 4.5.5; the plot context of M4 4.5.4; the image, export and stats
-        contexts of M5a 4.5 #5). ``raise_room`` / ``raise_warn_room`` bound the temporary raise
-        of the contexts that read values (module notes; ``None``: no such bound)."""
+        contexts of M5a 4.5 #5; the search context of 5b 4.5 #2). ``raise_room`` /
+        ``raise_warn_room`` bound the temporary raise of the contexts that read values (module
+        notes; ``None``: no such bound)."""
         if context not in _GENERIC_TITLES:
             raise ValueError(f"unknown error context {context!r}")
         text = _text(error, context)

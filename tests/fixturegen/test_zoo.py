@@ -167,6 +167,7 @@ REQUIRED = [
     "/netcdf/lon",
     "/netcdf/time",
     "/netcdf/temperature",
+    *(f"/netcdf_dsg/{n}" for n in ["obs", "time", "lat", "lon", "temperature", "pressure"]),
 ]
 FILTER_NAMES = [
     "blosc",
@@ -1336,6 +1337,65 @@ def test_netcdf_scales(gen: Generated) -> None:
     assert values.shape == (24, 10, 20)
     assert bool(np.all(values[0, 0:2, 0:3] == np.float32(-999.0)))
     assert float(values[5, 4, 8]) == 270 + 0.5 * 5 + 0.25 * 4 - 0.125 * 8
+
+
+def test_netcdf_dsg_auxiliary_coordinates(gen: Generated) -> None:
+    phantom = "This is a netCDF dimension but not a netCDF variable.        50"
+    assert phantom == zoo.DSG_DIM_WITHOUT_VARIABLE
+    variables = ("time", "lat", "lon", "temperature", "pressure")
+    with h5py.File(gen.zoo, "r") as f:
+        g = f["/netcdf_dsg"]
+        assert sorted(g) == sorted(["obs", *variables])
+        obs = g["obs"]
+        assert h5py.h5ds.is_scale(obs.id)
+        assert h5py.h5ds.get_scale_name(obs.id) == phantom.encode()
+        assert obs.id.get_storage_size() == 0  # a netCDF dimension: never written
+        for name in variables:
+            dset = g[name]
+            assert dset.shape == (50,), name
+            assert [list(dset.dims[0].keys())] == [[phantom]], name
+            assert _addr(dset.dims[0][0]) == _addr(obs)
+            assert not h5py.h5ds.is_scale(dset.id), name  # auxiliary, not coordinate variables
+        kinds = {}
+        for name in variables:
+            for attr in g[name].attrs:
+                if attr in ("DIMENSION_LIST", "REFERENCE_LIST"):
+                    continue
+                tid = h5a.open(g[name].id, attr.encode()).get_type()
+                assert tid.get_class() == h5t.STRING, (name, attr)
+                kinds[(name, attr)] = "vlen" if tid.is_variable_str() else "fixed"
+        assert {k for k, v in kinds.items() if v == "vlen"} == {("pressure", "coordinates")}
+        assert g["time"].attrs["units"] == b"seconds since 2020-01-01"
+        assert g["time"].attrs["standard_name"] == b"time"
+        assert g["temperature"].attrs["coordinates"] == b"time lat lon"
+        assert g["pressure"].attrs["coordinates"] == "lat lon"
+        values = {name: _read(g[name]) for name in variables}
+    row = np.arange(50)
+    np.testing.assert_array_equal(values["time"], row * 600.0)
+    assert values["time"].dtype == np.dtype("<f8")
+    np.testing.assert_array_equal(values["lat"], (-10.0 + 0.5 * row).astype("<f4"))
+    np.testing.assert_array_equal(values["lon"], (100.0 + 0.25 * row).astype("<f4"))
+    np.testing.assert_array_equal(values["temperature"], (280.0 + 0.1 * row).astype("<f4"))
+    np.testing.assert_array_equal(values["pressure"], (1000.0 - 0.5 * row).astype("<f4"))
+    section = gen.info["netcdf_dsg"]
+    assert section["rows"] == 50
+    assert section["coordinates"] == {
+        "/netcdf_dsg/temperature": {"text": "time lat lon", "storage": "fixed"},
+        "/netcdf_dsg/pressure": {"text": "lat lon", "storage": "vlen"},
+    }
+    assert section["row_labels"] == {
+        "/netcdf_dsg/temperature": "/netcdf_dsg/time",
+        "/netcdf_dsg/pressure": "/netcdf_dsg/lat",
+    }
+    assert gen.info["attrs"]["/netcdf_dsg/temperature"]["coordinates"]["dtype"] == "|S12"
+    assert gen.info["attrs"]["/netcdf_dsg/pressure"]["coordinates"]["dtype"] == "vlen str utf-8"
+
+
+def test_netcdf_dsg_adds_little(gen: Generated, tmp_path: Path) -> None:
+    copy = tmp_path / "dsg.h5"
+    with h5py.File(gen.zoo, "r") as src, h5py.File(copy, "w") as dst:
+        src.copy(src["/netcdf_dsg"], dst, "netcdf_dsg")
+    assert copy.stat().st_size <= 64 * 1024, copy.stat().st_size
 
 
 # --- companion files ---------------------------------------------------------------------------

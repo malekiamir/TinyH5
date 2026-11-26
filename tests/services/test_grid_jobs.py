@@ -222,7 +222,11 @@ def test_open_every_zoo_dataset(
         record = dti.hdf5_class == "compound" and not dti.is_complex
         assert opened.spec == SliceSpec.default(info.shape or (), compound=record)
         assert len(opened.columns) == (len(dti.flat_fields) if record else 1)
-        assert opened.nbytes == measure_graph_bytes((opened.columns, opened.scales))
+        extras = (opened.table, opened.table_labels, opened.adapter)  # Milestone 5b
+        expected_bytes = measure_graph_bytes((opened.columns, opened.scales))
+        if any(extras):
+            expected_bytes += measure_graph_bytes(extras)
+        assert opened.nbytes == expected_bytes
         assert all(p in {info.path, *(s.path for s in opened.scales)} for p, _ in opened.pending)
         geometry = opened.geometry
         if info.is_empty:
@@ -290,11 +294,12 @@ def test_open_scales_and_conventions(fixtures: FixtureStore, ctx: IoContext) -> 
     assert all(s.column is not None for s in temperature.scales)
     pending = dict(temperature.pending)
     assert pending["/netcdf/time"] == ("calendar", "units")
-    assert pending["/netcdf/temperature"] == ("units",)
+    # Milestone 5b: the variable-length CF ``coordinates`` is a convention the worker reads
+    assert pending["/netcdf/temperature"] == ("coordinates", "units")
     assert temperature.columns[0].pending  # its units are read by the worker
     fixed = {(p, n) for p, n, _ in temperature.attrs}
     assert ("/netcdf/temperature", "_FillValue") in fixed
-    assert all(n != "coordinates" for _, n, _ in temperature.attrs)  # not a convention name
+    assert all(n != "coordinates" for _, n, _ in temperature.attrs)  # variable-length: pending
     bounds = grid_open(ctx, "/netcdf/time_bnds")
     phantom = [s for s in bounds.scales if s.phantom]
     assert [(s.dim, s.name, s.column) for s in phantom] == [(1, "nv", None)]

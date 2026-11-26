@@ -1356,3 +1356,66 @@ def test_extreme_enum_values_stay_exact() -> None:
     assert info.read_dtype is not None
     assert info.read_dtype.isnative
     assert h5py.check_enum_dtype(info.read_dtype) == {"NEG": -(2**63), "POS": 2**63 - 1}
+
+
+# --------------------------------------------------------------------- synthetic compounds
+def test_synthetic_compound_packs_members_in_order() -> None:
+    """``synthetic_compound`` (Milestone 5b 4.1.5): the type of a table assembled from several
+    datasets, packed by the members' read dtypes, with fields, flat fields and texts."""
+    from tinyh5.core.dtypes import synthetic_compound
+
+    i8 = describe_dtype(np.dtype(">i8"))
+    f4 = describe_dtype(np.dtype("<f4"))
+    s5 = describe_dtype(np.dtype("S5"))
+    nested = describe_dtype(np.dtype([("x", "<f8"), ("y", "<f8")]))
+    info = synthetic_compound(["a / x", "f", "s", "pos"], [i8, f4, s5, nested])
+    assert info.hdf5_class == "compound"
+    assert info.short == "compound (4 fields)"
+    assert info.long.splitlines()[0] == "compound (4 fields, 33 bytes)"
+    assert info.size == 8 + 4 + 5 + 16
+    assert [(f.name, f.offset) for f in info.fields] == [
+        ("a / x", 0), ("f", 8), ("s", 12), ("pos", 17),
+    ]  # fmt: skip
+    assert [f.dotted for f in info.flat_fields] == ["a / x", "f", "s", "pos.x", "pos.y"]
+    assert info.read_dtype is not None
+    assert info.read_dtype.names == ("a / x", "f", "s", "pos")
+    assert info.read_dtype.fields is not None
+    assert info.read_dtype.fields["a / x"][0] == np.dtype("<i8")  # the member's read dtype
+    assert info.read_dtype.itemsize == 33
+    assert info.numpy is not None
+    assert info.numpy.fields is not None
+    assert info.numpy.fields["a / x"][0] == np.dtype(">i8")
+    assert not info.has_vlen
+    data = np.zeros(2, info.read_dtype)
+    data["pos"]["y"] = [1.0, 2.0]
+    assert data["pos"]["y"].tolist() == [1.0, 2.0]
+
+
+def test_synthetic_compound_edges() -> None:
+    from tinyh5.core.dtypes import synthetic_compound
+
+    i8 = describe_dtype(np.dtype("<i8"))
+    vlen = describe_dtype(h5py.string_dtype())
+    unreadable = describe_dtype(np.dtype("V0"))  # no HDF5 equivalent: read_dtype None
+    info = synthetic_compound(["a", "v", "u"], [i8, vlen, unreadable])
+    assert info.has_vlen
+    assert info.read_dtype is not None
+    assert info.read_dtype.names == ("a", "v")
+    assert info.conversion_note == "u cannot be read"
+    assert info.unsupported_reason is None
+    nothing = synthetic_compound(["u"], [unreadable])
+    assert nothing.read_dtype is None
+    assert nothing.unsupported_reason == "None of the compound's members can be read."
+    empty = synthetic_compound([], [])  # a frame without columns
+    assert (empty.read_dtype, empty.size, empty.short) == (np.dtype([]), 0, "compound (0 fields)")
+    assert empty.unsupported_reason is None
+    with pytest.raises(ValueError, match="distinct"):
+        synthetic_compound(["a", "a"], [i8, i8])
+    with pytest.raises(ValueError, match="distinct"):
+        synthetic_compound([""], [i8])
+    with pytest.raises(ValueError, match="names for"):
+        synthetic_compound(["a"], [i8, i8])
+    wide = synthetic_compound([f"c{i}" for i in range(20_000)], [i8] * 20_000)
+    assert wide.size == 160_000
+    assert len(wide.long.splitlines()) <= 10_002
+    assert pickle.loads(pickle.dumps(wide)) == wide  # noqa: S301 (own objects)

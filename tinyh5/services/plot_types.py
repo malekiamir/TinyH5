@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import operator
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, get_args
 
 import numpy as np
@@ -235,18 +235,35 @@ class ColumnRef:
     `axis`, with every other dimension at `index`; complex values through `part`.
 
     ``index`` holds one Python int per dimension; its ``axis`` entry is stored as 0, so two
-    references to the same series are equal and share one :meth:`cache_column`."""
+    references to the same series are equal and share one :meth:`cache_column`.
+
+    Milestone 5b (contract 4.1.5, rule 65): ``element`` names an element of the 1-D array
+    member ``member`` (its values read as ``[..., element]`` after the member lookup; pandas'
+    ``values_block_K`` columns), and ``name`` is a display name from an adapter (a pandas
+    column name) that :meth:`label` shows instead of the member or dataset name; ``name`` is
+    outside equality and hashing, so a ref built with or without it is the same series. A
+    ``path`` holding a NUL character (a table target, ``core.adapters.table_target``) is refused
+    with ``ValueError``: plots and statistics read a table's source datasets, never its
+    target."""
 
     path: str
     member: tuple[str, ...] = ()  #: nested compound lookup, () for a plain dataset
     axis: int = 0
     index: tuple[int, ...] = (0,)  #: one per dimension; the axis entry is 0
     part: Selector = Selector.VALUE
+    #: an element of the 1-D array member ``member`` (read as ``[..., element]``), else None
+    element: int | None = None
+    #: display name from an adapter (``label`` returns it); not part of equality
+    name: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
         path: object = self.path
         if not isinstance(path, str) or not path:
             raise TypeError("ColumnRef.path must be a non-empty str")
+        if "\x00" in path:
+            raise ValueError(
+                f"ColumnRef.path must not hold a NUL character (a table target): {path!r}"
+            )
         member = _tuple(self, "member")
         if not all(isinstance(name, str) for name in member):
             raise TypeError("ColumnRef.member must hold str names")
@@ -261,22 +278,42 @@ class ColumnRef:
         index[axis] = 0
         _set(self, "index", tuple(index))
         _set(self, "part", Selector(self.part))
+        if self.element is not None:
+            _int(self, "element")
+        label: object = self.name
+        if label is not None and not isinstance(label, str):
+            raise TypeError(f"ColumnRef.name must be a str or None, not {type(label).__name__}")
 
     def cache_column(self) -> str:
         """Stable text of the column for ``CacheKey``: ``"member.path|axis=a|index=i,j|part=abs"``
-        (member names with ``%``, ``.``, ``|``, ``,``, ``=`` and lone surrogates escaped)."""
+        (member names with ``%``, ``.``, ``|``, ``,``, ``=`` and lone surrogates escaped), with
+        ``"|element=e"`` appended for an element of an array member (5b); ``name`` is not part
+        of it."""
         members = ".".join(_escape(name) for name in self.member)
         index = ",".join(str(i) for i in self.index)
-        return f"{members}|axis={self.axis}|index={index}|part={self.part.value}"
+        text = f"{members}|axis={self.axis}|index={index}|part={self.part.value}"
+        return text if self.element is None else f"{text}|element={self.element}"
 
     def label(self, columns: Sequence[ColumnSpec] | None = None) -> str:
         """The series' name in the legend and readout (contract 5.3): the dotted field name of a
         compound member, "column {c:,}" of a matrix column, "row {r:,}" of a Plot Row, the
-        index ("[:, 3, 5]") of an N-D series, the dataset's base name for a 1-D dataset; complex
-        parts add " · |z|", " · arg z (radians)", " · Re z", " · Im z". ``columns`` are the
-        dataset's column specs: they give the stored dotted name and tell complex columns
-        (without them only an explicit part other than the default adds its suffix)."""
+        index ("[:, 3, 5]") of an N-D series, the dataset's base name for a 1-D dataset; an
+        element of an array member adds "[e]" to the member's name; complex parts add
+        " · |z|", " · arg z (radians)", " · Re z", " · Im z". ``columns`` are the dataset's
+        column specs: they give the stored dotted name and tell complex columns (without them
+        only an explicit part other than the default adds its suffix). A ref with a ``name``
+        (an adapter's column name, 5b) is labelled with that name instead of the member or
+        dataset name and its place, plus the complex part's suffix."""
         spec = _find_spec(self.member, columns)
+        if spec is not None:
+            complex_column = spec.kind == "complex" or (
+                self.element is not None and _element_kind(spec) == "c"
+            )
+        else:
+            complex_column = self.part is not Selector.VALUE
+        if self.name is not None:
+            named = display_text(self.name)
+            return named + part_suffix(self.part) if complex_column else named
         if self.member:
             name = (
                 display_text(spec.name)
@@ -285,6 +322,10 @@ class ColumnRef:
             )
         else:
             name = display_text(self.path.rstrip("/").rsplit("/", 1)[-1] or "/")
+        if self.element is not None:
+            suffix = f"[{self.element}]"
+            if not name.endswith(suffix):
+                name += suffix
         rank = len(self.index)
         place = ""
         if rank == 2:
@@ -297,11 +338,15 @@ class ColumnRef:
                 + "]"
             )
         if place:
-            name = f"{name} {place}" if self.member else place
-        complex_column = (
-            spec.kind == "complex" if spec is not None else self.part is not Selector.VALUE
-        )
+            name = f"{name} {place}" if self.member or self.element is not None else place
         return name + part_suffix(self.part) if complex_column else name
+
+
+def _element_kind(spec: ColumnSpec) -> str | None:
+    """The NumPy kind of one element of ``spec``'s array member (``None``: not an array)."""
+    numpy = spec.dtype.numpy
+    sub = None if numpy is None else numpy.subdtype
+    return None if sub is None else str(sub[0].kind)
 
 
 def _find_spec(member: tuple[str, ...], columns: Sequence[ColumnSpec] | None) -> ColumnSpec | None:
@@ -902,14 +947,22 @@ class Siblings:
 
 @dataclass(frozen=True, slots=True)
 class CacheInfo:
-    """The disk cache's size, or what a clear freed."""
+    """The disk cache's size, or what a clear freed. ``op`` (an addition of Milestone 5b)
+    names the ``job_plot_cache`` operation that answered (``"size"``, ``"clear"``,
+    ``"cleanup"``, ``"evict"``, ``"clear_root"``, ``"drop"``) or ``"set_root"``
+    (``job_plot_set_root``), so a listener can tell a folder move's answer from a size; ``""``
+    when unknown; it is not part of equality. ``nbytes`` and ``files`` are always the current
+    cache folder's."""
 
     nbytes: int
     files: int
     freed: int
+    op: str = field(default="", compare=False)
 
     def __post_init__(self) -> None:
         _ints(self, "nbytes", "files", "freed")
+        if not isinstance(self.op, str):
+            raise TypeError(f"CacheInfo.op must be a str, not {type(self.op).__name__}")
 
 
 @dataclass(frozen=True, slots=True)

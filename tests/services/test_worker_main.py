@@ -10,6 +10,15 @@ LOCATE_ADDRS equal to ``core.refs.locate_addresses`` and cancelled within one 10
 on the ci ``/wide`` file, READ_CELL of ``long_text``'s 1 MiB value clipped at 1,000,000
 characters, cells equal to ``FakeWorker``'s, errors, a raised chunk cache released after the
 read, the child Slicer's lifetime; PING's ``env_malloc`` and ``child_hook``, and the start hook.
+
+The whole-file search (Milestone 5b contract 3.3, 3.7, 8.1.2): ``SEARCH`` as a step job equal to
+the in-process search (``tests/fakes/search.py``) on zoo.h5 and wide_group.h5, its parts,
+``better_waiting`` / ``others_waiting`` counting only live heap entries (stale entries of the
+search and of a re-queued job, cancelled jobs) and the heap's compaction, a page ending a walking
+step, cancels, ``CLOSE_FILE``, a file replaced between steps (POSIX), a scan taking turns, the
+room rule of the plan, refusals and shutdown; then in a spawned child on a raw pipe: zoo.h5
+"temp", ``CLOSE_FILE``, cancel at the plan, mid ``/wide`` and mid ``/deep`` (≤ 200 ms, median of
+5), a ``PAGE`` during a search (≤ 50 ms, median of 5) and a scan taking turns.
 """
 
 from __future__ import annotations
@@ -17,12 +26,15 @@ from __future__ import annotations
 import collections
 import contextlib
 import errno
+import heapq
 import logging
 import multiprocessing
 import os
 import pickle
 import shutil
+import statistics
 import sys
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -35,8 +47,10 @@ from tests import guard
 from tests.conftest import FixtureStore
 from tests.core import oracles as orc
 from tests.fakes import export as export_fakes
+from tests.fakes import search as search_fakes
 from tests.fakes import worker as fake_worker
 from tests.services.plain import assert_plain
+from tests.timing import limit
 from tinyh5.core import decimate as dm
 from tinyh5.core.budget import (
     DECODED_STRINGS,
@@ -47,14 +61,14 @@ from tinyh5.core.budget import (
     MemoryBudget,
 )
 from tinyh5.core.decimate import Selector
-from tinyh5.core.errors import ObjectNotFoundError
+from tinyh5.core.errors import BudgetExceededError, ObjectNotFoundError
 from tinyh5.core.filehandle import FileKey, LocalH5File
 from tinyh5.core.nodeinfo import child_entries, inspect_node, storage_size
 from tinyh5.core.pyramidfile import PyramidReader
 from tinyh5.core.refs import locate_addresses
 from tinyh5.core.slicer import Slicer
 from tinyh5.core.util import MiB
-from tinyh5.services import grid_jobs
+from tinyh5.services import grid_jobs, search_scan
 from tinyh5.services.badges import BadgeRows, compute_badges
 from tinyh5.services.describe import PREVIEW_CHARS
 from tinyh5.services.io_context import ATTR_TEXT_MAX
@@ -71,6 +85,7 @@ from tinyh5.services.plot_types import (
 )
 from tinyh5.services.requests import Priority
 from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV
+from tinyh5.services.search_types import SearchDone, SearchHit, SearchPart, SearchSpec
 from tinyh5.services.types import Kind
 from tinyh5.services.worker_main import (
     CANCELLED,
@@ -3338,3 +3353,696 @@ def test_ping_reports_no_qt_after_image_jobs_in_a_real_child(zoo: Path, series: 
     assert len(parts) == 4
     assert all(isinstance(p, RegionPart) for p in parts)
     assert _value(replies[3])["qt_modules"] == []
+
+
+# ------------------------------------------------------------------ the whole-file search (M5b)
+#: Priority of a search (the service submits it at METADATA, contract 3.3 #1).
+SEARCH_PRIORITY = int(Priority.METADATA)
+#: Times each real-child timing is measured (8.1.2: the strict median of 5).
+TIMING_RUNS = 5
+
+
+def _search_spec(text: str, search_id: int = 1, **kw: Any) -> SearchSpec:
+    names = bool(kw.pop("attr_names", False))
+    values = bool(kw.pop("attr_values", False))
+    return SearchSpec(search_id, text, names, values, **kw)
+
+
+def _search(h: Harness, path: Path, text: str, **kw: Any) -> WRequest:
+    return h.request(
+        WOp.SEARCH,
+        path,
+        file_key=_key(path),
+        spec=_search_spec(text, **kw),
+        priority=SEARCH_PRIORITY,
+    )
+
+
+def _search_parts(conn: FakeConn, rid: int) -> list[SearchPart]:
+    parts = [p.value for p in conn.progress if p.rid == rid]
+    assert all(isinstance(p, SearchPart) for p in parts)
+    return cast("list[SearchPart]", parts)
+
+
+def _found(parts: list[SearchPart], done: SearchDone) -> list[SearchHit]:
+    return [h for p in parts for h in p.hits] + list(done.hits)
+
+
+def _same_counters(done: SearchDone, other: SearchDone) -> None:
+    fields = ("links", "groups", "objects", "errors", "error_samples", "stopped")
+    assert [getattr(done, f) for f in fields] == [getattr(other, f) for f in fields]
+
+
+@pytest.mark.parametrize(
+    ("fixture", "text", "attr_names", "attr_values"),
+    [
+        ("zoo", "temp", False, False),
+        ("zoo", "a", True, True),
+        ("wide_group", "c00", False, False),  # stops at 10,000 results
+        ("wide_group", "/deep/l1*", False, False),  # a path-scope glob
+    ],
+)
+def test_a_search_is_a_step_job_equal_to_the_in_process_search(
+    fixtures: FixtureStore, fixture: str, text: str, attr_names: bool, attr_values: bool
+) -> None:
+    """``SEARCH`` (contract 3.7): the plan, then steps whose ``SearchPart`` messages and the
+    ``SearchDone`` reply carry exactly the hits, in order, and the counters of the same search
+    run in process (``tests/fakes/search.py``); every message crosses the pipe as plain data
+    (``FakeConn``); the walk's lease is released at the end."""
+    path = fixtures.path(fixture, f"{fixture}.h5")
+    spec = _search_spec(text, attr_names=attr_names, attr_values=attr_values)
+    h = Harness()
+    try:
+        req = h.request(WOp.SEARCH, path, file_key=_key(path), spec=spec, priority=SEARCH_PRIORITY)
+        reply = _run_until_answered(h, req.rid)
+        assert reply.ok, reply.error
+        done = reply.value
+        assert isinstance(done, SearchDone)
+        assert done.search_id == spec.search_id
+        parts = _search_parts(h.conn, req.rid)
+        assert all(p.search_id == spec.search_id for p in parts)
+        expected = search_fakes.run_search(path, spec)
+        assert _found(parts, done) == expected.hits()
+        _same_counters(done, expected.done)
+        if text == "c00":
+            assert (len(_found(parts, done)), done.stopped) == (10_000, "results")
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+def test_search_parts_follow_the_walk(wide: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """With a part due at every check (``SEARCH_PROGRESS_MS`` 0), every step sends one
+    ``SearchPart``: links never go back, ``current`` names the group being walked, and the
+    parts' hits plus the reply's are the whole result."""
+    monkeypatch.setattr(search_scan, "SEARCH_PROGRESS_MS", 0)
+    h = Harness()
+    try:
+        req = _search(h, wide, "c001")
+        reply = _run_until_answered(h, req.rid)
+        done = reply.value
+        assert isinstance(done, SearchDone), reply.error
+        parts = _search_parts(h.conn, req.rid)
+        assert len(parts) >= 10
+        links = [p.links for p in parts] + [done.links]
+        assert links == sorted(links)
+        assert {p.current for p in parts} >= {"/wide"}
+        assert any(p.current.startswith(("/deep", "…")) for p in parts)
+        hits = _found(parts, done)
+        assert [x.path for x in hits] == [
+            x.path for x in search_fakes.run_search(wide, _search_spec("c001")).hits()
+        ]
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_ping_reports_a_live_search_lease_and_none_after_it(
+    wide: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PING's ``read_scratch`` and ``steps_live`` (the memory session's step 11 checks the
+    child's search lease with them): between two steps of a search they show its lease and the
+    live job; after its ``SearchDone`` both are 0."""
+    monkeypatch.setattr(search_scan, "SEARCH_PROGRESS_MS", 0)  # a part (a step end) per check
+    h = Harness()
+    try:
+        req = _search(h, wide, "c001")
+        for _ in range(100):
+            h.loop.drain(0.0)
+            assert h.loop.run_next()
+            if _search_parts(h.conn, req.rid):
+                break
+        assert _search_parts(h.conn, req.rid), "no step of the search ended"
+        assert not _replies_for(h.conn, req.rid), "the search ended in one step"
+        ping = h.request(WOp.PING)
+        live = _value(_run_until_answered(h, ping.rid))
+        assert not _replies_for(h.conn, req.rid), "the PING waited for the whole search"
+        assert live["steps_live"] == 1, live
+        assert live["read_scratch"] > 0, live
+        done = _run_until_answered(h, req.rid)
+        assert isinstance(done.value, SearchDone), done.error
+        ping = h.request(WOp.PING)
+        ended = _value(_run_until_answered(h, ping.rid))
+        assert (ended["read_scratch"], ended["steps_live"]) == (0, 0), ended
+    finally:
+        h.loop.close_all()
+
+
+def test_waiting_jobs_count_only_live_entries(
+    wide: Path, zoo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3.7: ``better_waiting`` / ``others_waiting`` asked during a search step ignore a
+    cancelled VISIBLE job, a stale VISIBLE entry of the search itself and one of another job
+    queued under a newer ``seq``; that other job's live METADATA entry counts for
+    ``others_waiting`` only. Both drain the pipe: the jobs arrive during the step."""
+    asked: list[tuple[bool, bool]] = []
+    real = search_scan.yield_due
+    h = Harness()
+    search: WRequest | None = None
+    count_rid, cancelled_rid = 91, 90
+
+    def spy(walked_ms: float, skip_ms: float, **callbacks: Callable[[], bool]) -> bool:
+        assert search is not None
+        if not asked:
+            h.conn.put(WRequest(cancelled_rid, WOp.COUNT, str(zoo), _key(zoo), group="/"))
+            h.conn.put(WRequest(cancelled_rid, WOp.CANCEL))
+            h.conn.put(WRequest(count_rid, WOp.COUNT, str(wide), _key(wide), group="/wide",
+                                priority=SEARCH_PRIORITY))  # fmt: skip
+            h.loop.drain(0.0)
+            heapq.heappush(h.loop._heap, (0, 0, 0, search.rid))  # an older seq of the search
+            heapq.heappush(h.loop._heap, (0, 0, 0, count_rid))  # an older seq of the count
+        asked.append((callbacks["better_waiting"](), callbacks["others_waiting"]()))
+        return real(walked_ms, skip_ms, **callbacks)
+
+    monkeypatch.setattr(search_scan, "yield_due", spy)
+    try:
+        search = _search(h, wide, "c00x")
+        reply = _run_until_answered(h, search.rid)
+        assert isinstance(reply.value, SearchDone), reply.error
+        assert asked, "the yield rule was never asked"
+        assert asked[0] == (False, True)  # the count waits at the same priority
+        assert not any(better for better, _ in asked)
+        assert [r.error for r in _replies_for(h.conn, cancelled_rid)] == [CANCELLED]
+        order = [r.rid for r in h.conn.replies if r.rid in (count_rid, search.rid)]
+        assert order == [count_rid, search.rid]  # rule (b): the count ran between two steps
+        assert _value(_replies_for(h.conn, count_rid)[0]) == WIDE_LINKS
+        assert asked[-1] == (False, False)  # only stale entries were left
+    finally:
+        h.loop.close_all()
+
+
+def test_a_page_sent_during_a_search_step_ends_it_at_the_next_check(wide: Path) -> None:
+    """Rule (a): a VISIBLE ``PAGE`` read at a check of a walking step (no restart skip yet)
+    ends that step; the page is answered before the search's next step and the search goes
+    on to the same result."""
+    h = Harness()
+    try:
+        search = _search(h, wide, "c0001")
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the plan
+        conn = h.conn
+        start = conn.polls
+        page_rid = 77
+
+        def inject(n: int) -> None:
+            if n == start + 3:
+                conn.put(WRequest(page_rid, WOp.PAGE, str(wide), _key(wide), group="/wide"))
+
+        conn.poll_hook = inject
+        assert h.loop.run_next()  # a walking step: it ends at the check after the page
+        conn.poll_hook = None
+        first = _search_parts(conn, search.rid)
+        assert len(first) == 1
+        assert _replies_for(conn, page_rid) == []
+        assert h.loop.run_next()  # the page, before the search's next step
+        (page,) = _replies_for(conn, page_rid)
+        assert len(_value(page)[0]) == WORKER_PAGE_SIZE
+        reply = _run_until_answered(h, search.rid)
+        done = reply.value
+        assert isinstance(done, SearchDone), reply.error
+        assert first[0].links < done.links
+        expected = search_fakes.run_search(wide, _search_spec("c0001"))
+        assert _found(_search_parts(conn, search.rid), done) == expected.hits()
+    finally:
+        h.loop.close_all()
+
+
+def test_a_heap_full_of_stale_entries_is_compacted(wide: Path) -> None:
+    """100 cancelled VISIBLE jobs leave 100 dead heap entries; the first ``better_waiting``
+    finds no live better job and rebuilds the heap without them, keeping the live one."""
+    h = Harness()
+    try:
+        doomed = [h.request(WOp.COUNT, wide, group="/wide", priority=0) for _ in range(100)]
+        keep = h.request(WOp.COUNT, wide, group="/wide", priority=SEARCH_PRIORITY)
+        h.loop.drain(0.0)
+        for req in doomed:
+            h.conn.put(WRequest(req.rid, WOp.CANCEL))
+        h.loop.drain(0.0)
+        assert len(h.conn.take()) == 100  # each answered Cancelled at once
+        assert len(h.loop._heap) == 101
+        assert not h.loop.better_waiting(SEARCH_PRIORITY)
+        assert len(h.loop._heap) == 1
+        assert h.loop.others_waiting()
+        assert h.loop.better_waiting(SEARCH_PRIORITY + 1)
+        assert [r.rid for r in h.loop.pending()] == [keep.rid]
+        (reply,) = h.run_all()
+        assert (reply.rid, _value(reply)) == (keep.rid, WIDE_LINKS)
+        assert not h.loop.others_waiting()
+    finally:
+        h.loop.close_all()
+
+
+def test_a_cancel_mid_step_answers_cancelled_and_frees_the_walk(wide: Path) -> None:
+    """A CANCEL read at a check inside a walking step, and the shared slot of another search,
+    each end their search with one ``Cancelled`` and nothing more; the lease is released."""
+    h = Harness()
+    try:
+        req = _search(h, wide, "zzz")
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the plan
+        conn = h.conn
+        start = conn.polls
+
+        def inject(n: int) -> None:
+            if n == start + 2:
+                conn.put(WRequest(req.rid, WOp.CANCEL))
+
+        conn.poll_hook = inject
+        assert h.loop.run_next()
+        conn.poll_hook = None
+        (reply,) = _replies_for(conn, req.rid)
+        assert reply.error == CANCELLED
+        assert _search_parts(conn, req.rid) == []
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+
+        other = _search(h, wide, "zzz", search_id=2)
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        h.slot.value = other.rid
+        assert h.loop.run_next()
+        (stopped,) = _replies_for(conn, other.rid)
+        assert stopped.error == CANCELLED
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert not h.loop.run_next()
+    finally:
+        h.loop.close_all()
+
+
+def test_close_file_ends_a_live_search_first(wide: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``CLOSE_FILE`` between two steps answers the search ``Cancelled`` before the handle
+    closes; one read during a step that leaves work (a part due at every check) is applied right
+    after that step: the search is answered ``Cancelled`` too, without that step's part."""
+    monkeypatch.setattr(search_scan, "SEARCH_PROGRESS_MS", 0)
+    h = Harness()
+    try:
+        req = _search(h, wide, "zzz")
+        h.loop.drain(0.0)
+        assert h.loop.run_next()
+        h.conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(wide)))
+        h.loop.drain(0.0)
+        (reply,) = _replies_for(h.conn, req.rid)
+        assert reply.error == CANCELLED
+        assert h.loop.open_files() == []
+        assert h.budget.used(READ_SCRATCH) == 0
+
+        again = _search(h, wide, "zzz", search_id=2)
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the plan
+        conn = h.conn
+        start = conn.polls
+
+        def inject(n: int) -> None:
+            if n == start + 2:
+                conn.put(WRequest(0, WOp.CLOSE_FILE, file_path=str(wide)))
+
+        conn.poll_hook = inject
+        assert h.loop.run_next()
+        conn.poll_hook = None
+        (closed,) = _replies_for(conn, again.rid)
+        assert closed.error == CANCELLED
+        assert _search_parts(conn, again.rid) == []
+        assert h.loop.open_files() == []
+        assert h.loop.live_steps() == []
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="Windows cannot replace a file another handle holds open"
+)
+def test_a_file_replaced_between_steps_ends_the_search_with_file_changed(tmp_path: Path) -> None:
+    """3.7, Minor 7: between two steps another program replaced the file (a new file renamed
+    over it) and the UI, having refreshed, sends a job with the new key: the worker reopens the
+    file for it, and the search's next step finds the open file is not the version its request
+    names: ``FileChangedError``; nothing stays reserved."""
+    path = tmp_path / "replaced.h5"
+    _groups_file(path, 40)
+    h = Harness()
+    try:
+        search = _search(h, path, "c1")
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the plan
+        assert h.loop.live_steps() == [search.rid]
+        _groups_file(tmp_path / "next.h5", 7)
+        (tmp_path / "next.h5").replace(path)
+        count = h.request(WOp.COUNT, path, file_key=_key(path), group="/g", priority=0)
+        reply = _run_until_answered(h, search.rid)
+        assert not reply.ok
+        assert reply.error is not None
+        assert reply.error.kind == "FileChangedError"
+        (counted,) = _replies_for(h.conn, count.rid)
+        assert _value(counted) == 7
+        assert h.budget.used(READ_SCRATCH) == 0
+        assert h.loop.live_steps() == []
+    finally:
+        h.loop.close_all()
+
+
+def test_a_search_and_a_scan_of_one_priority_take_turns(
+    column: tuple[Path, np.ndarray[Any, Any]], wide: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rule (b) with ``SEARCH_STEP_MS`` 0: while a METADATA scan waits, every search step ends
+    at its first check, so the two step jobs alternate (fresh ``seq`` per step) and both finish
+    with their full results."""
+    monkeypatch.setattr(search_scan, "SEARCH_STEP_MS", 0.0)
+    path, values = column
+    h = Harness()
+    running = RecordingSlot()
+    h.loop = WorkerLoop(h.conn, h.slot, h.budget, running_rid=running, clock=h.clock)
+    try:
+        search = _search(h, wide, "zzz")
+        scan = h.request(
+            WOp.SCAN, path, file_key=_key(path), spec=_col_spec(), priority=SEARCH_PRIORITY
+        )
+        _run_until_answered(h, search.rid)
+        _run_until_answered(h, scan.rid)
+        steps = [rid for rid in running.runs() if rid in (search.rid, scan.rid)]
+        both = 2 * min(steps.count(search.rid), steps.count(scan.rid))
+        assert both >= 4
+        assert steps[:both] == [search.rid, scan.rid] * (both // 2)
+        (found,) = _replies_for(h.conn, search.rid)
+        assert isinstance(found.value, SearchDone), found.error
+        assert found.value.links == 21_096
+        (scanned,) = _replies_for(h.conn, scan.rid)
+        assert scanned.ok, scanned.error
+        progress = [p for p in h.conn.progress if p.rid == scan.rid]
+        _assert_levels(_levels_of(progress, cast("ScanResult", scanned.value), COL_N), values)
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_a_refused_search_plan_succeeds_after_the_one_retry(
+    wide: Path, zoo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The room rule (3.7): a plan refused for memory closes the files of queued jobs that
+    have not started (aggressive room) and runs once more."""
+    real = search_scan.plan_search
+    calls: list[int] = []
+
+    def refuse_once(*args: Any, **kwargs: Any) -> search_scan.SearchState:
+        calls.append(1)
+        if len(calls) == 1:
+            raise BudgetExceededError(1 << 30, 0, account=READ_SCRATCH)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(search_scan, "plan_search", refuse_once)
+    h = Harness()
+    try:
+        h.request(WOp.COUNT, zoo, group="/")
+        h.run_all()
+        search = _search(h, wide, "zzz")
+        later = h.request(WOp.COUNT, zoo, group="/", priority=SEARCH_PRIORITY)
+        h.loop.drain(0.0)
+        assert h.loop.run_next()  # the plan: refused, room made (zoo closed), planned again
+        assert len(calls) == 2
+        assert [Path(p).name for p in h.loop.open_files()] == ["wide_group.h5"]
+        reply = _run_until_answered(h, search.rid)
+        assert isinstance(reply.value, SearchDone), reply.error
+        (counted,) = _replies_for(h.conn, later.rid)
+        assert counted.ok, counted.error
+    finally:
+        h.loop.close_all()
+
+
+def test_a_search_needs_its_spec_and_a_valid_query(wide: Path) -> None:
+    h = Harness()
+    try:
+        bare = h.request(WOp.SEARCH, wide, file_key=_key(wide))
+        empty = _search(h, wide, "   ")
+        replies = h.run_all()
+        for req in (bare, empty):
+            (reply,) = [r for r in replies if r.rid == req.rid]
+            assert not reply.ok
+            assert reply.error is not None
+            assert reply.error.kind == "ValueError"
+        assert h.loop.live_steps() == []
+        assert h.budget.used(READ_SCRATCH) == 0
+    finally:
+        h.loop.close_all()
+
+
+def test_shutdown_while_a_search_lives_frees_it(wide: Path) -> None:
+    h = Harness()
+    req = _search(h, wide, "zzz")
+    h.loop.drain(0.0)
+    assert h.loop.run_next()
+    assert h.budget.used(READ_SCRATCH) > 0
+    h.conn.put(WRequest(0, WOp.SHUTDOWN))
+    h.loop.run()
+    h.loop.close_all()
+    assert _replies_for(h.conn, req.rid) == []
+    assert h.budget.used() == 0
+
+
+# ------------------------------------------------------------------ the search in a real child
+class _Child:
+    """A spawned ``worker_main`` on a raw pipe (no ``WorkerClient``), so the test times the
+    child alone: ``send`` and ``cancel`` as the client sends them (the shared slot first, then
+    the message), ``recv`` stamps each message with its arrival."""
+
+    def __init__(self, budget_total: int = 128 * MiB) -> None:
+        ctx = multiprocessing.get_context("spawn")
+        self.parent, child = ctx.Pipe(duplex=True)
+        self.slot = ctx.Value("q", 0, lock=False)
+        self.running = ctx.Value("q", 0, lock=False)
+        self.process = ctx.Process(
+            target=worker_main,
+            args=(child, self.slot, budget_total, self.running),
+            name="tinyh5-worker-test",
+        )
+        self.process.start()
+        child.close()
+        self.messages: list[tuple[float, WReply | WProgress]] = []
+        self._rid = 0
+
+    def send(self, op: WOp, path: Path | str = "", **kw: Any) -> WRequest:
+        self._rid += 1
+        req = WRequest(self._rid, op, str(path), **kw)
+        self.parent.send(req)
+        return req
+
+    def cancel(self, rid: int) -> float:
+        t0 = time.perf_counter()
+        self.slot.value = rid
+        self.parent.send(WRequest(rid, WOp.CANCEL))
+        return t0
+
+    def recv(self) -> WReply | WProgress:
+        while True:
+            assert self.parent.poll(60.0), "the child did not answer"
+            message = self.parent.recv()
+            if isinstance(message, (WReply, WProgress)):
+                assert_plain(message, max_items=None)
+                self.messages.append((time.perf_counter(), message))
+                return message
+
+    def until_reply(self, rid: int) -> tuple[float, WReply]:
+        while True:
+            message = self.recv()
+            if isinstance(message, WReply) and message.rid == rid:
+                return self.messages[-1][0], message
+
+    def close(self) -> None:
+        with contextlib.suppress(OSError):
+            self.parent.send(WRequest(0, WOp.SHUTDOWN))
+        self.process.join(10.0)
+        if self.process.is_alive():
+            self.process.kill()
+            self.process.join(5.0)
+        self.parent.close()
+
+
+def _search_request(child: _Child, path: Path, text: str, search_id: int, **kw: Any) -> WRequest:
+    return child.send(
+        WOp.SEARCH,
+        path,
+        file_key=_key(path),
+        spec=_search_spec(text, search_id, **kw),
+        priority=SEARCH_PRIORITY,
+    )
+
+
+def test_a_search_in_a_real_child_equals_the_in_process_search(zoo: Path, wide: Path) -> None:
+    """8.1.2: zoo.h5 "temp" in a spawned worker (the read-path hook installed) gives the hits
+    of the in-process search, its parts and reply are plain; ``CLOSE_FILE`` sent after the
+    first part of a search of wide_group.h5 (VISIBLE PINGs kept waiting, so its steps are short
+    and it is live after each) answers it ``Cancelled``; PING then reports no Qt module and no
+    open file (zoo.h5 was closed to make room for that search's plan, wide_group.h5 by the
+    ``CLOSE_FILE``)."""
+    assert os.environ.get(CHILD_HOOK_ENV) == "tests.guard:install"
+    child = _Child()
+    try:
+        spec = _search_spec("temp", 1)
+        req = _search_request(child, zoo, "temp", 1)
+        _, reply = child.until_reply(req.rid)
+        assert isinstance(reply.value, SearchDone), reply.error
+        parts = [m.value for _, m in child.messages if isinstance(m, WProgress)]
+        assert all(isinstance(p, SearchPart) for p in parts)
+        expected = search_fakes.run_search(zoo, spec)
+        found = _found(cast("list[SearchPart]", parts), reply.value)
+        assert found == expected.hits()
+        assert len(found) == 2
+        _same_counters(reply.value, expected.done)
+
+        closing = _search_request(child, wide, "zzz", 2)
+        filler = child.send(WOp.PING)
+        sent = False
+        while True:
+            message = child.recv()
+            if isinstance(message, WReply) and message.rid == filler.rid:
+                # kept waiting until the reply, also after CLOSE_FILE: otherwise a loaded
+                # machine let the search finish in one step before CLOSE_FILE (gate 3)
+                filler = child.send(WOp.PING)
+            elif isinstance(message, WProgress) and message.rid == closing.rid and not sent:
+                child.parent.send(WRequest(0, WOp.CLOSE_FILE, file_path=str(wide)))
+                sent = True
+            elif isinstance(message, WReply) and message.rid == closing.rid:
+                assert sent
+                assert message.error == CANCELLED, message
+                break
+        ping = child.send(WOp.PING)
+        _, info = child.until_reply(ping.rid)
+        assert _value(info)["qt_modules"] == []
+        assert _value(info)["files_open"] == 0
+    finally:
+        child.close()
+    assert child.process.exitcode == 0
+
+
+def _deep(current: str) -> bool:
+    """A part's ``current`` lies in ``/deep`` below its 100th level."""
+    return current.startswith(("/deep", "…")) and current.count("/l") > 100
+
+
+def _cancel_at(child: _Child, path: Path, search_id: int, where: str) -> float | None:
+    """Start a search of wide_group.h5 and cancel it at ``where`` ("plan", "wide", "deep");
+    the ms from the cancel to its ``Cancelled`` reply, ``None`` when the search ended before the
+    cancel reached it (the caller measures again). To reach a point, VISIBLE PINGs are kept
+    waiting, so every search step ends at its first check with a part naming its group (rule
+    (a)); once a part names the point the PINGs stop, and the cancel is sent while the child
+    runs the search's next step (its running slot), so it lands inside a walking step and is
+    seen at one of its checks."""
+    req = _search_request(child, path, "zzz", search_id)
+    if where == "plan":
+        t0 = child.cancel(req.rid)
+        t1, reply = child.until_reply(req.rid)
+        assert reply.error == CANCELLED, reply.error
+        return (t1 - t0) * 1000.0
+    filler: WRequest | None = child.send(WOp.PING)
+    while True:
+        message = child.recv()
+        if isinstance(message, WReply) and filler is not None and message.rid == filler.rid:
+            filler = child.send(WOp.PING)
+        elif isinstance(message, WProgress) and message.rid == req.rid and filler is not None:
+            part = message.value
+            assert isinstance(part, SearchPart)
+            if (where == "wide" and part.current == "/wide") or (
+                where == "deep" and _deep(part.current)
+            ):
+                break
+        elif isinstance(message, WReply) and message.rid == req.rid:
+            raise AssertionError(f"the search ended before reaching {where}: {message!r}")
+    child.until_reply(filler.rid)  # the last PING: from here only the search runs
+    while child.running.value != req.rid:
+        if child.parent.poll(0.0):
+            break  # it answered (or sent a part) already
+        time.sleep(0.0002)
+    t0 = child.cancel(req.rid)
+    t1, reply = child.until_reply(req.rid)
+    if reply.ok:
+        return None  # it finished first
+    assert reply.error == CANCELLED, reply.error
+    return (t1 - t0) * 1000.0
+
+
+def test_cancel_of_a_search_in_a_real_child_is_answered_within_200_ms(
+    wide: Path, record_property: Callable[[str, object], None]
+) -> None:
+    """8.1.2 / 8.4: a search of wide_group.h5 cancelled at its plan, in the middle of
+    ``/wide`` and deep in ``/deep`` answers ``Cancelled`` within 200 ms (median of 5 each,
+    strict; the median and maximum are recorded as JUnit properties)."""
+    child = _Child()
+    try:
+        ping = child.send(WOp.PING)
+        child.until_reply(ping.rid)  # spawned and ready
+        search_id = 0
+        for where in ("plan", "wide", "deep"):
+            times: list[float] = []
+            while len(times) < TIMING_RUNS:
+                search_id += 1
+                assert search_id <= 6 * TIMING_RUNS, "the searches kept finishing first"
+                ms = _cancel_at(child, wide, search_id, where)
+                if ms is not None:
+                    times.append(ms)
+            median = statistics.median(times)
+            record_property(f"cancel_{where}_median_ms", round(median, 2))
+            record_property(f"cancel_{where}_max_ms", round(max(times), 2))
+            assert median <= limit(200.0, 1000.0), (where, times)
+        ping = child.send(WOp.PING)
+        _, info = child.until_reply(ping.rid)
+        assert _value(info)["qt_modules"] == []
+    finally:
+        child.close()
+
+
+def test_a_page_sent_during_a_search_is_answered_within_50_ms(
+    wide: Path, record_property: Callable[[str, object], None]
+) -> None:
+    """8.1.2 / 8.4: a tree ``PAGE`` (VISIBLE, the worker's page size) of ``/wide`` sent while
+    the real child walks wide_group.h5 is answered within 50 ms of its send (median of 5,
+    strict), before the search ends; the search still finds every link."""
+    child = _Child()
+    try:
+        ping = child.send(WOp.PING)
+        child.until_reply(ping.rid)
+        page = child.send(WOp.PAGE, wide, file_key=_key(wide), group="/wide")  # warm the file
+        child.until_reply(page.rid)
+        times = []
+        for search_id in range(1, TIMING_RUNS + 1):
+            req = _search_request(child, wide, "zzz", search_id)
+            while child.running.value != req.rid:
+                time.sleep(0.0005)
+            time.sleep(0.005)  # past the plan, into the walk
+            t0 = time.perf_counter()
+            page = child.send(WOp.PAGE, wide, file_key=_key(wide), group="/wide")
+            t1, answer = child.until_reply(page.rid)
+            assert len(_value(answer)[0]) == WORKER_PAGE_SIZE
+            _, reply = child.until_reply(req.rid)
+            assert isinstance(reply.value, SearchDone), reply.error
+            assert reply.value.links == 21_096
+            times.append((t1 - t0) * 1000.0)
+        median = statistics.median(times)
+        record_property("page_median_ms", round(median, 2))
+        record_property("page_max_ms", round(max(times), 2))
+        assert median <= limit(50.0, 250.0), times
+    finally:
+        child.close()
+
+
+def test_a_scan_takes_turns_with_a_search_in_a_real_child(
+    column: tuple[Path, np.ndarray[Any, Any]], wide: Path
+) -> None:
+    """A METADATA scan sent with a search of wide_group.h5 interleaves with it in the real
+    child: some scan message arrives between two of the search's messages, and both end with
+    their results."""
+    path, _ = column
+    child = _Child(budget_total=_share(512 * MiB))
+    try:
+        search = _search_request(child, wide, "zzz", 1, attr_names=True)
+        scan = child.send(
+            WOp.SCAN, path, file_key=_key(path), spec=_col_spec(), priority=SEARCH_PRIORITY
+        )
+        _, found = child.until_reply(search.rid)
+        _, scanned = child.until_reply(scan.rid)
+        assert isinstance(found.value, SearchDone), found.error
+        assert found.value.links == 21_096
+        assert scanned.ok, scanned.error
+        order = [m.rid for _, m in child.messages if m.rid in (search.rid, scan.rid)]
+        last_search = len(order) - 1 - order[::-1].index(search.rid)
+        assert scan.rid in order[:last_search], order
+    finally:
+        child.close()

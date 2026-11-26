@@ -28,6 +28,12 @@ grid); cache files through ``IoContext.pyramid_reader`` with positioned reads.
 * :func:`job_plot_points` (scatter), :func:`job_plot_value` (one row's stored values),
   :func:`job_plot_csv` (5.4, rule 16), :func:`job_plot_siblings` [UX4], :func:`job_plot_cache`,
   :func:`job_plot_close`.
+* Milestone 5b (contract 4.2.5, 3.5.3): :func:`job_plot_cache` gains ``"evict"``,
+  ``"clear_root"`` and ``"drop"``; :func:`job_plot_set_root` moves the cache to another folder;
+  :func:`job_cache_dir_check` checks a folder the user chose. A ``ColumnRef`` with an
+  ``element`` (an element of a 1-D array member, 4.1.5) is described by
+  ``colspec.element_spec`` of its member's spec with the dataset's convention attributes, and
+  read as ``[..., element]`` (``plot_scan.ref_values``) by every job here.
 * :func:`scan_specs` (Milestone 5a contract 4.2.7, extracted from ``PlotService``): the
   ``ScanSpec`` of each source dataset of a ``PlotOpened``, for the plot's scans and the column
   statistics' (``StatsService``).
@@ -61,6 +67,7 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import dataclasses
 import functools
 import logging
 import math
@@ -69,8 +76,9 @@ import posixpath
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Final, Literal
 
 import numpy as np
@@ -94,7 +102,7 @@ from tinyh5.core.slicer import FillRuns, ReadRequest, Slicer
 from tinyh5.core.util import MiB, measure_graph_bytes
 from tinyh5.services import cells
 from tinyh5.services import plot_scan as ps
-from tinyh5.services.colspec import ColumnSpec, column_specs
+from tinyh5.services.colspec import ColumnSpec, column_specs, element_spec
 from tinyh5.services.grid_jobs import DatasetColumns, describe_columns
 from tinyh5.services.grid_types import ScaleSpec
 from tinyh5.services.io_context import IoContext
@@ -107,7 +115,13 @@ from tinyh5.services.plot_axes import (
     time_texts,
     to_coords,
 )
-from tinyh5.services.plot_cache import CacheKey, PlotCache
+from tinyh5.services.plot_cache import (
+    CacheDirCheck,
+    CacheKey,
+    PlotCache,
+    check_cache_dir,
+    same_folder,
+)
 from tinyh5.services.plot_types import (
     DENSITY_SNAPSHOT_MS,
     HIST_SNAPSHOT_MS,
@@ -150,6 +164,8 @@ __all__ = [
     "SCALAR_TEXT",
     "SIBLING_LINKS_MAX",
     "WORKER_RAW_MAX_BYTES",
+    "folder_key",
+    "job_cache_dir_check",
     "job_plot_cache",
     "job_plot_close",
     "job_plot_coarse",
@@ -159,6 +175,7 @@ __all__ = [
     "job_plot_points",
     "job_plot_scan",
     "job_plot_set_cap",
+    "job_plot_set_root",
     "job_plot_siblings",
     "job_plot_specs",
     "job_plot_value",
@@ -166,6 +183,7 @@ __all__ = [
     "kind_text",
     "length_text",
     "no_fields_text",
+    "retarget_spec",
     "scan_specs",
     "vds_missing_text",
     "zero_size_text",
@@ -280,14 +298,23 @@ def _described(
     return entry
 
 
+def _attrs_of(entry: _Described) -> dict[str, object]:
+    """The dataset's convention attributes as its specs were built: the fixed-size ones the
+    I/O thread read and the values the worker read (``None``: it could not)."""
+    cols = entry.columns
+    path = cols.info.path
+    attrs: dict[str, object] = {name: value for p, name, value in cols.attrs if p == path}
+    attrs.update(entry.values)
+    return attrs
+
+
 def _rebuild(entry: _Described, values: dict[str, object]) -> None:
     """Merge convention values the worker read (``None``: it could not) and rebuild the
     specs: a column depending on one that failed stays numeric with colspec's tooltip."""
     entry.values.update(values)
     cols = entry.columns
     path = cols.info.path
-    attrs: dict[str, object] = {name: value for p, name, value in cols.attrs if p == path}
-    attrs.update(entry.values)
+    attrs = _attrs_of(entry)
     pending = frozenset(
         name for p, names in cols.pending if p == path for name in names
     ) - frozenset(entry.values)
@@ -295,12 +322,20 @@ def _rebuild(entry: _Described, values: dict[str, object]) -> None:
     entry.origins.clear()
 
 
-def _spec_of(specs: Sequence[ColumnSpec], ref: ColumnRef) -> tuple[ColumnSpec, str | None]:
+def _spec_of(
+    specs: Sequence[ColumnSpec], ref: ColumnRef, attrs: Mapping[str, object] | None = None
+) -> tuple[ColumnSpec, str | None]:
     """The spec of ``ref``'s member, with a 4.6 reason for a compound without numeric fields;
-    an unknown member raises :class:`ObjectNotFoundError`."""
+    an unknown member raises :class:`ObjectNotFoundError`. An element ref (5b) gets
+    ``colspec.element_spec`` of its array member's spec with the dataset's ``attrs`` (so 4.6's
+    reasons apply to the element's kind: a bytes element is "text"); an element of an array of
+    a non-scalar type keeps the array's spec (its reason: fixed-size arrays), an element
+    outside the array or of a member that is not an array raises :class:`SelectionError`."""
     for spec in specs:
         if spec.member_path == ref.member:
-            return spec, None
+            if ref.element is None:
+                return spec, None
+            return _element_of(spec, ref, attrs if attrs is not None else {}), None
     compound = bool(specs) and bool(specs[0].member_path)
     if compound and not ref.member:
         if all(plottable(s) is not None for s in specs):
@@ -308,6 +343,23 @@ def _spec_of(specs: Sequence[ColumnSpec], ref: ColumnRef) -> tuple[ColumnSpec, s
         raise ObjectNotFoundError(ref.path, detail="a compound dataset: name the member to plot")
     wanted = ".".join(ref.member)
     raise ObjectNotFoundError(ref.path, detail=f"no compound member {wanted!r}")
+
+
+def _element_of(spec: ColumnSpec, ref: ColumnRef, attrs: Mapping[str, object]) -> ColumnSpec:
+    """``ref``'s element of the array member ``spec`` describes (see :func:`_spec_of`)."""
+    element = ref.element
+    if element is None:
+        return spec
+    where = ".".join(ref.member) or ref.path
+    if spec.dtype.hdf5_class != "array":
+        raise SelectionError(
+            f"'{where}' of '{ref.path}' is not an array: it has no element {element:,}"
+        )
+    try:
+        found = element_spec(spec, element, attrs)
+    except ValueError as exc:
+        raise SelectionError(f"{exc} ('{ref.path}')") from None
+    return spec if found is None else found
 
 
 def _reason(info: NodeInfo, ref: ColumnRef, spec: ColumnSpec) -> str | None:
@@ -360,11 +412,9 @@ def _fill_value(fill: FillRuns | None, ref: ColumnRef, spec: ColumnSpec) -> np.g
     a compound's record fill through ``numeric_block``); ``None`` when undefined."""
     if fill is None or fill.fill is None:
         return None
-    leaf: Any = fill.fill
     try:
-        for name in ref.member:
-            leaf = leaf[name]
-        value: np.generic = numeric_block(np.asarray(leaf).reshape(1), spec, ref.part)[0]
+        leaf = ps.ref_values(fill.fill, ref)
+        value: np.generic = numeric_block(leaf.reshape(1), spec, ref.part)[0]
     except (ValueError, TypeError, KeyError, IndexError, OverflowError):
         return None
     return value
@@ -393,8 +443,9 @@ def _read_rows(
     path: str,
     allowance: int = 0,
 ) -> NDArray[Any]:
-    """The stored values of rows ``[r0, r1)`` of ``ref`` (the member's leaf), in a fresh
-    1-D array; the read itself is reserved and released by the Slicer."""
+    """The stored values of rows ``[r0, r1)`` of ``ref`` (the member's leaf, its element for
+    an element ref), in a fresh 1-D array; the read itself is reserved and released by the
+    Slicer."""
     request = ReadRequest(
         path,
         selection=_selection(ref, r0, r1),
@@ -403,10 +454,7 @@ def _read_rows(
         allow_temporary_budget=allowance,
     )
     with slicer.read(handle, request) as result:
-        data: Any = result.array
-        for name in ref.member:
-            data = data[name]
-        out: NDArray[Any] = np.array(data).reshape(-1)
+        out: NDArray[Any] = np.array(ps.ref_values(result.array, ref)).reshape(-1)
     return out
 
 
@@ -470,7 +518,7 @@ def _column(
         spec = next((s for s in specs if s.member_path == ref.member), specs[0])
         reason = _reason(info, ref, spec)
     else:
-        spec, reason = _spec_of(specs, ref)
+        spec, reason = _spec_of(specs, ref, _attrs_of(entry))
         if reason is None:
             reason = _reason(info, ref, spec)
     col = _Col(ref, info, spec, specs, reason, ref.label(specs))
@@ -958,6 +1006,34 @@ def scan_specs(
     return specs
 
 
+def folder_key(path: str | os.PathLike[str]) -> str:
+    """A folder path as text compared on the UI thread (``normpath`` + ``normcase``; no
+    file-system call: the I/O thread compares real paths). Thread: any (pure)."""
+    return os.path.normcase(os.path.normpath(os.fspath(path)))
+
+
+def retarget_spec(spec: ScanSpec, root: Path | None) -> ScanSpec:
+    """``spec`` writing its cache file into ``root`` instead (Milestone 5b, 3.5.3: an open
+    answered before the cache folder moved named the former folder): the same key and levels
+    in ``root``'s folder, or no cache file at all when ``root`` is ``None`` (no disk cache).
+    A spec that writes no cache file is returned as it is. Thread: any (pure)."""
+    if not spec.file_levels or spec.cache_dir is None:
+        return spec
+    if root is None:
+        return dataclasses.replace(
+            spec,
+            file_levels=(),
+            emit_from=spec.ui_from,
+            cache_dir=None,
+            cache_cap=0,
+            cache_min_free=0,
+            cache_final=None,
+            cache_key=None,
+        )
+    final = None if spec.cache_final is None else str(root / Path(spec.cache_final).name)
+    return dataclasses.replace(spec, cache_dir=str(root), cache_final=final)
+
+
 # ---------------------------------------------------------------------------------- specs
 def job_plot_specs(
     ctx: IoContext,
@@ -985,14 +1061,21 @@ def job_plot_specs(
         if path not in done:
             done.add(path)
             _rebuild(entry, by_path.get(path, {}))
-        out.append(_spec_of_or_first(entry.specs, ref))
+        out.append(_spec_of_or_first(entry, ref))
     return tuple(out)
 
 
-def _spec_of_or_first(specs: Sequence[ColumnSpec], ref: ColumnRef) -> ColumnSpec:
+def _spec_of_or_first(entry: _Described, ref: ColumnRef) -> ColumnSpec:
+    """The spec of ``ref`` (an element ref's element spec, 5b), else the dataset's first."""
+    specs = entry.specs
     for spec in specs:
         if spec.member_path == ref.member:
-            return spec
+            if ref.element is None:
+                return spec
+            try:
+                return _element_of(spec, ref, _attrs_of(entry))
+            except SelectionError:
+                return spec
     return specs[0]
 
 
@@ -1045,7 +1128,7 @@ def job_plot_coarse(
             slicer,
             handle,
             sub,
-            columns=[c.specs for c in cols],
+            columns=[(c.spec,) for c in cols],  # the ref's own spec (an element's, 5b)
             fills=[c.fill for c in cols],
         )
         state = _CoarseRun(plan, tuple(index))
@@ -1115,8 +1198,7 @@ def job_plot_scan(
     if state is None:
         token.check()
         cols = [
-            _spec_of_or_first(_described(ctx, handle, ref.path, token).specs, ref)
-            for ref in spec.refs
+            _spec_of_or_first(_described(ctx, handle, ref.path, token), ref) for ref in spec.refs
         ]
         state = ps.plan_scan(slicer, handle, spec, columns=cols, sink=None)
     try:
@@ -1703,27 +1785,112 @@ def job_plot_cache(
     ctx: IoContext,
     token: CancelToken,
     *,
-    op: Literal["size", "clear", "cleanup"],
+    op: Literal["size", "clear", "cleanup", "evict", "clear_root", "drop"],
     pid: int | None = None,
+    root: str | None = None,
+    path: str | None = None,
 ) -> CacheInfo:
     """The disk cache: ``"size"`` its bytes and files; ``"clear"`` deletes every file
     (temporaries of live writers kept) and reports the bytes freed; ``"cleanup"`` removes the
     temporaries of the worker ``pid`` (or, without one, those older than ``TEMP_MAX_AGE_S``).
-    ``CacheInfo(0, 0, 0)`` without a cache root. Readers of deleted files are closed first."""
+    Milestone 5b (contract 4.2.5, 3.5.3): ``"evict"`` deletes the least recently used files
+    beyond the cap (a lower cap frees disk at once); ``"clear_root"`` empties ``root``, a
+    former cache folder (``PlotCache.clear_root``: temporaries of live writers kept, the
+    folder removed when empty); ``"drop"`` deletes the one cache file ``path`` (a scan's
+    commit into a former folder, rule 72; that folder is removed when it is then empty). A
+    ``root`` or ``path`` in the current cache folder
+    is never cleared or dropped (a former folder chosen again; WARNING). Readers of deleted
+    files are closed first. The answer's ``nbytes`` and ``files`` are the current folder's
+    (0 without a cache root), ``freed`` what this call deleted, ``op`` the operation."""
     del token
     cache = ctx.plot_cache
-    if cache is None:
-        return CacheInfo(0, 0, 0)
     freed = 0
     if op == "clear":
-        ctx.close_readers(ctx.reader_paths())
-        freed = cache.clear()
+        if cache is not None:
+            ctx.close_readers(ctx.reader_paths())
+            freed = cache.clear()
     elif op == "cleanup":
-        freed = cache.cleanup_temps(pid=pid)
+        if cache is not None:
+            freed = cache.cleanup_temps(pid=pid)
+    elif op == "evict":
+        if cache is not None:
+            freed = cache.evict()
+            ctx.close_readers([p for p in ctx.reader_paths() if not os.path.exists(p)])
+    elif op == "clear_root":
+        freed = _clear_root(ctx, cache, root)
+    elif op == "drop":
+        freed = _drop(ctx, cache, path)
     elif op != "size":
         raise ValueError(f"unknown plot cache operation {op!r}")
+    if cache is None:
+        return CacheInfo(0, 0, freed, op)
     nbytes, files = cache.size()
-    return CacheInfo(nbytes, files, freed)
+    return CacheInfo(nbytes, files, freed, op)
+
+
+def _former_folder(value: str | None, what: str) -> Path:
+    if not isinstance(value, str) or not value or "\x00" in value or not os.path.isabs(value):
+        raise ValueError(f"{what} needs an absolute path, not {value!r}")
+    return Path(value)
+
+
+def _clear_root(ctx: IoContext, cache: PlotCache | None, root: str | None) -> int:
+    folder = _former_folder(root, "clearing a former cache folder")
+    current = ctx.cache_root
+    if current is not None and same_folder(folder, current):
+        log.warning("plot cache: %s is the current cache folder; it is not cleared", folder)
+        return 0
+    ctx.close_readers([p for p in ctx.reader_paths() if same_folder(os.path.dirname(p), folder)])
+    helper = cache if cache is not None else PlotCache(folder)
+    return helper.clear_root(folder)
+
+
+def _drop(ctx: IoContext, cache: PlotCache | None, path: str | None) -> int:
+    target = _former_folder(path, "dropping a cache file")
+    current = ctx.cache_root
+    if current is not None and same_folder(target.parent, current):
+        log.warning("plot cache: %s is in the current cache folder; it is kept", target)
+        return 0
+    ctx.close_readers([str(target)])
+    try:
+        size = int(os.lstat(target).st_size)
+    except OSError:
+        return 0
+    helper = cache if cache is not None else PlotCache(target.parent)
+    if not helper.drop(target):
+        return 0
+    with contextlib.suppress(OSError):  # the former folder goes once nothing is left in it
+        os.rmdir(target.parent)
+    return size
+
+
+def job_plot_set_root(ctx: IoContext, token: CancelToken, *, root: str | None) -> CacheInfo:
+    """Use the folder ``root`` (absolute; ``None``: no disk cache) as the plot cache from now
+    on (``IoContext.set_plot_cache_root``: the old root's readers closed; Milestone 5b contract
+    4.2.5, 3.5.3); the new folder's size (``op="set_root"``). The old folder is emptied by
+    ``job_plot_cache(op="clear_root")``."""
+    del token
+    folder = None if root is None else _former_folder(root, "a plot cache root")
+    ctx.set_plot_cache_root(folder)
+    cache = ctx.plot_cache
+    if cache is None:
+        return CacheInfo(0, 0, 0, "set_root")
+    nbytes, files = cache.size()
+    return CacheInfo(nbytes, files, 0, "set_root")
+
+
+def job_cache_dir_check(
+    ctx: IoContext, token: CancelToken, *, path: str, create_parents: bool = True
+) -> CacheDirCheck:
+    """``plot_cache.check_cache_dir(path, current root)`` on this thread (rule 71; Milestone 5b
+    contract 4.2.5): the folder normalised, created, probed for writing and its free space
+    measured. ``create_parents`` (an addition) is false for the start-time check of a stored
+    folder (3.5.3: an unmounted volume is not recreated)."""
+    del token
+    current = ctx.cache_root
+    return check_cache_dir(
+        path, None if current is None else str(current), create_parents=create_parents
+    )
 
 
 def job_plot_set_cap(ctx: IoContext, token: CancelToken, *, cap: int) -> None:

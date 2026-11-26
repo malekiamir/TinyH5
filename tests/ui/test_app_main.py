@@ -85,6 +85,7 @@ from tinyh5.services.plot_types import CacheInfo
 from tinyh5.services.recent import RecentFiles
 from tinyh5.services.requests import CancelToken, Outcome, Priority
 from tinyh5.services.sample import SampleFile
+from tinyh5.services.search_service import SearchService
 from tinyh5.services.settings import Settings
 from tinyh5.services.statprobe import StatProbe
 from tinyh5.services.tasks import TaskRegistry
@@ -421,6 +422,8 @@ def test_build_services_without_the_worker(qtbot: QtBot, app_paths: AppPaths) ->
         assert isinstance(services.stat, StatProbe)
         assert isinstance(services.sample, SampleFile)
         assert isinstance(services.grid, GridService)
+        assert isinstance(services.search, SearchService)  # Milestone 5b (4.5 #6)
+        assert services.cache_check is None  # no stored cache folder: the default one
         assert services.paths == app_paths
         assert services.budget is budget
         assert services.recent.paths() == ["/data/a.h5"]
@@ -854,8 +857,67 @@ def test_a_custom_io_context_factory_has_no_disk_cache(qtbot: QtBot, app_paths: 
             plot.clear_cache()
         assert info.args == [CacheInfo(0, 0, 0)]
         assert not (app_paths.cache_dir / CACHE_SUBDIR).exists()
+        plot.set_cache_root(app_paths.cache_dir / "elsewhere" / CACHE_SUBDIR)
+        assert plot.former_roots() == ()  # a move from no root clears nothing
     finally:
         assert services.shutdown(2.0) is True
+
+
+def test_the_first_cache_move_leaves_and_clears_the_default_root(
+    qtbot: QtBot, app_paths: AppPaths
+) -> None:
+    """Milestone 5b 3.5.3 (gate 1 review): the plot and statistics services are built with the
+    root the default context starts with, so the first move clears that folder's committed
+    files and makes it a former root of both (else a scan committing there after the move
+    would be kept, rule 72)."""
+    root = app_paths.cache_dir / CACHE_SUBDIR
+    root.mkdir(parents=True)
+    committed = root / f"{'0' * 16}-{'0' * 24}.pyr"
+    committed.write_bytes(b"\0" * 1000)
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    try:
+        plot, stats = services.plot, services.stats
+        assert isinstance(plot, PlotService)
+        new = app_paths.cache_dir / "moved" / CACHE_SUBDIR
+        with qtbot.waitSignal(
+            plot.cacheInfo, timeout=20_000, check_params_cb=lambda i: i.op == "clear_root"
+        ):
+            plot.set_cache_root(new)
+            stats.set_cache_root(new)
+        assert plot.former_roots() == (root,)
+        assert stats.former_roots() == (root,)
+        assert not committed.exists()
+        assert _context_facts(qtbot, services)["root"] == new
+    finally:
+        assert services.shutdown(2.0) is True
+
+
+def record_menu_translators(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Wrap ``actions.install_mac_menu_translator`` (``_run`` installs it on macOS) so that a
+    test running ``_run`` in this process can remove what it installed
+    (:func:`remove_menu_translators`)."""
+    import tinyh5.ui.actions as actions_module
+
+    installed: list[Any] = []
+    real = actions_module.install_mac_menu_translator
+
+    def install(app: Any, platform: str = sys.platform) -> Any:
+        translator = real(app, platform)
+        installed.append(translator)
+        return translator
+
+    monkeypatch.setattr(actions_module, "install_mac_menu_translator", install)
+    return installed
+
+
+def remove_menu_translators(installed: list[Any]) -> None:
+    """Uninstall the translators :func:`record_menu_translators` saw installed."""
+    from PySide6.QtCore import QCoreApplication
+
+    for translator in installed:
+        if translator is not None:
+            QCoreApplication.removeTranslator(translator)
+            translator.setParent(None)
 
 
 def test_main_hands_its_settings_to_build_services(
@@ -893,6 +955,7 @@ def test_main_hands_its_settings_to_build_services(
     monkeypatch.setattr(manager_module, "ThemeManager", Inert)
     monkeypatch.setattr(runtime_module, "configure_runtime", lambda: None)
     monkeypatch.setattr(app_module, "build_services", spy)
+    translators = record_menu_translators(monkeypatch)
     names = (QCoreApplication.organizationName(), QCoreApplication.applicationName())
     try:
         with pytest.raises(Stop):
@@ -900,11 +963,99 @@ def test_main_hands_its_settings_to_build_services(
     finally:
         QCoreApplication.setOrganizationName(names[0])
         QCoreApplication.setApplicationName(names[1])
+        remove_menu_translators(translators)
     given = seen["settings"]
     assert isinstance(given, Settings)
     assert given.path == app_paths.settings_file
     assert seen["paths"] == app_paths
     assert seen["recent"] == given.recent()
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux", "win32"])
+def test_the_settings_menu_text_is_translated_on_macos_only(qapp: Any, platform: str) -> None:
+    """5b 11.3 #5: on macOS the cocoa title of the ``PreferencesRole`` item (Qt's string
+    ``"Preferences..."`` in context ``MAC_APPLICATION_MENU``) becomes "Settings…" and every
+    other text stays untranslated (also "Preferences..." in another context, and the other
+    application-menu strings); elsewhere no translator is installed."""
+    from PySide6.QtCore import QCoreApplication
+
+    from tinyh5.ui.actions import MAC_SETTINGS_TEXT, install_mac_menu_translator
+
+    def tr(context: str, text: str) -> str:
+        return QCoreApplication.translate(context, text)
+
+    others = [
+        ("MAC_APPLICATION_MENU", "Quit %1"),
+        ("MAC_APPLICATION_MENU", "About %1"),
+        ("QMenuBar", "Preferences..."),
+        ("QLineEdit", "&Undo"),
+    ]
+    assert tr("MAC_APPLICATION_MENU", "Preferences...") == "Preferences..."
+    translator = install_mac_menu_translator(qapp, platform)
+    try:
+        if platform != "darwin":
+            assert translator is None
+            assert tr("MAC_APPLICATION_MENU", "Preferences...") == "Preferences..."
+            return
+        assert translator is not None
+        assert MAC_SETTINGS_TEXT == "Settings…"
+        assert tr("MAC_APPLICATION_MENU", "Preferences...") == MAC_SETTINGS_TEXT
+        for context, text in others:
+            assert tr(context, text) == text, (context, text)
+    finally:
+        if translator is not None:
+            QCoreApplication.removeTranslator(translator)
+            translator.setParent(None)
+    assert tr("MAC_APPLICATION_MENU", "Preferences...") == "Preferences..."
+
+
+def test_run_installs_the_settings_menu_text_before_the_services(
+    qapp: Any, app_paths: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_run`` installs the macOS Settings… translator right after the ``QApplication``
+    exists, so the text is in place before the window builds its menus (checked when
+    ``build_services`` is reached; the run stops there, as in the test above)."""
+    from PySide6.QtCore import QCoreApplication
+
+    import tinyh5.services.runtime as runtime_module
+    import tinyh5.ui.crash as crash_module
+    import tinyh5.ui.open_flows as open_flows_module
+    import tinyh5.ui.theme.manager as manager_module
+
+    class Stop(Exception):
+        pass
+
+    class Inert:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def install(self, *_args: Any) -> None:
+            pass
+
+    seen: list[str] = []
+
+    def spy(_budget: MemoryBudget, _paths: AppPaths, **_kwargs: Any) -> Any:
+        seen.append(QCoreApplication.translate("MAC_APPLICATION_MENU", "Preferences..."))
+        raise Stop
+
+    installed = record_menu_translators(monkeypatch)
+    monkeypatch.setattr(crash_module, "CrashHandler", Inert)
+    monkeypatch.setattr(open_flows_module, "AppEventFilter", Inert)
+    monkeypatch.setattr(manager_module, "ThemeManager", Inert)
+    monkeypatch.setattr(runtime_module, "configure_runtime", lambda: None)
+    monkeypatch.setattr(app_module, "build_services", spy)
+    names = (QCoreApplication.organizationName(), QCoreApplication.applicationName())
+    try:
+        with pytest.raises(Stop):
+            app_module._run(parse_cli([]), app_paths)
+    finally:
+        QCoreApplication.setOrganizationName(names[0])
+        QCoreApplication.setApplicationName(names[1])
+        remove_menu_translators(installed)
+    assert len(installed) == 1
+    expected = "Settings…" if sys.platform == "darwin" else "Preferences..."
+    assert seen == [expected]
+    assert (installed[0] is not None) == (sys.platform == "darwin")
 
 
 @pytest.mark.allow_logged_errors  # the failing plot service stop is logged on purpose
@@ -1232,3 +1383,96 @@ def test_shutdown_while_an_export_and_an_overview_run(  # noqa: PLR0917  (fixtur
     assert budget.used(PLOT_BUFFERS) == 0, budget.snapshot()
     assert budget.used(READ_SCRATCH) == 0, budget.snapshot()
     record_property("m5a_shutdown_ms", round(shutdown_ms, 1))
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 5b (8.2 "additions to test_app_main.py", W3-A)
+# ---------------------------------------------------------------------------------------------
+def test_a_stored_cache_folder_starts_the_context_without_one(
+    qtbot: QtBot, app_paths: AppPaths, tmp_path: Path
+) -> None:
+    """3.5.3: with a stored ``cache/dir`` the default I/O context opens no cache folder until
+    the window's start-time check answers (``AppServices.cache_check`` names the folder), the
+    plot and statistics services start without a root (a later move from it clears nothing);
+    a custom context factory never checks one."""
+    settings = Settings(app_paths.settings_file)
+    folder = tmp_path / "stored"
+    settings.set_cache_dir(str(folder))
+    services = build_services(
+        MemoryBudget(256 * MiB), app_paths, start_worker=False, settings=settings
+    )
+    try:
+        assert services.cache_check == str(folder)
+        facts = _context_facts(qtbot, services)
+        assert facts["root"] is None
+        assert facts["cache_root"] is None
+        assert not folder.exists()  # nothing is created before the check
+        services.plot.set_cache_root(app_paths.cache_dir / CACHE_SUBDIR)
+        services.stats.set_cache_root(app_paths.cache_dir / CACHE_SUBDIR)
+        assert services.plot.former_roots() == ()
+        assert services.stats.former_roots() == ()
+        assert _context_facts(qtbot, services)["root"] == app_paths.cache_dir / CACHE_SUBDIR
+    finally:
+        assert services.shutdown(2.0) is True
+    custom = build_services(
+        MemoryBudget(256 * MiB),
+        app_paths,
+        start_worker=False,
+        settings=settings,
+        io_context=lambda budget, stat: IoContext(budget, stat_probe=stat),
+    )
+    try:
+        assert custom.cache_check is None
+    finally:
+        assert custom.shutdown(2.0) is True
+
+
+def test_shutdown_stops_the_search_service_first(
+    qtbot: QtBot, app_paths: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3.9: ``AppServices.shutdown`` stops the search service before every other service; a
+    search service that fails to stop is logged and the others still stop."""
+    services = build_services(MemoryBudget(256 * MiB), app_paths, start_worker=False)
+    order: list[str] = []
+    for name, service in (
+        ("search", services.search),
+        ("image", services.image),
+        ("plot", services.plot),
+        ("grid", services.grid),
+    ):
+        real = service.shutdown
+
+        def record(*args: Any, _name: str = name, _real: Any = real) -> Any:
+            order.append(_name)
+            return _real(*args)
+
+        monkeypatch.setattr(service, "shutdown", record)
+    assert services.shutdown(2.0) is True
+    assert order == ["search", "image", "plot", "grid"]
+    assert services.search.current() is None
+
+
+def test_the_stored_budget_and_cache_folder_are_used_at_start(
+    tmp_path: Path, ci_fixture_path: Callable[[str], Path]
+) -> None:
+    """3.5.2, 3.5.3 (``app._run``): the stored memory budget is the ``MemoryBudget``'s total and
+    a stored cache folder that passes its start-time check holds the cache; the session ends
+    cleanly."""
+    root = tmp_path / "app"
+    paths = AppPaths(root / "config", root / "log", root / "cache")
+    paths.config_dir.mkdir(parents=True)
+    folder = tmp_path / "my cache"
+    folder.mkdir()
+    stored = Settings(paths.settings_file)
+    stored.set_budget_bytes(384 * MiB)
+    stored.set_cache_dir(str(folder))
+    stored.sync()
+    zoo = ci_fixture_path("zoo.h5")
+    env = app_env(tmp_path, **{QUIT_AFTER_ENV: str(QUIT_AFTER_MS)})
+    done = run([sys.executable, "-m", "tinyh5", str(zoo), "/dtypes"], env)
+    _check_session(done, tmp_path, zoo, "/dtypes")
+    log_text = paths.log_file.read_text(encoding="utf-8")
+    assert f"memory budget: {384 * MiB:,} bytes (stored in Settings)" in log_text, log_text
+    used = os.path.realpath(folder)
+    assert f"plot cache: the stored folder {used} is used" in log_text, log_text
+    assert Settings(paths.settings_file).cache_dir() == str(folder)

@@ -224,4 +224,4 @@ def test_is_scale_unchanged_on_every_ci_fixture(
                 checked += 1
                 scales += was_scale
     assert checked >= 300
-    assert scales == 4
+    assert scales == 5  # zoo.h5: /netcdf's time, lat, lon and nv, /netcdf_dsg's obs

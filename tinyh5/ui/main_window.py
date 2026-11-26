@@ -81,6 +81,34 @@ Milestone 5a (contract 4.5 #6, 5.3, 6.3):
   with that allowance).
 * **Copy** routes by focus: a text selection, the grid, the plot, the image's selected pixel
   (``row\\tcolumn\\tvalue``), the statistics pane (TSV), else the row's path.
+
+Milestone 5b (contract 4.5 #6, 3.3-3.6, 6):
+
+* **Whole-file search.** The sidebar is a vertical splitter (``sidebarSplitter``): the tree
+  panel above the ``SearchPane`` (hidden until first used; View > Show Search Results toggles
+  it, ``sidebar/search_shown``; its heights are ``sidebar/search_sizes``). The tree filter's
+  "Search whole file for “q”" (``TreePanel.searchRequested``) and Edit > Search Whole File…
+  (⇧⌘F; the filter's text, else the pane's field takes the focus) start a search of the file of
+  the selection (the first open file when nothing is selected) through
+  ``AppServices.search``; a result's activation navigates the tree (lazily, paging) while the
+  focus stays in the list. Copy with the results list focused copies the selected paths.
+* **Command palette.** ⌘K / Ctrl+K (``view.command_palette``) or the toolbar's last button
+  toggles the in-window overlay; its object picks navigate and focus the tree. A
+  ``PaletteShortcutFilter`` on the application lets ⌘K / Ctrl+K reach the window from text
+  fields (removed by ``release()``).
+* **Settings.** Edit > Settings… (⌘, ; in the TinyH5 menu on macOS) shows one non-modal
+  ``SettingsDialog``; its ``SettingsApplier`` applies values live through the window, which
+  implements ``SettingsTargets`` with the services it owns (``MemoryBudget.set_total``, the
+  plot cache's cap, folder and clear, the theme, number formats, the grid's prefetch). A stored
+  cache folder is used only once the I/O thread's check (``create_parents=False``) accepts it;
+  until then no cache folder is open, and one that fails (or does not answer within
+  :data:`CACHE_CHECK_TIMEOUT_MS`) gives the default folder for the session with 5.3's notice.
+* **pandas tables.** A group row whose inspected ``NodeInfo`` has a ``table_kind`` shows its
+  table: the Data | Plot | Summary tabs (never Image; a remembered Image tab reads as Data) on
+  the table target ``"<group>\\x00table"``, while the tree, the breadcrumb and the history keep
+  the group's path. Every ``ColumnRef`` the window builds from the grid goes through
+  ``GridController.column_ref`` and ``services.tables.scale_ref`` (rule 65); Plot Row is
+  refused on a table (its grid is no matrix).
 """
 
 from __future__ import annotations
@@ -97,7 +125,8 @@ import sys
 import weakref
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Final, Literal, TypedDict, cast
+from pathlib import Path
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypedDict, cast, runtime_checkable
 
 import shiboken6
 from PySide6.QtCore import (
@@ -145,7 +174,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tinyh5.core.budget import MemoryBudget
+from tinyh5.core.adapters import split_target, table_target
+from tinyh5.core.budget import BudgetSnapshot, MemoryBudget, default_total
 from tinyh5.core.decimate import Selector
 from tinyh5.core.nodeinfo import NodeInfo, normalize_path
 from tinyh5.core.util import fmt_bytes, library_versions
@@ -164,16 +194,20 @@ from tinyh5.services.export_types import (
     part_path,
 )
 from tinyh5.services.grid_service import GridService
+from tinyh5.services.grid_types import GridOpened, RowLabels
 from tinyh5.services.image_types import image_shape
 from tinyh5.services.io_service import IoService
 from tinyh5.services.paths import AppPaths
 from tinyh5.services.plot_axes import plottable, x_capable
+from tinyh5.services.plot_cache import CACHE_SUBDIR, CacheDirCheck
 from tinyh5.services.plot_types import MAX_SERIES, CacheInfo, ColumnRef, PlotFailed, PlotUpdate
 from tinyh5.services.ports import WorkerPort, WorkerState
+from tinyh5.services.preferences import CACHE_FALLBACK_TEXT
 from tinyh5.services.recent import RecentEntry, RecentFiles
 from tinyh5.services.sample import SampleFile
 from tinyh5.services.settings import DEFAULT_LAST_WIDTHS, DatasetTab, Settings
 from tinyh5.services.statprobe import StatProbe
+from tinyh5.services.tables import scale_ref
 from tinyh5.services.tasks import TaskRegistry
 from tinyh5.services.types import (
     FileClosed,
@@ -228,10 +262,32 @@ from tinyh5.ui.inspector.overview import TokenLabel, elide_middle
 from tinyh5.ui.inspector.panel import InspectorPanel
 from tinyh5.ui.navigation import NavigationController
 from tinyh5.ui.open_flows import AppEventFilter, OpenController
+from tinyh5.ui.palette.button import PaletteButton
+from tinyh5.ui.palette.popup import CommandPalette, PaletteShortcutFilter
+from tinyh5.ui.palette.sources import CommandSource, ObjectSource
 from tinyh5.ui.plot.controller import PlotController, PlotSpec
 from tinyh5.ui.plot.model import PlotBin, PlotPoint
 from tinyh5.ui.plot.panel import PlotPanel
 from tinyh5.ui.plot.runtime import PlotRuntime
+from tinyh5.ui.search.controller import SearchController
+from tinyh5.ui.search.model import SearchResultsModel
+from tinyh5.ui.search.pane import SearchPane
+from tinyh5.ui.settings.apply import (
+    KEY_EXPORT_DIR,
+    KEY_EXPORT_FORMAT,
+    KEY_EXPORT_HEADER,
+    KEY_EXPORT_ROW_NUMBERS,
+    KEY_HIST_BINS,
+    KEY_IMAGE_COLORBAR,
+    KEY_IMAGE_COLORMAP,
+    KEY_IMAGE_CONTRAST,
+    KEY_SEARCH_ATTR_NAMES,
+    KEY_SEARCH_ATTR_VALUES,
+    KEY_THEME,
+    NUMBER_FORMAT_KEYS,
+    SettingsApplier,
+)
+from tinyh5.ui.settings.dialog import SettingsDialog
 from tinyh5.ui.stats.controller import StatsController
 from tinyh5.ui.stats.pane import StatsPane
 from tinyh5.ui.statusbar import WORKER_NOTICE, MainStatusBar
@@ -257,9 +313,11 @@ if TYPE_CHECKING:
     from tinyh5.services.gridgeom import GridSelection
     from tinyh5.services.image_service import ImageService
     from tinyh5.services.plot_service import PlotService
+    from tinyh5.services.search_service import SearchService
     from tinyh5.services.stats_service import StatsService
 
 __all__ = [
+    "CACHE_CHECK_TIMEOUT_MS",
     "DEFAULT_HEIGHT",
     "DEFAULT_INSPECTOR_WIDTH",
     "DEFAULT_TREE_COLUMNS",
@@ -354,6 +412,35 @@ _CONTEXT_KINDS: Final[dict[str, ContextKind]] = {
     "matrix": "matrix",
     "record": "record",
 }
+#: Milestone 5b (3.5.3): the start-time check of a stored cache folder is given up after this
+#: long (a hung volume holds the single I/O thread): the session then uses the default folder.
+CACHE_CHECK_TIMEOUT_MS: Final = 10_000
+#: The results pane's least height in the sidebar splitter (its field row and a few rows).
+_SEARCH_MIN_HEIGHT: Final = 120
+
+
+# Milestone 5b (rule 76): W3-B's additions to the grid panel and the tab bar, named by local
+# Protocols (checked at run time) so this module imports nothing a same-wave agent adds.
+@runtime_checkable
+class _PrefetchGrid(Protocol):
+    """``GridPanel.set_prefetch_screens`` (4.5 #3)."""
+
+    def set_prefetch_screens(self, n: int) -> None: ...
+
+
+@runtime_checkable
+class _RowLabelGrid(Protocol):
+    """``GridPanel.apply_row_labels`` (4.5 #3)."""
+
+    def apply_row_labels(self, labels: RowLabels) -> None: ...
+
+
+@runtime_checkable
+class _TableTabs(Protocol):
+    """``CenterTabs.set_tabs_for`` (4.5 #5)."""
+
+    def set_tabs_for(self, kind: Literal["dataset", "table"]) -> None: ...
+
 
 type FileState = Literal["ok", "changed", "gone", "unreachable"]
 #: A followed reference cell's target: ``(file_id, path, region bounding box | None)``.
@@ -455,23 +542,34 @@ class AppServices:
     #: The data export service (M5a 4.3), stopped third: running exports are cancelled
     #: without asking (the worker deletes their part files, 3.9).
     export: ExportService
+    #: The whole-file search service (Milestone 5b 4.3.1), stopped first of all (3.9).
+    search: SearchService
+    #: A stored cache folder (``cache/dir``) the window checks on the I/O thread before it is
+    #: used (Milestone 5b 3.5.3): the I/O context then starts without a cache folder. ``None``:
+    #: the context starts with the default folder, or has none (a custom context factory).
+    cache_check: str | None = None
     _done: bool = field(default=False, init=False, repr=False)
     _clean: bool = field(default=True, init=False, repr=False)
 
     def shutdown(self, timeout: float = 1.0) -> bool:
-        """Stop the image, statistics and export services (each cancels its requests, jobs and
-        tasks and releases its leases, M5a 3.9; running exports are cancelled without asking),
-        the plot service (it cancels its requests, scans and exports, finishes its tasks and
-        releases what it holds, M4 3.11), the grid service (it cancels its requests and copies
-        and releases what it holds, M3 3.9), the browse service (it cancels the worker's
-        requests, then closes the I/O service, whose thread closes every handle), the worker
-        process, the stat probe and the budget bridge. A service that fails to stop is logged
-        and the others still stop. True when the I/O thread ended within ``timeout``.
-        Idempotent."""
+        """Stop the search service (its walk cancelled, its task finished, nothing emitted
+        after, Milestone 5b 3.9), the image, statistics and export services (each cancels its
+        requests, jobs and tasks and releases its leases, M5a 3.9; running exports are
+        cancelled without asking), the plot service (it cancels its requests, scans and
+        exports, finishes its tasks and releases what it holds, M4 3.11), the grid service (it
+        cancels its requests and copies and releases what it holds, M3 3.9), the browse service
+        (it cancels the worker's requests, then closes the I/O service, whose thread closes
+        every handle), the worker process, the stat probe and the budget bridge. A service that
+        fails to stop is logged and the others still stop. True when the I/O thread ended
+        within ``timeout``. Idempotent."""
         if self._done:
             return self._clean
         self._done = True
         clean = False
+        try:
+            self.search.shutdown()
+        except Exception:
+            log.exception("stopping the search service failed")
         for name, service in (
             ("image", self.image),
             ("statistics", self.stats),
@@ -628,9 +726,15 @@ def _needs_ring(widget: QWidget | None) -> bool:
 
 
 class _Splitter(QSplitter):
-    def __init__(self, theme: ThemeManager, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        theme: ThemeManager,
+        parent: QWidget | None = None,
+        *,
+        orientation: Qt.Orientation = Qt.Orientation.Horizontal,
+    ) -> None:
         self._theme = theme
-        super().__init__(Qt.Orientation.Horizontal, parent)
+        super().__init__(orientation, parent)
 
     def createHandle(self) -> QSplitterHandle:  # noqa: N802
         return _SplitterHandle(self.orientation(), self, self._theme)
@@ -674,6 +778,17 @@ def _same_dataset(a: tuple[int, str] | None, b: tuple[int, str] | None) -> bool:
     if a is None or b is None:
         return False
     return a[0] == b[0] and normalize_path(a[1]) == normalize_path(b[1])
+
+
+def _shows(ref: RowRef | None, file_id: int, path: str) -> bool:
+    """Whether selecting ``ref`` shows the dataset ``path`` of ``file_id``: its dataset row,
+    or for a table target (Milestone 5b) its pandas key's group row."""
+    if ref is None or ref.file_id != file_id:
+        return False
+    target = split_target(path)
+    if target is not None:
+        return ref.kind == Kind.GROUP and normalize_path(ref.path) == target[0]
+    return ref.kind == Kind.DATASET and normalize_path(ref.path) == normalize_path(path)
 
 
 def _first_focusable(root: QWidget) -> QWidget | None:
@@ -747,6 +862,25 @@ class MainWindow(QMainWindow):
         )
         self._tree_panel.setMinimumWidth(TREE_MIN_WIDTH)
         self._view.addActions(self._registry.tree_actions())
+        # ---- Milestone 5b: the Search Results pane under the tree (4.5 #6, 7 #4) ----
+        #: The search pane's results (``decoded_strings`` lease) and state; the pane is hidden
+        #: until first used (``sidebar/search_shown``).
+        self._search_model = SearchResultsModel(budget, icons, self)
+        self._search = SearchController(
+            services.search, self._search_model, self._search_file, settings, self
+        )
+        self._search_pane = SearchPane(self._search, theme, icons, ErrorPresenter())
+        self._search_pane.setMinimumHeight(_SEARCH_MIN_HEIGHT)
+        self._search_pane.hide()
+        self._sidebar = _Splitter(theme, orientation=Qt.Orientation.Vertical)
+        self._sidebar.setObjectName("sidebarSplitter")
+        self._sidebar.setHandleWidth(Space.SPLITTER)
+        self._sidebar.setChildrenCollapsible(False)
+        self._sidebar.addWidget(self._tree_panel)
+        self._sidebar.addWidget(self._search_pane)
+        self._sidebar.setStretchFactor(0, 1)
+        self._sidebar.setStretchFactor(1, 0)
+        self._sidebar.setMinimumWidth(TREE_MIN_WIDTH)
 
         # ---- the panels that connect themselves to the service ----
         self._inspector = InspectorPanel(browse, theme, data_font, budget)
@@ -789,6 +923,15 @@ class MainWindow(QMainWindow):
             plot=self._plot_panel,
             image=self._image_panel,
         )
+        # 5b (5.4): the Inspector's Table and Coordinates rows come from the grid's open of the
+        # shown object (a pandas key's plan, PyTables and CF facts), as the summary's Table card
+        grid_controller = self._grid_panel.controller
+
+        def grid_facts() -> GridOpened | None:
+            return grid_controller.opened_payload if shiboken6.isValid(grid_controller) else None
+
+        self._inspector.set_grid_facts(grid_facts)
+        grid_controller.opened.connect(self._inspector.grid_opened)
         #: Data | Plot | Summary, above the stack for dataset rows only (M3 4.5.5, M4 4.5.1).
         self._center_tabs = CenterTabs()
         self._center_tabs.hide()
@@ -848,13 +991,17 @@ class MainWindow(QMainWindow):
                 button.setAccessibleName(action.text().replace("...", ""))
                 button.setObjectName(f"toolbar:{action_id}")
         self._toolbar.addWidget(self._breadcrumb)
+        # Milestone 5b (5.2): "Search commands and objects" at the toolbar's end
+        palette_action = self._registry.action("view.command_palette")
+        self._palette_button = PaletteButton(palette_action, platform, self._toolbar)
+        self._toolbar.addWidget(self._palette_button)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self._toolbar)
 
         self._splitter = _Splitter(theme)
         self._splitter.setObjectName("mainSplitter")
         self._splitter.setHandleWidth(Space.SPLITTER)
         self._splitter.setChildrenCollapsible(True)
-        self._splitter.addWidget(self._tree_panel)
+        self._splitter.addWidget(self._sidebar)
         self._splitter.addWidget(self._center_pane)
         self._splitter.addWidget(self._inspector)
         self._splitter.setCollapsible(_SIDEBAR, True)
@@ -871,7 +1018,7 @@ class MainWindow(QMainWindow):
         central_layout.addWidget(self._splitter)
         self.setCentralWidget(central)
         self._panes: dict[int, QWidget] = {
-            _SIDEBAR: self._tree_panel,
+            _SIDEBAR: self._sidebar,
             _CENTER: self._center_pane,
             _INSPECTOR: self._inspector,
         }
@@ -917,6 +1064,38 @@ class MainWindow(QMainWindow):
 
         self._registry.build_menu_bar(self)
         self.addActions(self._registry.window_actions())
+
+        # ---- Milestone 5b: the command palette, its key filter, Settings (4.5 #6) ----
+        #: The palette's sources: enabled commands and Open Recent; the tree's loaded names
+        #: in one mask arena (``decoded_strings``, given back by ``release()``).
+        self._palette_commands = CommandSource(self._registry, services.recent.paths)
+        self._palette_objects = ObjectSource(self._model, budget)
+        #: The in-window overlay (a child of the window, not a popup window, 3.4 #1).
+        self._palette = CommandPalette(
+            self._palette_commands,
+            self._palette_objects,
+            icons,
+            self,
+            sequence=palette_action.shortcut(),
+        )
+        #: ⌘K / Ctrl+K from text fields (Linux binds Ctrl+K to DeleteEndOfLine), installed on
+        #: the application while the window lives.
+        self._palette_filter = PaletteShortcutFilter(palette_action.shortcut(), self)
+        self._palette_filter_on = False
+        app = QApplication.instance()
+        if isinstance(app, QApplication):
+            app.installEventFilter(self._palette_filter)
+            self._palette_filter_on = True
+        #: Settings: every value through the applier, applied live by this window (it is the
+        #: ``SettingsTargets``); one non-modal dialog, made when first shown.
+        self._applier = SettingsApplier(settings, self, self)
+        self._settings_dialog: SettingsDialog | None = None
+        #: The stored cache folder checked at start (3.5.3) while its answer is awaited.
+        self._start_cache: str | None = None
+        self._start_cache_timer = QTimer(self)
+        self._start_cache_timer.setSingleShot(True)
+        self._start_cache_timer.setInterval(CACHE_CHECK_TIMEOUT_MS)
+        self._start_cache_timer.timeout.connect(self._on_start_cache_timeout)
 
         # ---- state ----
         self._can_back = False
@@ -1025,6 +1204,11 @@ class MainWindow(QMainWindow):
         self._registry.action("view.data_below").setChecked(data_below)
         self._center.set_data_below(data_below)
         self._registry.action("view.column_stats").setChecked(settings.stats_pane())
+        # Milestone 5b: the grid's prefetch margin (4.6), the results pane's toggle (shown by
+        # restore_layout) and the worker's state for the tree's search button
+        self._set_grid_prefetch(settings.prefetch_screens())
+        self._registry.action("view.search_results").setChecked(settings.search_shown())
+        self._tree_panel.set_search_available(browse.worker_available())
         self._welcome.set_shortcut_hint(
             self._registry.action("file.open")
             .shortcut()
@@ -1037,6 +1221,13 @@ class MainWindow(QMainWindow):
         self._center.show_welcome()
         self._breadcrumb.clear()
         self._update_actions()
+        # Milestone 5b (3.5.3): a stored cache folder is checked before any file is opened
+        # (process_cli follows); until its answer no cache folder is open.
+        stored = services.cache_check
+        if stored:
+            self._start_cache = stored
+            self._start_cache_timer.start()
+            services.plot.check_cache_dir(stored, create_parents=False)
 
     # ================================================================== public API
     def restore_layout(self) -> None:
@@ -1079,12 +1270,18 @@ class MainWindow(QMainWindow):
             widths = [0, *DEFAULT_TREE_COLUMNS]
         for column in range(1, header.count()):  # column 0 (Name) stretches
             header.resizeSection(column, widths[column])
+        # Milestone 5b: the Search Results pane under the tree (sidebar/search_shown, _sizes);
+        # a sidebar restored hidden stays hidden
+        self._set_search_shown(settings.search_shown(), persist=False, reveal=False)
 
     def save_layout(self) -> None:
         """Write geometry, toolbar state, pane sizes and visibility, last pane widths, tree
-        column widths, recent files and the theme preference, and sync the INI file."""
+        column widths, the Search Results pane's visibility and heights, recent files and the
+        theme preference, and sync the INI file."""
         settings = self._settings
         self._remember_widths()
+        self._remember_search_sizes()
+        settings.set_search_shown(not self._search_pane.isHidden())
         settings.set_geometry(self.saveGeometry())
         settings.set_window_state(self.saveState())
         settings.set_splitter("main", self._splitter.saveState())
@@ -1165,6 +1362,43 @@ class MainWindow(QMainWindow):
         """The Data | Plot | Summary tab bar (visible for dataset rows only)."""
         return self._center_tabs
 
+    # Milestone 5b accessors (tests, app)
+    def search_pane(self) -> SearchPane:
+        """The Search Results pane under the tree (hidden until first used)."""
+        return self._search_pane
+
+    def search_controller(self) -> SearchController:
+        return self._search
+
+    def sidebar(self) -> QSplitter:
+        """The sidebar: the tree panel above the Search Results pane (``sidebarSplitter``)."""
+        return self._sidebar
+
+    def command_palette(self) -> CommandPalette:
+        """The command palette's overlay."""
+        return self._palette
+
+    def palette_objects(self) -> ObjectSource:
+        """The palette's object source (the tree's loaded names in one mask arena)."""
+        return self._palette_objects
+
+    def palette_button(self) -> PaletteButton:
+        return self._palette_button
+
+    def settings_applier(self) -> SettingsApplier:
+        return self._applier
+
+    def settings_dialog(self) -> SettingsDialog | None:
+        """The Settings dialog once it was shown (it is hidden, not deleted, by Close)."""
+        dialog = self._settings_dialog
+        if dialog is None or not shiboken6.isValid(dialog):
+            return None
+        return dialog
+
+    def table_shown(self) -> tuple[int, str] | None:
+        """``(file_id, group path)`` of the pandas key whose table the center shows (5b)."""
+        return self._table_group()
+
     def welcome(self) -> WelcomePage:
         return self._welcome
 
@@ -1229,6 +1463,13 @@ class MainWindow(QMainWindow):
             return
         self._released = True
         try:
+            # Milestone 5b (4.5 #6): the search pane (its search cancelled, its results'
+            # lease released), the palette and its mask arena, the Settings dialog, the
+            # palette's key filter and the start-time cache check
+            self._release_5b()
+        except Exception:
+            log.exception("releasing the search, palette and settings failed")
+        try:
             self._watchdog.stop()
             self._watchdog.remove_ui_trace(self._paint_entries)
             self._watchdog.remove_ui_trace(self._plot_entries)
@@ -1273,6 +1514,33 @@ class MainWindow(QMainWindow):
             self._model.close()
         except Exception:
             log.exception("releasing the window's memory failed")
+
+    def _release_5b(self) -> None:
+        """``release()``'s Milestone 5b part, in the order of the wave-2 notes: the search
+        pane, the palette, its object source, the Settings dialog; then the application's key
+        filter and the services' signals into the applier."""
+        self._start_cache = None
+        self._start_cache_timer.stop()
+        self._search_pane.release()
+        self._palette.release()
+        self._palette_objects.release()
+        dialog = self.settings_dialog()
+        self._settings_dialog = None
+        if dialog is not None:
+            dialog.release()
+            dialog.close()
+        app = QApplication.instance()
+        if self._palette_filter_on and isinstance(app, QApplication):
+            app.removeEventFilter(self._palette_filter)
+        self._palette_filter_on = False
+        plots = self._services.plot
+        for signal, slot in (
+            (plots.cacheDirChecked, self._applier.cache_dir_checked),
+            (plots.cacheInfo, self._applier.cache_info_received),
+            (self._services.grid.rowLabelsReady, self._on_row_labels),
+        ):
+            with contextlib.suppress(RuntimeError, TypeError):
+                signal.disconnect(slot)
 
     # ================================================================== wiring
     def _wire(self) -> None:
@@ -1334,6 +1602,7 @@ class MainWindow(QMainWindow):
         self._wire_plot()
         self._wire_image()
         self._wire_stats_and_export()
+        self._wire_5b()
         app = QApplication.instance()
         if isinstance(app, QApplication):
             app.focusChanged.connect(self._on_focus_changed)
@@ -1451,6 +1720,11 @@ class MainWindow(QMainWindow):
             "image.show_in_data": self._show_pixel_in_data,
             "image.export_png": lambda: self._image_command(lambda p: p.export_png()),
             "image.cycle_complex": self._cycle_image_part,
+            # Milestone 5b (6.1): the palette, the whole-file search, its pane, Settings…
+            "view.command_palette": self._toggle_palette,
+            "edit.search_file": self._search_whole_file,
+            "view.search_results": self._toggle_search_results,
+            "edit.settings": self._show_settings,
         }
         for action_id in DATA_FORMAT_IDS:
             handlers[action_id] = functools.partial(self._set_number_format_radio, action_id)
@@ -1556,6 +1830,41 @@ class MainWindow(QMainWindow):
         export.finished.connect(self._on_export_finished)
         export.failed.connect(self._on_export_failed)
 
+    def _wire_5b(self) -> None:
+        """Milestone 5b (4.5 #6): the search pane and the tree's search button, the palette,
+        the Settings applier's answers, the start-time cache check and late row labels."""
+        tree = self._tree_panel
+        tree.searchRequested.connect(self._on_search_requested)
+        search, pane = self._search, self._search_pane
+        search.activated.connect(self._on_search_activated)
+        pane.closeRequested.connect(self._on_search_closed)
+        pane.restartWorkerRequested.connect(self._on_restart_requested)
+        pane.refreshFileRequested.connect(self._on_search_refresh_file)
+        pane.closeFileRequested.connect(self._on_search_close_file)
+        pane.treeFocusRequested.connect(self._focus_tree)
+        pane.contextChanged.connect(self._update_actions_soon)
+        self._palette.navigateRequested.connect(self._on_palette_navigate)
+        plots = self._services.plot
+        # The window's own start-time check first, then the applier (it ignores answers it did
+        # not ask for: CacheDirCheck.requested).
+        plots.cacheDirChecked.connect(self._on_cache_dir_checked)
+        plots.cacheDirChecked.connect(self._applier.cache_dir_checked)
+        plots.cacheInfo.connect(self._applier.cache_info_received)
+        self._services.grid.rowLabelsReady.connect(self._on_row_labels)
+        self._image_panel.controller.settingsChanged.connect(self._notify_image_settings)
+        # Settings stored outside the dialog reach an open one (3.5.1): connected after the
+        # writers' own slots (the pane's options, the series panel's bins), so the dialog reads
+        # the stored value.
+        pane.attr_names_action.toggled.connect(
+            functools.partial(self._notify_settings, (KEY_SEARCH_ATTR_NAMES,))
+        )
+        pane.attr_values_action.toggled.connect(
+            functools.partial(self._notify_settings, (KEY_SEARCH_ATTR_VALUES,))
+        )
+        self._plot_panel.series_panel.binsEdited.connect(
+            functools.partial(self._notify_settings, (KEY_HIST_BINS,))
+        )
+
     def _guard(self, action_id: str, handler: Callable[..., None]) -> Callable[[bool], None]:
         """A ``triggered`` slot that never lets an exception escape into Qt (3.7)."""
 
@@ -1577,11 +1886,7 @@ class MainWindow(QMainWindow):
         if pending is not None and (ref is None or (ref.file_id, ref.path) != pending):
             self._pending_target = None  # the user moved on: the old link's file stays shut
         point = self._pending_point
-        if point is not None and (
-            ref is None
-            or ref.kind != Kind.DATASET
-            or not _same_dataset((ref.file_id, ref.path), (point[0], point[1]))
-        ):
+        if point is not None and not _shows(ref, point[0], point[1]):
             self._pending_point = None  # a plotted point's target is dropped by another selection
         self._show_selection(ref, grid_target=self._take_grid_target(ref))
         self._update_actions()
@@ -1662,9 +1967,13 @@ class MainWindow(QMainWindow):
                     self._inspector.show_object(ref.file_id, path)
                 self._show_dataset(ref.file_id, path, grid_target)
             else:
-                self._set_dataset(None)
                 self._inspector.show_object(ref.file_id, path)
-                self._center.show_summary(ref.file_id, path)
+                if kind == Kind.GROUP and self._group_is_table(ref.file_id, path):
+                    # a pandas key whose NodeInfo is known (cached): its table (5b 4.5 #6)
+                    self._show_table(ref.file_id, path)
+                else:  # its inspected NodeInfo may still route it (_apply_group_info)
+                    self._set_dataset(None)
+                    self._center.show_summary(ref.file_id, path)
         name = self._display_name(ref.file_id)
         self._breadcrumb.set_location(ref.file_id, name, path)
         title = elide_middle(display_text(name), TITLE_NAME_MAX)
@@ -1695,6 +2004,7 @@ class MainWindow(QMainWindow):
         tab = remembered
         self._set_dataset((file_id, path))
         available = self._image_known(file_id, path)
+        self._tabs_for("dataset")
         self._center_tabs.set_image_available(bool(available))
         if tab == "image" and not available:
             tab = "data"  # the setting stays: the next image shows its Image tab again
@@ -1726,13 +2036,103 @@ class MainWindow(QMainWindow):
         self._sync_stats_soon()
 
     def _set_dataset(self, dataset: tuple[int, str] | None) -> None:
-        """The dataset row whose tabs are shown; ``None`` hides the tab bar (any other row)."""
+        """The dataset row whose tabs are shown; ``None`` hides the tab bar (any other row).
+        A pandas key's table is shown as its table target (Milestone 5b)."""
         if dataset is None or not _same_dataset(dataset, self._dataset):
             self._image_wait = None
         self._dataset = dataset
         visible = dataset is not None
         if self._center_tabs.isHidden() == visible:
             self._center_tabs.setVisible(visible)
+
+    # ---- pandas tables (Milestone 5b 4.5 #6, 3.6.4)
+    def _table_group(self) -> tuple[int, str] | None:
+        """``(file_id, group path)`` of the table the tabs show, else None."""
+        dataset = self._dataset
+        if dataset is None:
+            return None
+        target = split_target(dataset[1])
+        return None if target is None else (dataset[0], target[0])
+
+    def _group_is_table(self, file_id: int, path: str) -> bool:
+        """The inspector shows ``path``'s ``NodeInfo`` (cached or fresh) and it is a group
+        the I/O thread planned as a table (``table_kind``, 3.6.1)."""
+        info = self._inspector.info()
+        return (
+            info is not None
+            and info.is_group
+            and info.table_kind is not None
+            and self._inspector.current() == (int(file_id), normalize_path(path))
+        )
+
+    def _tabs_for(self, kind: Literal["dataset", "table"]) -> None:
+        """The tab bar for a dataset or a table (a table never offers Image, 4.5 #5)."""
+        tabs = self._center_tabs
+        if kind == "table":
+            tabs.set_image_available(False)
+        if isinstance(tabs, _TableTabs):
+            tabs.set_tabs_for(kind)
+
+    def _show_table(self, file_id: int, group: str) -> None:
+        """A pandas key's group: its Data | Plot | Summary tabs on the table target, on the
+        remembered tab (``"image"`` reads as ``"data"``, the setting kept). The tree, the
+        breadcrumb and the history keep the group's path (4.5 #6)."""
+        try:
+            target = table_target(group)
+        except ValueError:  # a group path HDF5 could not hold (never a tree row)
+            log.warning("no table view for the group %r", group)
+            self._set_dataset(None)
+            self._center.show_summary(file_id, group)
+            return
+        tab = self._settings.dataset_tab()
+        if tab == "image":
+            tab = "data"
+        self._set_dataset((file_id, target))
+        self._tabs_for("table")
+        self._center_tabs.set_tab(tab)
+        bbox, column = self._take_point_target((file_id, target), tab)
+        self._center.show_dataset(file_id, target, tab, pending_bbox=bbox, pending_column=column)
+        self._sync_row_marker()
+        self._after_tab_shown(tab)
+        self._update_actions_soon()
+
+    def _apply_group_info(self, file_id: int, path: str, info: NodeInfo) -> None:
+        """The selected group's ``NodeInfo`` arrived (the Inspector's inspect): a pandas key
+        moves from its summary to its table; a key that is no longer one (its file changed)
+        goes back to its summary."""
+        ref = self._view.current_ref()
+        if (
+            ref is None
+            or ref.kind != Kind.GROUP
+            or ref.file_id != file_id
+            or normalize_path(ref.path) != normalize_path(path)
+            or self._nav_error
+            or self._row_state(ref) == RowState.ERROR
+        ):
+            return
+        key = (int(file_id), normalize_path(path))
+        shown = self._table_group() == key
+        if info.table_kind is not None and not shown:
+            self._show_table(file_id, path)
+        elif info.table_kind is None and shown:
+            self._set_dataset(None)
+            self._center.show_summary(file_id, path)
+            self._update_actions_soon()
+
+    def _on_row_labels(self, labels: object) -> None:
+        """``GridService.rowLabelsReady``: late CF auxiliary row labels (3.6.5) for the grid."""
+        try:
+            panel = self._grid_panel
+            if isinstance(labels, RowLabels) and isinstance(panel, _RowLabelGrid):
+                panel.apply_row_labels(labels)
+        except Exception:
+            log.exception("applying late row labels failed")
+
+    def _set_grid_prefetch(self, n: int) -> None:
+        """The grid's prefetch margin in screens (``grid/prefetch_screens``, 3.5.4)."""
+        panel = self._grid_panel
+        if isinstance(panel, _PrefetchGrid):
+            panel.set_prefetch_screens(n)
 
     def _image_known(self, file_id: int, path: str) -> bool | None:
         """Whether the dataset has an Image tab (``image_shape`` of its ``NodeInfo`` is not
@@ -1867,8 +2267,8 @@ class MainWindow(QMainWindow):
         """The Inspector's code view reads the grid selection while the Data tab shows the
         dataset, the object's snippet otherwise (also on the Plot tab, M4 4.5.5) [UX22]."""
         dataset = self._dataset
-        if dataset is None:
-            return
+        if dataset is None or split_target(dataset[1]) is not None:
+            return  # a table's Inspector shows its group (the grid's code is pandas', 5.4)
         selection: GridSelection | None = None
         if self._data_tab_shown():
             selection = self._grid_panel.controller.grid_selection()
@@ -1877,7 +2277,7 @@ class MainWindow(QMainWindow):
     @guarded
     def _on_grid_selection(self, selection: object) -> None:
         current = self._grid_panel.current()
-        if current is not None and self._data_tab_shown():
+        if current is not None and self._data_tab_shown() and split_target(current[1]) is None:
             self._inspector.set_grid_selection(
                 current[0], current[1], cast("GridSelection | None", selection)
             )
@@ -1952,7 +2352,13 @@ class MainWindow(QMainWindow):
             return out
         lay = c.layout
         spec = c.spec
-        matrix = geometry.kind == "matrix" and spec is not None and spec.col_dim is not None
+        # a table's grid is no matrix: Plot Row and Swap Dimensions never act on it (5b 4.5 #6)
+        matrix = (
+            geometry.kind == "matrix"
+            and spec is not None
+            and spec.col_dim is not None
+            and self._table_group() is None
+        )
         out["grid_shown"] = True
         out["grid_cells"] = c.selection.copy_cells()
         out["grid_sliders"] = panel.slicebar is not None
@@ -1969,8 +2375,11 @@ class MainWindow(QMainWindow):
             out["grid_value"] = c.cell_flags(row, logical) is not None
             column = self._grid_column_spec(logical)
             if column is not None:
-                out["grid_column_plottable"] = plottable(column) is None
-                out["grid_column_x"] = x_capable(column)
+                # a column without a ref (a pickled table column, a table without rows: 5b)
+                # is neither plotted nor an X
+                routed = self._grid_ref(logical) is not None
+                out["grid_column_plottable"] = routed and plottable(column) is None
+                out["grid_column_x"] = routed and x_capable(column)
         return out
 
     @guarded
@@ -2099,6 +2508,9 @@ class MainWindow(QMainWindow):
         if ev.view == _INSPECTOR_VIEW and ev.info.is_dataset:
             # the selected dataset's NodeInfo decides its Image tab (M5a 4.5 #6)
             self._apply_image_info(ev.file_id, ev.path, ev.info)
+        elif ev.view == _INSPECTOR_VIEW and ev.info.is_group:
+            # the selected group's NodeInfo decides its table view (5b 4.5 #6)
+            self._apply_group_info(ev.file_id, ev.path, ev.info)
         pending = self._pending_target
         if (
             pending is None
@@ -2174,6 +2586,7 @@ class MainWindow(QMainWindow):
         self._refresh_recent()
         current = self._view.current_ref()
         self._sync_notice_banner(current.file_id if current is not None else None)
+        self._search.refresh_availability()  # the "No file to search" state goes (5b 5.1)
         self._update_actions()
 
     @guarded
@@ -2196,6 +2609,8 @@ class MainWindow(QMainWindow):
             del self._x_choice[key]
         self._forget_file_images(ev.file_id)
         self._close_export_dialog_of(ev.file_id)
+        # 5b 3.3 #7: a search of the file stops ("was closed"); results of it go
+        self._search.file_closed(ev.file_id)
         if self._selected_file_at_removal == ev.file_id:  # the closed file held the selection
             self._selected_file_at_removal = None
             if not self._after_close_pending:  # next pass: Close All closes every file first
@@ -2434,6 +2849,9 @@ class MainWindow(QMainWindow):
         if dialog is not None:  # its note and Export… follow the worker (5.3)
             dialog.set_worker_available(self._export_worker_available())
         self._sync_stats_soon()  # a column waiting for the worker is asked again (3.5 E)
+        # 5b: the whole-file search runs in the worker (the tree's button, the pane's state)
+        self._tree_panel.set_search_available(self._browse.worker_available())
+        self._search.refresh_availability()
         self._update_actions()
 
     @guarded
@@ -2533,6 +2951,8 @@ class MainWindow(QMainWindow):
             row_state = self._row_state(ref)
         grid = self._grid_context()
         image = self._image_context()
+        # Milestone 5b (6.3): Copy copies the selected search results while their list has focus
+        search_focus = self._search_shown() and self._search_pane.search_focus()
         if image.get("image_shown") and image.get("image_stack"):
             # Play Slices' check follows the shown stack, the grid's or the image's (M5a 6.3)
             grid["grid_playing"] = self._image_panel.controls.slice_bar is not None and bool(
@@ -2552,6 +2972,8 @@ class MainWindow(QMainWindow):
             text_focus=_is_text_widget(QApplication.focusWidget()),
             row_state=row_state,
             expanded=row_state in (RowState.EXPANDED, RowState.LOADING),
+            search_focus=search_focus,
+            search_selection=search_focus and self._search_pane.search_selection(),
             **grid,
             **self._plot_context(),
             **image,
@@ -2734,11 +3156,15 @@ class MainWindow(QMainWindow):
         once); else, with the plot focused (or its context menu open), the selected point's
         stored values ``row\\tx\\ty`` (a bar's or bin's ``lo\\thi\\tcount``); else, with the
         image focused (or its context menu open), the selected pixel's ``row\\tcolumn\\tvalue``
-        (M5a 3.4 #6); else, with the statistics pane focused, its table as TSV (5.2); else the
-        row's path."""
+        (M5a 3.4 #6); else, with the statistics pane focused, its table as TSV (5.2); else,
+        with the search results list focused, the selected results' paths, one per line (5b
+        5.1); else the row's path."""
         text = _selected_text(QApplication.focusWidget())
         if text is not None:
             self._clipboard(text)
+            return
+        pane = self._search_pane
+        if self._search_shown() and pane.search_focus() and pane.copy_selection():
             return
         if self._grid_focused():
             self._grid_panel.copy(headers=False)
@@ -2879,13 +3305,12 @@ class MainWindow(QMainWindow):
         self._update_actions()
 
     def _apply_number_format(self, fmt: NumberFormat) -> None:
-        """A new global number format: persisted, the grid formats again from what it read (no
-        I/O), the statistics pane writes its texts again, the radios follow."""
+        """A new global number format from the Data menu: persisted, applied (:meth:`
+        set_number_format`), and an open Settings dialog follows it (5b 3.5.1)."""
         self._settings.set_number_format(fmt)
-        self._grid_panel.set_number_format(fmt)
-        self._stats.set_number_format(fmt)
-        self._registry.set_number_format(fmt)
-        self._update_actions()
+        self.set_number_format(fmt)
+        for key in NUMBER_FORMAT_KEYS:
+            self._applier.notify(key)
 
     def _cycle_number_format(self, which: Literal["float", "int"]) -> None:
         self._apply_number_format(cycled_number_format(self._settings.number_format(), which))
@@ -2940,22 +3365,26 @@ class MainWindow(QMainWindow):
 
     def _grid_ref(self, logical: int) -> ColumnRef | None:
         """The series of the grid's logical column along the grid's row dimension, at the
-        grid's slice (7 #6): a compound's field, a matrix column, or a 1-D dataset."""
+        grid's slice (7 #6): a compound's field, a matrix column, or a 1-D dataset; a table's
+        column as its source dataset's (Milestone 5b rule 65: ``GridController.column_ref``
+        routes every spec through ``services.tables``). None when it has none (a pickled
+        column, a table without rows). A ref that would name a table target is refused by
+        ``ColumnRef`` (``ValueError``): logged as an error, and no series."""
         grid = self._grid_panel
-        spec, current = grid.controller.spec, grid.current()
-        column = self._grid_column_spec(logical)
-        if spec is None or current is None or column is None or spec.row_dim < 0:
+        current = grid.current()
+        if current is None:
             return None
-        index = list(spec.index)
-        if not column.member_path and spec.col_dim is not None:
-            if not 0 <= logical < spec.shape[spec.col_dim]:
-                return None
-            index[spec.col_dim] = logical
-        return ColumnRef(current[1], column.member_path, spec.row_dim, tuple(index))
+        try:
+            return grid.controller.column_ref(logical, current[1])
+        except ValueError as exc:
+            log.error("column %d of %r has no valid series: %s", logical, current[1], exc)
+            return None
 
     def _scale_x(self, dim: int) -> ColumnRef | None:
         """The 1-D dimension scale of the grid's dimension ``dim`` as an X (5.2, 7 #7): one of
-        the dimension's length that can be an X axis; else None (the index)."""
+        the dimension's length that can be an X axis; else None (the index). A table's index
+        is its source dataset's (``services.tables.scale_ref``, rule 65); a phantom scale or
+        one only a table target reaches has none."""
         grid = self._grid_panel
         c = grid.controller
         spec, current = c.spec, grid.current()
@@ -2967,8 +3396,8 @@ class MainWindow(QMainWindow):
         if scale.length != spec.shape[dim] or not x_capable(scale.column):
             return None
         if normalize_path(scale.path) == normalize_path(current[1]):
-            return None
-        return ColumnRef(scale.path)
+            return None  # the dataset is its own scale (a coordinate variable)
+        return scale_ref(scale)
 
     def _grid_x(self) -> ColumnRef | None:
         """The X of plots built from the grid: the column chosen with Use Column as X Axis,
@@ -3045,6 +3474,8 @@ class MainWindow(QMainWindow):
             return
         if geometry.kind != "matrix" or spec.col_dim is None:
             return
+        if split_target(dataset[1]) is not None:
+            return  # a table's grid is no matrix: Plot Row stays off (5b 4.5 #6)
         index = list(spec.index)
         index[spec.row_dim] = current[0]
         ref = ColumnRef(dataset[1], (), spec.col_dim, tuple(index))
@@ -3143,7 +3574,9 @@ class MainWindow(QMainWindow):
     @guarded
     def _sync_row_marker(self, *_args: object) -> None:
         """The grid's current row as the plot's row marker (7 #5), while the grid holds the
-        plotted dataset with the plot's row dimension as its rows."""
+        plotted dataset with the plot's row dimension as its rows. A table's grid rows are its
+        plotted rows whatever its sources (Milestone 5b: every column of a table has its rows
+        along its source's row dimension)."""
         panel, grid = self._plot_panel, self._grid_panel
         plotted, spec = panel.current(), panel.controller.spec
         c = grid.controller
@@ -3155,8 +3588,13 @@ class MainWindow(QMainWindow):
             and gspec is not None
             and c.phase == "ready"
             and _same_dataset(grid.current(), plotted)
-            and normalize_path(spec.ys[0].path) == normalize_path(plotted[1])
-            and spec.ys[0].axis == gspec.row_dim
+            and (
+                split_target(plotted[1]) is not None
+                or (
+                    normalize_path(spec.ys[0].path) == normalize_path(plotted[1])
+                    and spec.ys[0].axis == gspec.row_dim
+                )
+            )
         ):
             r = c.selection.current[0]
             if 0 <= r < c.rows.count:
@@ -3360,12 +3798,25 @@ class MainWindow(QMainWindow):
 
     @guarded
     def _on_cache_info(self, info: object) -> None:
+        """Clear Plot Cache…'s steps take only their own answers (Milestone 5b: the Settings
+        dialog's size requests, cap evictions and folder moves answer here too, told apart by
+        ``CacheInfo.op``; ``""`` is an answer of unknown op). A clear the dialog made empties
+        the cache as the menu's does."""
         if not isinstance(info, CacheInfo):
             return
-        step, self._cache_step = self._cache_step, None
+        if info.op == "set_root" and not self._cache_known:
+            self._cache_known = True  # another folder: it may hold files
+            self._update_actions_soon()
+        step = self._cache_step
+        if step is None or info.op not in ("", step):
+            if info.op == "clear":  # the Settings dialog's Clear Cache…
+                self._cache_known = False
+                self._update_actions_soon()
+            return
+        self._cache_step = None
         if step == "size":
             self._ask_clear_cache(info)
-        elif step == "clear":
+        else:
             self._cache_known = False
             self._status.show_notice(_CACHE_CLEARED.format(size=fmt_bytes(info.freed)))
             self._update_actions_soon()
@@ -3742,6 +4193,10 @@ class MainWindow(QMainWindow):
         """The dialog finished (it deletes itself): the window keeps no reference to it."""
         if self._export_dialog is dialog_ref():
             self._export_dialog = None
+        # the dialog remembered its format, CSV options and folder: an open Settings follows
+        self._notify_settings(
+            (KEY_EXPORT_FORMAT, KEY_EXPORT_ROW_NUMBERS, KEY_EXPORT_HEADER, KEY_EXPORT_DIR)
+        )
         self._update_actions_soon()
 
     @guarded
@@ -3898,6 +4353,261 @@ class MainWindow(QMainWindow):
             if shiboken6.isValid(box):
                 box.close()
 
+    # ================================================================== whole-file search (5b)
+    def _search_file(self) -> tuple[int, str] | None:
+        """The search's ``file_of_selection`` (3.3 #1): ``(file_id, display name)`` of the
+        selected row's file when it is open, else of the first open file; None with no file
+        open."""
+        ref = self._view.current_ref()
+        file_id: int | None = None
+        if ref is not None and self._browse.file_info(ref.file_id) is not None:
+            file_id = ref.file_id
+        if file_id is None:
+            file_id = self._first_open_file()
+        if file_id is None:
+            return None
+        return file_id, display_text(self._display_name(file_id))
+
+    def _search_shown(self) -> bool:
+        """The Search Results pane is shown in a shown sidebar."""
+        return not self._search_pane.isHidden() and self._pane_visible(_SIDEBAR)
+
+    def _remember_search_sizes(self) -> None:
+        """``sidebar/search_sizes`` from the sidebar while the pane is shown."""
+        if self._search_pane.isHidden() or not self._sidebar.isVisible():
+            return
+        sizes = self._sidebar.sizes()
+        if len(sizes) == 2 and sizes[0] > 0 and sizes[1] > 0:
+            with contextlib.suppress(ValueError, TypeError):
+                self._settings.set_search_sizes(sizes[0], sizes[1])
+
+    def _set_search_shown(self, on: bool, *, persist: bool = True, reveal: bool = True) -> None:
+        """Show or hide the Search Results pane under the tree (``view.search_results``,
+        ``sidebar/search_shown``); showing it restores the heights and, with ``reveal``, shows
+        the sidebar too. Hiding keeps the results (the pane's own close button clears them,
+        5.1); a pane that held the focus gives it to the tree."""
+        pane = self._search_pane
+        if on:
+            if pane.isHidden():
+                pane.show()
+                tree_h, results_h = self._settings.search_sizes()
+                self._sidebar.setSizes([tree_h, results_h])
+            if reveal and not self._pane_visible(_SIDEBAR):
+                self._set_pane_visible(_SIDEBAR, True)
+        elif not pane.isHidden():
+            self._remember_search_sizes()
+            moved = self._holds_focus(pane)
+            pane.hide()
+            if moved and self._view.isVisible():
+                self._view.setFocus(Qt.FocusReason.OtherFocusReason)
+        action = self._registry.action("view.search_results")
+        if action.isChecked() != on:
+            action.setChecked(on)
+        if persist:
+            self._settings.set_search_shown(on)
+        self._update_actions_soon()
+
+    def _toggle_search_results(self) -> None:
+        """View > Show Search Results."""
+        if not self._released:
+            self._set_search_shown(self._registry.action("view.search_results").isChecked())
+
+    def _search_whole_file(self) -> None:
+        """Edit > Search Whole File… (⇧⌘F, and the tree's context menu): the pane shows and
+        searches for the tree filter's text, else its field takes the focus."""
+        if self._released:
+            return
+        self._set_search_shown(True)
+        text = self._tree_panel.filter_edit.text().strip()
+        if text:
+            self._search_pane.start(text)
+        self._search_pane.focus_field()
+
+    @guarded
+    def _on_search_requested(self, text: str) -> None:
+        """The tree filter's "Search whole file for “q”" (or Shift+Return in the filter)."""
+        if self._released:
+            return
+        self._set_search_shown(True)
+        self._search_pane.start(text)
+        self._search_pane.focus_field()
+
+    @guarded
+    def _on_search_activated(self, target: object) -> None:
+        """A result's Return or click (3.3 #8): select it in the tree, expanding and paging
+        lazily; the focus stays in the results list."""
+        file_id, path = cast(tuple[int, str], target)
+        self._go((int(file_id), str(path)))
+
+    @guarded
+    def _on_search_closed(self) -> None:
+        """The pane's close button (its results are cleared by the pane)."""
+        self._set_search_shown(False)
+
+    @guarded
+    def _on_search_refresh_file(self, file_id: object) -> None:
+        if isinstance(file_id, int):
+            self._browse.refresh_file(file_id)
+
+    @guarded
+    def _on_search_close_file(self, file_id: object) -> None:
+        if isinstance(file_id, int) and self._browse.file_info(file_id) is not None:
+            self._browse.close_file(file_id)
+
+    # ================================================================== command palette (5b)
+    def _toggle_palette(self) -> None:
+        """⌘K / Ctrl+K and the toolbar button: open the palette, or close it when open."""
+        if self._released:
+            return
+        if self._palette.is_open():
+            self._palette.close_palette()
+        else:
+            self._palette.open_palette()
+
+    @guarded
+    def _on_palette_navigate(self, target: object) -> None:
+        """A loaded object picked in the palette (3.4 #5): go there and focus the tree."""
+        file_id, path = cast(tuple[int, str], target)
+        if not self._pane_visible(_SIDEBAR):
+            self._set_pane_visible(_SIDEBAR, True)
+        self._go((int(file_id), str(path)))
+        if self._view.isVisible():
+            self._view.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    # ================================================================== settings (5b 3.5)
+    def _show_settings(self) -> None:
+        """Edit > Settings… (⌘, ): the one non-modal dialog, shown with ``show()`` and raised
+        (rule 7: never ``exec()``); a second ⌘, raises it."""
+        if self._released:
+            return
+        dialog = self.settings_dialog()
+        if dialog is None:
+            dialog = SettingsDialog(self._applier, self._settings, self._icons, self)
+            self._settings_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    @guarded
+    def _notify_settings(self, keys: tuple[str, ...], *_args: object) -> None:
+        """Settings stored by a writer outside the dialog: an open dialog follows (3.5.1)."""
+        if self._released:
+            return
+        for key in keys:
+            self._applier.notify(key)
+
+    @guarded
+    def _notify_image_settings(self, *_args: object) -> None:
+        """The image controls changed what the Image page shows: an open dialog follows."""
+        if self._released:
+            return
+        for key in (KEY_IMAGE_COLORMAP, KEY_IMAGE_CONTRAST, KEY_IMAGE_COLORBAR):
+            self._applier.notify(key)
+
+    # -- SettingsTargets (4.4.3): what the Settings dialog changes live
+    def set_budget_total(self, nbytes: int | None) -> None:
+        """The memory budget's total on the UI thread (rule 73): ``None`` is automatic
+        (``budget.default_total()``). The holders trim through their own listeners (block
+        cache, chunk caches, the worker's ``SET_BUDGET``, the gauge)."""
+        total = default_total() if nbytes is None else int(nbytes)
+        self._services.budget.set_total(total)
+
+    def budget_snapshot(self) -> BudgetSnapshot:
+        return self._services.budget.snapshot()
+
+    def memory_ceiling(self) -> int:
+        return int(errors.memory_ceiling_bytes())
+
+    def set_theme(self, pref: Preference) -> None:
+        """The theme preference (the View menu's radios follow)."""
+        self._theme.set_preference(pref)
+        self._registry.set_theme_preference(pref)
+
+    def set_number_format(self, fmt: NumberFormat) -> None:
+        """Number formats: the grid formats again from what it read (no I/O), the statistics
+        pane writes its texts again, the Data menu's radios follow. The caller stored it."""
+        self._grid_panel.set_number_format(fmt)
+        self._stats.set_number_format(fmt)
+        self._registry.set_number_format(fmt)
+        self._update_actions()
+
+    def set_prefetch_screens(self, n: int) -> None:
+        """The grid's prefetch margin in screens, applied to the live grid (3.5.4)."""
+        self._set_grid_prefetch(int(n))
+
+    def set_cache_cap(self, nbytes: int) -> None:
+        """The plot cache's cap; a lower one evicts at once (3.5.3)."""
+        self._services.plot.set_cache_cap(int(nbytes))
+
+    def check_cache_dir(self, path: str) -> None:
+        """Check a folder for the cache on the I/O thread (answered through the plot
+        service's ``cacheDirChecked``, which reaches the applier)."""
+        self._services.plot.check_cache_dir(path)
+
+    def set_cache_dir(self, path: str | None) -> None:
+        """Move the plot and statistics caches to ``path/pyramids`` (``None``: the default
+        folder); the folder left becomes a former root of both (3.5.3). A start-time check
+        still awaited is dropped: the user's choice wins."""
+        self._start_cache = None
+        self._start_cache_timer.stop()
+        folder = self._services.paths.cache_dir if path is None else Path(path)
+        self._set_cache_root(folder / CACHE_SUBDIR)
+
+    def clear_cache(self) -> None:
+        self._services.plot.clear_cache()
+
+    def request_cache_size(self) -> None:
+        self._services.plot.cache_info()
+
+    def default_cache_dir(self) -> str:
+        return str(self._services.paths.cache_dir)
+
+    def _set_cache_root(self, root: Path) -> None:
+        services = self._services
+        services.plot.set_cache_root(root)
+        services.stats.set_cache_root(root)
+
+    # -- the start-time check of a stored cache folder (3.5.3)
+    @guarded
+    def _on_cache_dir_checked(self, check: object) -> None:
+        """The answer of the start-time check: an accepted folder becomes the caches' root;
+        one that failed gives the default folder for the session (the stored value is kept)
+        with 5.3's notice. Answers of other checks (the dialog's) are not this one's."""
+        stored = self._start_cache
+        if stored is None or not isinstance(check, CacheDirCheck) or check.requested != stored:
+            return
+        if check.create_parents:
+            return  # a user's check of the same text (the dialog's), not the start-time one
+        self._start_cache = None
+        self._start_cache_timer.stop()
+        if check.ok:
+            log.info("plot cache: the stored folder %s is used", check.path)
+            self._set_cache_root(Path(check.path) / CACHE_SUBDIR)
+            return
+        log.warning("plot cache: the stored folder %r is not available: %s", stored, check.problem)
+        self._cache_fallback(stored)
+
+    @guarded
+    def _on_start_cache_timeout(self) -> None:
+        stored = self._start_cache
+        if stored is None or self._released:
+            return
+        self._start_cache = None
+        log.warning(
+            "plot cache: no answer for the stored folder %r within %d ms (a slow or hung "
+            "volume); the default folder is used",
+            stored,
+            CACHE_CHECK_TIMEOUT_MS,
+        )
+        self._cache_fallback(stored)
+
+    def _cache_fallback(self, stored: str) -> None:
+        """The default folder for this session, the stored value kept, and 5.3's notice."""
+        self._set_cache_root(self._services.paths.cache_dir / CACHE_SUBDIR)
+        self._status.show_notice(
+            CACHE_FALLBACK_TEXT.format(path=display_text(stored)), severity="warning"
+        )
+
     def _focus_filter(self) -> None:
         self._set_pane_visible(_SIDEBAR, True)
         self._tree_panel.focus_filter()
@@ -3918,10 +4628,12 @@ class MainWindow(QMainWindow):
     def _cycle_theme(self) -> None:
         pref = self._theme.cycle_preference()
         self._registry.set_theme_preference(pref)
+        self._applier.notify(KEY_THEME)
 
     def _set_theme(self, pref: Preference) -> None:
-        self._theme.set_preference(pref)
-        self._registry.set_theme_preference(pref)
+        """View > Theme's radios: as the Settings dialog's General page, which follows."""
+        self.set_theme(pref)
+        self._applier.notify(KEY_THEME)
 
     def _toggle_fullscreen(self) -> None:
         if self.isFullScreen():

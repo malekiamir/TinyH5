@@ -6,7 +6,8 @@ decides with the cap, the per-file quarter and the free-space floor, commits wit
 reports its size, clears, and cleans up temporaries by age and by pid. Every method except
 ``temp_path`` tolerates vanished files, failed removals, failed renames and read-only folders
 without raising. Three spawned processes racing on one folder leave only valid files (the port
-of ``$M4/probe-scan/cachedir.py`` [SC20]).
+of ``$M4/probe-scan/cachedir.py`` [SC20]). Milestone 5b (W1-D, 3.5.3, 4.2.5): ``clear_root``,
+``drop`` and ``check_cache_dir``.
 """
 
 from __future__ import annotations
@@ -40,6 +41,12 @@ from tinyh5.core.stats import Moments
 from tinyh5.core.util import GiB, KiB, MiB
 from tinyh5.services import plot_cache as pc
 from tinyh5.services.plot_cache import CacheKey, PlotCache
+from tinyh5.services.preferences import (
+    ABSOLUTE_FOLDER_TEXT,
+    CACHE_FILE_TEXT,
+    CACHE_INSIDE_TEXT,
+    cache_dir_problem,
+)
 
 pytestmark = pytest.mark.filterwarnings("error")
 
@@ -813,6 +820,235 @@ def test_the_module_never_signals_a_process() -> None:
         if isinstance(node, ast.ImportFrom):
             assert (node.module or "").partition(".")[0] != "signal"
             assert all(alias.name not in {"kill", "killpg"} for alias in node.names)
+
+
+# ------------------------------------------------------------------------------ 5b: former roots
+def test_clear_root_empties_a_former_folder_and_removes_it(tmp_path: Path) -> None:
+    """Contract 3.5.3: committed files and temporaries older than ``TEMP_LIVE_S`` are deleted,
+    a temporary touched within 60 s (a scan still writing) is kept, the folder goes when
+    empty; files of other names are never touched (and keep the folder)."""
+    current = PlotCache(tmp_path / "new" / pc.CACHE_SUBDIR, 1 * GiB, min_free=0)
+    former = PlotCache(tmp_path / "old" / pc.CACHE_SUBDIR, 1 * GiB, min_free=0)
+    _entry(former, _column_key(0), 1_000, mtime=NOW - 10)
+    _entry(former, _column_key(1), 2_000, mtime=NOW)
+    stale = _temp(former, _column_key(2), 4242, 300, age_s=pc.TEMP_LIVE_S + 5)
+    live = _temp(former, _column_key(3), 4243, 400, age_s=1.0)
+    assert current.clear_root(former.root) == 3_300
+    assert _names(former.root) == {live.name}
+    assert not stale.exists()
+    _set_mtime(live, time.time() - pc.TEMP_LIVE_S - 1)  # the writer died: its file goes next
+    assert current.clear_root(former.root) == 400
+    assert not former.root.exists()
+    assert former.root.parent.exists()  # only the cache folder itself is removed
+    assert current.clear_root(former.root) == 0  # gone: nothing to do, nothing raised
+    other = PlotCache(tmp_path / "other" / pc.CACHE_SUBDIR, 1 * GiB, min_free=0)
+    _entry(other, _column_key(4), 10, mtime=NOW)
+    (other.root / "notes.txt").write_text("mine")
+    assert current.clear_root(other.root) == 10
+    assert _names(other.root) == {"notes.txt"}
+    assert not current.root.exists()  # the instance's own folder is not involved
+
+
+def test_drop_deletes_one_cache_file_only(
+    cache: PlotCache, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """``drop`` deletes a committed file or a temporary of the two cache patterns, and nothing
+    else: other names (WARNING), folders, links and missing files answer ``False``."""
+    committed = _entry(cache, _column_key(0), mtime=NOW)
+    temporary = _temp(cache, _column_key(1), 77, age_s=0.0)
+    assert cache.drop(committed)
+    assert not committed.exists()
+    assert cache.drop(temporary)
+    assert not cache.drop(committed)  # already gone
+    foreign = cache.root / "data.h5"
+    foreign.write_bytes(b"x")
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert not cache.drop(foreign)
+    assert foreign.exists()
+    assert any("not a cache file" in w for w in _warnings(caplog))
+    folder = cache.root / _column_key(2).name()
+    folder.mkdir()
+    assert not cache.drop(folder)
+    assert folder.is_dir()
+    target = tmp_path / "precious.bin"
+    target.write_bytes(b"y")
+    link = cache.root / _column_key(3).name()
+    with contextlib.suppress(OSError, NotImplementedError):
+        link.symlink_to(target)
+        assert not cache.drop(link)
+        assert target.read_bytes() == b"y"
+    assert pc.is_cache_file(_column_key(0).name())
+    assert pc.is_cache_file(temporary.name)
+    assert not pc.is_cache_file("data.h5")
+    assert not pc.is_cache_file(_column_key(0).name() + ".bak")
+
+
+# ------------------------------------------------------------------------------ 5b: folder checks
+def _check(path: str | Path, current: Path | None = None, **kw: Any) -> pc.CacheDirCheck:
+    return pc.check_cache_dir(str(path), None if current is None else str(current), **kw)
+
+
+def _probes(folder: Path) -> list[str]:
+    return [p.name for p in folder.iterdir() if p.name.startswith(pc.WRITE_TEST_PREFIX)]
+
+
+def _case_insensitive(folder: Path) -> bool:
+    probe = folder / "CaseProbe"
+    probe.mkdir()
+    try:
+        return (folder / "caseprobe").exists()
+    finally:
+        probe.rmdir()
+
+
+def test_check_cache_dir_creates_probes_and_measures(tmp_path: Path) -> None:
+    """A missing folder (and its parents) is created, written, probed and measured; no probe
+    file is left; the path is the real path."""
+    target = tmp_path / "a" / "b" / "cache"
+    got = _check(target)
+    assert got.ok
+    assert (got.problem, got.same) == (None, False)
+    assert got.path == os.path.realpath(target)
+    assert target.is_dir()
+    assert _probes(target) == []
+    assert got.free_bytes == shutil.disk_usage(target).free or got.free_bytes > 0
+    assert got.warning is None or got.free_bytes < pc.CACHE_MIN_FREE_BYTES
+    again = _check(target)  # an existing folder is fine
+    assert again.ok
+    assert _probes(target) == []
+    pickle.loads(pickle.dumps(got))  # noqa: S301  (our own bytes)
+
+
+def test_check_cache_dir_texts_of_5_3(tmp_path: Path) -> None:
+    """Empty, relative and NUL paths give ``preferences.cache_dir_problem``'s text (gate 1
+    (e)); a file, a folder that cannot be created and a missing parent at start are refused
+    with 5.3's texts; nothing is created for a refused path."""
+    for text in ("", "relative/cache", "   ", f"{tmp_path}/a\x00b", "./x"):
+        got = pc.check_cache_dir(text, None)
+        assert not got.ok
+        assert got.problem == cache_dir_problem(text) == ABSOLUTE_FOLDER_TEXT
+        assert got.free_bytes == 0
+    assert pc.check_cache_dir(loose_text(None), None).problem == ABSOLUTE_FOLDER_TEXT
+    afile = tmp_path / "file.bin"
+    afile.write_bytes(b"x")
+    got = _check(afile)
+    assert (got.ok, got.problem) == (False, CACHE_FILE_TEXT)
+    under = _check(afile / "sub")
+    assert not under.ok
+    assert under.problem is not None
+    assert under.problem.startswith("TinyH5 cannot write in this folder: ")
+    assert under.problem.endswith(".")
+    missing = tmp_path / "unmounted" / "volume" / "cache"
+    start = _check(missing, create_parents=False)
+    assert not start.ok
+    assert start.problem == "TinyH5 cannot write in this folder: No such file or directory."
+    assert not (tmp_path / "unmounted").exists()
+    with pytest.raises(ValueError, match="problem"):
+        pc.CacheDirCheck("/x", True, "a problem", None, 0)
+
+
+def loose_text(value: object) -> Any:
+    return value
+
+
+@pytest.mark.usefixtures("no_permissions")
+def test_check_cache_dir_refuses_a_read_only_folder(tmp_path: Path) -> None:
+    folder = tmp_path / "ro"
+    folder.mkdir()
+    folder.chmod(0o555)
+    try:
+        got = _check(folder)
+        assert not got.ok
+        assert got.problem == "TinyH5 cannot write in this folder: Permission denied."
+        nested = _check(folder / "inner")
+        assert nested.problem == "TinyH5 cannot write in this folder: Permission denied."
+    finally:
+        folder.chmod(0o755)
+    assert _probes(folder) == []
+
+
+def test_check_cache_dir_inside_the_current_folder(tmp_path: Path) -> None:
+    """A folder inside the current cache folder (``<folder>/pyramids`` is the current root),
+    the root itself, or below it, is refused; the current folder itself is ``same``; also
+    through a case-changed spelling on a case-insensitive volume, a symlinked spelling and a
+    trailing separator."""
+    folder = tmp_path / "Cache"
+    root = folder / pc.CACHE_SUBDIR
+    root.mkdir(parents=True)
+    for inside in (root, root / "deeper", folder / "sub", folder / "sub" / "x"):
+        got = _check(inside, root)
+        assert (got.ok, got.problem) == (False, CACHE_INSIDE_TEXT), inside
+    assert not (folder / "sub").exists()  # nothing is created for a refused folder
+    same = _check(folder, root)
+    assert (same.ok, same.same, same.problem) == (True, True, None)
+    assert _check(str(folder) + os.sep, root).same
+    other = _check(tmp_path / "elsewhere", root)
+    assert (other.ok, other.same) == (True, False)
+    parent = _check(tmp_path, root)  # an ancestor of the current folder is not inside it
+    assert (parent.ok, parent.same) == (True, False)
+    link = tmp_path / "alias"
+    with contextlib.suppress(OSError, NotImplementedError):
+        link.symlink_to(folder, target_is_directory=True)
+        assert _check(link / "sub", root).problem == CACHE_INSIDE_TEXT
+        assert _check(link, root).same
+    if _case_insensitive(tmp_path):
+        changed = Path(str(folder).replace("Cache", "cACHE"))
+        assert _check(changed / "sub", root).problem == CACHE_INSIDE_TEXT
+        assert _check(changed, root).same
+        assert _check(Path(str(root).upper()), root).problem == CACHE_INSIDE_TEXT
+    # a current root that is not named "pyramids" is its own folder
+    plain = tmp_path / "plain"
+    assert _check(plain / "x", plain).problem == CACHE_INSIDE_TEXT
+    assert pc.same_folder(folder, str(folder) + os.sep)
+    assert not pc.same_folder(folder, root)
+    assert not pc.same_folder(tmp_path / "nowhere", tmp_path / "nowhere2")
+
+
+def test_check_cache_dir_warns_on_low_space(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    free = 1_536 * MiB
+
+    def disk_usage(path: Any) -> FakeUsage:
+        del path
+        return FakeUsage(10 * GiB, 10 * GiB - free, free)
+
+    monkeypatch.setattr(shutil, "disk_usage", disk_usage)
+    got = _check(tmp_path / "small")
+    assert got.ok
+    assert got.free_bytes == free
+    assert got.warning == (
+        "Only 1.5 GB free on this volume; the cache writes nothing while less than 2.0 GB is free."
+    )
+
+    def broken(path: Any) -> FakeUsage:
+        raise OSError(errno.EIO, "I/O error")
+
+    monkeypatch.setattr(shutil, "disk_usage", broken)
+    unknown = _check(tmp_path / "small")
+    assert (unknown.ok, unknown.warning, unknown.free_bytes) == (True, None, 0)
+
+
+def test_check_cache_dir_replaces_a_stale_probe_and_never_follows_one(tmp_path: Path) -> None:
+    folder = tmp_path / "c"
+    folder.mkdir()
+    probe = folder / f"{pc.WRITE_TEST_PREFIX}{os.getpid()}"
+    probe.write_bytes(b"left by a crash")
+    assert _check(folder).ok
+    assert not probe.exists()
+    victim = tmp_path / "victim.txt"
+    victim.write_text("keep me")
+    with contextlib.suppress(OSError, NotImplementedError):
+        probe.symlink_to(victim)
+        assert _check(folder).ok
+        assert victim.read_text() == "keep me"
+        assert not probe.exists()
+        assert not probe.is_symlink()
+    probe.mkdir()
+    blocked = _check(folder)
+    assert not blocked.ok
+    assert blocked.problem is not None
+    assert blocked.problem.startswith("TinyH5 cannot write in this folder: ")
 
 
 # ------------------------------------------------------------------------------ processes racing

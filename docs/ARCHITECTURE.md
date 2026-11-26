@@ -6,7 +6,8 @@ shape the design: every read is a bounded hyperslab whose cost is estimated firs
 memory budget covers every byte TinyH5 holds; the UI thread never touches HDF5; files open
 read-only; features are identical on Windows, macOS and Linux; and no file, however broken,
 takes the app down. Milestones 1 (core), 2 (browse), 3 (data grid) and 4 (plots) are built;
-so are Milestone 5a's image view, column statistics and data export (section 6).
+so are Milestone 5's image view, column statistics and data export (section 6) and its whole-file
+search, command palette, Settings dialog and adapters (section 7).
 
 ## 1. Module map
 
@@ -265,3 +266,20 @@ grid: bands of chunk rows (≤ max(8 MiB, one chunk) of values), groups of whole
 (unwritten: fill, no read); a read step decodes one group, format steps emit ≤ 2^16 cells, then
 an `fsync` step and `os.replace` of the part file (the I/O thread deletes it if the worker dies).
 Free disk is checked first and every 256 MiB; decoding over 16× the values and 1 GiB is refused.
+
+## 7. Search, palette, settings and adapters (Milestone 5b)
+
+No new thread. **Search** is the worker step job `SEARCH` (`search_scan` on `core.linkwalk`, no
+value read): a depth-first walk of hard links holding link names only (≤ 4,096 levels, 16 MiB of
+stack, 100,000 multiply-linked addresses, so cycles are walked once), never following soft or
+external links, checking cancel every 256 links or attributes and resuming a big group at its link
+index. A step yields to a better job after min(skip, 50 ms) of walking, to an equal job or for
+progress after max(50 or 100 ms, 2 × skip), so restarts stay a third of the walk; hits (≤ 10,000,
+8 MiB) stream as `SearchPart`s. **Palette:** per keystroke one NumPy prefilter over a `MaskArena`
+of 64-bit character masks, then scoring in 8 ms turns. **Tables:** a pandas key is the target
+`"<group>\x00table"`; only `Slicer.info`/`read`/`vlen_estimate`/`fill_runs` resolve it
+(`core.tables`, plans in a 64-entry LRU), plots and statistics get its source datasets through
+`services.tables.column_ref`, and pure `core.adapters` reads pandas' protocol-0 lists literally,
+never unpickling (R17). **Settings**, validated by QF `preferences`, apply live: the caches and the
+worker (`SET_BUDGET`) follow `MemoryBudget.set_total` through their existing listeners; a new cache
+folder is checked on the I/O thread and the old one cleared, keeping live scans' files.

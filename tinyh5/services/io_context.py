@@ -21,7 +21,11 @@ root the disk cache is off and nothing is written) and at most :data:`PYRAMID_RE
 :class:`~tinyh5.core.pyramidfile.PyramidReader` s of its files (:meth:`IoContext.pyramid_reader`,
 least recently used closed first), which :meth:`IoContext.close_readers` and
 :meth:`IoContext.close_all` (before the handles) close. The first use of the cache in a session
-removes temporary files older than ``TEMP_MAX_AGE_S`` (writers that died, 3.9).
+removes temporary files older than ``TEMP_MAX_AGE_S`` (writers that died, 3.9). Milestone 5b
+(contract 3.5.3): :meth:`IoContext.set_plot_cache_root` moves the cache to another folder (the
+old folder's readers closed; ``job_plot_cache(op="clear_root")`` empties it). Its inspect job
+(contract 3.6.1) resolves a table target (``"<group>\\x00table"``) through the Slicer and
+marks a pandas key's group with its table kind and notes, or the note of why it stays raw.
 
 The ``job_*`` functions are the units ``BrowseService`` submits to the ``IoService``, always as
 ``functools.partial(job, **plain_values)``; each runs on the I/O thread as ``job(ctx, token)``
@@ -51,9 +55,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
+from tinyh5.core.adapters import metadata_reason, split_target, table_kind, table_target
 from tinyh5.core.budget import DECODED_STRINGS, MemoryBudget
 from tinyh5.core.dtypes import DtypeInfo
-from tinyh5.core.errors import BrokenLinkError, FileChangedError, FileGoneError, TinyH5Error
+from tinyh5.core.errors import (
+    BrokenLinkError,
+    BudgetExceededError,
+    FileChangedError,
+    FileGoneError,
+    TableRefusedError,
+    TinyH5Error,
+)
 from tinyh5.core.filehandle import MDC_CEILING, MDC_HEADROOM, MDC_MAX_SIZE, FileHandle, LocalH5File
 from tinyh5.core.nodeinfo import (
     DEFAULT_MAX_ATTRS,
@@ -100,7 +112,9 @@ __all__ = [
     "EXTERNAL_STAT_TIMEOUT_S",
     "MDC_RAISE_STEP",
     "PYRAMID_READERS_MAX",
+    "RAW_TABLE_PREFIX",
     "ROOT_ATTR_VALUE_LIMIT",
+    "TABLE_MEMORY_NOTE",
     "IoContext",
     "attr_text_nbytes",
     "external_target_folder",
@@ -150,6 +164,10 @@ _TEXT_BREAK_BYTES: Final = 37
 #: separators.
 _TEXT_LINE_CHARS: Final = 180
 _TEXT_FIXED_BYTES: Final = 64
+#: The note of a pandas key shown as raw HDF5 starts with this (5.4).
+RAW_TABLE_PREFIX: Final = "Shown as raw HDF5: "
+#: A key whose column labels do not fit in the budget now (3.6.1; not cached, planned again).
+TABLE_MEMORY_NOTE: Final = RAW_TABLE_PREFIX + "its column labels do not fit in memory now."
 #: Display lines the popup's editor holds at most (``tinyh5.ui.inspector.attributes.
 #: DISPLAY_BLOCKS_MAX``; services must not import the UI, so the value is repeated here):
 #: the per-line overhead is charged for these only.
@@ -320,6 +338,25 @@ class IoContext:
         self._cache_cap = cap
         if self._plot_cache is not None:
             self._plot_cache.cap = cap
+
+    def set_plot_cache_root(self, root: Path | None) -> None:
+        """Use ``root`` as the plot's disk-cache folder from now on (``None``: no disk cache;
+        Milestone 5b contract 3.5.3, 4.2.5). The readers of the old root's files are closed;
+        later lookups, decisions and every ``PlotOpened.cache_dir`` use the new root with the
+        current cap, and its first use removes its temporaries older than ``TEMP_MAX_AGE_S``.
+        The old root's files are not touched here (``job_plot_cache(op="clear_root")``). A
+        root spelled as the current one changes nothing. Thread: I/O."""
+        new = None if root is None else Path(root)
+        old = self._cache_root
+        if new is not None and (not new.is_absolute() or "\x00" in str(new)):
+            raise ValueError(f"a plot cache root is an absolute folder path, not {str(new)!r}")
+        if old is not None and new is not None and _same_text(old, new):
+            return
+        if old is not None:
+            self.close_readers([p for p in self._readers if _same_text(Path(p).parent, old)])
+        self._cache_root = new
+        self._plot_cache = None
+        self._cache_cleaned = False
 
     def pyramid_reader(self, path: str) -> PyramidReader:
         """The open :class:`PyramidReader` of the cache file ``path``, opened on first use; at
@@ -598,6 +635,11 @@ def _close_reader(reader: PyramidReader) -> None:
         log.warning("closing the plot cache file %s failed", reader.path, exc_info=True)
 
 
+def _same_text(a: Path, b: Path) -> bool:
+    """Two folder paths spelled alike (``normpath`` + ``normcase``; no file-system call)."""
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
 def _remember[K, V](table: dict[K, V], key: K, value: V, limit: int) -> None:
     """Insert ``key`` as the newest entry of an insertion-ordered table of at most ``limit``
     entries (the oldest go first)."""
@@ -809,6 +851,10 @@ def job_inspect(
     answer); otherwise the path is inspected, and a dataset's snapshot is handed to
     ``Slicer.adopt_info``, whose returned object is delivered."""
     handle = ctx.handle(file_id)
+    if split_target(path) is not None:  # a table target: only the Slicer resolves it
+        token.check()
+        target = ctx.slicer.info(handle, path)
+        return Inspected(token_id, view, file_id, path, target, measure_graph_bytes(target), None)
     cached = ctx.slicer.peek_info(handle, path)
     if cached is not None and cached.kind is NodeKind.DATASET:
         ctx.note_link_kind(file_id, path, cached.kind)
@@ -830,6 +876,9 @@ def job_inspect(
     if info.is_group:
         if info.index_type == "creation_order" and info.child_count is None:
             info = dataclasses.replace(info, child_count=count_children(handle, path))
+        if table_kind(info.pandas_type) is not None:
+            token.check()
+            info = _with_table(ctx, handle, path, info)
         ctx.tune_metadata(file_id)
     elif info.is_dataset:
         try:
@@ -837,6 +886,32 @@ def job_inspect(
         except ValueError:  # a snapshot the Slicer cannot keep under this path: not shared
             log.warning("the NodeInfo of %s cannot be shared with the grid", path, exc_info=True)
     return Inspected(token_id, view, file_id, path, info, measure_graph_bytes(info), note)
+
+
+def _with_table(ctx: IoContext, handle: LocalH5File, path: str, info: NodeInfo) -> NodeInfo:
+    """A pandas key's group NodeInfo marked with its table view (contract 3.6.1): the Slicer
+    plans ``table_target(path)`` (cached per file generation); on success ``table_kind`` and
+    the plan's notes, on ``TableRefusedError`` no kind and "Shown as raw HDF5: {reason}", on
+    ``BudgetExceededError`` (labels that do not fit now) :data:`TABLE_MEMORY_NOTE` (not cached:
+    the next inspect plans again). Any other failure of the plan but a changed or gone file
+    gives the metadata note: the group's own inspect never fails because of its plan."""
+    try:
+        target = ctx.slicer.info(handle, table_target(path))
+    except TableRefusedError as exc:
+        return dataclasses.replace(
+            info, table_kind=None, table_notes=(RAW_TABLE_PREFIX + exc.reason,)
+        )
+    except BudgetExceededError:
+        log.debug("the table plan of %s does not fit now", path, exc_info=True)
+        return dataclasses.replace(info, table_kind=None, table_notes=(TABLE_MEMORY_NOTE,))
+    except (FileChangedError, FileGoneError):
+        raise
+    except TinyH5Error as exc:
+        log.debug("the table plan of %s failed", path, exc_info=True)
+        detail = exc.user_message or type(exc).__name__
+        note = RAW_TABLE_PREFIX + metadata_reason(detail)
+        return dataclasses.replace(info, table_kind=None, table_notes=(note,))
+    return dataclasses.replace(info, table_kind=target.table_kind, table_notes=target.table_notes)
 
 
 def job_attrs(

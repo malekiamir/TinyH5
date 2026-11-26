@@ -1,5 +1,6 @@
 """Responsiveness scenarios R1-R13 (M2 contract 8.3), G1-G7 (M3 contract 8.4), P1-P6 (M4
-contract 8.4) and I1, I2, S1, E1 (M5a contract 8.3) on the real application.
+contract 8.4), I1, I2, S1, E1 (M5a contract 8.3) and F1-F4 (M5b contract 8.3) on the real
+application.
 
 Every scenario runs the real window (``MainWindow`` on ``app.build_services``: the thread-mode
 I/O service with payload checks, the real worker process, the stat probe) on the offscreen
@@ -99,6 +100,31 @@ Statistics pane and Data > Export Data… on the default rig, all at 512 MiB:
 * **E1 export while browsing**: big_table's whole CSV and NPY with PageDown every 50 ms in the
   grid, then a cancel: task, part file and notice within ``ui_limit(200)`` ms plus one step.
 
+The Milestone 5b scenarios (M5b contract 8.3) drive the Search Results pane, the command
+palette, the Settings dialog and the pandas tables of the default rig (512 MiB):
+
+* **F1 search while browsing**: PageDown in the tree every 50 ms while wide_group.h5 is
+  searched for "c00" four times (each stops at the 10,000-result cap; a ``/wide`` page is
+  requested right after each Return), a whole-file walk is stopped three times with Stop, and
+  zoo.h5 is searched twice for "a" with attribute names: first results painted within
+  ``ui_limit(300)`` ms of Return, at most 10 appends a second, "Search stopped" and the
+  child's ``Cancelled`` within ``ui_limit(200)`` ms of Stop, every tree page asked while a
+  search runs answered within ``ui_limit(150)`` ms.
+* **F2 palette at 200,000 names**: the session's ``names_file`` (``tests/conftest.py``: two
+  old-style groups of 100,000 links and 2,000 names of 1,000 characters, all loaded in the
+  tree); ⌘K, then "c0001" typed at once at 80 ms per key (the masks still building), "/g"
+  (path mode) and "long": first results within ``ui_limit(50)`` ms of each key, no palette
+  turn over ``ui_limit(16)`` ms, each ranking's match count equal to a brute-force count.
+* **F3 live budget change**: big_table's grid with PageDown every 50 ms while the Settings
+  dialog's Memory field sets 2 GiB, 256 MiB and 1 GiB: ``set_total`` within ``ui_limit(50)``
+  ms on the UI thread, the gauge shows each total within 1.2 s and the worker's PING
+  ``budget_total`` equals the worker share within 1 s.
+* **F4 pandas tables**: pandas_store.h5 ``/fixed``, ``/table``, ``/variants/tz_fixed`` and
+  ``/variants/blocks_table``: first tiles within ``ui_limit(300)`` ms of the selection,
+  PageDown ×40 every 50 ms, Go to Row 50 %, then Plot of ``value`` (``b`` on ``tz_fixed``,
+  the values-block element ``b2`` on ``blocks_table``) against the index: its first frame
+  within ``ui_limit(1000)`` ms; no ``ScanSpec`` names a table target (rule 65).
+
 This module also holds the harness the other system tests use (``Rig``, ``make_rig``,
 ``CI_FILES``, ``core_opens``, ``GridDriver``, ``FillClock``): ``tests/ui/test_scenarios.py``
 (8.4 targets, L1, M3's cold jumps) and ``tests/ui/test_robustness_gui.py`` (8.5, M3 8.7, M4
@@ -132,14 +158,14 @@ import numpy as np
 import psutil
 import pytest
 import shiboken6
-from PySide6.QtCore import QObject, QPoint, QPointF, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 from pytestqt.qtbot import QtBot
 
 from tests import timing
-from tests.conftest import FixtureStore
+from tests.conftest import FixtureStore, NamesFile
 from tests.fakes.browse import SGroup, SWide
 from tests.timing import (
     cpu_slowdown,
@@ -161,9 +187,10 @@ from tinyh5.services import io_service as io_service_module
 from tinyh5.services.errorinfo import ErrorInfo
 from tinyh5.services.goto import GotoTarget
 from tinyh5.services.io_context import ATTR_TEXT_MAX, IoContext, job_inspect
-from tinyh5.services.page_cost import PAGE_SIZE
+from tinyh5.services.page_cost import PAGE_SIZE, PageRouter
 from tinyh5.services.paths import AppPaths
 from tinyh5.services.requests import CancelToken, Outcome, Priority
+from tinyh5.services.search_types import SEARCH_MAX_RESULTS, SEARCH_RESULT_MAX_BYTES
 from tinyh5.services.settings import Settings
 from tinyh5.services.types import AttrValue, BadgeBatch, Inspected, Kind, StorageSize
 from tinyh5.services.worker_client import WorkerClient
@@ -763,7 +790,8 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
     app_runtime: None,
     record_property: Callable[[str, object], None],
 ) -> Iterator[Callable[..., Rig]]:
-    """``make_rig(*, io_context=None, router=None, budget_mib=512, plot=None, image=False)``:
+    """``make_rig(*, io_context=None, router=None, budget_mib=512, plot=None, image=False,
+    plot_ready=False)``:
     a shown window on the real services (worker ready), warmed up, with error collection on.
 
     ``plot`` (the M4 scenarios): the ``PlotService`` keywords for tests (``partial_ms``,
@@ -774,7 +802,10 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
 
     ``image`` (the M5a image scenarios): an :class:`ImageLog` connected after the window's
     image panel, pyqtgraph ready before the show (I1: ``PlotRuntime.ready`` before the tab is
-    shown) and the window 1200 × 800, as for ``plot``."""
+    shown) and the window 1200 × 800, as for ``plot``.
+
+    ``plot_ready`` (the M5b table scenario F4): pyqtgraph ready before the show and the window
+    1200 × 800 and active, without a recorder."""
     from tinyh5.app import build_services
     from tinyh5.services.plot_service import PlotService
 
@@ -787,6 +818,7 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
         budget_mib: int = BUDGET_MIB,
         plot: Mapping[str, float] | None = None,
         image: bool = False,
+        plot_ready: bool = False,
     ) -> Rig:
         budget = MemoryBudget(budget_mib * MiB)
         services = build_services(
@@ -832,11 +864,12 @@ def make_rig(  # noqa: PLR0917  (pytest passes fixtures positionally)
             window.plot_runtime().ensure_ready()  # pyqtgraph on this thread now
         if image:
             rig.image_log = ImageLog(services, window.image_panel())
+        if image or plot_ready:
             window.plot_runtime().ensure_ready()  # pyqtgraph ready before any tab is shown
         window.resize(*WINDOW_SIZE)
         window.show()
         qtbot.waitExposed(window)
-        if plot is not None or image:  # after the show: a larger window is clamped there
+        if plot is not None or image or plot_ready:  # after the show: a larger window is clamped
             window.resize(*PLOT_WINDOW)
             qtbot.waitUntil(lambda: window.splitter().width() == PLOT_WINDOW[0], timeout=WAIT_MS)
             window.activateWindow()
@@ -5372,4 +5405,883 @@ def test_e1_export_while_browsing(
             mm.close()
     for path in (csv_path, npy_path):
         path.unlink()
+    assert rig.internal_errors() == []
+
+
+# =============================================================================================
+# Milestone 5b scenarios (M5b contract 8.3): F1 search while browsing, F2 the palette at
+# 200,000 names, F3 a live budget change, F4 pandas tables
+# =============================================================================================
+#: F1: the queries, the tree's PageDown interval and the rounds of each part.
+F1_QUERY: Final = "c00"
+F1_STOP_QUERY: Final = "zzz"  #: matches nothing: the whole file is walked
+F1_ZOO_QUERY: Final = "a"
+F1_PAGE_MS: Final = 50
+F1_ROUNDS: Final = 4
+F1_STOPS: Final = 3
+F1_ZOO_ROUNDS: Final = 2
+#: Tries of one stop when the search ended before the Stop reached it.
+F1_STOP_TRIES: Final = 10
+#: F1's limits (8.3; ``ui_limit``): first results painted after Return, Stop to the child's
+#: ``Cancelled`` and the pane's "stopped", a tree page requested while a search runs answered.
+FIRST_RESULTS_MS: Final = 300.0
+SEARCH_STOP_MS: Final = 200.0
+SEARCH_PAGE_MS: Final = 150.0
+#: Rule 70: at most this many appends of one search in any second.
+APPENDS_PER_S: Final = 10
+#: wide_group.h5 "c00" stops at the result cap (gate 2 (b): 11,261 links in 1,028 groups).
+F1_CAP_LINKS: Final = 11_261
+F1_CAP_GROUPS: Final = 1_028
+#: F2: the queries typed at 80 ms per key, the first one at once after the first open.
+F2_KEY_MS: Final = 80
+F2_QUERIES: Final = ("c0001", "/g", "long")
+#: F2's limits (8.3, 8.4): first results after each key, no turn of palette work longer.
+PALETTE_FIRST_MS: Final = 50.0
+PALETTE_TURN_MAX_MS: Final = 16.0
+#: F3: the totals the dialog sets (MB as typed), the grid's PageDown interval and the limits.
+F3_TOTALS_MB: Final = (2048, 256, 1024)
+F3_PAGE_MS: Final = 50
+F3_BETWEEN_MS: Final = 1_000
+SET_TOTAL_MS: Final = 50.0
+GAUGE_SHOWS_MS: Final = 1_200.0
+WORKER_SHARE_MS: Final = 1_000.0
+#: F4: each pandas key and the column plotted against its index (``/variants/tz_fixed`` has no
+#: ``value``: its float64 ``b``, the wave 1-0 note; ``blocks_table``'s ``b2`` is an element of
+#: its ``values_block_1``), the PageDown presses and the limits.
+F4_TABLES: Final[tuple[tuple[str, str], ...]] = (
+    ("/fixed", "value"),
+    ("/table", "value"),
+    ("/variants/tz_fixed", "b"),
+    ("/variants/blocks_table", "b2"),
+)
+#: F4: each key's X, the frame's index as its source dataset (fixed format: ``axis1``; table
+#: format: the ``table`` compound's ``index`` field) and member, named "index" (the fixture's
+#: indexes have no name, the wave-4 review's finding 5).
+F4_X: Final[dict[str, tuple[str, tuple[str, ...]]]] = {
+    "/fixed": ("/fixed/axis1", ()),
+    "/table": ("/table/table", ("index",)),
+    "/variants/tz_fixed": ("/variants/tz_fixed/axis1", ()),
+    "/variants/blocks_table": ("/variants/blocks_table/table", ("index",)),
+}
+F4_X_NAME: Final = "index"
+F4_PAGE_MS: Final = 50
+F4_PAGES: Final = 40
+TABLE_TILES_MS: Final = 300.0
+TABLE_PLOT_MS: Final = 1_000.0
+
+
+def search_ready(rig: Rig) -> Any:
+    """The window's Search Results pane, shown (View > Show Search Results)."""
+    window = rig.window
+    action = window.registry.action("view.search_results")
+    if not action.isChecked():
+        action.trigger()
+    pane = window.search_pane()
+    rig.wait(pane.isVisible)
+    return pane
+
+
+def select_in(rig: Rig, fid: int, path: str) -> None:
+    """Select row ``path`` of file ``fid`` without waiting for the panes (a key may move the
+    current row on at once), and wait until the current row is in that file."""
+    rig.select(fid, path, wait=False)
+    rig.wait(lambda: (ref := rig.view.current_ref()) is not None and ref.file_id == fid)
+
+
+def search_ended(controller: Any) -> Pred:
+    """The search ended (any phase but ``running``) and every hit received is appended."""
+    return lambda: controller.state().phase != "running" and controller.pending() == 0
+
+
+class ViewPaints(QObject):
+    """Paints of a view's viewport: each ``Paint`` event schedules a 0 ms timer that stamps
+    the end of the loop pass painting it (an upper bound of that paint's end)."""
+
+    def __init__(self, viewport: Any, parent: QObject) -> None:
+        super().__init__(parent)
+        self.ends: list[int] = []
+        self._viewport = viewport
+        viewport.installEventFilter(self)
+
+    def eventFilter(self, _obj: QObject, event: Any) -> bool:  # noqa: N802
+        try:
+            if event.type() == QEvent.Type.Paint:
+                QTimer.singleShot(0, self, self._stamp)
+        except Exception:  # never into Qt
+            return False
+        return False
+
+    def _stamp(self) -> None:
+        self.ends.append(time.perf_counter_ns())
+
+    def first_after(self, since_ns: int) -> int | None:
+        return next((t for t in self.ends if t >= since_ns), None)
+
+    def close(self) -> None:
+        with contextlib.suppress(RuntimeError):
+            self._viewport.removeEventFilter(self)
+
+
+@dataclass
+class PageLog:
+    """Tree pages: each ``BrowseService.request_page`` (time, group, start, the search's phase
+    then), each ``PAGE`` the browse service sent to the worker (time, group, start) and each
+    ``FlatTreeModel.pageApplied`` (time, group, start)."""
+
+    requests: list[tuple[int, str, int, str]] = field(default_factory=list)
+    to_worker: list[tuple[int, str, int]] = field(default_factory=list)
+    applied: list[tuple[int, str, int]] = field(default_factory=list)
+
+    def on_applied(self, event: tuple[Any, int, int]) -> None:
+        ref, start, _count = event
+        self.applied.append((time.perf_counter_ns(), str(ref.path), int(start)))
+
+    def answers(self) -> list[tuple[str, int, str, float]]:
+        """``(group, start, phase at the request, ms to its page)`` of every request a page
+        answered; a request a newer one of the same group replaced before its page arrived is
+        left out (the browse service cancels it)."""
+        out: list[tuple[str, int, str, float]] = []
+        for i, (t, group, start, phase) in enumerate(self.requests):
+            answer = next(
+                (a for a, g, s in self.applied if a >= t and g == group and s == start), None
+            )
+            later = next((r[0] for r in self.requests[i + 1 :] if r[1] == group), None)
+            if answer is None or (later is not None and later < answer):
+                assert later is not None, f"the page of {group} from {start:,} never arrived"
+                continue
+            out.append((group, start, phase, (answer - t) / 1e6))
+        return out
+
+    def routes(self) -> list[tuple[str, int, str, str]]:
+        """``(group, start, phase at the request, "worker" | "io")`` of every request: "worker"
+        when a ``PAGE`` of that group and start went to the worker at or after the request
+        and before the next request of that group."""
+        out: list[tuple[str, int, str, str]] = []
+        for i, (t, group, start, phase) in enumerate(self.requests):
+            later = next((r[0] for r in self.requests[i + 1 :] if r[1] == group), None)
+            sent = any(
+                w >= t and g == group and st == start and (later is None or w < later)
+                for w, g, st in self.to_worker
+            )
+            out.append((group, start, phase, "worker" if sent else "io"))
+        return out
+
+
+def spy_pages(rig: Rig, controller: Any, monkeypatch: pytest.MonkeyPatch) -> PageLog:
+    """Record the tree's page requests, the ``PAGE`` requests sent to the worker and the
+    answers (:class:`PageLog`)."""
+    log = PageLog()
+    browse = rig.browse
+    real = browse.request_page
+    worker = rig.services.worker
+    real_submit = worker.submit
+
+    def submit(op: WOp, **kw: Any) -> Any:
+        if op is WOp.PAGE:
+            log.to_worker.append((time.perf_counter_ns(), str(kw["group"]), int(kw["start"])))
+        return real_submit(op, **kw)
+
+    monkeypatch.setattr(worker, "submit", submit)
+
+    def request_page(
+        file_id: int,
+        node_id: int,
+        gen: int,
+        group: str,
+        start: int,
+        *,
+        priority: Priority = Priority.VISIBLE,
+    ) -> int:
+        log.requests.append(
+            (time.perf_counter_ns(), str(group), int(start), controller.state().phase)
+        )
+        return int(real(file_id, node_id, gen, group, start, priority=priority))
+
+    monkeypatch.setattr(browse, "request_page", request_page)
+    rig.model.pageApplied.connect(log.on_applied)
+    return log
+
+
+class ReplyLog:
+    """Every reply of the worker, stamped when the UI thread handles it (the ``Cancelled`` of a
+    stopped search included, which the client drops)."""
+
+    def __init__(self, client: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.client = client
+        self.replies: dict[int, tuple[int, Any]] = {}
+        original = client._on_reply
+
+        def spy(epoch: int, reply: Any) -> None:
+            self.replies.setdefault(reply.rid, (time.perf_counter_ns(), reply))
+            original(epoch, reply)
+
+        monkeypatch.setattr(client, "_on_reply", spy)
+
+    def in_flight(self, rid: int) -> bool:
+        """The client sent request ``rid`` to the child."""
+        shared = self.client._shared
+        with shared.lock:
+            return rid in shared.sent
+
+
+def appends_per_second(stamps: Sequence[int]) -> int:
+    """The largest number of ``stamps`` (ns) in any half-open second."""
+    best = 0
+    j = 0
+    for i, t in enumerate(stamps):
+        while stamps[j] <= t - 1_000_000_000:
+            j += 1
+        best = max(best, i - j + 1)
+    return best
+
+
+@dataclass
+class SearchRound:
+    """One search of F1 through the pane: what it found and how fast it showed it."""
+
+    query: str
+    file_name: str
+    phase: str
+    stopped: str | None
+    matches: int
+    links: int
+    groups: int
+    rows: int
+    lease: int
+    first_ms: float | None
+    appends: list[int]
+    attributes: bool
+
+
+def f1_round(
+    rig: Rig, pane: Any, paints: ViewPaints, text: str, *, during: Callable[[], None] | None
+) -> SearchRound:
+    """Search ``text`` with the pane's field and Return; ``during`` runs right after the
+    Return (a tree page while the search runs); wait for the end."""
+    controller = pane.controller
+    model = controller.model
+    appends: list[int] = []
+
+    def on_rows(*_args: object) -> None:
+        appends.append(time.perf_counter_ns())
+
+    pane.field.setText(text)
+    model.rowsInserted.connect(on_rows)
+    try:
+        t0 = time.perf_counter_ns()
+        QTest.keyClick(pane.field, Qt.Key.Key_Return)
+        if during is not None:
+            during()
+        rig.wait(search_ended(controller))
+        if model.rowCount() > 0:
+            rig.wait(lambda: bool(appends) and paints.first_after(appends[0]) is not None)
+    finally:
+        model.rowsInserted.disconnect(on_rows)
+    state = controller.state()
+    painted = paints.first_after(appends[0]) if appends else None
+    return SearchRound(
+        text,
+        state.file_name,
+        str(state.phase),
+        state.stopped,
+        int(state.matches),
+        int(state.links),
+        int(state.groups),
+        int(model.rowCount()),
+        int(model.nbytes),
+        None if painted is None else (painted - t0) / 1e6,
+        appends,
+        bool(state.attributes),
+    )
+
+
+def f1_stop(rig: Rig, pane: Any, replies: ReplyLog) -> tuple[float, float] | None:
+    """A whole-file walk of :data:`F1_STOP_QUERY` stopped with the pane's Stop button once its
+    request reached the child: ``(ms to the pane's "Search stopped", ms to the child's
+    Cancelled on the UI thread)``, or None when the walk ended before the stop."""
+    controller = pane.controller
+    service = rig.services.search
+    pane.field.setText(F1_STOP_QUERY)
+    QTest.keyClick(pane.field, Qt.Key.Key_Return)
+    running = service._search
+    if running is None or running.rid <= 0:
+        rig.wait(search_ended(controller))
+        return None
+    rid = int(running.rid)
+    rig.wait(lambda: replies.in_flight(rid) or rid in replies.replies)
+    if controller.state().phase != "running" or rid in replies.replies:
+        rig.wait(search_ended(controller))
+        return None
+    t0 = time.perf_counter_ns()
+    pane.stop_button.click()
+    rig.wait(lambda: pane.title.text().startswith("Search stopped"))
+    t_ui = time.perf_counter_ns()
+    rig.wait(lambda: rid in replies.replies)
+    t_reply, reply = replies.replies[rid]
+    if reply.ok:  # the walk ended in the child before the cancel arrived
+        return None
+    assert reply.error is not None, reply
+    assert reply.error.kind == "Cancelled", reply.error
+    assert controller.state().phase == "stopped", controller.state()
+    return (t_ui - t0) / 1e6, (t_reply - t0) / 1e6
+
+
+def test_f1_search_while_browsing(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F1 (8.3): with PageDown pressed in the tree every 50 ms, wide_group.h5 is searched for
+    "c00" four times (each stops at the 10,000-result cap; a page of ``/wide`` is requested
+    right after each Return, and ``PageRouter(max_hold_ms=0)`` sends every page past the first
+    to the worker, so it waits in the worker's queue behind the running search: rule 67 (a)
+    end to end, asserted by the PAGE requests the worker was sent), a whole-file walk
+    is stopped three times with the pane's Stop button, then zoo.h5 is searched twice for "a"
+    with attribute names matched. First results painted within ``ui_limit(300)`` ms of Return;
+    at most 10 appends of one search in any second (rule 70); Stop shows "Search stopped" and
+    the child's ``Cancelled`` reaches the UI thread within ``ui_limit(200)`` ms; every tree
+    page requested while a search runs answered within ``ui_limit(150)`` ms (all others are
+    reported); the window within the scenario limits; the worker never restarted."""
+    rig = make_rig(router=PageRouter(max_hold_ms=0))
+    window = rig.window
+    wide = rig.open(ci_file(fixtures, "wide_group.h5"))
+    zoo = rig.open(ci_file(fixtures, "zoo.h5"))
+    pane = search_ready(rig)
+    controller = pane.controller
+    node = rig.expand(wide, "/wide")
+    rig.select(wide, join("/wide", node.names[0]))
+    pages = spy_pages(rig, controller, monkeypatch)
+    replies = ReplyLog(rig.services.worker, monkeypatch)
+    paints = ViewPaints(pane.list.viewport(), window)
+    pid = rig.services.worker.pid
+    view = rig.view
+    pager = Ticker(F1_PAGE_MS, 10**6, lambda _i: QTest.keyClick(view, Qt.Key.Key_PageDown))
+    rounds: list[SearchRound] = []
+    stops: list[tuple[float, float]] = []
+    zoo_rounds: list[SearchRound] = []
+    try:
+        with rig.measure("F1 search while browsing") as m:
+            pager.start()
+            for k in range(F1_ROUNDS):
+                base = 1_000 + 2_000 * k
+                # the search walks the selected row's file: a row of /wide (the last round's
+                # page moved the tree's window, and the current row with it)
+                rig.wait(lambda: not node.pending and bool(node.names))
+                select_in(rig, wide, join("/wide", node.names[0]))
+                rounds.append(
+                    f1_round(
+                        rig,
+                        pane,
+                        paints,
+                        F1_QUERY,
+                        during=lambda base=base: rig.model.rebase(node, base),  # type: ignore[misc]
+                    )
+                )
+                rig.qtbot.wait(150)  # browsing between two searches
+            tries = 0
+            rig.wait(lambda: not node.pending and bool(node.names))
+            while len(stops) < F1_STOPS:
+                select_in(rig, wide, join("/wide", node.names[0]))
+                tries += 1
+                assert tries <= F1_STOP_TRIES, f"the walk kept ending before the stop: {stops}"
+                got = f1_stop(rig, pane, replies)
+                if got is not None:
+                    stops.append(got)
+            # zoo.h5's row: the tree keeps paging down inside zoo.h5, the last file
+            select_in(rig, zoo, "/")
+            pane.attr_names_action.setChecked(True)
+            for _ in range(F1_ZOO_ROUNDS):
+                zoo_rounds.append(f1_round(rig, pane, paints, F1_ZOO_QUERY, during=None))
+                rig.qtbot.wait(150)
+            searched = [*rounds, *zoo_rounds]
+            firsts = [r.first_ms for r in searched if r.first_ms is not None]
+            answered = pages.answers()
+            during = [ms for _g, _s, phase, ms in answered if phase == "running"]
+            routed = pages.routes()
+            m.notes["c00 rounds"] = [
+                (r.matches, r.links, r.groups, r.stopped, f"{r.lease:,} B") for r in rounds
+            ]
+            m.notes["zoo rounds"] = [(r.matches, r.links, r.groups, r.stopped) for r in zoo_rounds]
+            m.notes["first results painted"] = _note_ms(firsts)
+            m.notes["stop: pane stopped"] = _note_ms([ui for ui, _r in stops])
+            m.notes["stop: child's Cancelled"] = _note_ms([r for _ui, r in stops])
+            m.notes["tree pages while a search ran"] = _note_ms(during)
+            m.notes["every tree page"] = _note_ms([ms for *_rest, ms in answered])
+            m.notes["tree pages sent to the worker (while a search ran / all)"] = (
+                sum(1 for *_r, phase, route in routed if route == "worker" and phase == "running"),
+                sum(1 for *_r, route in routed if route == "worker"),
+            )
+            m.notes["appends per second (max over searches)"] = max(
+                appends_per_second(r.appends) for r in searched
+            )
+    finally:
+        pager.timer.stop()
+        presses = pager.i
+        dispose(pager)
+        paints.close()
+        with contextlib.suppress(RuntimeError, TypeError):
+            rig.model.pageApplied.disconnect(pages.on_applied)
+    m.notes["PageDown presses"] = presses  # the tree is paged until the window ends
+    rig.check(m)
+    rig.watch.record("f1", json.dumps(m.notes, default=str))
+    for r in rounds:  # the 10,000-result cap of 5.1, inside the 8 MiB lease
+        assert r.file_name == "wide_group.h5", r
+        assert (r.phase, r.stopped, r.rows) == ("done", "results", SEARCH_MAX_RESULTS), r
+        assert (r.links, r.groups) == (F1_CAP_LINKS, F1_CAP_GROUPS), r
+        assert 0 < r.lease <= SEARCH_RESULT_MAX_BYTES, r
+    for r in zoo_rounds:
+        assert (r.file_name, r.phase, r.stopped, r.attributes) == ("zoo.h5", "done", None, True)
+        assert r.rows == r.matches > 0, r
+    assert zoo_rounds[0].matches == zoo_rounds[1].matches, zoo_rounds
+    for r in searched:
+        assert r.first_ms is not None, r
+        assert r.first_ms <= ui_limit(FIRST_RESULTS_MS), m.notes
+        assert appends_per_second(r.appends) <= APPENDS_PER_S, (r.query, r.appends)
+    for ui_ms, reply_ms in stops:
+        assert ui_ms <= ui_limit(SEARCH_STOP_MS), m.notes
+        assert reply_ms <= ui_limit(SEARCH_STOP_MS), m.notes
+    assert len(during) >= F1_ROUNDS // 2, ("too few pages were asked while a search ran", answered)
+    # rule 67 (a) end to end: every page asked at a non-zero offset while a search ran went to
+    # the worker, which the search was keeping busy
+    running = [(g, st, route) for g, st, phase, route in routed if phase == "running" and st > 0]
+    assert len(running) >= F1_ROUNDS // 2, routed
+    assert all(route == "worker" for _g, _st, route in running), routed
+    assert max(during) <= ui_limit(SEARCH_PAGE_MS), m.notes
+    assert presses >= 50, "the tree was hardly browsed"
+    assert rig.services.worker.pid == pid, "the worker restarted"
+    assert rig.internal_errors() == []
+
+
+# ---------------------------------------------------------------------------------------------
+# F2 the palette at 200,000 names
+# ---------------------------------------------------------------------------------------------
+class PaletteLog(QObject):
+    """When the palette's results list was reset (its first results and every update after),
+    and the matches of each query's finished ranking."""
+
+    def __init__(self, palette: Any, parent: QObject) -> None:
+        super().__init__(parent)
+        self.palette = palette
+        self.resets: list[int] = []
+        self.keys: list[tuple[int, str]] = []  #: (time, the field's text after the key)
+        self._model = palette.results_view().model()
+        self._model.modelReset.connect(self._on_reset)
+
+    def _on_reset(self) -> None:
+        self.resets.append(time.perf_counter_ns())
+
+    def key(self, ch: str) -> None:
+        t = time.perf_counter_ns()
+        QTest.keyClicks(self.palette.field(), ch)
+        self.keys.append((t, self.palette.field().text()))
+
+    def first_results_ms(self) -> list[tuple[str, float | None]]:
+        """Per key: the text then and ms to the first reset after it (before the next key)."""
+        out: list[tuple[str, float | None]] = []
+        for i, (t, text) in enumerate(self.keys):
+            nxt = self.keys[i + 1][0] if i + 1 < len(self.keys) else None
+            first = next((r for r in self.resets if r >= t and (nxt is None or r < nxt)), None)
+            out.append((text, None if first is None else (first - t) / 1e6))
+        return out
+
+    def object_matches(self) -> int:
+        scan = self.palette._scan
+        assert scan is not None, "no ranking ran"
+        assert scan.done, "the ranking has not ended"
+        return int(scan.matches - scan.command_matches)
+
+    def close(self) -> None:
+        with contextlib.suppress(RuntimeError, TypeError):
+            self._model.modelReset.disconnect(self._on_reset)
+
+
+def palette_oracle(model: FlatTreeModel, text: str) -> int:
+    """Brute force: how many names the tree holds match ``text`` (3.4 #3's texts)."""
+    from tinyh5.services.fuzzy import fuzzy_score, name_text, path_score, path_tail
+    from tinyh5.services.palette_types import PaletteQuery
+
+    query = PaletteQuery.parse(text)
+    q = query.folded
+    count = 0
+    for node, names in model.loaded_names():
+        if node.parent is None:
+            continue
+        if query.by_path:
+            tail = path_tail(node.path())
+            count += sum(1 for name in names if path_score(tail, name, q) is not None)
+        else:
+            for name in names:
+                folded, original = name_text(name)
+                if fuzzy_score(folded, q, original) is not None:
+                    count += 1
+    return count
+
+
+def test_f2_palette_at_200000_names(make_rig: Callable[..., Rig], names_file: NamesFile) -> None:
+    """F2 (8.3): a tmp file whose two groups of 100,000 links are both loaded in the tree, plus
+    2,000 names of 1,000 characters; ⌘K, then "c0001" typed at once (its first key right after
+    the open, while the masks are still building: asserted at that key) and on at 80 ms per
+    key, then "/g" (path mode) and "long": the first results within
+    ``ui_limit(50)`` ms of each key, no turn of palette work over ``ui_limit(16)`` ms, every
+    ranking's match count equal to a brute-force count over the names the tree holds; the
+    window within the scenario limits."""
+    rig = make_rig()
+    window = rig.window
+    fid = rig.open(names_file.path)
+    for group in (*names_file.groups, names_file.long_group):
+        node = rig.expand(fid, group)
+        rig.page_all(node)
+        assert not node.budget_stopped, f"{group}: the tree stopped for memory"
+        assert node.exhausted, group
+        want = names_file.long_links if group == names_file.long_group else names_file.group_links
+        assert len(node.names) == want, (group, len(node.names))
+    loaded = rig.model.loaded_rows
+    assert loaded >= names_file.names, loaded
+    palette = window.command_palette()
+    objects = window.palette_objects()
+    window.activateWindow()
+    rig.wait(window.isActiveWindow)
+    view = rig.view
+    view.setFocus(Qt.FocusReason.OtherFocusReason)
+    rig.wait(view.hasFocus)
+    log = PaletteLog(palette, window)
+    shortcut = window.registry.action("view.command_palette").shortcut()
+    matches: dict[str, int] = {}
+    built_at_first_key: bool | None = None
+    turns_before = len(palette.turn_trace())
+    try:
+        with rig.measure("F2 palette at 200,000 names") as m:
+            QTest.keySequence(view, shortcut)
+            rig.wait(palette.is_open)
+            for n, text in enumerate(F2_QUERIES):
+                if n:
+                    palette.field().clear()
+                rest = text
+                if n == 0:  # typed at once after the first open (8.3): the masks still building
+                    built_at_first_key = bool(objects.complete)
+                    log.key(text[0])
+                    rest = text[1:]
+                keys = Ticker(F2_KEY_MS, len(rest), lambda i, rest=rest: log.key(rest[i]))  # type: ignore[misc]
+                keys.start()
+                keys.wait(rig.qtbot)
+                dispose(keys)
+                rig.wait(lambda: not palette.scanning())
+                matches[text] = log.object_matches()
+            QTest.keyClick(palette.field(), Qt.Key.Key_Escape)
+            rig.wait(lambda: not palette.is_open())
+            turns = palette.turn_trace()[turns_before:]
+            firsts = log.first_results_ms()
+            m.notes["names loaded"] = loaded
+            m.notes["masks complete at the first key"] = built_at_first_key
+            m.notes["first results per key (ms)"] = [
+                (t, None if ms is None else round(ms, 1)) for t, ms in firsts
+            ]
+            m.notes["turns"] = (
+                f"n {len(turns)}, median {statistics.median(turns):.2f} ms, max {max(turns):.2f} ms"
+            )
+            m.notes["matches"] = matches
+    finally:
+        log.close()
+    rig.check(m)
+    rig.watch.record("f2", json.dumps(m.notes, default=str))
+    assert built_at_first_key is False, "the masks were built before the first key"
+    assert len(firsts) == sum(len(q) for q in F2_QUERIES), firsts
+    for text, ms in firsts:
+        assert ms is not None, (text, m.notes)
+        assert ms <= ui_limit(PALETTE_FIRST_MS), (text, m.notes)
+    assert max(turns) <= ui_limit(PALETTE_TURN_MAX_MS), m.notes
+    for text, got in matches.items():  # nothing missed, nothing stale
+        assert got == palette_oracle(rig.model, text), (text, got)
+    assert matches["long"] >= names_file.long_links, matches
+    assert matches["/g"] >= len(names_file.groups) * names_file.group_links, matches
+    assert rig.internal_errors() == []
+
+
+# ---------------------------------------------------------------------------------------------
+# F3 a live budget change
+# ---------------------------------------------------------------------------------------------
+def worker_budget_total(rig: Rig) -> int:
+    """The worker's ``budget_total`` from a PING."""
+    got: list[Any] = []
+    rig.services.worker.submit(WOp.PING, file_path="", file_key=(0, 0, 0, 0), on_reply=got.append)
+    rig.wait(lambda: bool(got))
+    assert got[0].ok, got[0]
+    return int(got[0].value["budget_total"])
+
+
+def test_f3_live_budget_change(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F3 (8.3): big_table's grid with PageDown every 50 ms while the Settings dialog's
+    Memory field sets 2 GiB, 256 MiB, then 1 GiB (typed in MB, Return): each
+    ``MemoryBudget.set_total`` within ``ui_limit(50)`` ms on the UI thread, the gauge shows
+    each total within 1.2 s and the worker's PING ``budget_total`` equals the worker share
+    within 1 s of the Return; the block cache within its new limit after 256 MiB; the window
+    within the scenario limits."""
+    from PySide6.QtWidgets import QSpinBox
+
+    from tinyh5.core.budget import BLOCK_CACHE, WORKER
+
+    rig = make_rig()
+    window = rig.window
+    budget = rig.budget
+    g = rig.grid()
+    fid = rig.open(ci_file(fixtures, "big_table.h5"))
+    g.show(fid, "/table")
+    for _ in range(20):  # tiles in the block cache before the change
+        g.key(Qt.Key.Key_PageDown)
+        g.settle()
+    calls: list[tuple[int, float]] = []
+    real = budget.set_total
+
+    def timed(total: int) -> None:
+        t0 = time.perf_counter()
+        real(total)
+        calls.append((int(total), (time.perf_counter() - t0) * 1000))
+
+    monkeypatch.setattr(budget, "set_total", timed)
+    gauge = window.status().gauge()
+    pager = Ticker(F3_PAGE_MS, 10**6, lambda _i: g.key(Qt.Key.Key_PageDown))
+    results: list[dict[str, Any]] = []
+    cache_before = int(budget.used(BLOCK_CACHE))
+    try:
+        with rig.measure("F3 live budget change") as m:
+            pager.start()
+            window.registry.action("edit.settings").trigger()
+            rig.wait(lambda: (d := window.settings_dialog()) is not None and d.isVisible())
+            dialog = window.settings_dialog()
+            assert dialog is not None
+            dialog.show_page("memory")
+            dialog.activateWindow()
+            rig.wait(dialog.isActiveWindow)
+            spin = dialog.findChild(QSpinBox, "budgetSpin")
+            assert spin is not None
+            for mb in F3_TOTALS_MB:
+                total = mb * MiB
+                spin.setFocus(Qt.FocusReason.OtherFocusReason)
+                rig.wait(spin.hasFocus)
+                spin.lineEdit().selectAll()
+                QTest.keyClicks(spin, str(mb))
+                t0 = time.perf_counter()
+                QTest.keyClick(spin, Qt.Key.Key_Return)
+                rig.wait(lambda total=total: budget.total == total)  # type: ignore[misc]
+                rig.wait(
+                    lambda total=total: (s := gauge.snapshot()) is not None and s.total == total  # type: ignore[misc]
+                )
+                gauge_ms = (time.perf_counter() - t0) * 1000
+                rig.wait(lambda: worker_budget_total(rig) == budget.limit(WORKER))
+                worker_ms = (time.perf_counter() - t0) * 1000
+                block = (int(budget.used(BLOCK_CACHE)), int(budget.limit(BLOCK_CACHE)))
+                results.append(
+                    {"total_mb": mb, "gauge_ms": gauge_ms, "worker_ms": worker_ms, "block": block}
+                )
+                rig.qtbot.wait(F3_BETWEEN_MS)  # browsing at the new total
+            dialog.close()
+            m.notes["set_total (MB, ms)"] = [(t // MiB, round(ms, 2)) for t, ms in calls]
+            m.notes["gauge shows the total (ms)"] = [round(r["gauge_ms"], 1) for r in results]
+            m.notes["worker share by PING (ms)"] = [round(r["worker_ms"], 1) for r in results]
+            m.notes["block cache used / limit after each"] = [r["block"] for r in results]
+            m.notes["block cache before"] = f"{cache_before:,} B"
+    finally:
+        pager.timer.stop()
+        presses, failure = pager.i, pager.failure
+        dispose(pager)
+    m.notes["PageDown presses"] = presses  # the grid is paged until the window ends
+    rig.check(m)
+    rig.watch.record("f3", json.dumps(m.notes, default=str))
+    assert failure is None, failure
+    assert presses >= 50, "the grid was hardly browsed"
+    assert [t for t, _ms in calls] == [mb * MiB for mb in F3_TOTALS_MB], calls
+    for _total, ms in calls:
+        assert ms <= ui_limit(SET_TOTAL_MS), m.notes
+    for r in results:
+        assert r["gauge_ms"] <= GAUGE_SHOWS_MS, m.notes
+        assert r["worker_ms"] <= WORKER_SHARE_MS, m.notes
+    used, limit_ = results[1]["block"]  # 256 MiB: the cache trims through its listener
+    assert used <= limit_, m.notes
+    assert rig.settings.budget_bytes() == F3_TOTALS_MB[-1] * MiB
+    assert rig.internal_errors() == []
+
+
+# ---------------------------------------------------------------------------------------------
+# F4 pandas tables
+# ---------------------------------------------------------------------------------------------
+def holds_nul(value: object, depth: int = 0) -> bool:
+    """Whether a ``str`` or ``bytes`` inside ``value`` (dataclass fields, containers) holds a
+    NUL, the separator of a table target (rule 64)."""
+    if depth > 12:
+        return False
+    if isinstance(value, str):
+        return "\x00" in value
+    if isinstance(value, bytes):
+        return b"\x00" in value
+    if isinstance(value, np.ndarray):
+        return False
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return any(
+            holds_nul(getattr(value, f.name, None), depth + 1) for f in dataclasses.fields(value)
+        )
+    if isinstance(value, dict):
+        return any(holds_nul(k, depth + 1) or holds_nul(v, depth + 1) for k, v in value.items())
+    if isinstance(value, tuple | list | set | frozenset):
+        return any(holds_nul(v, depth + 1) for v in value)
+    return False
+
+
+def plot_has_data(c: Any) -> bool:
+    """The plot's chart has something to draw (a line or scatter series' points, a histogram
+    or a density)."""
+    chart = c.chart
+    if chart == "histogram":
+        return c.histogram() is not None
+    if chart == "density":
+        return c.density() is not None
+    series = range(len(c.styles))
+    if chart == "scatter":
+        return any((pts := c.scatter(i)) is not None and pts[0].shape[0] > 0 for i in series)
+    return any((d := c.drawn(i)) is not None and d.x.shape[0] > 0 for i in series)
+
+
+class FirstPlotPaint(QObject):
+    """When the plot first had something to draw (``pointsChanged`` after the panel's own
+    slot) and the end of the first plot frame painted from then on."""
+
+    def __init__(self, panel: Any, parent: QObject) -> None:
+        super().__init__(parent)
+        self.panel = panel
+        self.data_ns: int | None = None
+        panel.controller.pointsChanged.connect(self._on_points)
+
+    def reset(self) -> None:
+        self.data_ns = None
+
+    def _on_points(self, _series: object) -> None:
+        if self.data_ns is None and plot_has_data(self.panel.controller):
+            self.data_ns = time.perf_counter_ns()
+
+    def painted_ns(self) -> int | None:
+        since = self.data_ns
+        if since is None:
+            return None
+        for part, start, ms in self.panel.paint_trace.entries():
+            if part == "plot" and start >= since:
+                return int(start + ms * 1e6)
+        return None
+
+    def close(self) -> None:
+        with contextlib.suppress(RuntimeError, TypeError):
+            self.panel.controller.pointsChanged.disconnect(self._on_points)
+
+
+def test_f4_pandas_tables(
+    make_rig: Callable[..., Rig], fixtures: FixtureStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """F4 (8.3): pandas_store.h5 ``/fixed``, ``/table``, ``/variants/tz_fixed`` and
+    ``/variants/blocks_table`` selected in the tree (each key's group shows its table): the
+    first tiles within ``ui_limit(300)`` ms of the selection; PageDown ×40 every 50 ms; Go to
+    Row 50 %; then Plot of ``value`` (``b`` on ``tz_fixed``, the values-block element ``b2`` on
+    ``blocks_table``) against the index: its first painted frame within ``ui_limit(1000)`` ms
+    of the action, the series named by the table's column, the X the frame's index (its source
+    dataset); no ``ScanSpec`` built in this process names a table target; the window within the
+    scenario limits."""
+    from tinyh5.core.adapters import TABLE_SEP, table_target
+    from tinyh5.services.plot_types import ScanSpec
+
+    scans: list[Any] = []
+    real_post_init = ScanSpec.__post_init__
+
+    def recording_post_init(spec: ScanSpec) -> None:
+        real_post_init(spec)
+        scans.append(spec)
+
+    monkeypatch.setattr(ScanSpec, "__post_init__", recording_post_init)
+    rig = make_rig(plot_ready=True)
+    window = rig.window
+    g = rig.grid()
+    fid = rig.open(ci_file(fixtures, "pandas_store.h5"))
+    plot_panel = window.plot_panel()
+    first_paint = FirstPlotPaint(plot_panel, window)
+    rows: dict[str, Any] = {}
+    try:
+        with rig.measure("F4 pandas tables") as m:
+            for key, column in F4_TABLES:
+                target = table_target(key)
+                if window.center().page() != "data" and window.table_shown() is not None:
+                    window.registry.action("view.center_data").trigger()
+                    rig.wait(lambda: window.center().page() == "data")
+                clock = g.clock()
+                t0 = time.perf_counter_ns()
+                window.navigation().go(fid, key)
+                clock.start(t0)
+                rig.wait(g.shown(fid, target))
+                rig.wait(clock.ready)
+                tiles_ms = clock.ms
+                clock.close()
+                dispose(clock)
+                c = g.controller
+                assert c.phase == "ready", (key, c.phase)
+                pager = Ticker(F4_PAGE_MS, F4_PAGES, lambda _i: g.key(Qt.Key.Key_PageDown))
+                pager.start()
+                pager.wait(rig.qtbot)
+                dispose(pager)
+                g.settle()
+                total = int(c.rows.count)
+                names = [spec.name for spec in c.columns]
+                logical = names.index(column)
+                jump = g.clock()
+                t1 = time.perf_counter_ns()
+                c.goto(GotoTarget(total // 2, logical))
+                jump.start(t1)
+                rig.wait(jump.ready)
+                jump_ms = jump.ms
+                jump.close()
+                dispose(jump)
+                assert c.selection.current[0] == total // 2, (key, c.selection.current)
+                g.grid.cells.setFocus(Qt.FocusReason.OtherFocusReason)
+                rig.wait(g.grid.cells.hasFocus)
+                first_paint.reset()
+                action = window.registry.action("plot.plot")
+                rig.wait(action.isEnabled)
+                t2 = time.perf_counter_ns()
+                action.trigger()
+                rig.wait(
+                    lambda target=target: (  # type: ignore[misc]
+                        window.center().page() == "plot"
+                        and plot_panel.current() == (fid, target)
+                        and first_paint.painted_ns() is not None
+                    )
+                )
+                painted = first_paint.painted_ns()
+                assert painted is not None
+                spec = plot_panel.controller.spec
+                rows[key] = {
+                    "tiles_ms": round(tiles_ms, 1),
+                    "rows": total,
+                    "go_to_row_ms": round(jump_ms, 1),
+                    "plot_ms": round((painted - t2) / 1e6, 1),
+                    "series": None if spec is None else [y.name for y in spec.ys],
+                    "x": None if spec is None or spec.x is None else spec.x.path,
+                    "x_member": None if spec is None or spec.x is None else list(spec.x.member),
+                    "x_name": None if spec is None or spec.x is None else spec.x.name,
+                    "y_paths": None if spec is None else [y.path for y in spec.ys],
+                    "elements": None if spec is None else [y.element for y in spec.ys],
+                }
+            m.notes.update(rows)
+    finally:
+        first_paint.close()
+    rig.check(m)
+    rig.watch.record("f4", json.dumps(m.notes, default=str))
+    for key, column in F4_TABLES:
+        r = rows[key]
+        assert r["tiles_ms"] <= ui_limit(TABLE_TILES_MS), (key, r)
+        assert r["plot_ms"] <= ui_limit(TABLE_PLOT_MS), (key, r)
+        assert r["series"] == [column], (key, r)
+        x_path, x_member = F4_X[key]  # the frame's index, through its source dataset
+        assert (r["x"], r["x_member"], r["x_name"]) == (x_path, list(x_member), F4_X_NAME), (
+            key,
+            r,
+        )
+        assert all(TABLE_SEP not in p for p in [r["x"], *r["y_paths"]]), (key, r)
+        assert r["rows"] > 0, (key, r)
+    blocks = rows["/variants/blocks_table"]  # b2: element 1 of values_block_1 (4.1.5)
+    assert (blocks["y_paths"], blocks["elements"]) == (["/variants/blocks_table/table"], [1])
+    assert not [s for s in scans if holds_nul(s)], "a ScanSpec named a table target"
     assert rig.internal_errors() == []

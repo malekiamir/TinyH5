@@ -88,13 +88,14 @@ FORMATS = (
     NumberFormat(float_mode="scientific", float_decimals=2, int_mode="hex"),
 )
 COMPLEX_PARTS = tuple(Selector)
-#: Plottable datasets with values per UX2 file: 119 in all (``test_plot_axes`` dataset states).
+#: Plottable datasets with values per UX2 file: 157 in all (``test_plot_axes`` dataset states;
+#: 119 before Milestone 5b's fixture objects added 6 to zoo.h5 and 32 to pandas_store.h5).
 FLOWING = {
-    "zoo.h5": 76,
+    "zoo.h5": 82,
     "big_table.h5": 1,
     "huge_sparse.h5": 5,
     "huge_contig.h5": 3,
-    "pandas_store.h5": 30,
+    "pandas_store.h5": 62,
     "mat73.mat": 1,
     "userblock.h5": 1,
     "zoo_external.h5": 1,
@@ -454,11 +455,11 @@ def test_every_plottable_column_flows_from_reads_to_payloads(
     assert readouts > 0
 
 
-def test_the_flowing_datasets_are_the_119_plottable_ones() -> None:
-    """The per-file counts above add up to the 119 plottable datasets of
+def test_the_flowing_datasets_are_the_157_plottable_ones() -> None:
+    """The per-file counts above add up to the 157 plottable datasets of
     ``test_plot_axes.test_dataset_states_of_the_ci_fixtures``."""
     assert set(FLOWING) == set(UX2_FILES)
-    assert sum(FLOWING.values()) == 119
+    assert sum(FLOWING.values()) == 157
 
 
 def test_a_series_label_as_the_axis_title_names_the_part_once(

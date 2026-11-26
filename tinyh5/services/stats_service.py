@@ -38,6 +38,15 @@ by ``plot_jobs.scan_specs``. No statistic is computed here.
   plot refuses) is scanned on the I/O thread with a one-row ``ScanSpec``.
 * **Files** closed, refreshed, changed or gone (``BrowseService`` signals) bump every view of
   the file; nothing more is delivered for it.
+* **The cache folder** (Milestone 5b contract 4.3.3, 3.5.3). :meth:`set_cache_root` records the
+  root the plot service moved the cache to (``PlotService.set_cache_root`` moves it on the I/O
+  thread); the root left becomes a *former root*: a worker scan whose spec names one writes
+  into the current root (``plot_jobs.retarget_spec``), a scan result committed into one is
+  deleted (``job_plot_cache(op="drop")``, keyed per path, rule 72), also when the reply is
+  stale or the scan was cancelled (a worker scan that writes a cache file is cancelled with
+  ``keep_reply``; one that ended without a commit has the former root cleared again,
+  ``op="clear_root"``: :meth:`StatsService._settle_former`), and the views forget their cache
+  files' paths (M4's Clear Cache fallback).
 
 Replies are checked before anything is applied: the view's generation unchanged and its file
 still open in the version the request was made for. Stop results are delivered on the next
@@ -54,6 +63,7 @@ import posixpath
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Final, Literal
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -71,12 +81,14 @@ from tinyh5.services.plot_cache import CACHE_MIN_SCAN_S
 from tinyh5.services.plot_jobs import (
     IO_SCAN_MAX_BYTES,
     ONE_VALUE_TEXT,
+    folder_key,
     job_plot_cache,
     job_plot_close,
     job_plot_open,
     job_plot_scan,
     job_plot_set_cap,
     job_plot_specs,
+    retarget_spec,
     scan_specs,
 )
 from tinyh5.services.plot_types import (
@@ -138,6 +150,16 @@ def _label(prefix: str, path: str) -> str:
     if len(path) > room:
         path = "..." + path[-(room - 3) :]
     return prefix + path
+
+
+def _root_of(root: Path | str | None) -> Path | None:
+    """A cache root as a ``Path`` (``None`` kept); ``ValueError`` for a relative one."""
+    if root is None:
+        return None
+    path = Path(root)
+    if not path.is_absolute() or "\x00" in str(path):
+        raise ValueError(f"a plot cache root is an absolute folder path, not {str(root)!r}")
+    return path
 
 
 def task_label(name: str) -> str:
@@ -263,8 +285,17 @@ class StatsService(QObject):
         io_scan_max_bytes: int = IO_SCAN_MAX_BYTES,
         min_cache_s: float = CACHE_MIN_SCAN_S,
         partial_ms: float = SCAN_PARTIAL_MS,
+        cache_root: Path | None = None,
     ) -> None:
+        """``cache_root`` (an addition of Milestone 5b): the cache root the I/O context starts
+        with (``None``: none), the folder :meth:`set_cache_root` leaves first."""
         super().__init__(parent)
+        self._root: Path | None = _root_of(cache_root)
+        #: roots left by set_cache_root (key: plot_jobs.folder_key), oldest first
+        self._former: dict[str, Path] = {}
+        #: queued clear_root jobs of former roots by root key (_clear_former; cancelled when
+        #: that root is chosen again)
+        self._clears: dict[str, RequestHandle] = {}
         self._io = io
         self._worker = worker
         self._browse = browse
@@ -396,6 +427,38 @@ class StatsService(QObject):
         """Whether the background worker can take scans (flow E otherwise)."""
         return bool(self._worker.available)
 
+    def set_cache_root(self, root: Path | None) -> None:
+        """The cache root ``PlotService.set_cache_root`` moved the cache to (``None``: no disk
+        cache; Milestone 5b contract 4.3.3): new worker scans write their cache file there,
+        and the root left by a move becomes a former root whose later commits are deleted
+        (module docstring; turning the cache off, or on from ``None``, leaves no former root).
+        A root spelled as the current one changes nothing; a former root chosen again is no
+        longer former. ``ValueError`` for a relative path."""
+        if self._closed:
+            return
+        new = _root_of(root)
+        old = self._root
+        if (new is None and old is None) or (
+            new is not None and old is not None and folder_key(new) == folder_key(old)
+        ):
+            return
+        self._root = new
+        if new is not None:
+            self._former.pop(folder_key(new), None)
+            handle = self._clears.pop(folder_key(new), None)
+            if handle is not None:
+                self._io.cancel(handle)
+        if old is not None and new is not None:  # a move (turning the cache off is none)
+            key = folder_key(old)
+            self._former.pop(key, None)
+            self._former[key] = old
+        for st in self._views.values():  # M4's Clear Cache fallback for the old root's files
+            st.cache_paths.clear()
+
+    def former_roots(self) -> tuple[Path, ...]:
+        """The cache roots :meth:`set_cache_root` left in this session, oldest first."""
+        return tuple(self._former.values())
+
     def shutdown(self) -> None:
         """Cancel everything, finish every task and disconnect; nothing is emitted afterwards
         (``AppServices.shutdown``, contract 3.9)."""
@@ -508,12 +571,13 @@ class StatsService(QObject):
             self._io.cancel(scan.handle)
             scan.handle = None
         if scan.rid:
-            self._worker_cancel(scan.rid)
+            # a scan writing a cache file keeps its final reply (rule 72: _settle_former)
+            self._worker_cancel(scan.rid, keep_reply=scan.spec.cache_dir is not None)
             scan.rid = 0
 
-    def _worker_cancel(self, rid: int) -> None:
+    def _worker_cancel(self, rid: int, *, keep_reply: bool = False) -> None:
         try:
-            self._worker.cancel(rid)
+            self._worker.cancel(rid, keep_reply=keep_reply)
         except Exception:
             log.exception("cancelling worker request %s failed", rid)
 
@@ -859,6 +923,8 @@ class StatsService(QObject):
         if opened_file is None or opened_file.file_key != st.file_key:
             scan.done = True
             return
+        if scan.spec.cache_dir is not None and self._is_former(scan.spec.cache_dir):
+            scan.spec = retarget_spec(scan.spec, self._root)  # the folder moved since the open
         scan.pid = self._worker.pid
         try:
             rid = self._worker.submit(
@@ -952,6 +1018,7 @@ class StatsService(QObject):
 
     def _on_scan_reply(self, st: _View, scan: _Scan, reply: WReply) -> None:
         try:
+            self._settle_former(scan.spec, reply)  # before the staleness check (rule 72)
             if not self._scan_current(st, scan):
                 scan.rid = 0
                 return
@@ -1014,6 +1081,64 @@ class StatsService(QObject):
         self._progress(st)
         self._emit(st)
         self._submit_worker_scan(st, fresh)
+
+    def _is_former(self, folder: str) -> bool:
+        """``folder`` is a former root (and not the current one)."""
+        if not self._former:
+            return False
+        key = folder_key(folder)
+        return key in self._former and (self._root is None or key != folder_key(self._root))
+
+    def _drop(self, path: str) -> None:
+        """Delete a cache file committed into a former root (``op="drop"``, keyed per path)."""
+        if self._closed:
+            return
+        self._io.submit(
+            Priority.METADATA,
+            ("stats-aux", 0),
+            functools.partial(job_plot_cache, op="drop", path=path),
+            functools.partial(self._on_side_job, "drop of a former cache folder's file"),
+            key=("plot-cache", "drop", path),
+            label=_label("stats cache drop ", path),
+        )
+
+    def _settle_former(self, spec: ScanSpec, reply: WReply) -> None:
+        """Rule 72 for every ending of a worker scan whose cache folder became a former root,
+        stale and cancelled scans included (their final reply is kept, :meth:`_cancel_scan`):
+        a commit is dropped (``op="drop"``, which also removes the folder once empty); without
+        one (cancelled or failed: the worker aborts its temporary before it replies) the
+        folder is cleared again (``op="clear_root"``, keyed per root like the plot service's),
+        so it goes once empty. The earlier ``clear_root`` kept the scan's live temporary."""
+        folder = spec.cache_dir
+        if folder is None or not self._is_former(folder):
+            return
+        value = reply.value if reply.ok else None
+        path = value.cache_path if isinstance(value, ScanResult) else None
+        if path is not None:
+            self._drop(path)
+        else:
+            self._clear_former(folder)
+
+    def _clear_former(self, folder: str) -> None:
+        """``job_plot_cache(op="clear_root")`` of the former root ``folder`` (VISIBLE, keyed
+        per root under this service's own key, so it never replaces the plot service's clear
+        and its ``cacheInfo`` answer; cancelled when the root is chosen again, and the job
+        itself never clears the current folder)."""
+        if self._closed:
+            return
+        key = folder_key(folder)
+        self._clears[key] = self._io.submit(
+            Priority.VISIBLE,
+            ("stats-aux", 0),
+            functools.partial(job_plot_cache, op="clear_root", root=folder),
+            functools.partial(self._on_former_cleared, key),
+            key=("stats-cache", "clear_root", key),
+            label=_label("stats cache clear ", folder),
+        )
+
+    def _on_former_cleared(self, key: str, out: Outcome) -> None:
+        self._clears.pop(key, None)
+        self._on_side_job("clear of a former cache folder", out)
 
     def _cleanup(self, pid: int | None) -> None:
         """``job_plot_cache(op="cleanup", pid=…)`` once per ended process (M4 3.7)."""

@@ -291,6 +291,17 @@ class FieldNotFoundError(TinyH5Error, KeyError):
         super().__init__(f"The dataset has no field '{field}'.", detail=f"Fields: {shown}")
 
 
+class TableRefusedError(TinyH5Error):
+    """A pandas key that is shown as raw HDF5 rather than as a table (Milestone 5b, 5.4).
+    ``reason`` (also the message) is the Summary's text after "Shown as raw HDF5: "; ``path``
+    is the key's group path (never a table target: no NUL reaches a message)."""
+
+    def __init__(self, reason: str, *, path: str) -> None:
+        self.reason = reason
+        self.path = path
+        super().__init__(reason)
+
+
 class SelectionError(TinyH5Error, ValueError):
     """An invalid selection (out of range, wrong rank, unsupported step)."""
 

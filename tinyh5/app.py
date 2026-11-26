@@ -21,10 +21,17 @@ the child re-imports the main module (``__mp_main__``). The ``tinyh5`` console s
 this module at its top, so a module-level Qt import would load PySide6 into every worker child.
 
 Shutdown (``aboutToQuit``): the window saves its layout and releases what it holds, then
-:meth:`~tinyh5.ui.main_window.AppServices.shutdown` stops the image, statistics and export
-services (Milestone 5a: running exports are cancelled without asking, their part files deleted
-by the worker), the plot service, the grid service, the browse service (its I/O thread closes
-every HDF5 handle), the worker process and the stat probe. If the I/O thread does not end
+:meth:`~tinyh5.ui.main_window.AppServices.shutdown` stops the search service (Milestone 5b: a
+running whole-file search is cancelled), the image, statistics and export services (Milestone
+5a: running exports are cancelled without asking, their part files deleted by the worker), the
+plot service, the grid service, the browse service (its I/O thread closes every HDF5 handle),
+the worker process and the stat probe.
+
+Settings at start (Milestone 5b 3.5.2, 3.5.3): the memory budget's total is
+``Settings.budget_bytes()`` (0: automatic, ``budget.default_total()``); a stored cache folder
+(``Settings.cache_dir()``) is used only once the window's start-time check on the I/O thread
+accepts it (until then the I/O context opens no cache folder), the default folder
+``AppPaths.cache_dir`` otherwise. If the I/O thread does not end
 within 1 s (a long HDF5 call holds h5py's lock), interpreter finalization would hang on that
 lock [Q10b], so the settings are written, logging is flushed and the process ends with
 ``os._exit``.
@@ -235,8 +242,9 @@ def build_services(
     """Every service of the window, built on the UI thread: the stat probe, the I/O service
     (thread mode; its ``IoContext`` is created on the I/O thread), the worker client, the
     task registry, the browse service, the data grid's service (M3 4.3), the plot service
-    (M4 4.3), the image, statistics and export services (M5a 4.3, 4.5 #6), the budget bridge,
-    the recent list and the sample file.
+    (M4 4.3), the image, statistics and export services (M5a 4.3, 4.5 #6), the whole-file
+    search service (Milestone 5b 4.3.1, 4.5 #6), the budget bridge, the recent list and the
+    sample file.
 
     ``settings``: the plot, image and statistics services' settings (``app.main`` passes its
     own instance); ``None`` reads ``Settings(paths.settings_file)``. The default I/O context
@@ -244,7 +252,14 @@ def build_services(
     ``Settings.cache_cap_bytes()`` (M4 3.9, 4.5.5); its first use in the session removes
     temporary cache files older than an hour (``IoContext.plot_cache``). A custom
     ``io_context`` factory passes no cache folder: no disk cache (13 L-4: tests never write
-    under the user's cache folder).
+    under the user's cache folder). The plot and statistics services are told the root the
+    context starts with (Milestone 5b 3.5.3: the root a cache move leaves and clears).
+
+    Milestone 5b (3.5.3): with the default context and a stored cache folder
+    (``Settings.cache_dir()`` not ``""``), the context starts with no cache folder and
+    ``AppServices.cache_check`` names the stored folder: the window checks it on the I/O
+    thread before it opens any file and moves the caches there (or to the default folder,
+    with a notice, when the check fails).
 
     ``start_worker``: start the worker process on the next event-loop pass
     (``QTimer.singleShot(0, ...)``), i.e. once the window is shown; the spawn itself runs on the
@@ -266,6 +281,7 @@ def build_services(
     from tinyh5.services.plot_service import PlotService  # noqa: PLC0415
     from tinyh5.services.recent import RecentFiles  # noqa: PLC0415
     from tinyh5.services.sample import SampleFile  # noqa: PLC0415
+    from tinyh5.services.search_service import SearchService  # noqa: PLC0415
     from tinyh5.services.settings import Settings  # noqa: PLC0415
     from tinyh5.services.statprobe import StatProbe  # noqa: PLC0415
     from tinyh5.services.stats_service import StatsService  # noqa: PLC0415
@@ -277,21 +293,35 @@ def build_services(
         settings = Settings(paths.settings_file)
     stat = StatProbe()
     make_context = io_context
+    start_root: Path | None = None  # the context's cache root (a custom factory has none)
+    #: a stored cache folder the window checks before it is used (5b 3.5.3)
+    cache_check: str | None = None
     if make_context is None:
-        cache_root = paths.cache_dir / CACHE_SUBDIR
         cache_cap = settings.cache_cap_bytes()
-        log.info("plot cache: %s, cap %s bytes", cache_root, f"{cache_cap:,}")
-        make_context = functools.partial(_default_io_context, cache_root=cache_root, cap=cache_cap)
+        stored = settings.cache_dir()
+        if stored:
+            cache_check = stored
+            log.info(
+                "plot cache: the stored folder %s is checked first, cap %s bytes",
+                stored,
+                f"{cache_cap:,}",
+            )
+        else:
+            start_root = paths.cache_dir / CACHE_SUBDIR
+            log.info("plot cache: %s, cap %s bytes", start_root, f"{cache_cap:,}")
+        make_context = functools.partial(_default_io_context, cache_root=start_root, cap=cache_cap)
     io = IoService(lambda: make_context(budget, stat), mode="thread", check_payloads=check_payloads)
     worker = WorkerClient(budget)
     tasks = TaskRegistry()
     browse = BrowseService(io, worker, tasks, budget, stat, router)
     grid = GridService(io, worker, browse, tasks, budget)
-    plot = PlotService(io, worker, browse, tasks, budget, settings)
+    plot = PlotService(io, worker, browse, tasks, budget, settings, cache_root=start_root)
     # Milestone 5a (4.5 #6): stopped before the plot service, in this order (3.9)
     image = ImageService(io, worker, browse, tasks, budget, settings)
-    stats = StatsService(io, worker, browse, tasks, budget, settings)
+    stats = StatsService(io, worker, browse, tasks, budget, settings, cache_root=start_root)
     export = ExportService(worker, io, browse, tasks)
+    # Milestone 5b (4.5 #6): stopped first of all by AppServices.shutdown (3.9)
+    search = SearchService(worker, browse, tasks)
     bridge = BudgetBridge(budget)
     sample = SampleFile()
     services = AppServices(
@@ -310,6 +340,8 @@ def build_services(
         image=image,
         stats=stats,
         export=export,
+        search=search,
+        cache_check=cache_check,
     )
     if start_worker:
         QTimer.singleShot(0, worker.start)
@@ -317,10 +349,11 @@ def build_services(
 
 
 def _default_io_context(
-    budget: MemoryBudget, stat: StatProbe, *, cache_root: Path, cap: int
+    budget: MemoryBudget, stat: StatProbe, *, cache_root: Path | None, cap: int
 ) -> IoContext:
-    """The app's I/O context with the plot's disk cache in ``cache_root`` and its cap (M4 3.9).
-    Runs on the I/O thread (``IoService``'s factory), which owns the context's cache."""
+    """The app's I/O context with the plot's disk cache in ``cache_root`` and its cap (M4 3.9;
+    ``None``: no cache folder until the window's start-time check moves it, 5b 3.5.3). Runs on
+    the I/O thread (``IoService``'s factory), which owns the context's cache."""
     from tinyh5.services.io_context import IoContext  # noqa: PLC0415
 
     ctx = IoContext(budget, stat_probe=stat, cache_root=cache_root)
@@ -393,6 +426,7 @@ def _run(args: CliArgs, paths: AppPaths) -> int:
     from tinyh5.core.budget import MemoryBudget  # noqa: PLC0415
     from tinyh5.services.runtime import configure_runtime, freeze_gc  # noqa: PLC0415
     from tinyh5.services.settings import Settings  # noqa: PLC0415
+    from tinyh5.ui.actions import install_mac_menu_translator  # noqa: PLC0415
     from tinyh5.ui.crash import CrashHandler  # noqa: PLC0415
     from tinyh5.ui.main_window import MainWindow  # noqa: PLC0415
     from tinyh5.ui.open_flows import AppEventFilter  # noqa: PLC0415
@@ -407,6 +441,9 @@ def _run(args: CliArgs, paths: AppPaths) -> int:
     # Qt gets no option: "-platform offscreen a.h5" style arguments are TinyH5's, and parse_cli
     # already consumed them [S17]; the plain arguments stop macOS from opening them again.
     app = existing if isinstance(existing, QApplication) else QApplication(qt_argv())
+    # 5b 11.3 #5: the TinyH5 menu's PreferencesRole item reads "Settings…" (macOS only; before
+    # the window builds its menus; kept referenced while the event loop runs)
+    menu_translator = install_mac_menu_translator(app)
     events = AppEventFilter(app)
     events.install(app)  # before exec(): macOS FileOpen events are buffered [S20]
     crash = CrashHandler(paths)
@@ -422,7 +459,15 @@ def _run(args: CliArgs, paths: AppPaths) -> int:
         app, icons, preference=settings.theme(), preference_changed=settings.set_theme
     )
     font = data_font()
-    budget = MemoryBudget()
+    # 5b 3.5.2: the stored total (0 = automatic: 25 % of the memory ceiling, 256 MiB..2 GiB);
+    # Settings.budget_bytes() re-checks it against this computer's memory
+    stored_total = settings.budget_bytes()
+    budget = MemoryBudget(stored_total or None)
+    log.info(
+        "memory budget: %s bytes (%s)",
+        f"{budget.total:,}",
+        "stored in Settings" if stored_total else "automatic",
+    )
     services = build_services(
         budget, paths, start_worker=True, recent=settings.recent(), settings=settings
     )
@@ -448,6 +493,7 @@ def _run(args: CliArgs, paths: AppPaths) -> int:
     app.aboutToQuit.connect(lambda: shutdown_app(window, services, settings))
     QTimer.singleShot(0, lambda: log.info("event loop running"))
     code = int(app.exec())
+    del menu_translator
     crash.uninstall()
     settings.sync()
     log.info("TinyH5 exited with code %d", code)

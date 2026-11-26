@@ -51,6 +51,19 @@ finished export sends the status notice "Exported '{file}' ({size})." (``noticeR
 ``exportFinished(path)`` (for the window's Show in Finder); a failed one shows the late banner
 "Could not export '{file}': {strerror}. Choose another folder." [Retry] [Details] [Copy].
 
+**pandas tables** (Milestone 5b, 4.5 #4, 3.6.4): ``show_dataset`` also takes a table target
+(``"<group>\x00table"``). Its description (the synthetic ``NodeInfo``) gives one column per
+compound member with the column's ``source`` (:func:`table_columns`; a pickled column is
+``"refused"``, a table without rows has no sources), and every series and X is built through
+``services.tables.column_ref`` / ``scale_ref`` (rule 65): plots read the source datasets, a
+values-block column as an element of its ``values_block_K`` field, and every series is named by
+the table's column (``ColumnRef.name``). The default plot (:func:`table_default_spec`) is the
+first plottable column against the frame's index (:func:`table_x`: the dataset at
+``info.index_source``, a time axis for a datetime index; the row index when the index cannot
+be an X); a table with nothing to plot shows "Nothing to plot" with the reason
+(:func:`table_nothing_text`). No ref, ``ScanSpec`` or text ever holds the target's NUL: the
+dataset is named by its group (``describe.display_path``).
+
 Per-dataset plot state lives in :class:`~tinyh5.ui.plot.state.PlotState` (32 entries, session
 only, 1.3 #6): leaving a dataset saves the controller's snapshot under ``(file_id, file
 generation, path)``; a refreshed or changed file drops its states. Plot positions never enter
@@ -86,15 +99,19 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tinyh5.core.adapters import split_target
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
 from tinyh5.core.decimate import Selector
+from tinyh5.core.dtypes import synthetic_compound
 from tinyh5.core.errors import BudgetExceededError
 from tinyh5.core.nodeinfo import NodeInfo, normalize_path
 from tinyh5.core.util import fmt_bytes, measure_graph_bytes
 from tinyh5.services import plot_axes as pa
+from tinyh5.services import tables
 from tinyh5.services.colspec import ColumnSpec, column_specs
-from tinyh5.services.describe import display_text
+from tinyh5.services.describe import display_path, display_text
 from tinyh5.services.errorinfo import ErrorInfo
+from tinyh5.services.grid_types import ScaleSpec
 from tinyh5.services.gridgeom import SliceSpec
 from tinyh5.services.plot_types import MAX_SERIES, ColumnRef, ExportDone, PlotFailed, PlotOpened
 from tinyh5.services.timefmt import PHANTOM_SCALE_PREFIX
@@ -128,7 +145,7 @@ from tinyh5.ui.plot.controller import (
     PlotSpec,
 )
 from tinyh5.ui.plot.model import PlotBin, PlotPoint
-from tinyh5.ui.plot.picker import AddDatasetDialog, SeriesPanel
+from tinyh5.ui.plot.picker import AddDatasetDialog, SeriesPanel, refused_reason
 from tinyh5.ui.plot.runtime import PlotRuntime
 from tinyh5.ui.plot.state import PlotState
 from tinyh5.ui.plot.theme import PlotTheme
@@ -156,6 +173,8 @@ __all__ = [
     "NOTHING_TITLE",
     "RESTART_WORKER_TEXT",
     "SHOW_DATA_TEXT",
+    "TABLE_LIST_MAX",
+    "TABLE_NO_ROWS_TEXT",
     "WORKER_STATE_MESSAGE",
     "WORKER_STATE_TITLE",
     "PlotPanel",
@@ -167,6 +186,11 @@ __all__ = [
     "row_scale_path",
     "scale_x",
     "svg_scatter_text",
+    "table_columns",
+    "table_default_spec",
+    "table_index_scale",
+    "table_nothing_text",
+    "table_x",
 ]
 
 log = logging.getLogger(__name__)
@@ -182,6 +206,13 @@ RESTART_WORKER_TEXT: Final = "Restart Background Worker"
 APPROXIMATE_TEXT: Final = "Approximate"
 APPROXIMATE_NAME: Final = "Approximate plot"
 EXPORT_FAILED_HINT: Final = "Choose another folder."
+#: Milestone 5b: "Nothing to plot" of a pandas table without rows (4.6's wording).
+TABLE_NO_ROWS_TEXT: Final = "This table has no rows."
+#: Milestone 5b: columns of a table the plot describes on the UI thread (its series panel's
+#: list; :func:`table_columns`). Measured with a 6,001-column frame (swap 3.2 GB used of 4.1,
+#: load 5.5): describing 4,096 took 67.5 ms and filling the series panel with them 75.5 ms on
+#: the UI thread, so a quarter of that is described (about 17 + 19 ms).
+TABLE_LIST_MAX: Final = 1_024
 _EXPORT_AS_PNG: Final = "Export as PNG…"
 _CHART_NAMES: Final = {
     "line": "Line chart",
@@ -339,8 +370,15 @@ def default_spec(
 def row_scale_path(path: str, info: NodeInfo, columns: Sequence[ColumnSpec]) -> str | None:
     """The path of the dimension scale attached to the default row dimension, when there is
     exactly one with a known path that is not a netCDF phantom dimension (the grid's rule,
-    ``ScaleSpec``) and not the dataset itself; else None."""
+    ``ScaleSpec``) and not the dataset itself; else None. For a table target (5b 4.5 #4) the
+    dataset holding its index (``info.index_source``: a fixed frame's ``axis1``, a table
+    format's ``table`` compound), when it has one and two rows or more."""
     shape = info.shape
+    if split_target(path) is not None:
+        source = info.index_source
+        if source is None or info.is_empty or not shape or shape[0] < 2:
+            return None
+        return source.path
     if info.is_empty or not shape:
         return None
     dim = _row_dim(info, columns)
@@ -367,6 +405,142 @@ def scale_x(scale_path: str, scale: NodeInfo, length: int) -> ColumnRef | None:
     if len(specs) != 1 or not pa.x_capable(specs[0]):
         return None
     return ColumnRef(scale_path)
+
+
+# =================================================================================== tables
+def _refused_type(spec: ColumnSpec) -> bool:
+    """A member of a table target's compound holding a pickled column: the zero-byte opaque
+    type ``core.tables`` gives it (never read, rule 63)."""
+    dtype = spec.dtype
+    return dtype.hdf5_class == "opaque" and dtype.size == 0
+
+
+def table_columns(info: NodeInfo) -> tuple[ColumnSpec, ...]:
+    """The columns of a table target as the plot lists them (5b 3.6.4): one spec per member
+    of its synthetic compound (named by the table's column), each with its ``source`` from
+    ``info.sources`` (rule 65); a pickled column is ``"refused"``; a table without rows has no
+    sources (pandas keeps one-value placeholders there, so nothing is plotted), nor has a
+    member nested inside a column (pandas writes none). Kinds are the stored types' (a pandas
+    time column is its int64 here; the opened plot's axis is a time axis).
+
+    Only the first :data:`TABLE_LIST_MAX` (1,024) columns are described: describing a column
+    and listing it in the series panel cost about 35 µs on the UI thread (a 100,000-column
+    frame took 963 ms to describe, W3-B), so a wider table lists its first 1,024 columns in the
+    series panel; the grid's Plot Selected and Plot Column plot any column (their refs come
+    from the grid's I/O-thread specs)."""
+    dti = info.dtype_info
+    if dti is not None and len(dti.fields) > TABLE_LIST_MAX:
+        shown = dti.fields[:TABLE_LIST_MAX]
+        info = dataclasses.replace(
+            info,
+            dtype_info=synthetic_compound([f.name for f in shown], [f.type for f in shown]),
+            sources=info.sources[:TABLE_LIST_MAX],
+        )
+        dti = info.dtype_info
+    specs = _specs_of(info)
+    if not specs or dti is None or not dti.fields:
+        return specs
+    order = {f.name: i for i, f in enumerate(dti.fields)}
+    rows = info.shape[0] if info.shape else 0
+    sources = info.sources if rows > 0 and len(info.sources) == len(dti.fields) else ()
+    out: list[ColumnSpec] = []
+    for spec in specs:
+        i = order.get(spec.member) if spec.member is not None else None
+        nested = len(spec.member_path) != 1
+        source = sources[i] if sources and i is not None and not nested else None
+        if _refused_type(spec):
+            out.append(dataclasses.replace(spec, kind="refused", source=source))
+        else:
+            out.append(dataclasses.replace(spec, source=source))
+    return tuple(out)
+
+
+def _table_rows(info: NodeInfo) -> int:
+    shape = info.shape
+    return int(shape[0]) if shape else 0
+
+
+def _index_name(info: NodeInfo) -> str:
+    """The table's index name (its row scale's), "index" when it has none."""
+    refs = info.dim_scales[0] if info.dim_scales else ()
+    return refs[0].name if len(refs) == 1 and refs[0].name else "index"
+
+
+def table_default_spec(
+    path: str, info: NodeInfo, columns: Sequence[ColumnSpec], *, x: ColumnRef | None = None
+) -> PlotSpec | None:
+    """The plot a table target shows by default (5b 4.5 #4): a Line of its first plottable
+    column against ``x`` (:func:`table_x`, the frame's index) or the row index; ``None`` when
+    no column can be plotted (pickled columns, a table without rows: :func:`table_nothing_text`
+    says why). Every ref is ``services.tables.column_ref``'s (rule 65)."""
+    n = _table_rows(info)
+    for spec in columns:
+        if spec.kind == "refused" or pa.plottable(spec) is not None:
+            continue
+        ref = _table_ref(path, spec)
+        if ref is None:
+            continue
+        return PlotSpec((ref,), x if n > 1 else None, "line", True, Selector.VALUE)
+    return None
+
+
+def _table_ref(path: str, spec: ColumnSpec) -> ColumnRef | None:
+    """``services.tables.column_ref`` of a table's column; None for a pickled column, a
+    table without rows or a malformed source (hostile metadata: no plot of it)."""
+    try:
+        return tables.column_ref(path, spec, 0, (0,))
+    except ValueError:
+        return None
+
+
+def table_nothing_text(info: NodeInfo, columns: Sequence[ColumnSpec]) -> str:
+    """Why a table target has nothing to plot (4.6's wording): "This table has no rows." for
+    a table without rows; for one column "Its values are {kind}. Plots need numbers,
+    booleans, enums or times."; else "None of its {n:,} columns holds numbers, booleans, enums
+    or times."."""
+    if _table_rows(info) == 0:
+        return TABLE_NO_ROWS_TEXT
+    if len(columns) == 1:
+        kind = refused_reason(columns[0])
+        return f"Its values are {kind}. Plots need numbers, booleans, enums or times."
+    return f"None of its {len(columns):,} columns holds numbers, booleans, enums or times."
+
+
+def table_index_scale(info: NodeInfo, scale: NodeInfo) -> ScaleSpec | None:
+    """The index of a table target as a row scale (5b 3.6.4) when ``scale``, the dataset at
+    ``info.index_source``, gives an X-capable column (``plot_axes.x_capable``) of the table's
+    length: named by the index's name, its ``source`` set (rule 65); else None (a text index,
+    MultiIndex rows, no index, fewer than two rows)."""
+    source = info.index_source
+    n = _table_rows(info)
+    shape = scale.shape
+    if source is None or n < 2 or not scale.is_dataset or scale.is_empty or not shape:
+        return None
+    if not 0 <= source.axis < len(shape) or shape[source.axis] != n:
+        return None
+    specs = _specs_of(scale)
+    member = tuple(source.member)
+    if member:
+        spec = next((s for s in specs if s.member_path == member), None)
+    else:
+        spec = specs[0] if len(specs) == 1 else None
+    if spec is None or source.sub is not None or not pa.x_capable(spec):
+        return None
+    column = dataclasses.replace(spec, source=source)
+    return ScaleSpec(0, scale.path, _index_name(info), n, False, column, source=source)
+
+
+def table_x(info: NodeInfo, scale: NodeInfo) -> ColumnRef | None:
+    """The default X of a table target (5b 4.5 #4): ``services.tables.scale_ref`` of
+    :func:`table_index_scale` (the frame's index, named by the index's name; a time axis for
+    a datetime index once plotted), else None (the row index)."""
+    index = table_index_scale(info, scale)
+    if index is None:
+        return None
+    try:
+        return tables.scale_ref(index)
+    except ValueError:  # a malformed source: the row index instead
+        return None
 
 
 def _fallback_spec(path: str) -> PlotSpec:
@@ -507,6 +681,10 @@ class PlotPanel(QWidget):
         self._columns: tuple[ColumnSpec, ...] = ()
         self._columns_lease: BudgetLease | None = None
         self._inspect_error: ErrorInfo | None = None
+        #: Milestone 5b: why a table target shown has nothing to plot (no ref to open)
+        self._table_empty: str | None = None
+        #: Milestone 5b: a table target's index as the X combo's row scale (when X-capable)
+        self._index_scale: ScaleSpec | None = None
         self._runtime_error: str | None = runtime.error if not runtime.is_ready else None
         self._chart_blocked = False  # a histogram or density waits for the worker (4.6)
         self._worker_retry = False
@@ -747,8 +925,10 @@ class PlotPanel(QWidget):
             c.open(file_id, key[1], spec, state)
         elif known:
             self._awaiting = True
-        else:  # not an open file: the open job names the error
+        elif split_target(key[1]) is None:  # not an open file: the open job names the error
             c.open(file_id, key[1], _fallback_spec(key[1]))
+        # (a table target of a file that is not open has no ref to open: it stays loading
+        # until the window leaves it, as an unknown file's plot does)
         self._update_page()
         self._update_labels()
 
@@ -812,7 +992,7 @@ class PlotPanel(QWidget):
 
         styles = c.styles
         first = styles[0].label if styles else ""
-        name = ex.default_name(self._current[1], first, kind)
+        name = ex.default_name(display_path(self._current[1]), first, kind)
         old = self._export_dialog
         if old is not None and shiboken6.isValid(old):
             old.close()
@@ -940,13 +1120,14 @@ class PlotPanel(QWidget):
         old = self._add_dialog
         if old is not None and shiboken6.isValid(old):
             old.close()
-        group = posixpath.dirname(current[1]) or "/"
+        shown = display_path(current[1])  # a table target is named by its group (5b rule 64)
+        group = posixpath.dirname(shown) or "/"
         dialog = AddDatasetDialog(
             self._plots,
             current[0],
             group,
             opened.n,
-            current[1],
+            shown,
             opened.scales,
             self,
             for_x=for_x,
@@ -1005,6 +1186,8 @@ class PlotPanel(QWidget):
         self._scale_path = None
         self._info = None
         self._inspect_error = None
+        self._table_empty = None
+        self._index_scale = None
         self._chart_blocked = False
         self._worker_retry = False
         self._raised = 0
@@ -1079,10 +1262,15 @@ class PlotPanel(QWidget):
         self.view = view
 
     def _dataset_name(self) -> str:
+        """The shown dataset's name (a table target's is its group's, 5b rule 64)."""
         current = self._current
         if current is None:
             return ""
-        return display_text(posixpath.basename(current[1].rstrip("/")) or "/")
+        return display_text(posixpath.basename(display_path(current[1]).rstrip("/")) or "/")
+
+    def _is_table(self) -> bool:
+        current = self._current
+        return current is not None and split_target(current[1]) is not None
 
     def _full_sync(self) -> None:
         """Push everything the controller holds into the view: axes, series, log flags,
@@ -1199,7 +1387,21 @@ class PlotPanel(QWidget):
         if not isinstance(point, PlotPoint) or current is None or c.spec is None:
             return None
         index, logical = c.grid_index(point)
+        if logical is None and self._is_table():
+            logical = self._table_logical(point)
         return (current[0], c.path or current[1], index, logical)
+
+    def _table_logical(self, point: PlotPoint) -> int | None:
+        """The grid column of a table target holding the picked series (its ref is a source
+        dataset's, 5b): the table column whose ``column_ref`` it is; None for another one."""
+        spec, current = self.controller.spec, self._current
+        if spec is None or current is None or not 0 <= point.series < len(spec.ys):
+            return None
+        ref = spec.ys[point.series]
+        for column in self._columns:
+            if _table_ref(current[1], column) == ref:
+                return column.index
+        return None
 
     # =============================================================================== pages
     def _update_page(self) -> None:
@@ -1212,6 +1414,8 @@ class PlotPanel(QWidget):
             key = ("cannot", self._runtime_error)
         elif self._inspect_error is not None:
             key = ("error", self._inspect_error)
+        elif self._table_empty is not None and phase == "idle":
+            key = ("empty", self._table_empty)
         elif phase == "error" and c.error is not None:
             key = ("error", c.error)
         elif phase == "empty":
@@ -1308,6 +1512,8 @@ class PlotPanel(QWidget):
         else:
             readout = ""
             status = c.status_text() if c.phase == "empty" else ""
+            if self._table_empty is not None and c.phase == "idle":
+                status = self._table_empty
         if readout != self.readout.text():
             self.readout.setText(readout)
         if status != self.status.text():
@@ -1390,11 +1596,18 @@ class PlotPanel(QWidget):
         opened = self.controller.opened
         if opened is None or not opened.ys:
             return
+        current = self._current
+        scales: tuple[ScaleSpec, ...] = tuple(opened.scales)
+        path: str | None = None
+        if current is not None and split_target(current[1]) is not None:
+            path = current[1]  # refs are built from the table's specs (rule 65)
+            scales = (self._index_scale,) if self._index_scale is not None else ()
         self.series_panel.set_columns(
             opened,
             self._picker_columns(opened),
-            opened.scales,
+            scales,
             matrix_columns=self._matrix_columns(),
+            path=path,
         )
         self._picker_key = None
 
@@ -1821,7 +2034,11 @@ class PlotPanel(QWidget):
         spec = c.spec
         if spec is None or not shiboken6.isValid(dialog):
             return
-        ref = ColumnRef(normalize_path(path))
+        try:
+            ref = ColumnRef(normalize_path(path))
+        except ValueError:  # a path holding a NUL names nothing HDF5 can hold (5b rule 65)
+            dialog.show_mismatch(f"Nothing exists at '{display_text(path)}' in this file.")
+            return
         if for_x:
             new = dataclasses.replace(spec, x=ref, chart_auto=True)
         else:
@@ -1931,17 +2148,23 @@ class PlotPanel(QWidget):
             return
         if token == self._info_token:
             self._info_token = None
-            columns = _specs_of(info) if info.is_dataset else ()
+            table = split_target(current[1]) is not None
+            if table:
+                columns = table_columns(info) if info.is_dataset else ()
+            else:
+                columns = _specs_of(info) if info.is_dataset else ()
             self._set_columns(columns, info if info.is_dataset else None)
-            if self._awaiting:
+            if table:
+                self._on_table_described(current, info, columns)
+            elif self._awaiting:
                 scale = row_scale_path(current[1], info, columns) if info.is_dataset else None
                 if current in self._x_choice:
-                    self._open_default(default_spec(current[1], info, columns, x=self._chosen_x()))
+                    self._open_default(self._default(info, columns, self._chosen_x()))
                 elif scale is not None:
                     self._scale_path = scale
                     self._scale_token = self._browse.inspect(self._inspect_view, current[0], scale)
                 elif info.is_dataset:
-                    self._open_default(default_spec(current[1], info, columns))
+                    self._open_default(self._default(info, columns, None))
                 else:
                     self._open_default(None)
             elif self.controller.opened is not None:
@@ -1952,11 +2175,56 @@ class PlotPanel(QWidget):
             base = self._info
             scale_path = self._scale_path
             self._scale_path = None
-            if not self._awaiting or base is None or scale_path is None or base.shape is None:
+            if base is None or scale_path is None or base.shape is None:
+                return
+            if split_target(current[1]) is not None:
+                self._index_scale = table_index_scale(base, info)
+                if not self._awaiting:  # a given plot: its X combo gains the index
+                    if self.controller.opened is not None:
+                        self._fill_picker()
+                        self._sync_picker()
+                    return
+                chosen = current in self._x_choice
+                x = self._chosen_x() if chosen else table_x(base, info)
+                self._open_default(self._default(base, self._columns, x))
+                return
+            if not self._awaiting:
                 return
             length = base.shape[_row_dim(base, self._columns)]
             x = scale_x(scale_path, info, length)
-            self._open_default(default_spec(current[1], base, self._columns, x=x))
+            self._open_default(self._default(base, self._columns, x))
+
+    def _on_table_described(
+        self, current: tuple[int, str], info: NodeInfo, columns: tuple[ColumnSpec, ...]
+    ) -> None:
+        """A table target's description arrived (5b 4.5 #4): the dataset holding its index is
+        described next (the default X, and the X combo's index entry), else the default plot
+        opens against the row index; a plot already open refills its series panel."""
+        scale = row_scale_path(current[1], info, columns) if info.is_dataset else None
+        if scale is not None:
+            self._scale_path = scale
+            self._scale_token = self._browse.inspect(self._inspect_view, current[0], scale)
+        elif self._awaiting:
+            x = self._chosen_x() if current in self._x_choice else None
+            self._open_default(self._default(info, columns, x) if info.is_dataset else None)
+        if not self._awaiting and self.controller.opened is not None:
+            self._fill_picker()
+            self._sync_picker()
+
+    def _default(
+        self, info: NodeInfo, columns: Sequence[ColumnSpec], x: ColumnRef | None
+    ) -> PlotSpec | None:
+        """The default plot of the dataset shown (5.2), of a table target 5b 4.5 #4's; a
+        table with nothing to plot gets None and its reason (no ref names a target)."""
+        current = self._current
+        if current is None:
+            return None
+        if split_target(current[1]) is None:
+            return default_spec(current[1], info, columns, x=x)
+        spec = table_default_spec(current[1], info, columns, x=x)
+        if spec is None:
+            self._table_empty = table_nothing_text(info, columns)
+        return spec
 
     def _chosen_x(self) -> ColumnRef | None:
         current = self._current
@@ -1982,15 +2250,25 @@ class PlotPanel(QWidget):
             base = self._info
             self._scale_path = None
             if self._awaiting and base is not None:
-                self._open_default(default_spec(self._current[1], base, self._columns))
+                chosen = self._chosen_x() if self._current in self._x_choice else None
+                self._open_default(self._default(base, self._columns, chosen))
 
     def _open_default(self, spec: PlotSpec | None) -> None:
         current = self._current
         if current is None:
             return
         self._awaiting = False
+        if spec is None and split_target(current[1]) is not None:
+            # a table target with nothing to plot: no ref may name it (rule 65)
+            if self._table_empty is None:
+                self._table_empty = NOTHING_TITLE
+            self.controller.close()
+            self._update_page()
+            self._update_labels()
+            return
         if spec is None:  # not a dataset: the open job names the error
             spec = _fallback_spec(current[1])
+        self._table_empty = None
         self.controller.open(current[0], current[1], spec)
         self._update_page()
 

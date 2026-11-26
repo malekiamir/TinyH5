@@ -45,6 +45,16 @@ tiles of its current slice before :class:`~tinyh5.services.requests.Cancelled` p
 (``IoService`` delivers nothing for a cancelled job, so only the garbage collector would free
 them otherwise).
 
+Milestone 5b (contract 4.2.7, 3.6.4-3.6.5): :func:`describe_columns` describes a pandas table
+target (``"<group>\\x00table"``, resolved only by the Slicer, rule 64) from its plan: the
+columns of ``colspec.table_column_specs`` (each with its source; categorical labels read here,
+at most ``CATEGORY_LABELS_MAX``), the index as the row scale (with its source) and the plan
+itself; tiles, cells and copies of a target go through ``Slicer.read`` like any dataset's. For a
+dataset it adds the PyTables notes of a ``CLASS="TABLE"`` (``FIELD_n_NAME`` / ``FIELD_n_FILL``,
+the indexes under ``_i_<name>``, at most :data:`PYTABLES_INDEX_MAX` listed) and a CF auxiliary
+coordinate labelling the rows when no dimension scale does (a fixed-length ``coordinates``;
+a variable-length one arrives later through :func:`job_grid_row_labels`).
+
 Thread: I/O (every function), except :func:`copy_refusal` and :func:`merged_spans` (any), and
 :func:`copy_column_values`, :func:`row_label_texts` and :func:`column_header_texts` (the I/O
 thread or the worker, each with its own Slicer).
@@ -57,14 +67,25 @@ import functools
 import logging
 import math
 import operator
+import posixpath
+import re
 import sys
 import time
-from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any, Final, Protocol
 
 import numpy as np
 
+from tinyh5.core.adapters import (
+    CATEGORY_LABELS_MAX,
+    TablePart,
+    TablePlan,
+    choose_row_coordinate,
+    coordinate_names,
+    split_target,
+    table_target,
+)
 from tinyh5.core.budget import DECODED_STRINGS, READ_SCRATCH, BudgetLease
 from tinyh5.core.dtypes import DtypeInfo, FieldInfo
 from tinyh5.core.errors import (
@@ -75,7 +96,15 @@ from tinyh5.core.errors import (
     TinyH5Error,
 )
 from tinyh5.core.filehandle import FileHandle
-from tinyh5.core.nodeinfo import Layout, NodeInfo
+from tinyh5.core.nodeinfo import (
+    ENTRY_GROUP,
+    Layout,
+    NodeInfo,
+    NodeKind,
+    child_entries,
+    inspect_node,
+    normalize_path,
+)
 from tinyh5.core.refs import RefCell, resolve_refs
 from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.core.util import KiB, measure_graph_bytes, measure_object_bytes
@@ -85,9 +114,21 @@ from tinyh5.services.colspec import (
     CONVENTION_SUFFIXES,
     TIME_KINDS,
     ColumnSpec,
+    Labels,
     column_specs,
+    pytables_index_kind,
+    pytables_notes,
+    table_column_specs,
+    table_index_spec,
+    with_notes,
 )
-from tinyh5.services.describe import format_value
+from tinyh5.services.describe import (
+    PREVIEW_CHARS,
+    AdapterFacts,
+    display_path,
+    display_text,
+    format_value,
+)
 from tinyh5.services.errorinfo import ErrorInfo, error_info
 from tinyh5.services.grid_types import (
     CellRequest,
@@ -98,6 +139,7 @@ from tinyh5.services.grid_types import (
     GridOpened,
     GridTile,
     GridTiles,
+    RowLabels,
     ScaleSpec,
     TileFailure,
     TileRequest,
@@ -127,6 +169,7 @@ __all__ = [
     "FORMAT_PAUSE_S",
     "FORMAT_SLICE",
     "GRID_SLICE_MS",
+    "PYTABLES_INDEX_MAX",
     "TILE_SEQ_ITEMS",
     "TILE_TEXT_BYTES",
     "TOO_MANY_CHARS",
@@ -144,6 +187,7 @@ __all__ = [
     "job_grid_copy",
     "job_grid_end_raise",
     "job_grid_open",
+    "job_grid_row_labels",
     "job_grid_tiles",
     "merged_spans",
     "read_tile",
@@ -180,6 +224,33 @@ TOO_MANY_CHARS: Final = (
 )
 #: A tile warning: a type holding references inside arrays or sequences.
 _NESTED_REFS_NOTE: Final = "References inside arrays or sequences are not shown."
+#: Children of a PyTables ``_i_<table>`` index group listed for the "Indexed" notes (3.6.5).
+PYTABLES_INDEX_MAX: Final = 256
+#: Groups a CF auxiliary coordinate name is looked up in: the variable's group and its
+#: ancestors, nearest first, at most this many (3.6.5; netCDF files are shallow).
+_COORDINATE_LEVELS: Final = 64
+#: Links a coordinate name (or an index path) may add below the group it is looked up from;
+#: each is checked to be a hard link before anything is opened through it.
+_NAME_COMPONENTS_MAX: Final = 64
+#: Hard-link checks (one ``inspect_node`` each) one dataset's CF coordinate lookup makes at
+#: most, shared by every name, every group it is looked up from and every link on the way
+#: (3.6.5): names of many components through links back to their own group cost about 70 µs a
+#: check, so without this bound a crafted file held the I/O thread for seconds per open (gate
+#: 2, review finding 2: 2.2 s for 8 names, 8.4 s for 31). Names still unresolved when the
+#: checks run out stay unresolved (no row labels from them). Shallow netCDF files need a few.
+_COORDINATE_CHECKS_MAX: Final = 512
+#: A coordinate lookup also ends after this long (ms): every check opens its path from the
+#: root, so below a variable thousands of groups deep each one costs about a millisecond (gate
+#: 2: 0.6-0.75 s for 512 checks 1,000 groups deep). Lookups in real files take about 1 ms.
+_COORDINATE_LOOKUP_MS: Final = 50.0
+#: The lookup checks its token after this many hard-link checks.
+_COORDINATE_CHECKS_PER_TOKEN: Final = 16
+#: The attributes of a candidate coordinate that tell whether it is time-like (3.6.5).
+_TIME_LIKE_ATTRS: Final = frozenset({"axis", "standard_name", "units"})
+_FIELD_ATTR_RE: Final = re.compile(r"FIELD_(\d{1,9})_(NAME|FILL)")
+_INDEX_ATTRS: Final = frozenset({"CLASS", "optlevel", "kind"})
+#: Header tooltip line of a row scale that is a CF auxiliary coordinate (5.4).
+_AUXILIARY_LINE: Final = "Row labels from the auxiliary coordinate {name}"
 #: Rows of one copy chunk: at most this many cells (and at most ``TILE_ROWS_1D`` rows).
 _COPY_CHUNK_CELLS: Final = 65_536
 #: :func:`column_header_texts` reads a sparse set of columns' scale values as their bounding
@@ -457,6 +528,11 @@ class DatasetColumns:
     attrs: tuple[tuple[str, str, object], ...]
     root_attrs: tuple[tuple[str, object], ...]
     pending: tuple[tuple[str, tuple[str, ...]], ...]
+    #: Milestone 5b: a table target's plan and its categorical labels (by categories path)
+    table: TablePlan | None = None
+    table_labels: Mapping[str, Mapping[int, str]] = field(default_factory=dict)
+    #: Milestone 5b: a dataset's PyTables and CF coordinate facts (None: neither)
+    adapter: AdapterFacts | None = None
 
 
 def describe_columns(
@@ -468,7 +544,16 @@ def describe_columns(
     dimension scale per dimension and the column specs. ``job_plot_open`` builds its column
     specs and scales with it, so the plot and the grid describe a column alike. A path that is
     not a dataset (or a link that reaches none) raises :class:`ObjectNotFoundError`; a
-    ``handle`` the context does not hold raises :class:`TinyH5Error`. Thread: I/O."""
+    ``handle`` the context does not hold raises :class:`TinyH5Error`. Thread: I/O.
+
+    Milestone 5b: a table target is described from its plan (:func:`_describe_table`; a
+    refused key raises ``TableRefusedError``, labels that do not fit
+    :class:`BudgetExceededError`); a PyTables table's columns gain their PyTables tooltip lines
+    and a variable with a fixed-length CF ``coordinates`` its auxiliary row coordinate when no
+    dimension scale labels its rows (``adapter`` records both)."""
+    target = split_target(path)
+    if target is not None:
+        return _describe_table(ctx, handle, path, target[0], target[1], token)
     slicer = ctx.slicer
     info = slicer.info(handle, path)
     dti = info.dtype_info
@@ -485,6 +570,27 @@ def describe_columns(
     token.check()
     scales = _scales(slicer, handle, info, attrs=attrs, pending=pending, token=token)
     columns = column_specs(info, fixed, root, pending=vlen)
+    pytables = _pytables(slicer, handle, info, fixed, token)
+    if pytables is not None:
+        columns = with_notes(columns, pytables[2])
+    names = coordinate_names(_attr_text(fixed.get("coordinates")))
+    row_coordinate: str | None = None
+    if names:
+        aux = _auxiliary_scale(slicer, handle, info, scales, names, attrs, pending, token)
+        if aux is not None:
+            scales = [s for s in scales if s.dim != aux.dim]
+            scales.append(aux)
+            scales.sort(key=lambda s: s.dim)
+            row_coordinate = aux.name
+    adapter: AdapterFacts | None = None
+    if pytables is not None or names:
+        adapter = AdapterFacts(
+            pytables_rows=None if pytables is None else pytables[0],
+            indexed=() if pytables is None else pytables[1],
+            coordinates=names,
+            row_coordinate=row_coordinate,
+            column_notes=() if pytables is None else tuple(sorted(pytables[2].items())),
+        )
     return DatasetColumns(
         info=info,
         columns=columns,
@@ -492,7 +598,426 @@ def describe_columns(
         attrs=tuple(attrs),
         root_attrs=tuple(root.items()),
         pending=tuple(pending),
+        adapter=adapter,
     )
+
+
+def _attr_text(value: object) -> str | None:
+    """A fixed-length string attribute value as text (``None`` for anything else)."""
+    if isinstance(value, np.ndarray) and value.size == 1:
+        value = value.reshape(-1)[0]
+    if isinstance(value, (bytes, np.bytes_)):
+        return bytes(value).decode("utf-8", "surrogateescape").rstrip("\x00")
+    if isinstance(value, (str, np.str_)):
+        return str(value).rstrip("\x00")
+    return None
+
+
+# ---------------------------------------------------------------------------------- tables
+def _label_text(value: object) -> str:
+    """A categorical label as display text (bytes decoded, numbers written as numbers)."""
+    return display_text(format_value(value, None, max_chars=PREVIEW_CHARS))
+
+
+def _category_labels(
+    slicer: Slicer, handle: FileHandle, plan: TablePlan, token: CancelToken
+) -> dict[str, Labels]:
+    """Code -> label of every categorical column of ``plan`` whose labels the plan read (the
+    ``values`` field of pandas' ``meta/<column>/meta/table``, at most
+    ``CATEGORY_LABELS_MAX``), by categories path. A labels table that cannot be read (or does
+    not fit now) leaves its column showing codes; a changed or gone file raises."""
+    out: dict[str, Labels] = {}
+    paths = [c.categories for c in plan.columns if c.categories is not None]
+    for path in dict.fromkeys(paths):
+        token.check()
+        try:
+            with slicer.read(handle, ReadRequest(path, fields=("values",))) as result:
+                array = result.array
+                values = array["values"] if array.dtype.names else array
+                if values.ndim != 1 or values.shape[0] > CATEGORY_LABELS_MAX:
+                    continue
+                out[path] = Labels((i, _label_text(v)) for i, v in enumerate(values.tolist()))
+        except (FileChangedError, FileGoneError):
+            raise
+        except TinyH5Error:
+            log.debug("the categories %s cannot be read", path, exc_info=True)
+    return out
+
+
+def _index_read_path(plan: TablePlan) -> str | None:
+    """Where a table's row labels are read: a fixed frame's ``axis1`` (or a series'
+    ``index``) dataset, or the table-format target ``"<group>\\x00index"``."""
+    if plan.index is None:
+        return None
+    if plan.kind in ("pandas_frame_table", "pandas_series_table"):
+        return table_target(plan.group, "index")
+    return plan.index.source
+
+
+def _table_index(
+    slicer: Slicer, handle: FileHandle, plan: TablePlan
+) -> tuple[NodeInfo, ColumnSpec] | None:
+    """The NodeInfo and column spec of a table's row labels (``None``: row numbers)."""
+    ipath = _index_read_path(plan)
+    if ipath is None:
+        return None
+    try:
+        iinfo = slicer.info(handle, ipath)
+    except (FileChangedError, FileGoneError, BudgetExceededError):
+        raise
+    except TinyH5Error:
+        log.debug("the index %s of %s cannot be described", ipath, plan.group, exc_info=True)
+        return None
+    if not iinfo.is_dataset or iinfo.shape != (plan.rows,):
+        return None
+    spec = table_index_spec(plan, iinfo)
+    return None if spec is None else (iinfo, spec)
+
+
+def _describe_table(  # noqa: PLR0917 (describe_columns' arguments and the split target)
+    ctx: IoContext,
+    handle: FileHandle,
+    path: str,
+    group: str,
+    part: TablePart,
+    token: CancelToken,
+) -> DatasetColumns:
+    """:func:`describe_columns` of a table target (3.6.4): the synthetic NodeInfo and the plan
+    from the Slicer, the columns of ``colspec.table_column_specs`` with the categorical labels
+    read here, and the index as the row scale (``source`` set, so a plot reads its source).
+    The ``"index"`` part is one column, the index itself."""
+    slicer = ctx.slicer
+    info = slicer.info(handle, path)
+    plan = slicer.table_plan(handle, group)
+    root = ctx.root_attrs(_file_id_of(ctx, handle))
+    token.check()
+    if part == "index":
+        spec = table_index_spec(plan, info)
+        if spec is None:
+            raise ObjectNotFoundError(path, detail=f"the table '{plan.group}' has no index part")
+        return DatasetColumns(
+            info=info,
+            columns=(spec,),
+            scales=(),
+            attrs=(),
+            root_attrs=tuple(root.items()),
+            pending=(),
+            table=plan,
+        )
+    labels = _category_labels(slicer, handle, plan, token)
+    columns = table_column_specs(plan, info, labels)
+    scales: list[ScaleSpec] = []
+    found = _table_index(slicer, handle, plan)
+    if found is not None:
+        iinfo, spec = found
+        scales.append(
+            ScaleSpec(
+                0,
+                iinfo.path,
+                plan.index_name,
+                plan.rows,
+                False,
+                spec,
+                source=info.index_source,
+            )
+        )
+    return DatasetColumns(
+        info=info,
+        columns=columns,
+        scales=tuple(scales),
+        attrs=(),
+        root_attrs=tuple(root.items()),
+        pending=(),
+        table=plan,
+        table_labels=labels,
+    )
+
+
+# ---------------------------------------------------------------------------------- PyTables
+def _int_attr(value: object) -> int | None:
+    if isinstance(value, np.ndarray) and value.size == 1:
+        value = value.reshape(-1)[0]
+    if isinstance(value, (bool, np.bool_)):
+        return None
+    if isinstance(value, (int, np.integer)):
+        return int(value)
+    return None
+
+
+class _Checks:
+    """What is left of one coordinate lookup's hard-link checks: at most
+    :data:`_COORDINATE_CHECKS_MAX`, none once :data:`_COORDINATE_LOOKUP_MS` have passed; and the
+    lookup's token (checked every :data:`_COORDINATE_CHECKS_PER_TOKEN`)."""
+
+    __slots__ = ("deadline", "left", "token")
+
+    def __init__(self, token: CancelToken) -> None:
+        self.left = _COORDINATE_CHECKS_MAX
+        self.token = token
+        self.deadline = time.perf_counter() + _COORDINATE_LOOKUP_MS / 1000.0
+
+    def spend(self) -> bool:
+        """Take one check: false when none is left (raises ``Cancelled`` when cancelled)."""
+        if self.left <= 0:
+            return False
+        self.left -= 1
+        if time.perf_counter() > self.deadline:
+            self.left = 0  # this check still runs; the lookup ends after it
+        if self.left % _COORDINATE_CHECKS_PER_TOKEN == 0:
+            self.token.check()
+        return True
+
+
+def _local_node(
+    slicer: Slicer,
+    handle: FileHandle,
+    path: str,
+    *,
+    trusted: str | None = None,
+    checks: _Checks | None = None,
+) -> NodeInfo | None:
+    """The Slicer's NodeInfo of ``path`` when every link from ``trusted`` (a group the caller
+    already reached, default the parent of ``path``) down to it is a hard link: ``None`` when
+    nothing is there, a link on the way is soft, external or user-defined (never followed
+    here: another file may sit on a hung mount), or it cannot be read; a changed or gone file
+    raises. Unresolved ``inspect_node`` calls first (no other file is opened), then the shared
+    snapshot. With ``checks`` each ``inspect_node`` spends one of them, and a path needing more
+    than are left is ``None`` without any (a cancelled token raises ``Cancelled``)."""
+    norm = normalize_path(path)
+    base = normalize_path(trusted) if trusted is not None else posixpath.dirname(norm) or "/"
+    prefix = base.rstrip("/") + "/"
+    if norm == "/" or not norm.startswith(prefix):
+        return None
+    parts = norm[len(prefix) :].split("/")
+    if len(parts) > _NAME_COMPONENTS_MAX:
+        return None
+    if checks is not None and len(parts) > checks.left:
+        return None
+    try:
+        here = base
+        for i, part in enumerate(parts):
+            if checks is not None and not checks.spend():
+                return None
+            here = f"{here.rstrip('/')}/{part}"
+            kind = inspect_node(handle, here, resolve_links=False, storage_size_max_chunks=0).kind
+            last = i == len(parts) - 1
+            if kind is not NodeKind.GROUP and not (last and kind is NodeKind.DATASET):
+                return None
+        return slicer.info(handle, norm)
+    except (FileChangedError, FileGoneError):
+        raise
+    except TinyH5Error:
+        return None
+
+
+def _pytables_indexes(
+    slicer: Slicer, handle: FileHandle, path: str, token: CancelToken
+) -> dict[str, tuple[str, int]]:
+    """The indexed columns of the PyTables table at ``path``: the children of its sibling
+    group ``_i_<name>`` (at most :data:`PYTABLES_INDEX_MAX`) that are groups with
+    ``CLASS="INDEX"``, each with its kind (its ``kind`` attribute, else the size of its
+    ``indices`` elements) and its ``optlevel``. A missing or unreadable index group gives
+    none; a changed or gone file raises."""
+    parent, _, name = normalize_path(path).rpartition("/")
+    ipath = f"{parent}/_i_{name}"
+    out: dict[str, tuple[str, int]] = {}
+    iinfo = _local_node(slicer, handle, ipath)
+    if iinfo is None or not iinfo.is_group:
+        return out
+    try:
+        entries = child_entries(handle, ipath, 0, PYTABLES_INDEX_MAX)
+    except (FileChangedError, FileGoneError):
+        raise
+    except TinyH5Error:
+        return out
+    for cname, code in zip(entries.names, entries.kinds, strict=True):
+        if code != ENTRY_GROUP:
+            continue
+        token.check()
+        cpath = f"{ipath}/{cname}"
+        try:
+            values, _ = convention_attrs(handle, cpath, _INDEX_ATTRS.__contains__)
+            if _attr_text(values.get("CLASS")) != "INDEX":
+                continue
+            optlevel = _int_attr(values.get("optlevel"))
+            itemsize: int | None = None
+            if "kind" not in values:
+                indices = _local_node(slicer, handle, f"{cpath}/indices")
+                dti = indices.dtype_info if indices is not None else None
+                itemsize = dti.size if dti is not None else None
+        except (FileChangedError, FileGoneError):
+            raise
+        except TinyH5Error:
+            log.debug("the PyTables index %s cannot be read", cpath, exc_info=True)
+            continue
+        kind = pytables_index_kind(itemsize, values.get("kind"))
+        out[cname] = (kind, optlevel if optlevel is not None else -1)
+    return out
+
+
+def _pytables(
+    slicer: Slicer,
+    handle: FileHandle,
+    info: NodeInfo,
+    fixed: Mapping[str, object],
+    token: CancelToken,
+) -> tuple[int, tuple[str, ...], dict[str, str]] | None:
+    """``(rows, indexed columns, notes by member)`` of a PyTables table (fixed
+    ``CLASS="TABLE"`` on a compound; 3.6.5): its ``FIELD_n_NAME`` / ``FIELD_n_FILL`` (fixed
+    size, ``n`` below its number of members) and its indexes. ``None`` for anything else."""
+    dti = info.dtype_info
+    if _attr_text(fixed.get("CLASS")) != "TABLE" or not _is_record(dti) or dti is None:
+        return None
+    token.check()
+    members = len(dti.fields)
+
+    def wanted(name: str) -> bool:
+        match = _FIELD_ATTR_RE.fullmatch(name)
+        return match is not None and int(match.group(1)) < members
+
+    try:
+        values, _ = convention_attrs(handle, info.path, wanted)
+    except (FileChangedError, FileGoneError):
+        raise
+    except TinyH5Error:
+        values = {}
+    fields: dict[int, tuple[str, object]] = {}
+    for n in range(members):
+        name = _attr_text(values.get(f"FIELD_{n}_NAME"))
+        if name is None:
+            continue
+        fields[n] = (name, values.get(f"FIELD_{n}_FILL"))
+    indexed = _pytables_indexes(slicer, handle, info.path, token)
+    rows = info.shape[0] if info.shape else 0
+    return rows, tuple(sorted(indexed)), pytables_notes(fields, indexed)
+
+
+# ---------------------------------------------------------------------------------- coordinates
+def _time_like_filter(info: NodeInfo) -> Callable[[str], bool]:
+    """The convention names of a coordinate's column spec and the attributes that tell
+    whether it is time-like (``axis``, ``standard_name``, ``units``)."""
+    conventions = _convention_filter(info)
+
+    def wanted(name: str) -> bool:
+        return name in _TIME_LIKE_ATTRS or conventions(name)
+
+    return wanted
+
+
+def _coordinate_paths(var_path: str, name: str) -> list[tuple[str, str]]:
+    """Where the coordinate ``name`` of the variable at ``var_path`` may be, as ``(path, the
+    group it is looked up from)``: an absolute name from ``/``, else in the variable's group
+    and its ancestors up to ``/`` (CF and netCDF-4 scoping), nearest first, at most
+    :data:`_COORDINATE_LEVELS` groups."""
+    if not name or "\x00" in name:
+        return []
+    if name.startswith("/"):
+        return [(normalize_path(name), "/")]
+    group = posixpath.dirname(normalize_path(var_path)) or "/"
+    out: list[tuple[str, str]] = []
+    while len(out) < _COORDINATE_LEVELS:
+        out.append((normalize_path(f"{group}/{name}"), group))
+        if group == "/":
+            break
+        group = posixpath.dirname(group) or "/"
+    return out
+
+
+def _resolve_coordinate(
+    slicer: Slicer, handle: FileHandle, var_path: str, name: str, checks: _Checks
+) -> NodeInfo | None:
+    """The first dataset ``name`` names from the variable's group upwards, reached through
+    hard links only (the variable's own ancestors were reached when it was opened), within the
+    lookup's ``checks`` (``None`` once they run out)."""
+    for candidate, base in _coordinate_paths(var_path, name):
+        checks.token.check()
+        if checks.left <= 0:
+            return None
+        cinfo = _local_node(slicer, handle, candidate, trusted=base, checks=checks)
+        if cinfo is not None and cinfo.is_dataset and cinfo.dtype_info is not None:
+            return cinfo
+    return None
+
+
+def _auxiliary_scale(  # noqa: PLR0917 (the open's state)
+    slicer: Slicer,
+    handle: FileHandle,
+    info: NodeInfo,
+    scales: Sequence[ScaleSpec],
+    names: Sequence[str],
+    attrs: list[tuple[str, str, object]],
+    pending: list[tuple[str, tuple[str, ...]]],
+    token: CancelToken,
+) -> ScaleSpec | None:
+    """The CF auxiliary coordinate that labels the rows of a 1-D or 2-D variable (3.6.5):
+    only when its row dimension (dim 0 of a 1-D one, the grid's default row dimension of a
+    2-D one) has no non-phantom dimension scale; the first time-like 1-D coordinate of that
+    length among ``names`` (``adapters.choose_row_coordinate`` on their fixed-length ``axis``,
+    ``standard_name`` and ``units``), else the first such one. Its fixed conventions are
+    appended to ``attrs``, its variable-length ones to ``pending``."""
+    shape = info.shape
+    if shape is None or len(shape) not in (1, 2):
+        return None
+    row_dim = SliceSpec.default(shape, compound=_is_record(info.dtype_info)).row_dim
+    if row_dim < 0:
+        return None
+    if any(s.dim == row_dim and not s.phantom for s in scales):
+        return None
+    length = shape[row_dim]
+    candidates: list[tuple[str, NodeInfo, dict[str, object], frozenset[str]]] = []
+    checks = _Checks(token)  # one bound for every name (review finding 2)
+    for name in names:
+        cinfo = _resolve_coordinate(slicer, handle, info.path, name, checks)
+        if cinfo is None or cinfo.shape != (length,) or cinfo.path == info.path:
+            continue
+        try:
+            fixed, vlen = convention_attrs(handle, cinfo.path, _time_like_filter(cinfo))
+        except (FileChangedError, FileGoneError):
+            raise
+        except TinyH5Error:
+            fixed, vlen = {}, frozenset()
+        candidates.append((name, cinfo, fixed, vlen))
+    chosen = choose_row_coordinate([(name, fixed) for name, _, fixed, _ in candidates])
+    if chosen is None:
+        return None
+    name, cinfo, fixed, vlen = candidates[chosen]
+    attrs.extend((cinfo.path, k, v) for k, v in fixed.items())
+    if vlen:
+        pending.append((cinfo.path, tuple(sorted(vlen))))
+    column = column_specs(cinfo, fixed, {}, pending=vlen)[0]
+    line = _AUXILIARY_LINE.format(name=display_text(name))
+    column = dataclasses.replace(column, tooltip=f"{line}\n{column.tooltip}")
+    return ScaleSpec(row_dim, cinfo.path, name, length, False, column, auxiliary=True)
+
+
+def job_grid_row_labels(
+    ctx: IoContext,
+    token: CancelToken,
+    *,
+    view: ViewKey,
+    gen: int,
+    file_id: int,
+    path: str,
+    coordinates: str,
+) -> RowLabels:
+    """The row labels a variable-length CF ``coordinates`` gives the dataset at ``path`` once
+    the worker read it (contract 4.2.7, 3.6.5): every listed name, and the auxiliary
+    coordinate's row scale when no dimension scale labels the rows (``scale`` ``None``
+    otherwise, or when none resolves). A table target has none."""
+    names = coordinate_names(coordinates)
+    if split_target(path) is not None or not names:
+        return RowLabels(view, gen, path, None, names)
+    handle = ctx.handle(file_id)
+    slicer = ctx.slicer
+    info = slicer.info(handle, path)
+    if not info.is_dataset or info.dtype_info is None:
+        return RowLabels(view, gen, path, None, names)
+    token.check()
+    attrs: list[tuple[str, str, object]] = []
+    pending: list[tuple[str, tuple[str, ...]]] = []
+    scales = _scales(slicer, handle, info, attrs=attrs, pending=pending, token=token)
+    scale = _auxiliary_scale(slicer, handle, info, scales, names, attrs, pending, token)
+    return RowLabels(view, gen, path, scale, names)
 
 
 def _file_id_of(ctx: IoContext, handle: FileHandle) -> int:
@@ -518,6 +1043,10 @@ def job_grid_open(
     geometry = _geometry(ctx, handle, info, spec, token)
     columns = described.columns
     scale_specs = described.scales
+    nbytes = measure_graph_bytes((columns, scale_specs))
+    extras = (described.table, described.table_labels, described.adapter)
+    if any(extras):  # what a table target or an adapter adds (5b)
+        nbytes += measure_graph_bytes(extras)
     return GridOpened(
         view=view,
         gen=gen,
@@ -531,7 +1060,10 @@ def job_grid_open(
         attrs=described.attrs,
         root_attrs=described.root_attrs,
         pending=described.pending,
-        nbytes=measure_graph_bytes((columns, scale_specs)),
+        nbytes=nbytes,
+        table=described.table,
+        table_labels=described.table_labels,
+        adapter=described.adapter,
     )
 
 
@@ -591,7 +1123,8 @@ def _geometry(
         info, spec, block_cache_limit=limit, elem_bytes=0, cache_bypass=False
     )
     bypass = False
-    if info.layout is Layout.CHUNKED and not info.is_empty and info.size > 0:
+    target = split_target(info.path) is not None  # a table's sources keep their own caches
+    if not target and info.layout is Layout.CHUNKED and not info.is_empty and info.size > 0:
         try:
             rdcc = handle.rdcc_for(info.path)
         except (FileChangedError, FileGoneError):
@@ -668,7 +1201,10 @@ def job_grid_tiles(
                 # Built here, inside the except block: nothing of the exception survives it.
                 failed.append(
                     TileFailure(
-                        key, error_info(exc, file_path=handle.path, object_path=request.path)
+                        key,
+                        error_info(
+                            exc, file_path=handle.path, object_path=display_path(request.path)
+                        ),
                     )
                 )
             done += 1
@@ -1331,6 +1867,16 @@ def row_label_texts(  # noqa: PLR0917  (contract 4.2.7's signature)
     numbers = list(map(str, range(start, stop)))
     if row_label in (None, "row") or spec.row_dim < 0:
         return numbers
+    target = split_target(path)
+    if target is not None:  # a table's index, rendered as its plan types it (3.6.4)
+        if target[1] != "table":
+            return numbers
+        indexed = _table_index(slicer, handle, slicer.table_plan(handle, target[0]))
+        if indexed is None:
+            return numbers
+        iinfo, ispec = indexed
+        texts = _scale_texts(slicer, handle, iinfo, ispec, slice(start, stop), pace=pace)
+        return numbers if texts is None else texts
     info = slicer.info(handle, path)
     found = _scale_of(slicer, handle, info, spec.row_dim, spec.shape[spec.row_dim])
     if found is None:

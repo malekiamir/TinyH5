@@ -17,6 +17,11 @@ object with :func:`~tinyh5.core.nodeinfo.inspect_node` and records:
   links [G8]); other groups get -1 (counting them may take 345-457 ms, so the tree asks the
   worker for those, contract 7.2).
 
+Milestone 5b (contract 4.2.7, 5.4): a group whose ``pandas_type`` names a pandas key (read by
+``inspect_node``: one ``H5Aexists`` and one fixed-length read per group row) gets "pandas
+DataFrame", "pandas Series" or "pandas table" before its count text ("pandas DataFrame · 9
+items"; :func:`pandas_badge`).
+
 The same function runs on the I/O thread (``io_context.job_badges``, sliced at
 :data:`BADGE_SLICE_MS` with ``Continue``) and in the worker child (``WOp.BADGES`` for files whose
 local heap does not fit the metadata cache, contract 7.1).
@@ -30,6 +35,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Final
 
+from tinyh5.core.adapters import table_kind
 from tinyh5.core.errors import FileChangedError, FileGoneError, TinyH5Error
 from tinyh5.core.filehandle import FileHandle
 from tinyh5.core.nodeinfo import (
@@ -48,6 +54,7 @@ __all__ = [
     "BadgeRows",
     "child_path",
     "compute_badges",
+    "pandas_badge",
     "refined_kind",
 ]
 
@@ -81,6 +88,26 @@ _KIND_OF_NODE: Final = {
     NodeKind.BROKEN_LINK: Kind.BROKEN,
     NodeKind.UNKNOWN_LINK: Kind.USER_LINK,
 }
+
+
+#: The word of a pandas key's group badge, by table kind (5.4).
+_PANDAS_WORDS: Final = {
+    "pandas_frame": "pandas DataFrame",
+    "pandas_series": "pandas Series",
+    "pandas_frame_table": "pandas table",
+    "pandas_series_table": "pandas table",
+}
+
+
+def pandas_badge(pandas_type: str | None, count_text: str | None = None) -> str | None:
+    """5.4's tree badge of a pandas key's group: "pandas DataFrame" / "pandas Series" /
+    "pandas table", then " · " and ``count_text`` (the group's count text) when given;
+    ``None`` for a group that is no pandas key (other storers included)."""
+    kind = table_kind(pandas_type)
+    if kind is None:
+        return None
+    word = _PANDAS_WORDS[kind]
+    return f"{word} · {count_text}" if count_text else word
 
 
 @dataclass(slots=True)
@@ -191,8 +218,12 @@ def _one_row(
             out.size_pending.append(row)
         else:
             size = info.storage_bytes
+    badge = info.badge
+    if info.kind is NodeKind.GROUP and info.link is None:
+        count_text = badge if info.child_count is not None else None
+        badge = pandas_badge(info.pandas_type, count_text) or badge
     out.rows.append(row)
-    out.badges.append(info.badge)
+    out.badges.append(badge)
     out.sizes.append(size)
     out.kinds.append(refined & 0xFF)
     out.counts.append(count)

@@ -133,7 +133,7 @@ def test_the_image_tab_follows_image_shape_over_every_ci_dataset(image_window: A
             assert settings.dataset_tab() == ("image" if remembered else "data"), dataset
     assert seen_golden == set(GOLDEN), set(GOLDEN) - seen_golden
     assert images == len(GOLDEN) == 28
-    assert walked == 289
+    assert walked == 367  # 289 before Milestone 5b's /netcdf_dsg (6) and /variants (72)
 
 
 # ------------------------------------------------------------- (a) the stats pane

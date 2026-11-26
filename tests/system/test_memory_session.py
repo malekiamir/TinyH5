@@ -34,6 +34,17 @@ each) with the command and environment of :func:`~tests.system.session_main.sess
   "image overview and zoom" built ``/sparse``'s overview in the worker and drew the detail of
   its written chunk (512, 64) at 8 data pixels per device pixel from the I/O thread; "column
   statistics" ended with ``id``, ``value`` and ``ts`` exact.
+* The Milestone 5b steps (M5b 8.6, :func:`check_m5b`), with the same rule (no budget refusal,
+  no service failure, the worker's pid unchanged): "search whole file" searched wide_group.h5
+  for "c00" through the Search Results pane and stopped at the 10,000-result cap (11,261 links
+  in 1,028 groups) with the pane's lease within 8 MiB; the child's search lease was released
+  (PING's ``read_scratch`` with the file still open: after the search at most its value before
+  Return, 0 when no step job lives); with the file closed the worker's used bytes (PING) were
+  back at most at their value before the step; "pandas table" showed pandas_store.h5
+  ``/table``'s 10,000 rows, paged
+  down 20 times and painted the plot of ``value`` against the frame's index. The worker's
+  footprint at the session's end is at most its footprint after step 1 + 64 MB (3.10: a miss
+  reopens idle-worker recycling).
 * With ``TINYH5_EXPECT_MEMORY_CAP`` set (the CI ``memory-cap`` job runs pytest inside a
   ``systemd-run --scope -p MemoryMax=768M -p MemorySwapMax=0`` scope), the cgroup's
   ``memory.max`` equals it and ``memory.events`` reports no OOM kill.
@@ -54,6 +65,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Final
 
@@ -75,10 +87,17 @@ from tests.system.session_main import (
     LEAVE_WAIT_S,
     LIMIT_FACTOR,
     M5A_STEPS,
+    M5B_STEPS,
+    PLOT_COLUMN_STEP,
     PLOT_COLUMNS,
     PLOT_STEPS,
     REQUIRE_EXPORT_ENV,
+    SEARCH_FILE,
     SEED,
+    TABLE_COLUMN,
+    TABLE_FILE,
+    TABLE_KEY,
+    WORKER_GROWTH_MAX,
     session_argv,
     session_env,
 )
@@ -93,12 +112,21 @@ EXPECT_CAP_ENV: Final = "TINYH5_EXPECT_MEMORY_CAP"
 MALLOC_SWITCH_ENV: Final = "TINYH5_SESSION_MALLOC"
 SEED_ENV: Final = "TINYH5_SESSION_SEED"
 JSON_DIR_ENV: Final = "TINYH5_SESSION_JSON_DIR"
-#: The fixture of each file the session opens.
+#: The fixture of each file the session opens (Milestone 5b's steps 11-12 add two).
 FIXTURE_OF: Final = {
     "huge_sparse.h5": "huge_sparse",
     "huge_contig.h5": "huge_contig",
     "big_table.h5": "big_table",
+    SEARCH_FILE: "wide_group",
+    TABLE_FILE: "pandas_store",
 }
+#: Step 11 on wide_group.h5 (gate 2 (b)): the cap's 10,000 results after 11,261 links in
+#: 1,028 groups.
+SEARCH_RESULTS: Final = 10_000
+SEARCH_LINKS: Final = 11_261
+SEARCH_GROUPS: Final = 1_028
+#: Step 12: pandas_store.h5 ``/table``'s rows.
+TABLE_ROWS: Final = 10_000
 #: A measuring window's minimum tick count for the scenario limits (M2 8.3 [S4]).
 MIN_TICKS: Final = 1_000
 #: Worker states that mean it died or could not start (8.6: no ``WorkerCrashed``).
@@ -107,7 +135,7 @@ BAD_WORKER_STATES: Final = frozenset({"restarting", "unavailable", "stopped"})
 
 def fixtures_root(fixtures: FixtureStore) -> Path:
     """The folder holding the session's three fixture files (generated on first use)."""
-    roots = {fixtures.path(FIXTURE_OF[name], name).parent for name, _p in DATASETS}
+    roots = {fixtures.path(fixture, name).parent for name, fixture in FIXTURE_OF.items()}
     assert len(roots) == 1, roots
     return roots.pop()
 
@@ -225,7 +253,7 @@ def summary(result: dict[str, Any]) -> str:
         f" MB, load {run.get('before', {}).get('load')} -> {run.get('after', {}).get('load')}; "
         f"free disk {run.get('before', {}).get('free_disk_gb')} -> "
         f"{run.get('after', {}).get('free_disk_gb')} GiB; {_export_brief(result)}; "
-        f"cgroup {result.get('cgroup')}"
+        f"{_m5b_brief(result)}; cgroup {result.get('cgroup')}"
     )
 
 
@@ -240,6 +268,35 @@ def _export_brief(result: dict[str, Any]) -> str:
         f"export {step.get('rows', 0):,} rows: {step.get('bytes')} B in {step.get('seconds')} s "
         f"({step.get('mb_per_s')} MB/s)"
     )
+
+
+def _m5b_brief(result: dict[str, Any]) -> str:
+    """Steps 11-12 and the worker's growth in a few words (the summary line)."""
+    steps = {s.get("step"): s for s in result.get("plot", ())}
+    search, table = steps.get(M5B_STEPS[0]), steps.get(M5B_STEPS[1])
+    parts: list[str] = []
+    if search is not None:
+        parts.append(
+            f"search {search.get('links')} links in {search.get('elapsed_ms')} ms, "
+            f"{search.get('matches')} matches ({search.get('stopped')}), pane lease "
+            f"{search.get('lease_max')} B, worker used "
+            f"{search.get('worker_before', {}).get('used')} -> "
+            f"{search.get('worker_after', {}).get('used')} B, child read_scratch "
+            f"{search.get('worker_opened', {}).get('scratch')} -> "
+            f"{search.get('worker_done', {}).get('scratch')} B (live steps "
+            f"{search.get('worker_done', {}).get('steps_live')})"
+        )
+    if table is not None:
+        parts.append(
+            f"table first tiles {table.get('first_tiles_ms')} ms, plot painted "
+            f"{table.get('plot_painted_ms')} ms"
+        )
+    try:
+        first, end = worker_growth(result)
+        parts.append(f"worker {first / 1e6:.1f} MB after step 1 -> {end / 1e6:.1f} MB at the end")
+    except (KeyError, StopIteration, TypeError):
+        parts.append("worker growth unknown")
+    return "; ".join(parts)
 
 
 def check_session(result: dict[str, Any], *, jumps: int) -> None:
@@ -278,6 +335,7 @@ def check_session(result: dict[str, Any], *, jumps: int) -> None:
         assert w["p99_corrected_ms"] <= scenario_p99_ms(), text
     check_plot(result)
     check_m5a(result)
+    check_m5b(result)
     # a hard cap (CI memory-cap): the scope is capped as expected and nothing was OOM-killed
     cap = os.environ.get(EXPECT_CAP_ENV, "").strip()
     if cap:
@@ -387,6 +445,80 @@ def check_m5a(result: dict[str, Any]) -> None:
     assert stats["pane_visible"] is True, stats
 
 
+def worker_growth(result: dict[str, Any]) -> tuple[int, int]:
+    """(the worker's footprint after step 1, at the end) in bytes (3.10)."""
+    first = next(s for s in result["samples"] if s.get("tag") == "datasets_shown")
+    return int(first["worker"]["current"]), int(result["end"]["worker"]["current"])
+
+
+def check_m5b_order(names: Sequence[str]) -> None:
+    """Steps 11-12 come right after Milestone 5a's last step, each once, followed by nothing
+    but the optional :data:`PLOT_COLUMN_STEP` (``--plot-column``, which ``measure_m4``'s memory
+    sessions add)."""
+    steps = list(names)
+    assert [name for name in steps if name in M5B_STEPS] == list(M5B_STEPS), steps
+    first = steps.index(M5B_STEPS[0])
+    assert first > 0, steps
+    assert steps[first - 1] == M5A_STEPS[-1], steps
+    assert steps[first : first + len(M5B_STEPS)] == list(M5B_STEPS), steps
+    assert set(steps[first + len(M5B_STEPS) :]) <= {PLOT_COLUMN_STEP}, steps
+
+
+def check_m5b(result: dict[str, Any]) -> None:
+    """The Milestone 5b steps' rule (8.6) on one session's JSON: steps 11-12 ran after
+    Milestone 5a's, without a budget refusal or a service failure (:func:`check_plot`'s loop
+    covers every recorded step); the search stopped at the 10,000-result cap with the pane's
+    lease within 8 MiB; with its file still open the child's ``read_scratch`` after the search
+    was at most its value before Return, and 0 when no step job lived (its search lease
+    released); once its file was closed the worker's used bytes were back at most where they
+    were before the step; the table's first tiles, its 20
+    pages and its plot of ``value`` against the index painted; and the worker's footprint at
+    the end within its footprint after step 1 + :data:`WORKER_GROWTH_MAX` (3.10)."""
+    check_m5b_order(result["steps"])
+    steps = {step["step"]: step for step in result["plot"]}
+    for name in M5B_STEPS:
+        assert name in steps, (name, list(steps))
+    search, table = (steps[name] for name in M5B_STEPS)
+    brief = {k: v for k, v in search.items() if k not in ("ui_footprint", "worker_footprint")}
+    # 11. the cap, the pane's lease, the child's lease
+    assert search["searched_file"] == SEARCH_FILE, brief
+    assert (search["search_phase"], search["stopped"]) == ("done", "results"), brief
+    assert search["matches"] == search["rows"] == SEARCH_RESULTS, brief
+    assert (search["links"], search["groups"], search["errors"]) == (
+        SEARCH_LINKS,
+        SEARCH_GROUPS,
+        0,
+    ), brief
+    assert 0 < search["lease_max"] <= search["lease_cap"], brief
+    assert search["lease_end"] <= search["lease_cap"], brief
+    assert search["lease_after_close"] == 0, brief
+    # the child's search lease: read_scratch with the file still open, before Return and
+    # after the SearchDone (like with like: the idle close of earlier files cannot hide it)
+    opened, done = search["worker_opened"], search["worker_done"]
+    assert opened["ok"], brief
+    assert done["ok"], brief
+    assert done["scratch"] <= opened["scratch"], brief
+    if done["steps_live"] == 0:
+        assert done["scratch"] == 0, brief
+    before, after = search["worker_before"], search["worker_after"]
+    assert before["ok"], brief
+    assert after["ok"], brief
+    assert after["files"] <= before["files"], brief
+    assert after["used"] <= before["used"], brief
+    # 12. the table, its pages and its plot of `value` against the frame's index
+    tbrief = {k: v for k, v in table.items() if k not in ("ui_footprint", "worker_footprint")}
+    assert (table["grid_phase"], table["table_rows"]) == ("ready", TABLE_ROWS), tbrief
+    assert table["row_after_pages"] > 0, tbrief
+    assert table["series"] == [TABLE_COLUMN], tbrief
+    assert table["x"] == f"{TABLE_KEY}/table", tbrief  # the table's index field
+    assert table["plot_phase"] in ("coarse", "scanning", "ready"), tbrief
+    assert table["first_tiles_ms"] > 0, tbrief
+    assert table["plot_painted_ms"] > 0, tbrief
+    # 3.10: no idle-worker recycling, while the worker grows by at most 64 MB in a session
+    first, end = worker_growth(result)
+    assert end <= first + WORKER_GROWTH_MAX, (first, end, WORKER_GROWTH_MAX)
+
+
 def save_artifact(result_path: Path, *, malloc: bool) -> Path | None:
     """Copy the session JSON to ``TINYH5_SESSION_JSON_DIR`` (CI uploads ``memory-session-*``)."""
     target = os.environ.get(JSON_DIR_ENV, "").strip()
@@ -419,6 +551,14 @@ def test_memory_session(fixtures: FixtureStore, tmp_path: Path, record_property:
             ("p99_corrected_ms", result["watchdog"]["p99_corrected_ms"]),
         ):
             record_property(f"memory_session_{key}", value)
+        try:  # 3.10 / 11.3 #1: the worker's growth over the session
+            first, end = worker_growth(result)
+        except (KeyError, StopIteration, TypeError):
+            pass
+        else:
+            record_property("memory_session_worker_after_step1_mb", round(first / 1e6, 1))
+            record_property("memory_session_worker_end_mb", round(end / 1e6, 1))
+            record_property("memory_session_worker_growth_mb", round((end - first) / 1e6, 1))
     assert proc.returncode == 0, f"{text}\n{proc.stderr[-4000:]}"
     assert "Traceback" not in proc.stderr, proc.stderr[-4000:]
     assert result["budget_mib"] == BUDGET_MIB

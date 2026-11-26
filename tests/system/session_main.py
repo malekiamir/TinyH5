@@ -50,6 +50,18 @@ thread.
   chunk :data:`IMAGE_CHUNK`, waiting for the detail) and "column statistics" (big_table
   ``/table``, the columns :data:`PLOT_COLUMNS` selected, View > Show Column Statistics,
   waiting until every row is exact).
+* **Milestone 5b steps** (M5b contract 8.6, :data:`M5B_STEPS`, recorded in the same ``plot``
+  list with the same budget, refusal and failure records): "search whole file" (the worker's
+  used bytes by PING, :data:`SEARCH_FILE` opened through the open controller, its file row
+  selected, :data:`SEARCH_TEXT` typed into the Search Results pane and Return, waited to its
+  end at the 10,000-result cap; the pane's lease after every append, the search's links,
+  groups and elapsed time; then the file closed and the worker's used bytes by PING again once
+  it holds no more files than before: the search's lease in the child is gone) and "pandas
+  table" (:data:`TABLE_FILE`'s key :data:`TABLE_KEY` on the Data tab, its first tiles timed,
+  PageDown × :data:`TABLE_PAGES`, its column :data:`TABLE_COLUMN` plotted against the frame's
+  index with Plot, waited until the plot's first frame painted). The parent also checks that
+  the worker's footprint at the end is at most its footprint after step 1 plus
+  :data:`WORKER_GROWTH_MAX` (3.10: a miss reopens idle-worker recycling).
 * **Peaks**, read from the OS per process at the end while both live: macOS
   ``ri_lifetime_max_phys_footprint``, Linux ``VmHWM``, Windows ``peak_wset`` [TS3]. No sampling
   thread (a third GIL-active thread raised UI stalls [G13]).
@@ -96,12 +108,20 @@ __all__ = [
     "JUMPS",
     "LIMIT_FACTOR",
     "M5A_STEPS",
+    "M5B_STEPS",
     "PLOT_COLUMNS",
     "PLOT_STEPS",
     "REQUIRE_EXPORT_ENV",
+    "SEARCH_FILE",
+    "SEARCH_TEXT",
     "SEED",
     "SERIES_1E9",
     "STEPS",
+    "TABLE_COLUMN",
+    "TABLE_FILE",
+    "TABLE_KEY",
+    "TABLE_PAGES",
+    "WORKER_GROWTH_MAX",
     "export_free_needed",
     "main",
     "session_argv",
@@ -209,6 +229,21 @@ IMAGE_SETTLED: Final = ("ready", "stopped", "empty", "error")
 STATS_SETTLED: Final = ("exact", "stopped", "failed", "unavailable", "not_numeric")
 #: The variable the CI memory jobs set: a skipped export step fails the session there (8.6).
 REQUIRE_EXPORT_ENV: Final = "TINYH5_REQUIRE_EXPORT_STEP"
+
+# ---- the Milestone 5b steps (M5b contract 8.6)
+M5B_STEPS: Final = ("search whole file", "pandas table")
+#: Step 11: wide_group.h5 searched for "c00" (it stops at the 10,000-result cap).
+SEARCH_FILE: Final = "wide_group.h5"
+SEARCH_TEXT: Final = "c00"
+#: Step 12: pandas_store.h5's key ``/table`` on the Data tab, PageDown ×20, then its column
+#: ``value`` plotted against the frame's index.
+TABLE_FILE: Final = "pandas_store.h5"
+TABLE_KEY: Final = "/table"
+TABLE_COLUMN: Final = "value"
+TABLE_PAGES: Final = 20
+#: 3.10: the worker's footprint at the session's end stays within its value after step 1 plus
+#: this; a miss reopens idle-worker recycling (11.3 #1).
+WORKER_GROWTH_MAX: Final = 64 * 1000 * 1000
 
 type Wait = Callable[[], bool]
 
@@ -330,6 +365,8 @@ class Session:
     #: The work folder (step 5 writes its CSV there) and step 5's row count.
     work: Path | None = None
     export_rows: int = EXPORT_ROWS
+    #: The fixture folder (the Milestone 5b steps open wide_group.h5 and pandas_store.h5).
+    fixtures: Path | None = None
 
     def count(self, name: str, what: str) -> None:
         bucket = self.outcomes.setdefault(name, {})
@@ -1060,8 +1097,227 @@ def _column_stats(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
     record["pane_visible"] = bool(w.stats_pane().isVisible())
 
 
-#: The session's steps in order (8.6): Milestone 3's three, Milestone 4's plot steps, then
-#: Milestone 5a's export, image and statistics steps.
+# =============================================================================================
+# the Milestone 5b steps (M5b contract 8.6)
+# =============================================================================================
+def _ping(s: Session, out: dict[str, Any]) -> Iterator[Wait]:
+    """A PING of the worker: ``out["files"]``, ``out["used"]`` (the child's
+    ``budget.used()`` the reply carries; the parent's mirror follows it), ``out["scratch"]``
+    (the bytes of the child's ``read_scratch``) and ``out["steps_live"]`` (its live step
+    jobs)."""
+    from tinyh5.core.budget import WORKER
+    from tinyh5.services.worker_protocol import WOp
+
+    replies: list[Any] = []
+    s.services.worker.submit(WOp.PING, file_path="", file_key=(0, 0, 0, 0), on_reply=replies.append)
+    yield lambda: bool(replies)
+    reply = replies[0]
+    out["ok"] = bool(reply.ok)
+    out["files"] = int(reply.value["files_open"]) if reply.ok else None
+    out["used"] = int(getattr(reply, "worker_used", s.services.budget.used(WORKER)))
+    out["scratch"] = int(reply.value["read_scratch"]) if reply.ok else None
+    out["steps_live"] = int(reply.value["steps_live"]) if reply.ok else None
+
+
+def _open_file(s: Session, name: str, record: dict[str, Any]) -> Iterator[Wait]:
+    """Open fixture file ``name`` through the open controller (as a drop does); its id goes
+    to ``s.file_ids``."""
+    from tinyh5.services.types import Kind
+
+    assert s.fixtures is not None, "the Milestone 5b steps need the fixture folder"
+    w = s.window
+    model = w.model()
+    before = {fid for fid, _n in model.files()}
+    w.opener().open_paths([str(s.fixtures / name)])
+
+    def opened() -> bool:
+        new = [fid for fid, _n in model.files() if fid not in before]
+        return bool(new) and all(model.file_kind(f) in (Kind.FILE, Kind.FILE_ERROR) for f in new)
+
+    yield opened
+    fid = next(fid for fid, _n in model.files() if fid not in before)
+    s.file_ids[name] = fid
+    record["file_kind"] = str(model.file_kind(fid))
+
+
+def _search_whole_file(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """Step 11: the worker's used bytes by PING, wide_group.h5 opened, its file row selected,
+    the child's ``read_scratch`` by PING, "c00" typed into the Search Results pane and Return;
+    waited to the end (the 10,000-result cap) with the pane's lease followed; the child's
+    ``read_scratch`` and live step jobs by PING with the file still open (the search lease
+    released: like with like, whatever other files the idle close drops meanwhile); then the
+    file closed and the worker's used bytes by PING again once it holds no more files than
+    before."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from tinyh5.services.search_types import SEARCH_RESULT_MAX_BYTES
+
+    w = s.window
+    before: dict[str, Any] = {}
+    yield from _ping(s, before)
+    record["worker_before"] = before
+    yield from _open_file(s, SEARCH_FILE, record)
+    fid = s.file_ids[SEARCH_FILE]
+    action = w.registry.action("view.search_results")
+    if not action.isChecked():
+        action.trigger()
+    pane = w.search_pane()
+    yield pane.isVisible
+    view = w.tree_view()
+    flat = w.model().flat_row_of(fid, "/")
+    assert flat is not None, "the file row is not shown"
+    view.select_flat(flat)
+    yield lambda: (ref := view.current_ref()) is not None and ref.file_id == fid
+    controller = w.search_controller()
+    model = controller.model
+    leases: list[int] = []
+    opened: dict[str, Any] = {}
+    yield from _ping(s, opened)
+    record["worker_opened"] = opened
+
+    def on_rows(*_args: object) -> None:
+        leases.append(int(model.nbytes))
+
+    model.rowsInserted.connect(on_rows)
+    try:
+        pane.field.setText(SEARCH_TEXT)
+        t0 = time.perf_counter()
+        QTest.keyClick(pane.field, Qt.Key.Key_Return)
+        yield lambda: controller.state().phase != "running" and controller.pending() == 0
+        wall = time.perf_counter() - t0
+    finally:
+        model.rowsInserted.disconnect(on_rows)
+    state = controller.state()
+    record.update(
+        query=SEARCH_TEXT,
+        searched_file=state.file_name,
+        search_phase=str(state.phase),  # not "phase": the plot steps' rule reads that one
+        matches=int(state.matches),
+        rows=int(model.rowCount()),
+        links=int(state.links),
+        groups=int(state.groups),
+        errors=int(state.errors),
+        stopped=state.stopped,
+        elapsed_ms=round(float(state.elapsed_ms), 1),
+        wall_s=round(wall, 3),
+        appends=len(leases),
+        lease_end=int(model.nbytes),
+        lease_max=max(leases, default=0),
+        lease_cap=SEARCH_RESULT_MAX_BYTES,
+    )
+    # the search ended in the child (its SearchDone came after close_search): no lease left
+    done: dict[str, Any] = {}
+    yield from _ping(s, done)
+    record["worker_done"] = done
+    # the file closed: its results go with it, and the child drops the file
+    s.services.browse.close_file(fid)
+    yield lambda: fid not in {f for f, _n in w.model().files()}
+    record["lease_after_close"] = int(model.nbytes)
+    after: dict[str, Any] = {}
+    deadline = time.perf_counter() + LEAVE_WAIT_S * 2
+    while True:
+        yield from _ping(s, after)
+        if after["files"] is None or after["files"] <= before["files"]:
+            break
+        if time.perf_counter() > deadline:
+            break
+        yield _elapsed(50)
+    record["worker_after"] = after
+
+
+def _plot_painted(panel: Any, since_ns: int) -> bool:
+    """A plot frame started at or after ``since_ns`` (the plot's paint trace)."""
+    return any(
+        part == "plot" and start >= since_ns for part, start, _ms in panel.paint_trace.entries()
+    )
+
+
+def _plot_has_data(c: Any) -> bool:
+    """The plot's line series have points to draw."""
+    return any((d := c.drawn(i)) is not None and d.x.shape[0] > 0 for i in range(len(c.styles)))
+
+
+def _pandas_table(s: Session, record: dict[str, Any]) -> Iterator[Wait]:
+    """Step 12: pandas_store.h5's key ``/table`` selected on the Data tab (its table), the
+    first tiles timed; PageDown ×20 (each waits for its viewport); its column ``value`` made
+    current and Plot (``plot.plot`` with the grid focused): the plot of ``value`` against the
+    frame's index, waited until its first frame painted."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+
+    from tinyh5.core.adapters import table_target
+    from tinyh5.services.goto import GotoTarget
+
+    w = s.window
+    yield from _open_file(s, TABLE_FILE, record)
+    fid = s.file_ids[TABLE_FILE]
+    target = table_target(TABLE_KEY)
+    panel, c = s.panel, s.controller
+    t0 = time.perf_counter()
+    w.navigation().go(fid, TABLE_KEY)
+    yield lambda: w.table_shown() == (fid, TABLE_KEY)
+    data = w.registry.action("view.center_data")
+    yield data.isEnabled
+    if w.center().page() != "data":
+        data.trigger()
+    yield (
+        lambda: (
+            w.center().page() == "data"
+            and panel.current() == (fid, target)
+            and c.phase not in ("idle", "opening")
+        )
+    )
+    yield lambda: viewport_filled(c, panel.grid)
+    record["first_tiles_ms"] = round((time.perf_counter() - t0) * 1e3, 1)
+    record["grid_phase"] = str(c.phase)
+    record["table_rows"] = int(c.rows.count)
+    if c.phase != "ready":
+        return
+    for _ in range(TABLE_PAGES):
+        QTest.keyClick(panel.grid.cells, Qt.Key.Key_PageDown)
+        yield _elapsed(5)
+        yield lambda: viewport_filled(c, panel.grid)
+    record["row_after_pages"] = int(c.selection.current[0])
+    names = [spec.name for spec in c.columns]
+    logical = names.index(TABLE_COLUMN)
+    row = int(c.selection.current[0])
+    c.goto(GotoTarget(row, logical))
+    yield lambda: c.selection.current == (row, c.layout.visual(logical))
+    # Plot acts on the current column while the grid has the focus (6.3), which needs the
+    # window active (an earlier step's dialog or notice may have taken the activation)
+    w.activateWindow()
+    yield w.isActiveWindow
+    panel.grid.cells.setFocus(Qt.FocusReason.OtherFocusReason)
+    yield panel.grid.cells.hasFocus
+    plot_panel = w.plot_panel()
+    pc = plot_panel.controller
+    data_ns: list[int] = []
+
+    def on_points(_series: object) -> None:
+        if not data_ns and _plot_has_data(pc):
+            data_ns.append(time.perf_counter_ns())
+
+    pc.pointsChanged.connect(on_points)
+    try:
+        plot = w.registry.action("plot.plot")
+        yield plot.isEnabled
+        t1 = time.perf_counter()
+        plot.trigger()
+        yield lambda: w.center().page() == "plot" and plot_panel.current() == (fid, target)
+        yield lambda: bool(data_ns) and _plot_painted(plot_panel, data_ns[0])
+        record["plot_painted_ms"] = round((time.perf_counter() - t1) * 1e3, 1)
+    finally:
+        pc.pointsChanged.disconnect(on_points)
+    spec = pc.spec
+    record["series"] = [] if spec is None else [str(y.name) for y in spec.ys]
+    record["x"] = None if spec is None or spec.x is None else str(spec.x.path)
+    record["plot_phase"] = str(pc.phase)
+    record["status"] = pc.status_text()
+
+
+#: The session's steps in order (8.6): Milestone 3's three, Milestone 4's plot steps,
+#: Milestone 5a's export, image and statistics steps, then Milestone 5b's search and table.
 STEPS: list[tuple[str, Callable[[Session], Iterator[Wait]]]] = [
     ("show the six datasets", step_show_datasets),
     ("jumps", step_jumps),
@@ -1073,6 +1329,8 @@ STEPS: list[tuple[str, Callable[[Session], Iterator[Wait]]]] = [
     (M5A_STEPS[0], _plot_tracked(M5A_STEPS[0], _export_csv)),
     (M5A_STEPS[1], _plot_tracked(M5A_STEPS[1], _image_zoom)),
     (M5A_STEPS[2], _plot_tracked(M5A_STEPS[2], _column_stats)),
+    (M5B_STEPS[0], _plot_tracked(M5B_STEPS[0], _search_whole_file)),
+    (M5B_STEPS[1], _plot_tracked(M5B_STEPS[1], _pandas_table)),
 ]
 
 
@@ -1318,6 +1576,7 @@ def main(argv: list[str] | None = None) -> int:
             plot_column=column_key,
             work=work,
             export_rows=args.export_rows,
+            fixtures=fixtures,
         )
         # 3. the steps, under the watchdog (each stall is named by the step it fell in)
         dog.start()
@@ -1407,8 +1666,11 @@ def main(argv: list[str] | None = None) -> int:
                 allowed = getattr(waiting[0], "timeout_s", STEP_TIMEOUT_S)
                 deadline[0] = time.perf_counter() + float(allowed)
             elif time.perf_counter() > deadline[0]:
+                code = getattr(getattr(waiting[0], "pred", waiting[0]), "__code__", None)
+                where = "?" if code is None else f"{code.co_name} at line {code.co_firstlineno}"
                 result["errors"].append(
-                    f"a step waited more than {STEP_TIMEOUT_S:.0f} s: phase {controller.phase}, "
+                    f"a step waited more than {STEP_TIMEOUT_S:.0f} s ({where}): phase "
+                    f"{controller.phase}, "
                     f"shown {panel.current()}, page {window.center().page()}, in flight "
                     f"{len(controller.in_flight)}; plot {plot_panel.current()} phase "
                     f"{plot_panel.controller.phase} status {plot_panel.controller.status_text()!r}"

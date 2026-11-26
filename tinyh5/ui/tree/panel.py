@@ -11,6 +11,14 @@ Tab walks the panel in visual order: the filter field, then the tree. The panel 
 proxy: one on the view made Tab skip the filter (Qt resolves the panel's own stop to the
 view, and the panel comes before the filter in the focus chain); callers focus ``view`` or
 call :meth:`TreePanel.focus_filter`.
+
+Milestone 5b (contract 4.5 #1): while the filter has text and a file is open, a flat button
+``searchFileButton`` under the field offers "Search whole file for “q”" (the query clipped to
+60 characters, its text elided to the panel's width); clicking it or pressing Shift+Return in
+the field emits ``searchRequested(q)`` (the stripped filter text), which the window turns into a
+whole-file search. :meth:`TreePanel.set_search_available` follows the background worker (the
+search runs there): unavailable, the button is disabled. Tab goes from the field to the button
+(when shown), then to the tree.
 """
 
 from __future__ import annotations
@@ -18,10 +26,21 @@ from __future__ import annotations
 import contextlib
 
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, Qt
-from PySide6.QtGui import QAction, QKeyEvent, QPalette
-from PySide6.QtWidgets import QLabel, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, Signal
+from PySide6.QtGui import QAction, QKeyEvent, QPaintEvent, QPalette
+from PySide6.QtWidgets import (
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSizePolicy,
+    QStyle,
+    QStyleOptionButton,
+    QStylePainter,
+    QVBoxLayout,
+    QWidget,
+)
 
+from tinyh5.ui.search.model import display_query
 from tinyh5.ui.theme import log_override_error
 from tinyh5.ui.theme.fonts import ui_font
 from tinyh5.ui.theme.manager import ThemeManager
@@ -41,6 +60,8 @@ __all__ = [
     "WORKER_STOPPED_NOTE",
     "TreePanel",
     "no_match_title",
+    "search_file_name",
+    "search_file_text",
 ]
 
 FILTER_PLACEHOLDER = "Filter loaded names"
@@ -55,8 +76,56 @@ def no_match_title(query: str) -> str:
     return f'No loaded names contain "{query}"'
 
 
+def search_file_text(query: str) -> str:
+    """The search button's text: "Search whole file for “{q}”" (``q`` clipped to 60
+    characters, contract 5.1's ``{q}``)."""
+    return f"Search whole file for “{display_query(query)}”"
+
+
+def search_file_name(query: str) -> str:
+    """The search button's accessible name: "Search whole file for {q}" (5.5)."""
+    return f"Search whole file for {display_query(query)}"
+
+
+class _SearchFileButton(QPushButton):
+    """A flat button whose label is elided to its width (``text()`` stays whole) and which
+    never widens the sidebar."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        return QSize(min(hint.width(), 8 * Space.S4), hint.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        hint = super().minimumSizeHint()
+        return QSize(min(hint.width(), Space.S4), hint.height())
+
+    def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802
+        try:
+            painter = QStylePainter(self)
+            try:
+                option = QStyleOptionButton()
+                self.initStyleOption(option)
+                contents = self.style().subElementRect(
+                    QStyle.SubElement.SE_PushButtonContents, option, self
+                )
+                room = contents.width()
+                if not option.icon.isNull():  # type: ignore[attr-defined]  # PySide6 stub gap
+                    room -= option.iconSize.width() + Space.HALF  # type: ignore[attr-defined]
+                option.text = self.fontMetrics().elidedText(  # type: ignore[attr-defined]
+                    self.text(), Qt.TextElideMode.ElideRight, max(0, room)
+                )
+                painter.drawControl(QStyle.ControlElement.CE_PushButton, option)
+            finally:
+                painter.end()
+        except Exception:
+            log_override_error(self, "paintEvent")
+
+
 class TreePanel(QWidget):
-    """Filter field + tree view (in a state page) + footer (objectName ``treePanel``)."""
+    """Filter field (+ the whole-file search button) + tree view (in a state page) + footer
+    (objectName ``treePanel``). ``searchRequested(q)``: search the whole file for ``q``."""
+
+    searchRequested = Signal(str)  # noqa: N815
 
     def __init__(
         self,
@@ -86,6 +155,17 @@ class TreePanel(QWidget):
         self.filter_edit.addAction(icons.icon("filter"), QLineEdit.ActionPosition.LeadingPosition)
         self.filter_edit.installEventFilter(self)
         self.filter_controller = FilterController(model, self.filter_edit)
+
+        self._search_available = True
+        self.search_button = _SearchFileButton(self)
+        self.search_button.setObjectName("searchFileButton")
+        self.search_button.setFlat(True)
+        self.search_button.setAutoDefault(False)
+        self.search_button.setIcon(icons.icon("search", "accent_fg"))
+        self.search_button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.search_button.clicked.connect(self._request_search)
+        self.search_button.hide()
+        self.filter_edit.textChanged.connect(self._sync_search)
 
         self.empty_state = EmptyState("file", NO_FILES_TITLE, NO_FILES_MESSAGE, icons=icons)
         self.open_button = QPushButton(self.empty_state)
@@ -122,6 +202,7 @@ class TreePanel(QWidget):
         filter_row.setContentsMargins(Space.S1, Space.S1, Space.S1, 0)
         filter_row.setSpacing(0)
         filter_row.addWidget(self.filter_edit)
+        filter_row.addWidget(self.search_button)
         layout.addLayout(filter_row)
         layout.addWidget(self.state_page, 1)
         footer_row = QVBoxLayout()
@@ -132,7 +213,8 @@ class TreePanel(QWidget):
 
         # The view joined this window's focus chain when the state page took it, after the
         # panel's own children: put it right after the filter (Tab in visual order).
-        QWidget.setTabOrder(self.filter_edit, view)
+        QWidget.setTabOrder(self.filter_edit, self.search_button)
+        QWidget.setTabOrder(self.search_button, view)
         self.set_open_action(open_action)
         model.rowsInserted.connect(self._refresh)
         model.rowsRemoved.connect(self._refresh)
@@ -161,6 +243,15 @@ class TreePanel(QWidget):
 
     def footer_text(self) -> str:
         return self.footer.text()
+
+    def set_search_available(self, on: bool) -> None:
+        """The background worker's state: the search button is disabled while it is not
+        available (the whole-file search runs there)."""
+        self._search_available = bool(on)
+        self._sync_search()
+
+    def search_available(self) -> bool:
+        return self._search_available
 
     @property
     def view(self) -> FlatTreeView:
@@ -194,8 +285,41 @@ class TreePanel(QWidget):
         try:
             self._update_state()
             self._update_footer()
+            self._sync_search()
         except Exception:
             log_override_error(self, "_refresh")
+
+    def _search_query(self) -> str | None:
+        """The filter text to search the whole file for, or None when the button is not
+        offered (no text, no file open)."""
+        text = self.filter_edit.text().strip()
+        if not text or self._no_files():
+            return None
+        return text
+
+    def _sync_search(self, *_args: object) -> None:
+        try:
+            query = self._search_query()
+            button = self.search_button
+            if query is None:
+                button.setVisible(False)
+                return
+            text = search_file_text(query)
+            button.setText(text)
+            button.setToolTip(text)
+            button.setAccessibleName(search_file_name(query))
+            button.setEnabled(self._search_available)
+            button.setVisible(True)
+        except Exception:
+            log_override_error(self, "_sync_search")
+
+    def _request_search(self) -> None:
+        try:
+            query = self._search_query()
+            if query is not None and self._search_available:
+                self.searchRequested.emit(query)
+        except Exception:
+            log_override_error(self, "_request_search")
 
     def _update_state(self) -> None:
         result: FilterResult | None = self.filter_controller.result
@@ -232,8 +356,19 @@ class TreePanel(QWidget):
         self.footer.setVisible(bool(text))
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
-        """Down (or Return) in the filter field moves to the tree."""
+        """Shift+Return in the filter field searches the whole file; Down (or Return) moves
+        to the tree."""
         try:
+            if (
+                obj is self.filter_edit
+                and event.type() == QEvent.Type.KeyPress
+                and isinstance(event, QKeyEvent)
+                and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+                and event.modifiers() & Qt.KeyboardModifier.ShiftModifier
+                and self._search_query() is not None
+            ):
+                self._request_search()
+                return True
             if (
                 obj is self.filter_edit
                 and event.type() == QEvent.Type.KeyPress

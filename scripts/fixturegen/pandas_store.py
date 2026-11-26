@@ -2,10 +2,12 @@
 
 A CHILD process writes the file and is the only process that imports pandas and tables:
 PyTables bundles its own HDF5 (1.14), which must not share a process with h5py's HDF5 2.0.
-The child runs the source of :func:`frame_values`, :func:`native_values` and
-:func:`write_store` (taken with ``inspect.getsource``) under ``python -I -``, so it imports
-NumPy, pandas and tables only, never h5py or the rest of ``fixturegen``. The parent never
-imports pandas or tables; it verifies the file with h5py and records what it finds. With
+The child runs the source of :func:`frame_values`, :func:`native_values`,
+:func:`variant_values`, :func:`variant_objects` and :func:`write_store` (taken with
+``inspect.getsource``) under ``python -I -``, so it imports NumPy, pandas and tables only,
+never h5py or the rest of ``fixturegen``. The parent never imports pandas or tables and never
+unpickles anything; it verifies the file with h5py (pandas' protocol-0 attributes are compared
+byte for byte with ``pickle.dumps(expected, protocol=0)``) and records what it finds. With
 ``profile.pandas_rows`` = N:
 
 HDFStore keys (pandas)
@@ -26,11 +28,33 @@ PyTables objects (``/native``)
     ``carray``: CArray int16 (256, 256), zlib 4 + shuffle. ``vlarray``: VLArray of int32 rows
     ``arange(k % 7) + k`` (row 0 is empty). ``vlunicode``: VLArray of strings stored as vlen
     uint32 code points (``PSEUDOATOM = "vlunicode"``).
+pandas variants (``/variants``, Milestone 5b; :data:`VARIANT_ROWS` rows whatever the profile,
+no PyTables indexes requested)
+    ``tz_fixed``: fixed frame on a ``DatetimeIndex`` in Europe/Berlin (per minute, through the
+    2024-03-31 change to summer time), columns ``a`` int64, ``b`` and ``b2`` float64 (one
+    block of two columns), ``c`` float32, ``t_utc`` tz-aware UTC (its ``tz`` is a pickle),
+    ``t_naive`` datetime64[us] and ``d`` timedelta64[us]. ``blocks_table``: the same columns
+    without ``t_utc`` plus ``s`` str, in the table format without ``data_columns``, so the
+    values sit in ``values_block_K`` array fields (``values_block_1`` holds ``b`` and ``b2``)
+    named only by protocol-0 ``values_block_K_kind`` lists; its index is a naive
+    ``DatetimeIndex``. ``cat_table``: table format, ``data_columns=True``, int ``a`` and a
+    categorical ``cat`` of three labels (int8 codes; pandas writes the labels as a
+    ``series_table`` of their own under ``meta/cat/meta``, PyTables-indexed).
+    ``strindex_fixed``: a string index (UTF-8, one non-ASCII label). ``series_table``: a
+    Series in the table format. ``multirow_fixed``: a two-level MultiIndex row index.
+    ``multicol_fixed``: two-level MultiIndex columns over a float64 and an int64 block,
+    interleaved, so the blocks' column order differs from ``axis0``'s. ``empty_fixed``: an
+    empty frame with an int64 and a float64 column (pandas writes 1-element placeholders whose
+    ``shape`` attribute, a protocol-0 tuple, holds the real shape; ``info`` records them).
 
 ``info`` lists every object with its HDF5 type and meaning, the HDF5 types PyTables produced
-(bool, Time64, enum, strings, the pickled blocks) and the formulas of every value. Content is
-deterministic for a seed, but the bytes differ between runs: pandas 3.1 passes ``track_times``
-only to the node of a table-format key, and PyTables indexes always record modification times.
+(bool, Time64, enum, strings, the pickled blocks), the formulas of every value, each variant's
+layout as pandas wrote it (``variants``), every group carrying a ``pandas_type``
+(``pandas_groups``) and the opcodes of every protocol-0 pickle attribute other than ``N.``
+(``protocol0_attributes``; ``literal`` when it uses only the opcodes a literal-only reader
+accepts). Content is deterministic for a seed, but the bytes differ between runs: pandas 3.1
+passes ``track_times`` only to the node of a table-format key, and PyTables indexes always
+record modification times.
 
 Run stand-alone with ``PYTHONPATH=scripts python -m fixturegen.pandas_store --out DIR``.
 """
@@ -39,6 +63,7 @@ from __future__ import annotations
 
 import inspect
 import json
+import pickle  # dumps only: the oracle of pandas' protocol-0 attributes; nothing is unpickled
 import re
 import subprocess
 import sys
@@ -77,6 +102,82 @@ VLUNICODE: Final = ("alpha", "Grüße", "日本語", "", "emoji 🚀")
 MAX_ROWS: Final = 10**7
 #: Generous: the full profile (10**6 rows) takes well under a minute.
 CHILD_TIMEOUT: Final = 1800.0
+
+# --- /variants (Milestone 5b, contract 8.1.1) ---------------------------------------------------
+#: Rows of every variant key at every profile: they exercise pandas' metadata, not size
+#: (about 0.5 MB in all, most of it the PyTables index pandas builds for the categories).
+VARIANT_ROWS: Final = 1_000
+#: The keys pandas writes under /variants, in name order.
+VARIANT_KEYS: Final = (
+    "/variants/blocks_table",
+    "/variants/cat_table",
+    "/variants/empty_fixed",
+    "/variants/multicol_fixed",
+    "/variants/multirow_fixed",
+    "/variants/series_table",
+    "/variants/strindex_fixed",
+    "/variants/tz_fixed",
+)
+#: pandas keeps a categorical column's labels as a series_table key of its own: a group with a
+#: ``pandas_type`` nested inside the table-format key.
+CATEGORY_META_KEY: Final = "/variants/cat_table/meta/cat/meta"
+#: Every group of the file that carries a ``pandas_type`` attribute.
+ALL_PANDAS_GROUPS: Final = (*PANDAS_KEYS, *VARIANT_KEYS, CATEGORY_META_KEY)
+TZ_FIXED_COLUMNS: Final = ("a", "b", "b2", "c", "t_utc", "t_naive", "d")
+BLOCKS_TABLE_COLUMNS: Final = ("a", "b", "b2", "c", "t_naive", "d", "s")
+#: values_block_K of /variants/blocks_table/table -> the columns it holds (pandas makes one
+#: block per dtype, in the frame's order).
+BLOCKS_TABLE_BLOCKS: Final = (("a",), ("b", "b2"), ("c",), ("t_naive",), ("d",), ("s",))
+CAT_TABLE_COLUMNS: Final = ("a", "cat")
+CATEGORIES: Final = ("low", "mid", "high")
+INDEX_ZONE: Final = "Europe/Berlin"
+MINUTE_US: Final = 60_000_000
+#: tz_fixed's index starts at 2024-03-31T00:00 Europe/Berlin (23:00 UTC the day before), in
+#: microseconds since the epoch: row :data:`DST_ROW` is the first in summer time (03:00 CEST).
+INDEX_T0_US: Final = 1_711_839_600_000_000
+DST_ROW: Final = 120
+#: blocks_table's naive index starts at the wall clock 2024-03-31T00:00 (no zone).
+NAIVE_T0_US: Final = 1_711_843_200_000_000
+#: ``t_utc`` and ``t_naive`` start at 2020-01-01T00:00 (UTC for ``t_utc``).
+TIME_T0_US: Final = T0_NS // 1_000
+#: strindex_fixed's labels are ``f"k{row:04d}"`` except row 1's.
+STRINDEX_NAME: Final = "key"
+STRINDEX_UNICODE: Final = "Grüße"
+MULTIROW_KEYS: Final = ("p", "q")
+MULTIROW_NAMES: Final = ("key", "n")
+EMPTY_COLUMNS: Final = ("i", "f")
+SERIES_TABLE_NAME: Final = "x"
+#: Opcodes a literal-only protocol-0 reader accepts (contract 4.1.2).
+P0_LITERAL_OPCODES: Final = frozenset("(ltdpgVSILFNas.")
+
+VARIANT_FORMULAS: Final = {
+    "tz_fixed.index": "index_t0_us + row minutes (UTC instants; the zone is Europe/Berlin)",
+    "tz_fixed.a": "row",
+    "tz_fixed.b": "row * 0.5",
+    "tz_fixed.b2": "row * -0.25",
+    "tz_fixed.c": "float32(row / 8)",
+    "tz_fixed.t_utc": "time_t0_us + row minutes (UTC)",
+    "tz_fixed.t_naive": "time_t0_us + row minutes (no zone)",
+    "tz_fixed.d": "row seconds (timedelta64[us])",
+    "blocks_table.index": "naive_t0_us + row minutes (no zone)",
+    "blocks_table.s": "f's{row}'",
+    "blocks_table.*": "the other columns as tz_fixed's",
+    "cat_table.index": "row",
+    "cat_table.a": "row",
+    "cat_table.cat": "categories[row % 3] (codes row % 3, int8)",
+    "strindex_fixed.index": "f'k{row:04d}', row 1 is strindex_unicode (UTF-8 bytes)",
+    "strindex_fixed.v": "row * 1.5",
+    "series_table.index": "row",
+    "series_table.x": "row * 0.25",
+    "multirow_fixed.index": "(multirow_keys[row % 2], row // 2)",
+    "multirow_fixed.v": "row * 2.0",
+    "multirow_fixed.w": "row * 3 (int64)",
+    "multicol_fixed.(a, x)": "row * 1.0",
+    "multicol_fixed.(a, y)": "row * 10 (int64)",
+    "multicol_fixed.(b, x)": "row * 2.0",
+    "multicol_fixed.(b, y)": "row * 20 (int64)",
+    "empty_fixed": "no rows; i int64, f float64",
+}
 
 FORMULAS: Final = {
     "id": "row",
@@ -158,6 +259,127 @@ def native_values(spec: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def variant_values(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """The values of the keys under ``/variants`` (times as int64 microseconds)."""
+    import numpy as np
+
+    rows = int(spec["variant_rows"])
+    row = np.arange(rows, dtype=np.int64)
+    minute = int(spec["minute_us"])
+    unicode_label = str(spec["strindex_unicode"])
+    labels = np.strings.add("k", np.strings.zfill(row.astype("U"), 4))
+    labels = labels.astype(f"U{max(labels.dtype.itemsize // 4, len(unicode_label), 1)}")
+    if rows > 1:
+        labels[1] = unicode_label
+    return {
+        "a": row,
+        "b": row * 0.5,
+        "b2": row * -0.25,
+        "c": (row / 8).astype(np.float32),
+        "t_us": int(spec["time_t0_us"]) + row * minute,
+        "d_us": row * 1_000_000,
+        "index_us": int(spec["index_t0_us"]) + row * minute,
+        "naive_index_us": int(spec["naive_t0_us"]) + row * minute,
+        "s": np.strings.add("s", row.astype("U")),
+        "cat_codes": (row % 3).astype(np.int8),
+        "strindex": labels,
+        "v": row * 1.5,
+        "x": row * 0.25,
+        "multirow_codes": (row % 2).astype(np.int8),
+        "multirow_n": row // 2,
+        "multirow_v": row * 2.0,
+        "multirow_w": row * 3,
+        "multicol": (row * 1.0, row * 10, row * 2.0, row * 20),
+    }
+
+
+def variant_objects(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """CHILD PROCESS ONLY: key name -> (pandas object, ``HDFStore.put`` options) of every key
+    under ``/variants``. ``index=False`` asks for no PyTables index (pandas still indexes the
+    categories table it writes for ``cat_table``)."""
+    import numpy as np
+    import pandas as pd
+
+    rows = int(spec["variant_rows"])
+    values = variant_values(spec)
+    zone = str(spec["index_zone"])
+
+    def utc(us: Any) -> Any:
+        return pd.Timestamp(int(us), unit="us", tz="UTC")
+
+    index = pd.date_range(
+        start=utc(spec["index_t0_us"]).tz_convert(zone), periods=rows, freq="min", unit="us"
+    )
+    if not np.array_equal(index.asi8, values["index_us"]):
+        raise AssertionError("tz_fixed's index does not follow index_t0_us + row minutes")
+    dst = int(spec["dst_row"])
+    if rows > dst and (
+        index[dst - 1].utcoffset().total_seconds() != 3600
+        or index[dst].utcoffset().total_seconds() != 7200
+    ):
+        raise AssertionError(f"row {dst} of tz_fixed's index is not the first in summer time")
+    naive_index = pd.date_range(
+        start=pd.Timestamp(int(spec["naive_t0_us"]), unit="us"),
+        periods=rows,
+        freq="min",
+        unit="us",
+    )
+    t_naive = pd.DatetimeIndex(values["t_us"].astype("datetime64[us]"))
+    common = {
+        "a": values["a"],
+        "b": values["b"],
+        "b2": values["b2"],
+        "c": values["c"],
+        "t_utc": t_naive.tz_localize("UTC"),
+        "t_naive": t_naive,
+        "d": values["d_us"].astype("timedelta64[us]"),
+    }
+    tz_fixed = pd.DataFrame(common, index=index)
+    blocks = {name: common[name] for name in spec["blocks_table_columns"] if name in common}
+    blocks["s"] = pd.array(values["s"], dtype="str")
+    blocks_table = pd.DataFrame(blocks, index=naive_index)
+    categories = list(spec["categories"])
+    cat_table = pd.DataFrame(
+        {
+            "a": values["a"],
+            "cat": pd.Categorical.from_codes(values["cat_codes"], categories=categories),
+        }
+    )
+    strindex = pd.Index(values["strindex"], name=str(spec["strindex_name"]), dtype="str")
+    strindex_fixed = pd.DataFrame({"v": values["v"]}, index=strindex)
+    series_table = pd.Series(values["x"], name=str(spec["series_table_name"]))
+    keys = np.array(list(spec["multirow_keys"]))
+    multirow = pd.MultiIndex.from_arrays(
+        [keys[values["multirow_codes"]], values["multirow_n"]], names=list(spec["multirow_names"])
+    )
+    multirow_fixed = pd.DataFrame(
+        {"v": values["multirow_v"], "w": values["multirow_w"]}, index=multirow
+    )
+    columns = pd.MultiIndex.from_tuples(
+        [tuple(c) for c in spec["multi_columns"]], names=list(spec["multi_names"])
+    )
+    multicol_fixed = pd.DataFrame(dict(zip(columns, values["multicol"], strict=True)))
+    multicol_fixed.columns = columns
+    empty_fixed = pd.DataFrame(
+        {
+            name: np.array([], dtype=dtype)
+            for name, dtype in zip(spec["empty_columns"], ("int64", "float64"), strict=True)
+        }
+    )
+    fixed = {"format": "fixed"}
+    table = {"format": "table", "index": False}
+    return {
+        "tz_fixed": (tz_fixed, fixed),
+        "blocks_table": (blocks_table, table),
+        "cat_table": (cat_table, {**table, "data_columns": True}),
+        "strindex_fixed": (strindex_fixed, fixed),
+        "series_table": (series_table, table),
+        "multirow_fixed": (multirow_fixed, fixed),
+        "multicol_fixed": (multicol_fixed, fixed),
+        "empty_fixed": (empty_fixed, fixed),
+    }
+
+
 def write_store(path: str, spec: Mapping[str, Any]) -> dict[str, Any]:
     """Write pandas_store.h5 to ``path`` with pandas and PyTables; returns a JSON-able report.
 
@@ -192,6 +414,7 @@ def write_store(path: str, spec: Mapping[str, Any]) -> dict[str, Any]:
     )
     multi = pd.DataFrame(values["multi"], columns=columns)
     series = pd.Series(values["series"], name="half")
+    variants = variant_objects(spec)
     del values, obj
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -208,6 +431,8 @@ def write_store(path: str, spec: Mapping[str, Any]) -> dict[str, Any]:
             )
             store.put("series", series, format="fixed", track_times=False)
             store.put("multi", multi, format="fixed", track_times=False)
+            for name, (variant, options) in variants.items():
+                store.put(f"variants/{name}", variant, track_times=False, **options)
             keys = sorted(store.keys())
     # pandas reads its own keys back: all of /fixed (only pandas may unpickle its blocks), the
     # ends of /table (the parent compares every row of it with h5py; a full read here would
@@ -223,8 +448,24 @@ def write_store(path: str, spec: Mapping[str, Any]) -> dict[str, Any]:
         pd.testing.assert_frame_equal(head, expected.iloc[:ends])
         pd.testing.assert_frame_equal(tail, expected.iloc[max(rows - ends, 0) :])
         table_dtypes = {str(name): str(dtype) for name, dtype in head.dtypes.items()}
+        variant_report = {}
+        for name, (variant, _) in variants.items():
+            back = store[f"variants/{name}"]
+            if isinstance(variant, pd.Series):
+                pd.testing.assert_series_equal(back, variant)
+                dtypes_of = {str(variant.name): str(variant.dtype)}
+            else:
+                pd.testing.assert_frame_equal(back, variant)
+                dtypes_of = {str(c): str(d) for c, d in variant.dtypes.items()}
+            variant_report[name] = {
+                "type": type(variant).__name__,
+                "shape": [int(n) for n in variant.shape],
+                "dtypes": dtypes_of,
+                "index": str(variant.index.dtype),
+                "index_names": [None if n is None else str(n) for n in variant.index.names],
+            }
     dtypes = {str(name): str(dtype) for name, dtype in frame.dtypes.items()}
-    del frame, multi, series, expected, head, tail
+    del frame, multi, series, expected, head, tail, variants
 
     native = native_values(spec)
     with tables.open_file(path, mode="a") as h5:
@@ -297,6 +538,7 @@ def write_store(path: str, spec: Mapping[str, Any]) -> dict[str, Any]:
         "keys": keys,
         "dtypes": dtypes,
         "table_dtypes": table_dtypes,
+        "variants": variant_report,
         "warnings": sorted(
             {f"{w.category.__name__}: {' '.join(str(w.message).split())}" for w in caught}
         ),
@@ -305,7 +547,13 @@ def write_store(path: str, spec: Mapping[str, Any]) -> dict[str, Any]:
 
 # --- parent side ------------------------------------------------------------------------------
 
-_CHILD_FUNCTIONS: Final = (frame_values, native_values, write_store)
+_CHILD_FUNCTIONS: Final = (
+    frame_values,
+    native_values,
+    variant_values,
+    variant_objects,
+    write_store,
+)
 _CHILD_MAIN: Final = (
     "import json\nimport sys\n\n"
     "_report = write_store(sys.argv[1], json.loads(sys.argv[2]))\n"
@@ -334,6 +582,21 @@ def make_spec(rows: int, seed: int) -> dict[str, Any]:
         "vlunicode": list(VLUNICODE),
         "multi_columns": [list(c) for c in MULTI_COLUMNS],
         "multi_names": list(MULTI_NAMES),
+        "variant_rows": VARIANT_ROWS,
+        "minute_us": MINUTE_US,
+        "index_zone": INDEX_ZONE,
+        "index_t0_us": INDEX_T0_US,
+        "dst_row": DST_ROW,
+        "naive_t0_us": NAIVE_T0_US,
+        "time_t0_us": TIME_T0_US,
+        "blocks_table_columns": list(BLOCKS_TABLE_COLUMNS),
+        "categories": list(CATEGORIES),
+        "strindex_name": STRINDEX_NAME,
+        "strindex_unicode": STRINDEX_UNICODE,
+        "series_table_name": SERIES_TABLE_NAME,
+        "multirow_keys": list(MULTIROW_KEYS),
+        "multirow_names": list(MULTIROW_NAMES),
+        "empty_columns": list(EMPTY_COLUMNS),
     }
 
 
@@ -486,6 +749,26 @@ _MEANINGS: Final = {
     "/native/carray": "PyTables CArray int16 (256, 256), zlib level 4 + shuffle",
     "/native/vlarray": "PyTables VLArray of int32 rows of length k % 7",
     "/native/vlunicode": "PyTables VLArray of strings stored as UCS-4 code points",
+    "/variants": "pandas keys that exercise the table adapters (Milestone 5b)",
+    "/variants/tz_fixed": "DataFrame, fixed format: Europe/Berlin index, two float64 columns "
+    "in one block, tz-aware, naive and timedelta columns",
+    "/variants/blocks_table": "DataFrame, table format without data_columns: values in "
+    "values_block_K array fields",
+    "/variants/blocks_table/table": "the rows: the index plus one array field per dtype block",
+    "/variants/cat_table": "DataFrame, table format, data_columns=True, a categorical column",
+    "/variants/cat_table/table": "the rows: the index, a and the categorical's int8 codes",
+    "/variants/cat_table/meta": "pandas metadata of the categorical columns",
+    "/variants/cat_table/meta/cat": "metadata of column cat",
+    CATEGORY_META_KEY: "the categories of cat: a pandas Series in the table format",
+    f"{CATEGORY_META_KEY}/table": "the category labels (field values)",
+    f"{CATEGORY_META_KEY}/_i_table": "PyTables indexes pandas created for the categories",
+    "/variants/strindex_fixed": "DataFrame, fixed format, a string index",
+    "/variants/series_table": "Series, table format",
+    "/variants/series_table/table": "the rows: the index and the values",
+    "/variants/multirow_fixed": "DataFrame, fixed format, a two-level MultiIndex row index",
+    "/variants/multicol_fixed": "DataFrame, fixed format, two-level MultiIndex columns over "
+    "two blocks whose column order differs from axis0's",
+    "/variants/empty_fixed": "empty DataFrame, fixed format: placeholders with a shape attribute",
 }
 _PATTERNS: Final = (
     (re.compile(r"^/fixed/block(\d+)_items$"), "column names of block {0}"),
@@ -493,8 +776,33 @@ _PATTERNS: Final = (
     (re.compile(r"^/multi/axis0_label(\d+)$"), "column MultiIndex: codes of level {0}"),
     (re.compile(r"^/multi/block0_items_level(\d+)$"), "block 0 columns: labels of level {0}"),
     (re.compile(r"^/multi/block0_items_label(\d+)$"), "block 0 columns: codes of level {0}"),
-    (re.compile(r"^/(?:table|native)/_i_table/(\w+)$"), "PyTables index of column {0}"),
-    (re.compile(r"^/(?:table|native)/_i_table/(\w+)/(\w+)$"), "index of column {0}: {1} array"),
+    (
+        re.compile(r"^/(?:table|native|variants/cat_table/meta/cat/meta)/_i_table/(\w+)$"),
+        "PyTables index of column {0}",
+    ),
+    (
+        re.compile(r"^/(?:table|native|variants/cat_table/meta/cat/meta)/_i_table/(\w+)/(\w+)$"),
+        "index of column {0}: {1} array",
+    ),
+    (re.compile(r"^/variants/(\w+)/axis0$"), "column labels of {0}"),
+    (re.compile(r"^/variants/(\w+)/axis1$"), "row index of {0}"),
+    (re.compile(r"^/variants/(\w+)/block(\d+)_items$"), "column names of block {1} of {0}"),
+    (
+        re.compile(r"^/variants/(\w+)/(axis\d)_level(\d+)$"),
+        "{1} MultiIndex of {0}: labels of level {2}",
+    ),
+    (
+        re.compile(r"^/variants/(\w+)/(axis\d)_label(\d+)$"),
+        "{1} MultiIndex of {0}: codes of level {2}",
+    ),
+    (
+        re.compile(r"^/variants/(\w+)/block(\d+)_items_level(\d+)$"),
+        "columns of block {1} of {0}: labels of level {2}",
+    ),
+    (
+        re.compile(r"^/variants/(\w+)/block(\d+)_items_label(\d+)$"),
+        "columns of block {1} of {0}: codes of level {2}",
+    ),
 )
 
 
@@ -505,6 +813,8 @@ def _meaning(path: str, blocks: Mapping[str, Mapping[str, Any]]) -> str:
         columns = f"{noun} {', '.join(block['columns'])}"
         if block["pickled"]:
             return f"pickled Python objects of {columns} (never unpickle)"
+        if block.get("placeholder"):
+            return f"placeholder of the empty {columns} (its shape attribute holds the shape)"
         return f"values of {columns}"
     if path in _MEANINGS:
         return _MEANINGS[path]
@@ -723,14 +1033,546 @@ def _verify_arrays(f: h5py.File, values: Mapping[str, Any], rows: int) -> None:
     _check(texts == list(VLUNICODE), f"/native/vlunicode values {texts}")
 
 
+# --- /variants: protocol-0 helpers and the checks of each key ------------------------------------
+
+_P0_NO_ARG: Final = frozenset(b"(.NtldasRbo012eu}])")
+_P0_ONE_LINE: Final = frozenset(b"ILFSVpgP")
+_P0_TWO_LINES: Final = frozenset(b"ci")
+
+
+def p0(value: Any) -> bytes:
+    """``value`` as PyTables stores a Python object in an attribute: a protocol-0 pickle. It
+    builds the expected bytes of pandas' metadata; nothing read from a file is ever unpickled."""
+    return pickle.dumps(value, protocol=0)
+
+
+def p0_opcodes(raw: bytes) -> str | None:
+    """The sorted distinct opcodes of ``raw`` when it is a complete protocol-0 pickle (text
+    opcodes only, ending at STOP), else ``None``. A tokenizer: it decodes nothing."""
+    i = 0
+    seen: set[str] = set()
+    while i < len(raw):
+        op = raw[i]
+        i += 1
+        seen.add(chr(op))
+        if op == ord("."):
+            return "".join(sorted(seen)) if i == len(raw) else None
+        if op in _P0_NO_ARG:
+            continue
+        lines = 1 if op in _P0_ONE_LINE else 2 if op in _P0_TWO_LINES else 0
+        if lines == 0:
+            return None  # a binary or unknown opcode
+        for _ in range(lines):
+            end = raw.find(b"\n", i)
+            if end < 0:
+                return None
+            i = end + 1
+    return None
+
+
+def _raw_attr(obj: Any, name: str) -> bytes | None:
+    """The bytes of a fixed-length string attribute (``None``: missing or not a string)."""
+    if name not in obj.attrs:
+        return None
+    value = obj.attrs[name]
+    if isinstance(value, np.ndarray) and value.shape == ():
+        value = value.item()
+    return bytes(value) if isinstance(value, bytes) else None
+
+
+#: Record keys of attributes whose names clash with the record's own keys.
+_ATTR_KEYS: Final = {"shape": "shape_attr"}
+
+
+def _attr_record(obj: Any, name: str) -> Any:
+    """A string attribute for ``info``: its text, or ``{"pickle", "opcodes"}`` when it holds a
+    protocol-0 pickle; ``None`` when it is missing or ``"N."`` (pickled ``None``)."""
+    raw = _raw_attr(obj, name)
+    if raw is None or raw == p0(None):
+        return None
+    opcodes = p0_opcodes(raw)
+    if opcodes is not None and raw[:1] in (b"(", b"c", b"N"):
+        return {"pickle": raw.decode("ascii"), "opcodes": opcodes}
+    return raw.decode("utf-8")
+
+
+def _is_global_pickle(obj: Any, name: str) -> bool:
+    raw = _raw_attr(obj, name)
+    opcodes = None if raw is None else p0_opcodes(raw)
+    return opcodes is not None and "c" in opcodes
+
+
+def _require(obj: Any, name: str, expected: bytes) -> None:
+    raw = _raw_attr(obj, name)
+    _check(raw == expected, f"{obj.name}@{name} is {raw!r}, not {expected!r}")
+
+
+def _names(dset: h5py.Dataset) -> list[str]:
+    return [_text(v) for v in dset[...]]
+
+
+def _multi_labels(group: h5py.Group, prefix: str) -> list[list[str]]:
+    """The labels of a MultiIndex pandas wrote as ``<prefix>_levelL``/``<prefix>_labelL``:
+    one list of level labels per entry (a code of -1 is an empty level)."""
+    count = int(group.attrs[f"{prefix}_nlevels"])
+    levels = [_names(group[f"{prefix}_level{k}"]) for k in range(count)]
+    codes = [group[f"{prefix}_label{k}"][...] for k in range(count)]
+    return [
+        ["" if int(c[i]) < 0 else levels[k][int(c[i])] for k, c in enumerate(codes)]
+        for i in range(len(codes[0]))
+    ]
+
+
+def _labels(group: h5py.Group, prefix: str) -> list[Any]:
+    if _attr_text(group, f"{prefix}_variety") == "multi":
+        return list(_multi_labels(group, prefix))
+    return list(_names(group[prefix]))
+
+
+def _index_record(group: h5py.Group) -> dict[str, Any]:
+    """axis1 of a fixed frame as pandas wrote it."""
+    if _attr_text(group, "axis1_variety") == "multi":
+        levels = []
+        for k in range(int(group.attrs["axis1_nlevels"])):
+            level = group[f"axis1_level{k}"]
+            levels.append(
+                {
+                    "path": level.name,
+                    "codes": group[f"axis1_label{k}"].name,
+                    "name": _attr_record(level, "name"),
+                    "kind": _attr_record(level, "kind"),
+                    "hdf5_type": describe_type(level.id.get_type()),
+                    "codes_hdf5_type": describe_type(group[f"axis1_label{k}"].id.get_type()),
+                    "shape": [int(s) for s in level.shape],
+                }
+            )
+        return {"variety": "multi", "levels": levels}
+    axis1 = group["axis1"]
+    return {
+        "variety": "regular",
+        "path": axis1.name,
+        "hdf5_type": describe_type(axis1.id.get_type()),
+        "shape": [int(s) for s in axis1.shape],
+        **{
+            _ATTR_KEYS.get(name, name): _attr_record(axis1, name)
+            for name in ("kind", "name", "tz", "index_class", "freq", "value_type", "shape")
+            if name in axis1.attrs
+        },
+    }
+
+
+def _fixed_frame(f: h5py.File, key: str) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """A fixed-format frame as pandas wrote it, and its blocks for ``_meaning``."""
+    group = f[key]
+    _check(_attr_text(group, "pandas_type") == "frame", f"{key} pandas_type")
+    _check(int(group.attrs["ndim"]) == 2, f"{key} ndim")
+    blocks: list[dict[str, Any]] = []
+    meanings: dict[str, dict[str, Any]] = {}
+    for k in range(int(group.attrs["nblocks"])):
+        values = group[f"block{k}_values"]
+        items = _labels(group, f"block{k}_items")
+        block = {
+            "path": values.name,
+            "items": items,
+            "shape": [int(s) for s in values.shape],
+            "hdf5_type": describe_type(values.id.get_type()),
+            **{
+                _ATTR_KEYS.get(name, name): _attr_record(values, name)
+                for name in ("value_type", "tz", "shape")
+                if name in values.attrs
+            },
+            "transposed": int(values.attrs["transposed"]),
+        }
+        blocks.append(block)
+        meanings[values.name] = {
+            "columns": [i if isinstance(i, str) else "/".join(i) for i in items],
+            "pickled": False,
+            "placeholder": "shape" in values.attrs,
+        }
+    record = {
+        "pandas_type": "frame",
+        "format": "fixed",
+        "columns": _labels(group, "axis0"),
+        "index": _index_record(group),
+        "blocks": blocks,
+    }
+    return record, meanings
+
+
+def _column_of(record: Mapping[str, Any]) -> dict[Any, tuple[str, int]]:
+    """Column label (a tuple for MultiIndex columns) -> (block values path, position)."""
+    found: dict[Any, tuple[str, int]] = {}
+    for block in record["blocks"]:
+        for j, item in enumerate(block["items"]):
+            label = item if isinstance(item, str) else tuple(item)
+            _check(label not in found, f"{block['path']}: column {item} stored twice")
+            found[label] = (block["path"], j)
+    return found
+
+
+def _check_columns(
+    f: h5py.File, record: Mapping[str, Any], expected: Mapping[Any, Any], rows: int
+) -> None:
+    columns = _column_of(record)
+    _check(set(columns) == set(expected), f"columns {sorted(columns)}")
+    for label, want in expected.items():
+        path, j = columns[label]
+        data = f[path][...]
+        _check(data.shape[0] == rows and data.dtype == want.dtype, f"{path} {data.dtype}")
+        _check(np.array_equal(data[:, j], want), f"{path} column {j} ({label}) values")
+
+
+def _verify_tz_fixed(
+    f: h5py.File, values: Mapping[str, Any], rows: int
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    key = "/variants/tz_fixed"
+    record, meanings = _fixed_frame(f, key)
+    _check(record["columns"] == list(TZ_FIXED_COLUMNS), f"{key} columns {record['columns']}")
+    expected = {
+        "a": values["a"],
+        "b": values["b"],
+        "b2": values["b2"],
+        "c": values["c"],
+        "t_utc": values["t_us"],
+        "t_naive": values["t_us"],
+        "d": values["d_us"],
+    }
+    _check_columns(f, record, expected, rows)
+    columns = _column_of(record)
+    _check(columns["b"][0] == columns["b2"][0], f"{key}: b and b2 are not one block")
+    blocks = {b["path"]: b for b in record["blocks"]}
+    shared = blocks[columns["b"][0]]
+    _check(shared["items"] == ["b", "b2"] and shared["shape"] == [rows, 2], f"{key} b, b2")
+    utc, naive, delta = (blocks[columns[c][0]] for c in ("t_utc", "t_naive", "d"))
+    _check(utc["value_type"] == naive["value_type"] == "datetime64[us]", f"{key} time unit")
+    _check(delta["value_type"] == "timedelta64[us]", f"{key} timedelta unit")
+    _check(_is_global_pickle(f[utc["path"]], "tz"), f"{key}: t_utc's zone is not a pickle")
+    _check("tz" not in naive, f"{key}: t_naive has a zone")
+    axis1 = f[f"{key}/axis1"]
+    _check(np.array_equal(axis1[...], values["index_us"]), f"{key} index values")
+    _check(record["index"]["kind"] == "datetime64[us]", f"{key} index kind")
+    _check(record["index"]["tz"] == INDEX_ZONE, f"{key}: the index zone is not plain text")
+    _check(record["index"]["index_class"] == "datetime", f"{key} index_class")
+    _check(_is_global_pickle(axis1, "freq"), f"{key}: the index frequency is not a pickle")
+    record.update(
+        {
+            "rows": rows,
+            "shared_block": shared["path"],
+            "index_zone": INDEX_ZONE,
+            "dst_row": DST_ROW,
+            "zones": {
+                "index": "plain text (axis1@tz)",
+                "t_utc": "pickled datetime.timezone.utc (a GLOBAL): shown as UTC with a note",
+            },
+        }
+    )
+    return record, meanings
+
+
+def _table_fields(dset: h5py.Dataset) -> dict[str, Any]:
+    ftype = dset.id.get_type()
+    return {name: describe_type(_member(ftype, name)) for name in dset.dtype.names or ()}
+
+
+def _verify_blocks_table(f: h5py.File, values: Mapping[str, Any], rows: int) -> dict[str, Any]:
+    key = "/variants/blocks_table"
+    group = f[key]
+    _check(_attr_text(group, "pandas_type") == "frame_table", f"{key} pandas_type")
+    dset = group["table"]
+    fields = [f"values_block_{k}" for k in range(len(BLOCKS_TABLE_BLOCKS))]
+    _check(list(dset.dtype.names or ()) == ["index", *fields], f"{key}/table {dset.dtype}")
+    _require(group, "non_index_axes", p0([(1, list(BLOCKS_TABLE_COLUMNS))]))
+    _require(group, "values_cols", p0(fields))
+    _require(group, "data_columns", p0([]))
+    _require(group, "index_cols", p0([(0, "index")]))
+    _check(_is_global_pickle(group, "info"), f"{key}@info holds no GLOBAL (the frequency)")
+    _check(int(dset.attrs["NROWS"]) == rows, f"{key}/table NROWS")
+    _check(_attr_text(dset, "index_kind") == "datetime64[us]", f"{key}/table index_kind")
+    data = dset[...]
+    _check(np.array_equal(data["index"], values["naive_index_us"]), f"{key} index values")
+    expected = {
+        "a": values["a"],
+        "b": values["b"],
+        "b2": values["b2"],
+        "c": values["c"],
+        "t_naive": values["t_us"],
+        "d": values["d_us"],
+        "s": values["s"].astype("S"),
+    }
+    blocks: dict[str, Any] = {}
+    for field, columns in zip(fields, BLOCKS_TABLE_BLOCKS, strict=True):
+        _require(dset, f"{field}_kind", p0(list(columns)))
+        stored = data[field]
+        _check(stored.shape == (rows, len(columns)), f"{key} {field} shape {stored.shape}")
+        for j, column in enumerate(columns):
+            _check(np.array_equal(stored[:, j], expected[column]), f"{key} {field}[{j}]")
+        blocks[field] = {
+            "columns": list(columns),
+            "dtype": _attr_text(dset, f"{field}_dtype"),
+            "meta": _attr_record(dset, f"{field}_meta"),
+            "hdf5_type": describe_type(_member(dset.id.get_type(), field)),
+        }
+    _check(blocks["values_block_1"]["columns"] == ["b", "b2"], f"{key}: values_block_1")
+    _check(blocks["values_block_3"]["dtype"] == "datetime64[us]", f"{key}: t_naive unit")
+    _check(blocks["values_block_4"]["dtype"] == "timedelta64[us]", f"{key}: d unit")
+    _check(blocks["values_block_5"]["meta"] == "str", f"{key}: s meta")
+    return {
+        "pandas_type": "frame_table",
+        "format": "table",
+        "rows": rows,
+        "columns": list(BLOCKS_TABLE_COLUMNS),
+        "table": dset.name,
+        "fields": _table_fields(dset),
+        "index": {"field": "index", "kind": "datetime64[us]", "zone": None},
+        "values_blocks": blocks,
+        "data_columns": [],
+    }
+
+
+def _verify_cat_table(f: h5py.File, values: Mapping[str, Any], rows: int) -> dict[str, Any]:
+    key = "/variants/cat_table"
+    group = f[key]
+    _check(_attr_text(group, "pandas_type") == "frame_table", f"{key} pandas_type")
+    _require(group, "data_columns", p0(list(CAT_TABLE_COLUMNS)))
+    _require(group, "values_cols", p0(list(CAT_TABLE_COLUMNS)))
+    dset = group["table"]
+    _check(list(dset.dtype.names or ()) == ["index", *CAT_TABLE_COLUMNS], f"{key} {dset.dtype}")
+    data = dset[...]
+    _check(np.array_equal(data["index"], np.arange(rows)), f"{key} index")
+    _check(np.array_equal(data["a"], values["a"]), f"{key} a")
+    _check(data["cat"].dtype == np.dtype("i1"), f"{key} cat codes {data['cat'].dtype}")
+    _check(np.array_equal(data["cat"], values["cat_codes"]), f"{key} cat codes")
+    _check(_attr_text(dset, "cat_meta") == "category", f"{key} cat_meta")
+    _check(_raw_attr(dset, "a_meta") == p0(None), f"{key} a_meta")
+    _check(_attr_text(dset, "index_kind") == "integer", f"{key} index_kind")
+    meta = f[CATEGORY_META_KEY]
+    _check(_attr_text(meta, "pandas_type") == "series_table", f"{CATEGORY_META_KEY} pandas_type")
+    labels = meta["table"][...]
+    _check(list(labels.dtype.names or ()) == ["index", "values"], f"{CATEGORY_META_KEY} table")
+    _check(
+        [_text(v) for v in labels["values"]] == list(CATEGORIES),
+        f"{CATEGORY_META_KEY} labels {labels['values']}",
+    )
+    return {
+        "pandas_type": "frame_table",
+        "format": "table",
+        "rows": rows,
+        "columns": list(CAT_TABLE_COLUMNS),
+        "table": dset.name,
+        "fields": _table_fields(dset),
+        "index": {"field": "index", "kind": "integer"},
+        "data_columns": list(CAT_TABLE_COLUMNS),
+        "categorical": {
+            "column": "cat",
+            "codes": "int8",
+            "categories": list(CATEGORIES),
+            "labels": f"{CATEGORY_META_KEY}/table",
+            "labels_field": "values",
+            "labels_hdf5_type": describe_type(_member(meta["table"].id.get_type(), "values")),
+        },
+    }
+
+
+def _verify_strindex_fixed(
+    f: h5py.File, values: Mapping[str, Any], rows: int
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    key = "/variants/strindex_fixed"
+    record, meanings = _fixed_frame(f, key)
+    _check(record["columns"] == ["v"], f"{key} columns")
+    _check_columns(f, record, {"v": values["v"]}, rows)
+    axis1 = f[f"{key}/axis1"]
+    raw = list(axis1[...])
+    _check(raw == [str(s).encode("utf-8") for s in values["strindex"]], f"{key} index bytes")
+    _check(record["index"]["kind"] == "string", f"{key} index kind")
+    _check(record["index"]["name"] == STRINDEX_NAME, f"{key} index name")
+    _check(_attr_text(f[key], "encoding") == "UTF-8", f"{key} encoding")
+    record.update({"rows": rows, "unicode_label": {"row": 1, "text": STRINDEX_UNICODE}})
+    return record, meanings
+
+
+def _verify_series_table(f: h5py.File, values: Mapping[str, Any], rows: int) -> dict[str, Any]:
+    key = "/variants/series_table"
+    group = f[key]
+    _check(_attr_text(group, "pandas_type") == "series_table", f"{key} pandas_type")
+    dset = group["table"]
+    _check(list(dset.dtype.names or ()) == ["index", SERIES_TABLE_NAME], f"{key} {dset.dtype}")
+    _require(dset, f"{SERIES_TABLE_NAME}_kind", p0([SERIES_TABLE_NAME]))
+    data = dset[...]
+    _check(np.array_equal(data["index"], np.arange(rows)), f"{key} index")
+    _check(np.array_equal(data[SERIES_TABLE_NAME], values["x"]), f"{key} values")
+    return {
+        "pandas_type": "series_table",
+        "format": "table",
+        "rows": rows,
+        "columns": [SERIES_TABLE_NAME],
+        "table": dset.name,
+        "fields": _table_fields(dset),
+        "index": {"field": "index", "kind": _attr_text(dset, "index_kind")},
+    }
+
+
+def _verify_multirow_fixed(
+    f: h5py.File, values: Mapping[str, Any], rows: int
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    key = "/variants/multirow_fixed"
+    record, meanings = _fixed_frame(f, key)
+    _check(record["columns"] == ["v", "w"], f"{key} columns")
+    _check_columns(f, record, {"v": values["multirow_v"], "w": values["multirow_w"]}, rows)
+    group = f[key]
+    _check(_attr_text(group, "axis1_variety") == "multi", f"{key} axis1_variety")
+    _check(int(group.attrs["axis1_nlevels"]) == 2, f"{key} axis1_nlevels")
+    _check(_names(group["axis1_level0"]) == list(MULTIROW_KEYS), f"{key} level 0")
+    _check(np.array_equal(group["axis1_label0"][...], values["multirow_codes"]), f"{key} codes 0")
+    _check(np.array_equal(group["axis1_level1"][...], np.arange((rows + 1) // 2)), f"{key} level 1")
+    _check(np.array_equal(group["axis1_label1"][...], values["multirow_n"]), f"{key} codes 1")
+    names = [level["name"] for level in record["index"]["levels"]]
+    _check(names == list(MULTIROW_NAMES), f"{key} level names {names}")
+    record["rows"] = rows
+    return record, meanings
+
+
+def _verify_multicol_fixed(
+    f: h5py.File, values: Mapping[str, Any], rows: int
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    key = "/variants/multicol_fixed"
+    record, meanings = _fixed_frame(f, key)
+    group = f[key]
+    _check(_attr_text(group, "axis0_variety") == "multi", f"{key} axis0_variety")
+    axis0 = record["columns"]
+    _check(axis0 == [list(c) for c in MULTI_COLUMNS], f"{key} axis0 {axis0}")
+    block_order = [item for block in record["blocks"] for item in block["items"]]
+    _check(sorted(block_order) == sorted(axis0), f"{key} block columns {block_order}")
+    _check(block_order != axis0, f"{key}: the blocks keep axis0's column order")
+    _check(len(record["blocks"]) == 2, f"{key} has {len(record['blocks'])} blocks")
+    names = [_attr_text(group[f"axis0_level{k}"], "name") for k in range(2)]
+    _check(names == list(MULTI_NAMES), f"{key} level names {names}")
+    expected = dict(zip(MULTI_COLUMNS, values["multicol"], strict=True))
+    _check_columns(f, record, expected, rows)
+    record.update(
+        {
+            "rows": rows,
+            "level_names": names,
+            "axis0_order": axis0,
+            "block_order": block_order,
+            "block_order_differs": True,
+        }
+    )
+    return record, meanings
+
+
+def _verify_empty_fixed(f: h5py.File) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    key = "/variants/empty_fixed"
+    record, meanings = _fixed_frame(f, key)
+    _check(record["columns"] == list(EMPTY_COLUMNS), f"{key} columns")
+    placeholders: dict[str, Any] = {}
+    axis1 = f[f"{key}/axis1"]
+    _check(axis1.shape == (1,), f"{key}/axis1 shape {axis1.shape}")
+    _require(axis1, "shape", p0((0,)))
+    _check(int(axis1.attrs["transposed"]) == 0, f"{key}/axis1 transposed")
+    placeholders[axis1.name] = {
+        "stored_shape": [1],
+        "hdf5_type": describe_type(axis1.id.get_type()),
+        "shape_attr": p0((0,)).decode("ascii"),
+        "stands_for": [0],
+        "value_type": _attr_text(axis1, "value_type"),
+        "kind": _attr_text(axis1, "kind"),
+        "transposed": 0,
+    }
+    value_types = dict(zip(EMPTY_COLUMNS, ("int64", "float64"), strict=True))
+    for block in record["blocks"]:
+        dset = f[block["path"]]
+        _check(dset.shape == (1, 1) and len(block["items"]) == 1, f"{dset.name} {dset.shape}")
+        _require(dset, "shape", p0((1, 0)))
+        _check(block["transposed"] == 0, f"{dset.name} transposed")
+        _check(block["value_type"] == value_types[block["items"][0]], f"{dset.name} value_type")
+        placeholders[dset.name] = {
+            "column": block["items"][0],
+            "stored_shape": [1, 1],
+            "hdf5_type": block["hdf5_type"],
+            "shape_attr": p0((1, 0)).decode("ascii"),
+            "stands_for": [1, 0],
+            "value_type": block["value_type"],
+            "transposed": 0,
+        }
+    _check(len(placeholders) == 3, f"{key} placeholders {sorted(placeholders)}")
+    record.update(
+        {
+            "rows": 0,
+            "placeholders": placeholders,
+            "note": "every value dataset is a 1-element placeholder; its 'shape' attribute (a "
+            "protocol-0 tuple) holds the real shape, (len(items), 0) with transposed = 0",
+        }
+    )
+    return record, meanings
+
+
+def _verify_variants(
+    f: h5py.File, spec: Mapping[str, Any]
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    """Every key under /variants checked against :func:`variant_values` with h5py; returns
+    the ``info["variants"]`` records and the fixed frames' blocks for ``_meaning``."""
+    values = variant_values(spec)
+    rows = int(spec["variant_rows"])
+    _check(sorted(f["/variants"]) == [k.rsplit("/", 1)[1] for k in VARIANT_KEYS], "/variants")
+    records: dict[str, Any] = {}
+    meanings: dict[str, dict[str, Any]] = {}
+    for key, result in (
+        ("/variants/tz_fixed", _verify_tz_fixed(f, values, rows)),
+        ("/variants/strindex_fixed", _verify_strindex_fixed(f, values, rows)),
+        ("/variants/multirow_fixed", _verify_multirow_fixed(f, values, rows)),
+        ("/variants/multicol_fixed", _verify_multicol_fixed(f, values, rows)),
+        ("/variants/empty_fixed", _verify_empty_fixed(f)),
+    ):
+        records[key], blocks = result
+        meanings.update(blocks)
+    records["/variants/blocks_table"] = _verify_blocks_table(f, values, rows)
+    records["/variants/cat_table"] = _verify_cat_table(f, values, rows)
+    records["/variants/series_table"] = _verify_series_table(f, values, rows)
+    for key, record in records.items():
+        record["meaning"] = _MEANINGS[key]
+    return dict(sorted(records.items())), meanings
+
+
+def _protocol0_attributes(f: h5py.File) -> dict[str, dict[str, Any]]:
+    """``"<path>@<name>"`` -> the opcodes of every string attribute holding a protocol-0
+    pickle other than ``N.`` (pickled ``None``), and whether a literal-only reader accepts
+    them by opcode (its GET rule is not checked here)."""
+    found: dict[str, dict[str, Any]] = {}
+
+    def scan(path: str, obj: Any) -> None:
+        for name in sorted(obj.attrs):
+            raw = _raw_attr(obj, name)
+            if raw is None or raw == b"N.":
+                continue
+            opcodes = p0_opcodes(raw)
+            if opcodes is None:
+                continue
+            found[f"{path}@{name}"] = {
+                "opcodes": opcodes,
+                "literal": set(opcodes) <= P0_LITERAL_OPCODES,
+                "bytes": len(raw),
+            }
+
+    scan("/", f)
+    f.visititems(lambda name, obj: scan("/" + name, obj))
+    return dict(sorted(found.items()))
+
+
 def _verify(path: Path, spec: Mapping[str, Any], report: Mapping[str, Any]) -> dict[str, Any]:
     _check(report["h5py_imported"] is False, "the child process imported h5py")
     # pandas 3.1's HDFStore.keys() also lists "/": it takes any group with a child named
     # "table" for a table-format key, and the root holds the key "/table".
-    _check(set(PANDAS_KEYS) <= set(report["keys"]), f"HDFStore keys {report['keys']}")
+    _check(set(ALL_PANDAS_GROUPS) <= set(report["keys"]), f"HDFStore keys {report['keys']}")
+    _check(
+        sorted(report["variants"]) == sorted(k.rsplit("/", 1)[1] for k in VARIANT_KEYS),
+        f"the child wrote the variants {sorted(report['variants'])}",
+    )
     rows = int(spec["rows"])
     with h5py.File(path, "r") as f:
-        _check(list(f) == ["fixed", "multi", "native", "series", "table"], f"root {list(f)}")
+        _check(
+            list(f) == ["fixed", "multi", "native", "series", "table", "variants"],
+            f"root {list(f)}",
+        )
         pytables_format = _attr_text(f, "PYTABLES_FORMAT_VERSION")
         values = frame_values(spec)
         blocks = _verify_fixed(f, values, rows)
@@ -748,20 +1590,22 @@ def _verify(path: Path, spec: Mapping[str, Any], report: Mapping[str, Any]) -> d
         native = _verify_native_table(f, values, rows)
         _verify_arrays(f, values, rows)
         del values
+        variants, variant_blocks = _verify_variants(f, spec)
         objects: dict[str, dict[str, Any]] = {"/": _describe_object(f)}
-        typed: list[str] = []
+        typed: dict[str, str] = {}
 
         def visit(name: str, obj: Any) -> None:
             objects["/" + name] = _describe_object(obj)
             if isinstance(obj, h5py.Group) and "pandas_type" in obj.attrs:
-                typed.append("/" + name)
+                typed["/" + name] = str(_attr_text(obj, "pandas_type"))
 
         f.visititems(visit)
-        _check(sorted(typed) == list(PANDAS_KEYS), f"groups with a pandas_type: {typed}")
+        _check(sorted(typed) == sorted(ALL_PANDAS_GROUPS), f"groups with a pandas_type: {typed}")
         for obj_path, entry in objects.items():
             if obj_path != "/":
-                entry["meaning"] = _meaning(obj_path, blocks)
+                entry["meaning"] = _meaning(obj_path, {**blocks, **variant_blocks})
         objects["/"]["meaning"] = "file root: an HDFStore that PyTables wrote"
+        protocol0 = _protocol0_attributes(f)
     pickled_blocks = [
         {"path": p, **{k: v for k, v in b.items() if k != "pickled"}}
         for p, b in blocks.items()
@@ -775,6 +1619,9 @@ def _verify(path: Path, spec: Mapping[str, Any], report: Mapping[str, Any]) -> d
         "fixed_blocks": blocks,
         "table": table,
         "native_table": native,
+        "variants": variants,
+        "pandas_groups": dict(sorted(typed.items())),
+        "protocol0_attributes": protocol0,
         "hdf5_types": {
             "bool": {
                 "/native/table:flag": native["members"]["flag"],
@@ -877,12 +1724,22 @@ def generate(ctx: FixtureContext) -> FixtureResult:
             )
         },
         "formulas": dict(FORMULAS),
+        "variant_formulas": dict(VARIANT_FORMULAS),
         "constants": {
             "t0_ns": T0_NS,
             "native_t0": NATIVE_T0,
             "colors": list(COLORS),
             "carray_shape": list(CARRAY_SHAPE),
             "vlarray_rows": VLARRAY_ROWS,
+            "variant_rows": VARIANT_ROWS,
+            "minute_us": MINUTE_US,
+            "index_zone": INDEX_ZONE,
+            "index_t0_us": INDEX_T0_US,
+            "dst_row": DST_ROW,
+            "naive_t0_us": NAIVE_T0_US,
+            "time_t0_us": TIME_T0_US,
+            "categories": list(CATEGORIES),
+            "strindex_unicode": STRINDEX_UNICODE,
         },
         "vlunicode": list(VLUNICODE),
         "byte_identical_across_runs": False,

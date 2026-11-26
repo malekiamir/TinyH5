@@ -96,6 +96,7 @@ from tinyh5.core.errors import (
     ObjectNotFoundError,
     ReadTooExpensiveError,
     SelectionError,
+    TableRefusedError,
     TinyH5Error,
     UnsupportedDtypeError,
     describe_exception,
@@ -326,6 +327,7 @@ ERRORS: list[TinyH5Error] = [
     NotADatasetError("/grp", "group"),
     FieldNotFoundError("z", ["x", "y"]),
     SelectionError("step must be positive"),
+    TableRefusedError("its column labels take more than 4 MB.", path="/store/key"),
 ]
 
 

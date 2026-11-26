@@ -9,12 +9,13 @@ from dataclasses import dataclass, replace
 
 import pytest
 import shiboken6
-from PySide6.QtCore import QPoint, QRect, Qt
+from PySide6.QtCore import QEvent, QPoint, QRect, Qt
 from PySide6.QtGui import (
     QAction,
     QColor,
     QGuiApplication,
     QImage,
+    QKeyEvent,
     QPainter,
     QPalette,
     QRegion,
@@ -320,6 +321,48 @@ def test_buttons_wrap_in_a_narrow_pane(qtbot: QtBot, theme: ThemeManager) -> Non
     e.resize(900, 400)  # wide: one row again, in order
     qtbot.waitUntil(lambda: len({b.y() for b in buttons}) == 1, timeout=2000)
     assert [b.x() for b in buttons] == sorted(b.x() for b in buttons)
+
+
+def test_long_names_wrap_inside_a_narrow_pane(qtbot: QtBot, theme: ThemeManager) -> None:
+    """A quoted file name of 25 characters in a failed open's title and message made the error
+    291 px wide, so the default 320 px Inspector (16 px margins) scrolled sideways (M5b wave 3
+    gate). Long runs and paths get break opportunities in the labels; the texts the state gives
+    back, its accessible texts and Copy keep them as given."""
+    name = "'bad_truncated_noopen.h5'"
+    title, message = f"Cannot open {name}", f"{name} is damaged or truncated."
+    hint = "/a_rather_long_group_name/another_long_dataset_name"
+    e = ErrorState(icons=theme.icons, theme=theme)
+    qtbot.addWidget(e)
+    e.set_presentation(
+        _presentation(
+            title=title,
+            message=message,
+            hint=hint,
+            actions=(("remove", "Close"), ("retry", "Try Again")),
+            copy_text=f"{title}\n{message}",
+        )
+    )
+    assert (e.title(), e.message(), e.hint()) == (title, message, hint)
+    assert e.accessibleName() == title
+    assert e.accessibleDescription() == f"{message} {hint}"
+    shown = [lab.text() for lab in e.findChildren(QLabel) if lab.text()]
+    assert all(t.replace("\u200b", "") in (title, message, hint) for t in shown), shown
+    assert all("\u200b" in t for t in shown), shown  # every one has a break opportunity
+    assert e.minimumSizeHint().width() <= 320 - 2 * Space.S2  # the Inspector's content width
+    e.copy()
+    assert QGuiApplication.clipboard().text() == f"{title}\n{message}"
+    # a selection copied with Ctrl+C (Cmd+C) has no break opportunity either
+    label = next(lab for lab in e.findChildren(QLabel) if lab.text().startswith("Cannot open"))
+    label.setSelection(0, len(label.text()))
+    assert "\u200b" in label.selectedText()
+    QApplication.sendEvent(
+        label,
+        QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier, "c"),
+    )
+    assert QGuiApplication.clipboard().text() == title
+    assert states.wrappable("short") == "short"
+    assert states.wrappable("a/b") == "a/\u200bb"
+    assert states.wrappable("x" * 25) == "x" * 12 + "\u200b" + "x" * 12 + "\u200b" + "x"
 
 
 def test_a_hidden_page_does_not_set_the_height_of_the_next(

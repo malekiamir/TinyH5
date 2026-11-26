@@ -4,7 +4,11 @@ Also the project settings these rules rely on: pinned dependencies and a test ti
 one test, not the whole session. Milestone 5a (contract 2.5, 8.1.3): R5's ``plane_tiles``, R6's
 image, statistics and export modules, R13's image canvas and panel, R14's ``imaging``, R15
 under ``tinyh5/ui/image/`` and the new R16, each with its positive and negative cases, and the
-mypy overrides of the image package and the 5a Qt services.
+mypy overrides of the image package and the 5a Qt services. Milestone 5b (contract 2.5, 9 W1-0-B):
+R4 in the two modules that read no values (``core/tables.py``, ``core/linkwalk.py``), R5's walk
+and table modules and functions (``core/adapters.py`` stays importable by the UI), R6's six new
+Qt-free services, R14's ``adapters`` (a ``TYPE_CHECKING`` import of ``tinyh5.core.dtypes`` is a
+violation), the new R17 (no pandas, PyTables or unpickling), and the 5b mypy overrides.
 """
 
 from __future__ import annotations
@@ -27,12 +31,17 @@ import pytest
 from tests import conftest
 from tests.architecture import (
     IMAGE_FORBIDDEN_NAMES,
+    NON_READER_RELPATHS,
     PG_FORBIDDEN_NAMES,
     PG_MODULES,
     PG_RELPATHS,
+    PICKLE_RELPATH,
     PURE_RELPATHS,
     QT_FREE_SERVICES,
     QT_MODULES,
+    UI_FORBIDDEN_CORE_MODULES,
+    UI_FORBIDDEN_CORE_NAMES,
+    UNPICKLING_MODULES,
     Violation,
     check_source,
     check_tree,
@@ -775,14 +784,16 @@ def test_r6_lists_the_documented_modules() -> None:
         "plot_types", "plot_axes", "plot_scan", "plot_jobs", "plot_cache",
         # Milestone 5a (contract 2.5, R6): image, statistics and export records and jobs
         "image_types", "image_scan", "image_jobs", "stats_types", "export_types", "export_jobs",
+        # Milestone 5b (contract 2.5, R6): search, palette, preferences and table helpers
+        "search_types", "search_scan", "fuzzy", "palette_types", "preferences", "tables",
     }  # fmt: skip
     # tasks.py imports PySide6 (TaskRegistry is a QObject), so it is not Qt-free.
     assert "tinyh5/services/tasks.py" not in QT_FREE_SERVICES
     assert "tinyh5/services/grid_service.py" not in QT_FREE_SERVICES
     # PlotService is a QObject (contract 2.2): Qt, like GridService.
     assert "tinyh5/services/plot_service.py" not in QT_FREE_SERVICES
-    # Milestone 5a's three services are QObjects (contract 2.2).
-    for name in ("image_service", "stats_service", "export_service"):
+    # Milestone 5a's three services are QObjects (contract 2.2), and so is 5b's SearchService.
+    for name in ("image_service", "stats_service", "export_service", "search_service"):
         assert f"tinyh5/services/{name}.py" not in QT_FREE_SERVICES
 
 
@@ -1513,7 +1524,8 @@ def test_r13_the_canvas_never_uses_exporters() -> None:
 # -- R14: the pure plot modules -------------------------------------------------------------
 
 IMAGING = "tinyh5/core/imaging.py"
-PURE_FILES = ["tinyh5/core/decimate.py", "tinyh5/core/stats.py", PYRAMIDFILE, IMAGING]
+ADAPTERS = "tinyh5/core/adapters.py"  # Milestone 5b (contract 2.5)
+PURE_FILES = ["tinyh5/core/decimate.py", "tinyh5/core/stats.py", PYRAMIDFILE, IMAGING, ADAPTERS]
 
 
 @pytest.mark.parametrize("relpath", PURE_FILES)
@@ -1556,14 +1568,19 @@ def test_r14_allowed_imports(relpath: str, source: str) -> None:
         "from . import filehandle",
         "import pandas",
         "if TYPE_CHECKING:\n    from tinyh5.core.slicer import FillRuns",
+        # Milestone 5b (contract 2.5, M5): an h5py module named for types only is a dependency
+        "if TYPE_CHECKING:\n    from tinyh5.core.dtypes import DtypeInfo",
         "def lazy():\n    import scipy",
         "import importlib\nimportlib.import_module('tinyh5.core.blockcache')",
     ],
 )
 def test_r14_other_imports_are_refused(relpath: str, source: str) -> None:
     violations = found(relpath, source)
-    assert [v.rule for v in violations] == ["R14"], violations
-    assert "is a pure module" in violations[0].message
+    # pandas also breaks R17 (5b rule 63: never imported under tinyh5/)
+    assert [v.rule for v in violations if v.rule != "R17"] == ["R14"], violations
+    r17 = [v.rule for v in violations if v.rule == "R17"]
+    assert r17 == (["R17"] if "pandas" in source else [])
+    assert "is a pure module" in next(v.message for v in violations if v.rule == "R14")
 
 
 @pytest.mark.parametrize("relpath", PURE_FILES)
@@ -1993,6 +2010,435 @@ def test_mypy_overrides_of_the_m5a_modules() -> None:
 def test_pure_modules_include_imaging() -> None:
     assert "tinyh5/core/imaging.py" in PURE_RELPATHS
     assert {"tinyh5/core/decimate.py", "tinyh5/core/stats.py"} < PURE_RELPATHS
+
+
+# -- Milestone 5b (contract 2.5): R4 in the non-readers, R5, R6, R14's adapters, R17 -------------
+
+TABLES = "tinyh5/core/tables.py"
+LINKWALK = "tinyh5/core/linkwalk.py"
+NON_READERS = [TABLES, LINKWALK]
+#: Value reads refused in ``core/tables.py`` and ``core/linkwalk.py`` (rule 64): the contract's
+#: negatives (``dset[...]`` in tables.py, ``h5d.DatasetID.read`` in linkwalk.py) and the other
+#: spellings of 2.5's list (``[...]``, ``read_direct``, ``.read(``, ``astype``).
+NON_READER_READS = [
+    "values = dset[...]",
+    "def rows(dset):\n    return dset[...]",
+    "out = self._dset[...]",
+    "first = group['table'][...]",
+    "values = dset.astype('f8')[0:10]",
+    "conv = dset.astype",
+    "getattr(dset, 'astype')('<i8')",
+    "from h5py import h5d\nh5d.DatasetID.read(obj, mspace, fspace, buf)",
+    "import h5py\nh5py.h5d.DatasetID.read(obj, mspace, fspace, buf)",
+    "dset.read_direct(out)",
+    "dset.id.read(mspace, fspace, buf)",
+    "obj = _open_typed(fid, b'/x', kind)\nobj.read(h5s.ALL, h5s.ALL, buf)",
+    "def f(dset_id, buf):\n    dset_id.read(h5s.ALL, h5s.ALL, buf)",
+]
+#: What the two modules may do: read attributes (``h5a``) as ``nodeinfo`` does, read values
+#: through the Slicer (the contract's positive), and index Python and NumPy objects.
+NON_READER_CLEAN = [
+    "def read_table(slicer, handle, plan, part, request):\n    return slicer.read(handle, request)",
+    "def estimate(slicer, handle, path):\n    return slicer.vlen_estimate(handle, path, None)",
+    "import h5py\naid = h5py.h5a.open(oid, b'kind')\naid.read(buf)",
+    "def text(aid, buf):\n    aid.read(buf)\n    return buf[()]",
+    "out[...] = values",
+    "out['b2'][...] = block[:, 1]",
+    "column = values[..., 0]",
+    "rows = shape[0]",
+    "kind = attrs['kind']",
+    "names = list(children)[:10]",
+    "import numpy as np\nview = np.asarray(result.values, dtype='<f8')",
+    "kind = info.dtype.kind",
+    "import h5py\ninfo = h5py.h5g.get_objinfo(gid, name, follow_link=False)",
+]
+
+
+@pytest.mark.parametrize("relpath", NON_READERS)
+@pytest.mark.parametrize("source", NON_READER_READS)
+def test_r4_the_non_readers_read_no_values(relpath: str, source: str) -> None:
+    """Rule 64 / 2.5 R4: ``core/tables.py`` reads values only through ``Slicer.read`` and
+    ``core/linkwalk.py`` reads none; any h5py value read there is refused."""
+    violations = found(relpath, source)
+    assert violations, source
+    assert {v.rule for v in violations} == {"R4"}, violations
+    assert all("slicer" in v.message.lower() for v in violations), violations
+
+
+@pytest.mark.parametrize("relpath", NON_READERS)
+@pytest.mark.parametrize("source", NON_READER_CLEAN)
+def test_r4_the_non_readers_may_read_attributes_and_use_the_slicer(
+    relpath: str, source: str
+) -> None:
+    assert rules(relpath, source) == []
+
+
+def test_r4_non_reader_rules_apply_to_those_two_modules_only() -> None:
+    """``x[...]`` and ``.astype`` stay allowed in every other module (NumPy idioms there); the
+    Slicer may read anything."""
+    assert frozenset(NON_READERS) == NON_READER_RELPATHS
+    source = "view = arr[...]\nvalues = arr.astype('f8')\n"
+    for relpath in (CORE, SLICER, "tinyh5/core/decimate.py", ADAPTERS, SERVICES, UI):
+        assert rules(relpath, source) == [], relpath
+    for relpath in NON_READERS:
+        assert [(v.line, v.rule) for v in found(relpath, source)] == [(1, "R4"), (2, "R4")]
+    (message,) = [v.message for v in found(TABLES, "values = dset[...]\n")]
+    assert message == (
+        "[...] may read h5py values, and tinyh5/core/tables.py reads none: values come through "
+        "Slicer.read (tinyh5/core/slicer.py): `dset[...]`"
+    )
+
+
+UI_TO_5B_CORE = [
+    "from tinyh5.core.linkwalk import WalkState",
+    "import tinyh5.core.linkwalk",
+    "from tinyh5.core import linkwalk as lw",
+    "from tinyh5.core.linkwalk import start_walk, walk_step",
+    "from tinyh5.core.linkwalk import LinkEvent as Event",
+    "from tinyh5.core import tables",
+    "from tinyh5.core.tables import inspect_table",
+    "from tinyh5.core.tables import read_table as rt",
+    "import importlib\nimportlib.import_module('tinyh5.core.tables')",
+    "if TYPE_CHECKING:\n    from tinyh5.core.tables import SlicerLike",
+    "def lazy():\n    from tinyh5.core.linkwalk import walk_step\n    return walk_step",
+    "from tinyh5.core import slicer\nslicer.read_table",
+]
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["from ..core.linkwalk import LinkEvent", "from ..core import tables", "from .. import core"],
+)
+def test_r5_relative_imports_of_the_5b_core_modules(source: str) -> None:
+    """Two dots from ``tinyh5/ui/models.py`` reach ``tinyh5.core``; from a nested UI package
+    they need three."""
+    expected = [] if source == "from .. import core" else ["R5"]
+    assert rules(UI, source) == expected
+    nested = source.replace("..", "...", 1)
+    assert rules("tinyh5/ui/search/pane.py", nested) == expected
+
+
+@pytest.mark.parametrize("relpath", [UI, "tinyh5/ui/search/pane.py", "tinyh5/ui/palette/popup.py"])
+@pytest.mark.parametrize("source", UI_TO_5B_CORE)
+def test_r5_the_ui_never_reaches_the_walk_or_the_table_reader(relpath: str, source: str) -> None:
+    violations = found(relpath, source)
+    assert violations, source
+    assert {v.rule for v in violations} == {"R5"}, violations
+
+
+def test_r5_lists_the_5b_names_and_modules() -> None:
+    assert {"walk_step", "start_walk", "inspect_table", "read_table"} <= UI_FORBIDDEN_CORE_NAMES
+    assert {"tinyh5.core.linkwalk", "tinyh5.core.tables"} <= UI_FORBIDDEN_CORE_MODULES
+    assert "tinyh5.core.adapters" not in UI_FORBIDDEN_CORE_MODULES
+    (function,) = found(UI, "from tinyh5.core.nodeinfo import walk_step\n")
+    assert function.message.startswith("the UI must not call core's walk_step")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from tinyh5.core.adapters import TablePlan, table_target, split_target",
+        "from tinyh5.core import adapters\ntarget = adapters.table_target('/fixed')",
+        "from ..core.adapters import TABLE_SEP, is_table_target",
+        "import tinyh5.core.adapters as ad\nnames = ad.coordinate_names('time lat lon')",
+        "from tinyh5.services.tables import column_ref, scale_ref, table_label",
+        "self.search.start(file_id, query)",
+        "self.port.walk_step()",  # an attribute of another object, not core's
+    ],
+)
+def test_r5_the_ui_may_use_the_pure_adapters(source: str) -> None:
+    """``core/adapters.py`` is pure (2.5): the UI may import its records and helpers."""
+    for relpath in (UI, "tinyh5/ui/grid/controller.py", "tinyh5/ui/center/summary.py"):
+        assert rules(relpath, source) == [], relpath
+
+
+M5B_QT_FREE = [
+    f"tinyh5/services/{name}.py"
+    for name in ("search_types", "search_scan", "fuzzy", "palette_types", "preferences", "tables")
+]
+
+
+@pytest.mark.parametrize("relpath", M5B_QT_FREE)
+def test_r6_the_m5b_services_stay_qt_free(relpath: str) -> None:
+    """Contract 2.5: the search records and scan (the worker runs them), the palette's fuzzy
+    matching and records, the preferences and the table helpers import no Qt."""
+    assert relpath in QT_FREE_SERVICES
+    assert rules(relpath, "from PySide6.QtCore import QObject\n") == ["R6"]
+    assert rules(relpath, "if TYPE_CHECKING:\n    from PySide6.QtCore import Signal\n") == ["R6"]
+    assert sorted(rules(relpath, "import pyqtgraph as pg\n")) == ["R13", "R6"]
+    clean = (
+        "from tinyh5.core.adapters import TablePlan\n"
+        "from tinyh5.services.plot_types import ColumnRef\n"
+        "from tinyh5.services.preferences import budget_bounds\n"
+    )
+    assert rules(relpath, clean) == []
+    assert rules("tinyh5/services/search_service.py", "from PySide6.QtCore import QObject\n") == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from tinyh5.core.dtypes import DtypeInfo",
+        "if TYPE_CHECKING:\n    from tinyh5.core.dtypes import DtypeInfo",
+        "import typing\nif typing.TYPE_CHECKING:\n    from tinyh5.core import dtypes",
+        "if TYPE_CHECKING:\n    from .dtypes import DtypeInfo",
+        "if TYPE_CHECKING:\n    import tinyh5.core.dtypes",
+        "import h5py",
+        "if TYPE_CHECKING:\n    from h5py import Dataset",
+        "from tinyh5.core.nodeinfo import NodeInfo",
+        "from tinyh5.core.slicer import ReadRequest",
+        "from . import tables",
+    ],
+)
+def test_r14_the_adapters_name_no_h5py_module(source: str) -> None:
+    """Contract 2.5 R14 / M5: ``core/adapters.py`` is pure, so a child's type reaches it as the
+    plain ``ChildType`` (built by ``core/tables.py``); importing ``tinyh5.core.dtypes`` (an h5py
+    module) is a violation even under ``TYPE_CHECKING``."""
+    violations = found(ADAPTERS, source)
+    assert [v.rule for v in violations] == ["R14"], violations
+    assert "is a pure module" in violations[0].message
+    assert ADAPTERS in PURE_RELPATHS
+
+
+def test_r14_the_adapters_may_use_the_pure_imports() -> None:
+    source = (
+        "from __future__ import annotations\nimport re\nfrom collections.abc import Mapping\n"
+        "from dataclasses import dataclass, field\nfrom typing import Any, Final, Literal\n"
+        "import numpy as np\nfrom tinyh5.core.errors import TinyH5Error\n"
+        "from tinyh5.core.util import MiB\nfrom .stats import ColumnStats\n"
+    )
+    assert rules(ADAPTERS, source) == []
+
+
+UNPICKLING_IMPORTS = [
+    "import pandas as pd",
+    "import pandas",
+    "from pandas import read_hdf",
+    "import pandas.io.pytables",
+    "from tables import File",
+    "import tables",
+    "import tables as tb",
+    "import pickletools",
+    "from copyreg import dispatch_table",
+    "import shelve",
+    "import marshal",
+    "from marshal import loads",
+    "import dill",
+    "import joblib",
+    "import importlib\nimportlib.import_module('pandas')",
+    "if TYPE_CHECKING:\n    import pandas as pd",
+    "def lazy():\n    import tables\n    return tables",
+]
+PICKLE_IMPORTS = [
+    "import pickle",
+    "import pickle as p",
+    "from pickle import PicklingError",
+    "import _pickle",
+    "import importlib\nimportlib.import_module('pickle')",
+]
+PICKLE_LOADS = [
+    "import pickle\nvalue = pickle.loads(raw)",
+    "import pickle\nvalue = pickle.load(f)",
+    "import pickle\nreader = pickle.Unpickler(f)",
+    "import pickle\nreader = pickle._Unpickler(f)",
+    "import pickle as p\nvalue = p.loads(raw)",
+    "import pickle\nloader = getattr(pickle, 'loads')",
+    "import _pickle\nvalue = _pickle.loads(raw)",
+]
+
+
+@pytest.mark.parametrize(
+    "relpath",
+    [ADAPTERS, TABLES, "tinyh5/services/codegen.py", "tinyh5/services/tables.py", UI, TOP, CORE],
+)
+@pytest.mark.parametrize("source", UNPICKLING_IMPORTS)
+def test_r17_pandas_tables_and_unpicklers_are_never_imported(relpath: str, source: str) -> None:
+    """Rule 63: the contract's negatives (``import pandas as pd`` in ``services/codegen.py``,
+    whose snippet is a string, and ``from tables import File`` in ``core/tables.py``) and the
+    other modules and spellings."""
+    violations = [v for v in found(relpath, source) if v.rule != "R14"]  # R14 in a pure module
+    assert [v.rule for v in violations] == ["R17"], violations
+    assert "is never imported under tinyh5/" in violations[0].message
+
+
+@pytest.mark.parametrize("relpath", [ADAPTERS, CORE, SERVICES, "tinyh5/services/worker_client.py"])
+@pytest.mark.parametrize("source", PICKLE_IMPORTS)
+def test_r17_pickle_is_imported_by_the_worker_only(relpath: str, source: str) -> None:
+    violations = [v for v in found(relpath, source) if v.rule != "R14"]
+    assert [v.rule for v in violations] == ["R17"], violations
+    assert f"is imported only by {PICKLE_RELPATH}" in violations[0].message
+    assert rules(PICKLE_RELPATH, source) == []
+
+
+def test_r17_the_worker_may_import_pickle_for_its_exception_types() -> None:
+    """The contract's positive: ``import pickle`` + ``pickle.PicklingError`` in
+    ``services/worker_main.py`` (sends that cannot be pickled)."""
+    source = (
+        "import pickle\n\ndef send(conn, msg):\n    try:\n        conn.send(msg)\n"
+        "    except (pickle.PicklingError, TypeError):\n        pass\n"
+        "data = pickle.dumps(1, protocol=pickle.HIGHEST_PROTOCOL)\n"
+    )
+    assert rules(PICKLE_RELPATH, source) == []
+
+
+@pytest.mark.parametrize("relpath", [PICKLE_RELPATH, ADAPTERS, SERVICES, UI])
+@pytest.mark.parametrize("source", PICKLE_LOADS)
+def test_r17_pickle_loaders_are_never_referenced(relpath: str, source: str) -> None:
+    """The contract's negative ``pickle.loads(raw)`` in ``core/adapters.py``, and every loader
+    everywhere, the worker included."""
+    violations = [v for v in found(relpath, source) if v.rule == "R17"]
+    loaders = [v for v in violations if "unpickles" in v.message]
+    assert loaders, (relpath, source, violations)
+    assert all(v.line == len(source.splitlines()) for v in loaders), loaders
+    assert {v.rule for v in found(relpath, source)} <= {"R17", "R14"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "import numpy as np\nvalues = np.load(f, allow_pickle=True)",
+        "import numpy as np\nnp.lib.format.read_array(f, allow_pickle=True)",
+    ],
+)
+@pytest.mark.parametrize("relpath", [ADAPTERS, CORE, SERVICES, EXPORT_JOBS, UI, TOP])
+def test_r17_allow_pickle_true_is_refused_anywhere(relpath: str, source: str) -> None:
+    """The contract's negative ``np.load(f, allow_pickle=True)`` anywhere (also R16)."""
+    violations = found(relpath, source)
+    r17 = [v for v in violations if v.rule == "R17"]
+    assert len(r17) == 1, violations
+    assert r17[0].message.startswith("allow_pickle= lets NumPy unpickle object arrays")
+    assert {v.rule for v in violations} <= {"R14", "R16", "R17"}
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "x = reader(f, allow_pickle=flag)",
+        "x = reader(f, allow_pickle=1)",
+        "x = reader(f, allow_pickle=not strict)",
+    ],
+)
+def test_r17_allow_pickle_must_be_the_constant_false(source: str) -> None:
+    assert rules(SERVICES, source) == ["R17"]
+    assert rules(SERVICES, "x = reader(f, allow_pickle=False)") == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from tinyh5.core import tables",
+        "from tinyh5.core.tables import inspect_table, read_table",
+        "from . import tables",
+        "from .tables import table_node_info",
+        "import tinyh5.services.tables as tables",
+        "from tinyh5.services.tables import pandas_snippet",
+        "SNIPPET = 'import pandas as pd\\ndf = pd.read_hdf(path, key)'",
+        "kind = 'pickled'\nnote = 'pickle.loads is never called'",
+        "import json\nstate = json.loads(text)",
+        "import multiprocessing\nctx = multiprocessing.get_context('spawn')",
+        "self.loads(raw)",
+        "value = cache.load(key)",
+        "import numpy as np\nvalues = np.frombuffer(raw, dtype='<f8')",
+    ],
+)
+def test_r17_allowed_sources(source: str) -> None:
+    """TinyH5's own ``tables`` modules, snippets that name pandas as text, and other ``load``
+    methods are not unpickling."""
+    for relpath in ("tinyh5/core/slicer.py", "tinyh5/services/grid_jobs.py", "tinyh5/core/x.py"):
+        assert "R17" not in rules(relpath, source), (relpath, source)
+
+
+@pytest.mark.parametrize("relpath", ["tests/test_x.py", "scripts/fixturegen/pandas_store.py"])
+def test_r17_applies_under_tinyh5_only(relpath: str) -> None:
+    """The fixtures' pandas child and the tests may import pandas and pickle (13 L-9)."""
+    source = "import pandas as pd\nimport pickle\nvalue = pickle.loads(raw)\n"
+    assert rules(relpath, source) == []
+
+
+def test_r17_lists_the_documented_modules() -> None:
+    expected = {"pandas", "tables", "pickletools", "copyreg", "shelve", "marshal", "dill", "joblib"}
+    assert frozenset(expected) == UNPICKLING_MODULES
+    assert PICKLE_RELPATH == "tinyh5/services/worker_main.py"
+
+
+def test_m5b_rules_on_a_synthetic_package(tmp_path: Path) -> None:
+    """R4, R5, R6, R14 and R17 of Milestone 5b through check_tree (relative imports resolved
+    per file): each module's first violation, by line."""
+    files = {
+        "tinyh5/__init__.py": "",
+        "tinyh5/core/__init__.py": "",
+        "tinyh5/core/adapters.py": (
+            "from typing import TYPE_CHECKING\nimport numpy as np\nif TYPE_CHECKING:\n"
+            "    from .dtypes import DtypeInfo\n\ndef decode(raw):\n    import pickle\n"
+            "    return pickle.loads(raw)\n"
+        ),
+        "tinyh5/core/tables.py": (
+            "from tables import File\nfrom .adapters import decode\n\n"
+            "def read(slicer, handle, request, dset):\n    rows = dset[...]\n"
+            "    return slicer.read(handle, request)\n"
+        ),
+        "tinyh5/core/linkwalk.py": (
+            "import h5py\nfrom h5py import h5d\n\ndef walk(obj, aid, buf):\n"
+            "    aid.read(buf)\n    h5d.DatasetID.read(obj, 0, 0, buf)\n"
+        ),
+        "tinyh5/services/__init__.py": "",
+        "tinyh5/services/fuzzy.py": "from PySide6.QtCore import QTimer\n",
+        "tinyh5/services/codegen.py": "import pandas as pd\nSNIPPET = 'import pandas as pd'\n",
+        "tinyh5/services/worker_main.py": (
+            "import pickle\nERRORS = (pickle.PicklingError, TypeError)\n"
+        ),
+        "tinyh5/services/tables.py": "from tinyh5.core.adapters import TablePlan\n",
+        "tinyh5/ui/__init__.py": "",
+        "tinyh5/ui/search/pane.py": (
+            "from tinyh5.core.adapters import table_target\nfrom tinyh5.core import linkwalk\n"
+        ),
+        "tinyh5/ui/palette/sources.py": "import numpy as np\nnp.load(f, allow_pickle=True)\n",
+    }
+    for relpath, content in files.items():
+        _write(tmp_path, relpath, content)
+    summary = [(v.path, v.line, v.rule) for v in check_tree(tmp_path)]
+    assert summary == [
+        ("tinyh5/core/adapters.py", 4, "R14"),
+        ("tinyh5/core/adapters.py", 7, "R17"),  # pickle is the standard library's: R14 allows it
+        ("tinyh5/core/adapters.py", 8, "R17"),
+        ("tinyh5/core/linkwalk.py", 6, "R4"),
+        ("tinyh5/core/tables.py", 1, "R17"),
+        ("tinyh5/core/tables.py", 5, "R4"),
+        ("tinyh5/services/codegen.py", 1, "R17"),
+        ("tinyh5/services/fuzzy.py", 1, "R6"),
+        ("tinyh5/ui/palette/sources.py", 2, "R16"),
+        ("tinyh5/ui/palette/sources.py", 2, "R17"),
+        ("tinyh5/ui/search/pane.py", 2, "R5"),
+    ]
+
+
+def test_mypy_overrides_of_the_m5b_modules() -> None:
+    """Contract 2.5: ``tinyh5.services.search_service`` (a QObject) joins the Qt-services
+    relaxations; ``tinyh5.ui.search.*``, ``tinyh5.ui.palette.*`` and ``tinyh5.ui.settings.*`` get
+    the UI's (no ``disallow_subclassing_any`` change: no pyqtgraph there); the six Qt-free 5b
+    services stay fully strict (no override names them)."""
+    options = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text("utf-8"))
+    qt_services = _override(options, "tinyh5.services.plot_service")
+    assert _override(options, "tinyh5.services.search_service") is qt_services
+    ui = _override(options, "tinyh5.ui.*")
+    for package in ("search", "palette", "settings"):
+        section = _override(options, f"tinyh5.ui.{package}.*")
+        assert section is ui, package
+        assert "disallow_subclassing_any" not in section
+    named = {
+        module
+        for section in options["tool"]["mypy"]["overrides"]
+        for module in (
+            [section["module"]] if isinstance(section["module"], str) else section["module"]
+        )
+    }
+    for relpath in M5B_QT_FREE:
+        assert module_name(relpath) not in named, relpath
+
+
+def test_pure_modules_include_the_adapters() -> None:
+    assert ADAPTERS in PURE_RELPATHS
+    assert {"tinyh5/core/decimate.py", "tinyh5/core/stats.py", IMAGING} < PURE_RELPATHS
 
 
 # -- run time: importing the Qt-free services modules loads no Qt -------------------------------

@@ -151,6 +151,12 @@ GOLDEN: Mapping[str, Mapping[str, str]] = {
         "/netcdf/temperature": "xy",
         "/netcdf/time": "xy",
         "/netcdf/time_bnds": "xy",
+        "/netcdf_dsg/lat": "xy",
+        "/netcdf_dsg/lon": "xy",
+        "/netcdf_dsg/obs": "xy",
+        "/netcdf_dsg/pressure": "xy",
+        "/netcdf_dsg/temperature": "xy",
+        "/netcdf_dsg/time": "xy",
         "/shapes/compound_2d": "xy*2,text",
         "/shapes/five_d": "xy",
         "/shapes/null_f4": "xy",
@@ -285,6 +291,79 @@ GOLDEN: Mapping[str, Mapping[str, str]] = {
         "/table/_i_table/when/sortedLR": "xy",
         "/table/_i_table/when/zbounds": "xy",
         "/table/table": "xy*5,text",
+        # Milestone 5b's /variants (before the table adapters)
+        "/variants/blocks_table/table": "xy,array*6",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/abounds": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/bounds": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/indices": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/indicesLR": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/mbounds": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/mranges": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/ranges": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/sorted": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/sortedLR": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/index/zbounds": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/abounds": "text",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/bounds": "text",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/indices": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/indicesLR": "xy",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/mbounds": "text",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/mranges": "text",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/ranges": "text",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/sorted": "text",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/sortedLR": "text",
+        "/variants/cat_table/meta/cat/meta/_i_table/values/zbounds": "text",
+        "/variants/cat_table/meta/cat/meta/table": "xy,text",
+        "/variants/cat_table/table": "xy*3",
+        "/variants/empty_fixed/axis0": "text",
+        "/variants/empty_fixed/axis1": "xy",
+        "/variants/empty_fixed/block0_items": "text",
+        "/variants/empty_fixed/block0_values": "xy",
+        "/variants/empty_fixed/block1_items": "text",
+        "/variants/empty_fixed/block1_values": "xy",
+        "/variants/multicol_fixed/axis0_label0": "xy",
+        "/variants/multicol_fixed/axis0_label1": "xy",
+        "/variants/multicol_fixed/axis0_level0": "text",
+        "/variants/multicol_fixed/axis0_level1": "text",
+        "/variants/multicol_fixed/axis1": "xy",
+        "/variants/multicol_fixed/block0_items_label0": "xy",
+        "/variants/multicol_fixed/block0_items_label1": "xy",
+        "/variants/multicol_fixed/block0_items_level0": "text",
+        "/variants/multicol_fixed/block0_items_level1": "text",
+        "/variants/multicol_fixed/block0_values": "xy",
+        "/variants/multicol_fixed/block1_items_label0": "xy",
+        "/variants/multicol_fixed/block1_items_label1": "xy",
+        "/variants/multicol_fixed/block1_items_level0": "text",
+        "/variants/multicol_fixed/block1_items_level1": "text",
+        "/variants/multicol_fixed/block1_values": "xy",
+        "/variants/multirow_fixed/axis0": "text",
+        "/variants/multirow_fixed/axis1_label0": "xy",
+        "/variants/multirow_fixed/axis1_label1": "xy",
+        "/variants/multirow_fixed/axis1_level0": "text",
+        "/variants/multirow_fixed/axis1_level1": "xy",
+        "/variants/multirow_fixed/block0_items": "text",
+        "/variants/multirow_fixed/block0_values": "xy",
+        "/variants/multirow_fixed/block1_items": "text",
+        "/variants/multirow_fixed/block1_values": "xy",
+        "/variants/series_table/table": "xy*2",
+        "/variants/strindex_fixed/axis0": "text",
+        "/variants/strindex_fixed/axis1": "text",
+        "/variants/strindex_fixed/block0_items": "text",
+        "/variants/strindex_fixed/block0_values": "xy",
+        "/variants/tz_fixed/axis0": "text",
+        "/variants/tz_fixed/axis1": "xy",
+        "/variants/tz_fixed/block0_items": "text",
+        "/variants/tz_fixed/block0_values": "xy",
+        "/variants/tz_fixed/block1_items": "text",
+        "/variants/tz_fixed/block1_values": "xy",
+        "/variants/tz_fixed/block2_items": "text",
+        "/variants/tz_fixed/block2_values": "xy",
+        "/variants/tz_fixed/block3_items": "text",
+        "/variants/tz_fixed/block3_values": "xy",
+        "/variants/tz_fixed/block4_items": "text",
+        "/variants/tz_fixed/block4_values": "xy",
+        "/variants/tz_fixed/block5_items": "text",
+        "/variants/tz_fixed/block5_values": "xy",
     },
     "mat73.mat": {
         "/x": "xy",
@@ -422,8 +501,8 @@ FIXTURE_OF: Mapping[str, str] = {
     "bad_base.h5": "bad",
     "bad_filter.h5": "bad",
 }
-#: The 228 datasets UX2 counted (227 then; ``/series_1e9`` is new): every file but the
-#: duplicate VDS sources, wide_group and the bad files.
+#: The 228 datasets UX2 counted (227 then; ``/series_1e9`` is new; 306 since Milestone 5b's
+#: fixture variants): every file but the duplicate VDS sources, wide_group and the bad files.
 UX2_FILES = (
     "zoo.h5",
     "big_table.h5",
@@ -629,9 +708,11 @@ def test_plottable_and_x_capable_golden(
 def test_dataset_states_of_the_ci_fixtures(
     fixtures: FixtureStore, slicer: Slicer, budget: MemoryBudget
 ) -> None:
-    """UX2's count again, with ``/series_1e9``: of 228 datasets 119 are plottable and 109
-    need an empty state (61 zero-size, 15 scalar, 1 null, 32 without a plottable column).
-    (UX2's text says 62 zero-size; its own breakdown sums to 61.)"""
+    """UX2's count again, with ``/series_1e9`` and Milestone 5b's fixture objects (zoo.h5's
+    /netcdf_dsg, pandas_store.h5's /variants: 78 datasets, 38 plottable, 16 zero-size, 24
+    without a plottable column): of 306 datasets 157 are plottable and 149 need an empty state
+    (77 zero-size, 15 scalar, 1 null, 56 without a plottable column). (UX2's text says 62
+    zero-size; its own breakdown sums to 61.)"""
     states: dict[str, list[str]] = {}
     for filename in UX2_FILES:
         path = fixtures.path(FIXTURE_OF[filename], filename)
@@ -651,14 +732,14 @@ def test_dataset_states_of_the_ci_fixtures(
                 states.setdefault(state, []).append(f"{filename}:{dataset}")
     counts = {state: len(paths) for state, paths in states.items()}
     assert counts == {
-        "plottable": 119,
-        "zero-size": 61,
+        "plottable": 157,
+        "zero-size": 77,
         "scalar": 15,
         "null": 1,
-        "no numeric": 32,
+        "no numeric": 56,
     }
     assert "huge_sparse.h5:/series_1e9" in states["plottable"]
-    assert sum(counts.values()) == 228
+    assert sum(counts.values()) == 306
 
 
 def test_kind_table_of_5_1(fixtures: FixtureStore, slicer: Slicer, budget: MemoryBudget) -> None:
@@ -675,8 +756,8 @@ def test_kind_table_of_5_1(fixtures: FixtureStore, slicer: Slicer, budget: Memor
             for dataset in dataset_paths(path):
                 for spec in specs_of(handle, slicer, dataset)[1]:
                     seen.setdefault(spec.kind, spec)
-    assert set(KIND_TABLE) - set(seen) == {"pandas_timedelta", "unsupported"}
-    seen["pandas_timedelta"] = synthetic("pandas_timedelta", "<i8", time_unit="ns")
+    # pandas_store.h5's /variants/tz_fixed has a timedelta block since Milestone 5b
+    assert set(KIND_TABLE) - set(seen) == {"unsupported"}
     seen["unsupported"] = synthetic("unsupported", None)
     for kind, (reason, x) in KIND_TABLE.items():
         spec = seen[kind]

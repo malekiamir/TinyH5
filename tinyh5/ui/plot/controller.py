@@ -89,6 +89,7 @@ from tinyh5.core.util import fmt_bytes
 from tinyh5.services import plot_axes as pa
 from tinyh5.services.cells import NumberFormat
 from tinyh5.services.colspec import ColumnSpec
+from tinyh5.services.describe import display_path, display_text
 from tinyh5.services.errorinfo import ErrorInfo
 from tinyh5.services.plot_axes import ROW_AXIS, AxisSpec
 from tinyh5.services.plot_types import (
@@ -1114,9 +1115,12 @@ class PlotController(QObject):
 
     def _label(self, col: _Column) -> str:
         """5.3: the column's label; a series of another dataset is named by its path relative
-        to the plotted dataset's group."""
+        to the plotted dataset's group. A ref carrying an adapter's column name (5b: a pandas
+        table's column, read from its source dataset) is named by it."""
         info = col.info
         columns = (info.column,) if info is not None else None
+        if col.ref.name is not None:
+            return col.ref.label(columns)
         path = normalize_path(col.ref.path)
         if self._path and path != self._path:
             group = posixpath.dirname(self._path) or "/"
@@ -1484,7 +1488,8 @@ class PlotController(QObject):
         self._request_view()
 
     def _crash_notice(self, err: ErrorInfo) -> None:
-        name = posixpath.basename(self._path) or "/"
+        # a table target is named by its group (5b rule 64: no NUL in a text)
+        name = display_text(posixpath.basename(display_path(self._path)) or "/")
         self._notice(
             NOTICE_WORKER_CRASHED,
             f"The background worker stopped while scanning '{name}'. The plot stays approximate.",

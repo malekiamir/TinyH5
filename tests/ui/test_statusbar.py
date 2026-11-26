@@ -8,8 +8,8 @@ from dataclasses import dataclass
 
 import pytest
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QPalette
-from PySide6.QtWidgets import QMainWindow
+from PySide6.QtGui import QAction, QPalette, QStatusTipEvent
+from PySide6.QtWidgets import QApplication, QMainWindow
 from pytestqt.qtbot import QtBot
 
 from tests.ui.conftest import IconsTheme
@@ -184,6 +184,58 @@ def test_notice_survives_its_action_being_deleted(qtbot: QtBot, sb: Bar) -> None
     assert triggered == []
     bar.show_notice(WORKER_NOTICE, severity="warning", persistent=True)
     assert bar.notice_button() is None
+
+
+def _hover_tip(sb: Bar, tip: str) -> None:
+    """What hovering a widget with a status tip does: ``QMainWindow`` gets the
+    ``QStatusTipEvent`` and shows ``tip`` with ``showMessage`` ("" when the pointer leaves)."""
+    QApplication.sendEvent(sb.window, QStatusTipEvent(tip))
+
+
+@pytest.mark.parametrize("tip_first", [False, True], ids=["notice-first", "tip-first"])
+def test_a_shown_notice_keeps_the_message_area_from_hover_tips(sb: Bar, tip_first: bool) -> None:
+    """A hover status tip never hides a notice, whichever comes first (a tip that arrived
+    just after a fast export's notice used to hide it until the pointer moved; one that
+    arrived just before was painted under it). With no notice shown the tips show."""
+    bar = sb.bar
+    _hover_tip(sb, "Open... (⌘O)")
+    assert bar.currentMessage() == "Open... (⌘O)"  # no notice: the tip shows
+    if not tip_first:
+        _hover_tip(sb, "")
+    bar.show_notice("Exported 0 rows to '8.csv' (12 B).")
+    if not tip_first:
+        _hover_tip(sb, "Open... (⌘O)")
+    assert bar.notice_text() == "Exported 0 rows to '8.csv' (12 B)."
+    assert bar.currentMessage() == ""
+    _hover_tip(sb, "")
+    _hover_tip(sb, "Save... (⌘S)")
+    assert bar.notice_text() == "Exported 0 rows to '8.csv' (12 B)."
+    assert bar.currentMessage() == ""
+    bar.clear_notice()
+    assert bar.notice_text() is None
+    _hover_tip(sb, "Open... (⌘O)")
+    assert bar.currentMessage() == "Open... (⌘O)"  # the tips show again
+    assert bar.notice_text() is None
+    _hover_tip(sb, "")
+    assert bar.currentMessage() == ""
+    assert bar.notice_text() is None  # an empty notice area is not shown again
+
+
+def test_a_persistent_notice_also_keeps_the_area_and_comes_back_after_a_transient(
+    qtbot: QtBot, sb: Bar, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(statusbar_module, "NOTICE_TIMEOUT_MS", 50)
+    bar = sb.bar
+    bar.show_notice(WORKER_NOTICE, severity="warning", persistent=True)
+    _hover_tip(sb, "Open... (⌘O)")
+    assert bar.notice_text() == WORKER_NOTICE
+    bar.show_notice("Opened 'zoo.h5'.")
+    _hover_tip(sb, "Open... (⌘O)")
+    assert bar.notice_text() == "Opened 'zoo.h5'."
+    qtbot.waitUntil(lambda: bar.notice_text() == WORKER_NOTICE, timeout=10_000)
+    _hover_tip(sb, "Open... (⌘O)")
+    assert bar.notice_text() == WORKER_NOTICE
+    assert bar.currentMessage() == ""
 
 
 def test_gauge_follows_budget_bridge_snapshots(qtbot: QtBot, sb: Bar) -> None:

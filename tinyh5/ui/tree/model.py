@@ -65,6 +65,7 @@ from PySide6.QtCore import (
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
 from tinyh5.core.nodeinfo import normalize_path
 from tinyh5.core.util import fmt_bytes, measure_graph_bytes
+from tinyh5.services.badges import pandas_badge
 from tinyh5.services.describe import display_text, kind_word
 from tinyh5.services.errorinfo import ErrorInfo
 from tinyh5.services.page_cost import PAGE_SIZE as _SERVICE_PAGE_SIZE
@@ -438,6 +439,25 @@ def _join(group: str, name: str) -> str:
 
 def _items(count: int) -> str:
     return f"{count:,} item{'' if count == 1 else 's'}"
+
+
+#: The words ``services.badges.pandas_badge`` puts before a pandas key's count text (Milestone
+#: 5b contract 5.4: "pandas DataFrame · 14 items"); a count the model learns later keeps them.
+_PANDAS_WORDS: Final = tuple(
+    word
+    for word in (pandas_badge(t) for t in ("frame", "series", "frame_table"))
+    if word is not None
+)
+
+
+def _pandas_word(badge: str | None) -> str | None:
+    """The pandas word a badge batch's text starts with (5.4), else ``None``."""
+    if badge is None or not badge.startswith("pandas "):
+        return None
+    for word in _PANDAS_WORDS:
+        if badge == word or badge.startswith(f"{word} · "):
+            return word
+    return None
 
 
 def _short(info: ErrorInfo | None) -> str:
@@ -879,14 +899,15 @@ class FlatTreeModel(QAbstractTableModel):
         return badge
 
     def _group_badge(self, ch: FNode | None, n: FNode | None, r: int) -> str | None:
-        """Badge of a group (or file) row: its link count, a lower bound, or the batch text."""
+        """Badge of a group (or file) row: its link count, a lower bound, or the batch text.
+        A pandas key's count keeps the batch's "pandas DataFrame" word before it (5b 5.4)."""
         if ch is not None and ch.error is not None:
             return "can't list links"
         total = ch.total if ch is not None else None
         if total is None and n is not None:
             total = n.counts.get(r)
         if total is not None:
-            return _items(total)
+            return self._with_pandas_word(n, r, _items(total))
         if n is not None and self._badge_errors and (n.id, r) in self._badge_errors:
             return self._lru_get(n.id, r) or "can't read"
         state = ch.count_state if ch is not None else _COUNT_NONE
@@ -897,12 +918,17 @@ class FlatTreeModel(QAbstractTableModel):
             text = f"{known:,}+ items"
             if state == _COUNT_UNAVAILABLE:
                 text += " (count unavailable)"
-            return text
+            return self._with_pandas_word(n, r, text)
         if state == _COUNT_UNAVAILABLE:
             return "count unavailable"
         if n is None:
             return None
         return self._lru_get(n.id, r)
+
+    def _with_pandas_word(self, n: FNode | None, r: int, text: str) -> str:
+        """``text`` (a count text) after the pandas word of the row's batch badge, if any."""
+        word = _pandas_word(self._lru_get(n.id, r)) if n is not None else None
+        return f"{word} · {text}" if word is not None else text
 
     def _file_badge(self, rec: _FileRec) -> str | None:
         """Badge of a file row; the texts of a failed open and of the liveness states follow

@@ -1,13 +1,16 @@
 """Settings over one INI file: typed round trips across processes, validation, corruption
 (contract 4.13, 8.1) [S13][S14][S15]; the six Milestone 3 keys (M3 contract 4.2.12, 8.1.2);
 the Plot tab and the eleven plot keys of Milestone 4 (M4 contract 4.2.8, 8.1.2); the Image tab
-and the eleven image, statistics and export keys of Milestone 5a (M5a contract 4.6, 8.1.2);
-AppPaths."""
+and the eleven image, statistics and export keys of Milestone 5a (M5a contract 4.6, 8.1.2); the
+eight memory, cache-folder, prefetch, search and dialog keys of Milestone 5b (5b contract 4.6,
+8.1.2): the validate-or-default matrix, the INI round trip, the setters' refusals, and the budget
+bounds at memory ceilings of 1, 4, 8 and 64 GiB through ``services.preferences``; AppPaths."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,15 +21,18 @@ import platformdirs
 import pytest
 from PySide6.QtCore import QByteArray, QSettings
 
-from tinyh5.core import stats
-from tinyh5.services import cells
+from tinyh5.core import stats, sysmem
+from tinyh5.core.util import GiB, MiB
+from tinyh5.services import cells, preferences
 from tinyh5.services import settings as settings_module
 from tinyh5.services.paths import APP_DIR_ENV, AppPaths
 from tinyh5.services.settings import (
     BELOW_SIZE_MAX,
     CACHE_CAP_MAX_BYTES,
     DEFAULT_BELOW_SIZES,
+    DEFAULT_BUDGET_BYTES,
     DEFAULT_CACHE_CAP_BYTES,
+    DEFAULT_CACHE_DIR,
     DEFAULT_DATA_BELOW,
     DEFAULT_DATASET_TAB,
     DEFAULT_DENSITY_THRESHOLD,
@@ -46,7 +52,13 @@ from tinyh5.services.settings import (
     DEFAULT_PIN_INDEX,
     DEFAULT_PLOT_GRID_LINES,
     DEFAULT_PLOT_LEGEND,
+    DEFAULT_PREFETCH_SCREENS,
+    DEFAULT_SEARCH_ATTR_NAMES,
+    DEFAULT_SEARCH_ATTR_VALUES,
+    DEFAULT_SEARCH_SHOWN,
+    DEFAULT_SEARCH_SIZES,
     DEFAULT_SERIES_PANEL,
+    DEFAULT_SETTINGS_PAGE,
     DEFAULT_STATS_PANE,
     DEFAULT_STATS_SIZES,
     DEFAULT_THOUSANDS_SEPARATOR,
@@ -64,6 +76,7 @@ from tinyh5.services.settings import (
     ImageColormap,
     ImageContrast,
     Settings,
+    SettingsPage,
     snap_hist_bins,
 )
 
@@ -120,6 +133,14 @@ print(json.dumps({
     "export_format": s.export_format(),
     "export_row_numbers": s.export_row_numbers(),
     "export_header": s.export_header(),
+    "budget_bytes": s.budget_bytes(),
+    "cache_dir": s.cache_dir(),
+    "prefetch_screens": s.prefetch_screens(),
+    "search_attr_names": s.search_attr_names(),
+    "search_attr_values": s.search_attr_values(),
+    "search_sizes": list(s.search_sizes()),
+    "search_shown": s.search_shown(),
+    "settings_page": s.settings_page(),
 }))
 """
 
@@ -169,6 +190,18 @@ M5A_DEFAULTS: dict[str, Any] = {
     "export_header": True,
 }
 DEFAULTS.update(M5A_DEFAULTS)
+#: What a fresh process reads for the eight Milestone 5b keys (5b 4.6).
+M5B_DEFAULTS: dict[str, Any] = {
+    "budget_bytes": 0,
+    "cache_dir": "",
+    "prefetch_screens": 1,
+    "search_attr_names": False,
+    "search_attr_values": False,
+    "search_sizes": [420, 240],
+    "search_shown": False,
+    "settings_page": "general",
+}
+DEFAULTS.update(M5B_DEFAULTS)
 
 
 def read_in_subprocess(path: Path) -> dict[str, Any]:
@@ -235,6 +268,7 @@ def test_round_trip_through_a_subprocess(tmp_path: Path) -> None:
         "dataset_tab": "summary",
         **PLOT_DEFAULTS,
         **M5A_DEFAULTS,
+        **M5B_DEFAULTS,
     }
 
 
@@ -1630,3 +1664,418 @@ def test_image_colormap_names_match_the_image_model() -> None:
     assert get_args(ImageColormap) == get_args(model.ColormapName.__value__)
     assert set(get_args(ImageColormap)) == set(model.COLORMAP_TEXTS)
     assert set(get_args(ImageContrast)) < set(model.CONTRAST_TEXTS)
+
+
+# -- Milestone 5b: memory, cache folder, prefetch, search and the dialog (contract 4.6) ---------
+def exact(text: str) -> str:
+    """A ``match=`` pattern for exactly ``text``."""
+    return f"^{re.escape(text)}$"
+
+
+def _m5b_values(folder: Path) -> list[dict[str, Any]]:
+    """Five sets of accepted values of the eight 5b keys as a fresh process reads them. Budgets
+    stay within 128-512 MiB, which every computer accepts (the upper bound is at least 512 MiB),
+    because the subprocess checks them against this computer's own memory ceiling; cache
+    folders need not exist (no file-system check when read)."""
+    return [
+        {
+            "budget_bytes": 512 * MiB,
+            "cache_dir": str(folder / "données é, 数据; #2"),
+            "prefetch_screens": 0,
+            "search_attr_names": True,
+            "search_attr_values": True,
+            "search_sizes": [1, 1],
+            "search_shown": True,
+            "settings_page": "memory",
+        },
+        {
+            "budget_bytes": 128 * MiB,
+            "cache_dir": str(folder / "missing" / "cache"),
+            "prefetch_screens": 2,
+            "search_attr_names": False,
+            "search_attr_values": True,
+            "search_sizes": [BELOW_SIZE_MAX, BELOW_SIZE_MAX],
+            "search_shown": False,
+            "settings_page": "search",
+        },
+        {
+            "budget_bytes": 0,
+            "cache_dir": "",
+            "prefetch_screens": 4,
+            "search_attr_names": True,
+            "search_attr_values": False,
+            "search_sizes": [600, 2],
+            "search_shown": True,
+            "settings_page": "export",
+        },
+        {
+            "budget_bytes": 300 * MiB + 1,
+            "cache_dir": str(folder),
+            "prefetch_screens": 1,
+            "search_attr_names": False,
+            "search_attr_values": False,
+            "search_sizes": [3_000, 4_500],
+            "search_shown": False,
+            "settings_page": "cache",
+        },
+        {
+            "budget_bytes": 256 * MiB,
+            "cache_dir": str(folder / ("x" * 200)),
+            "prefetch_screens": 2,
+            "search_attr_names": True,
+            "search_attr_values": True,
+            "search_sizes": [420, 240],
+            "search_shown": True,
+            "settings_page": "image",
+        },
+    ]
+
+
+def _store_m5b(s: Settings, values: dict[str, Any]) -> None:
+    """Write ``values`` (keys as in the subprocess reader) through the public setters."""
+    s.set_budget_bytes(values["budget_bytes"])
+    s.set_cache_dir(values["cache_dir"])
+    s.set_prefetch_screens(values["prefetch_screens"])
+    s.set_search_attr_names(values["search_attr_names"])
+    s.set_search_attr_values(values["search_attr_values"])
+    s.set_search_sizes(*values["search_sizes"])
+    s.set_search_shown(values["search_shown"])
+    s.set_settings_page(values["settings_page"])
+
+
+def _read_back_m5b(s: Settings) -> dict[str, Any]:
+    """The eight keys as this process reads them (same shapes as the subprocess reader)."""
+    return {
+        "budget_bytes": s.budget_bytes(),
+        "cache_dir": s.cache_dir(),
+        "prefetch_screens": s.prefetch_screens(),
+        "search_attr_names": s.search_attr_names(),
+        "search_attr_values": s.search_attr_values(),
+        "search_sizes": list(s.search_sizes()),
+        "search_shown": s.search_shown(),
+        "settings_page": s.settings_page(),
+    }
+
+
+def test_m5b_defaults(settings: Settings) -> None:
+    """Contract 4.6: the names, ranges and defaults of the eight keys."""
+    assert get_args(SettingsPage) == (
+        "general", "memory", "cache", "data", "plot", "image", "export", "search"
+    )  # fmt: skip
+    assert settings.budget_bytes() == DEFAULT_BUDGET_BYTES == 0
+    assert settings.cache_dir() == DEFAULT_CACHE_DIR == ""
+    assert settings.prefetch_screens() == DEFAULT_PREFETCH_SCREENS == 1
+    assert settings.search_attr_names() is DEFAULT_SEARCH_ATTR_NAMES is False
+    assert settings.search_attr_values() is DEFAULT_SEARCH_ATTR_VALUES is False
+    assert settings.search_sizes() == DEFAULT_SEARCH_SIZES == (420, 240)
+    assert settings.search_shown() is DEFAULT_SEARCH_SHOWN is False
+    assert settings.settings_page() == DEFAULT_SETTINGS_PAGE == "general"
+    assert _read_back_m5b(settings) == M5B_DEFAULTS
+    assert settings_module.SETTINGS_VERSION == 1  # new keys only
+    assert not settings.path.exists()  # reading never creates the file
+
+
+@pytest.mark.parametrize("index", range(5))
+def test_m5b_keys_round_trip_through_a_subprocess(tmp_path: Path, index: int) -> None:
+    """The eight keys survive a restart with their types (INI loses them [S14]), each set read
+    back in this process too; they write nothing else."""
+    ini = tmp_path / "settings.ini"
+    chosen = _m5b_values(tmp_path)[index]
+    s = Settings(ini)
+    _store_m5b(s, chosen)
+    assert _read_back_m5b(s) == chosen
+    s.sync()
+    got = read_in_subprocess(ini)
+    assert {key: got[key] for key in chosen} == chosen
+    for key in ("search_attr_names", "search_attr_values", "search_shown"):
+        assert type(got[key]) is bool
+    for key in ("budget_bytes", "prefetch_screens"):
+        assert type(got[key]) is int
+    assert [type(v) for v in got["search_sizes"]] == [int, int]
+    others = {key: value for key, value in DEFAULTS.items() if key not in chosen}
+    assert {key: got[key] for key in others} == others
+
+
+def test_m5b_keys_are_stored_as_plain_values(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    folder = tmp_path / "cache folder"
+    s = Settings(ini)
+    s.set_budget_bytes(512 * MiB)
+    s.set_cache_dir(str(folder))
+    s.set_prefetch_screens(4)
+    s.set_search_attr_names(True)
+    s.set_search_attr_values(False)
+    s.set_search_sizes(500, 200)
+    s.set_search_shown(True)
+    s.set_settings_page("plot")
+    s.sync()
+    lines = ini.read_text("utf-8").splitlines()
+    for line in (
+        "[memory]",
+        "budget_bytes=536870912",
+        "[cache]",
+        f"dir={folder}",
+        "[grid]",
+        "prefetch_screens=4",
+        "[search]",
+        "attr_names=true",
+        "attr_values=false",
+        "[sidebar]",
+        "search_sizes=500, 200",
+        "search_shown=true",
+        "[settings]",
+        "page=plot",
+    ):
+        assert line in lines, line
+    assert not folder.exists()  # storing a folder creates nothing
+
+
+@pytest.mark.parametrize(
+    ("section", "line", "key"),
+    [
+        ("memory", "budget_bytes=abc", "budget_bytes"),
+        ("memory", "budget_bytes=536870912.0", "budget_bytes"),
+        ("memory", "budget_bytes=-536870912", "budget_bytes"),
+        ("memory", "budget_bytes=134217727", "budget_bytes"),  # 1 byte below 128 MiB
+        ("memory", "budget_bytes=1", "budget_bytes"),
+        ("memory", f"budget_bytes={2**80}", "budget_bytes"),  # above any computer's bound
+        ("memory", "budget_bytes=true", "budget_bytes"),
+        ("memory", "budget_bytes=536870912, 1", "budget_bytes"),  # a list
+        ("cache", "dir=relative/folder", "cache_dir"),
+        ("cache", "dir=12", "cache_dir"),
+        ("cache", "dir=~/cache", "cache_dir"),
+        ("cache", "dir=/a, /b", "cache_dir"),  # a list
+        ("grid", "prefetch_screens=3", "prefetch_screens"),
+        ("grid", "prefetch_screens=8", "prefetch_screens"),
+        ("grid", "prefetch_screens=-1", "prefetch_screens"),
+        ("grid", "prefetch_screens=one", "prefetch_screens"),
+        ("grid", "prefetch_screens=2.0", "prefetch_screens"),
+        ("grid", "prefetch_screens=", "prefetch_screens"),
+        ("search", "attr_names=maybe", "search_attr_names"),
+        ("search", "attr_values=2", "search_attr_values"),
+        ("sidebar", "search_sizes=420", "search_sizes"),
+        ("sidebar", "search_sizes=420, 240, 100", "search_sizes"),
+        ("sidebar", "search_sizes=0, 240", "search_sizes"),
+        ("sidebar", "search_sizes=420, -1", "search_sizes"),
+        ("sidebar", "search_sizes=420, 8001", "search_sizes"),
+        ("sidebar", "search_sizes=a, b", "search_sizes"),
+        ("sidebar", "search_shown=yes", "search_shown"),
+        ("settings", "page=General", "settings_page"),  # names are case-sensitive
+        ("settings", "page=advanced", "settings_page"),
+        ("settings", "page=", "settings_page"),
+        ("settings", "page=memory, cache", "settings_page"),  # a list
+        ("grid", "budget_bytes=536870912", "budget_bytes"),  # the wrong section
+        ("search", "dir=/abs/cache", "cache_dir"),
+        ("panels", "search_shown=true", "search_shown"),
+    ],
+)
+def test_m5b_bad_values_read_as_defaults(tmp_path: Path, section: str, line: str, key: str) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(ini, f"[{section}]\n{line}\n")
+    s = Settings(ini)
+    got = getattr(s, key)()
+    assert (list(got) if isinstance(got, tuple) else got) == DEFAULTS[key]
+    assert s.status_ok()
+    assert read_in_subprocess(ini)[key] == DEFAULTS[key]
+
+
+def test_m5b_values_written_by_hand(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    write_ini(
+        ini,
+        "[memory]\nbudget_bytes= 268435456 \n"
+        "[cache]\ndir=/Volumes/Data Disk/TinyH5 cache\n"
+        "[grid]\nprefetch_screens= 4 \n"
+        "[search]\nattr_names=1\nattr_values=TRUE\n"
+        "[sidebar]\nsearch_sizes= 700 , 200\nsearch_shown=0\n"
+        "[settings]\npage=search\n",
+    )
+    s = Settings(ini)
+    assert s.budget_bytes() == 256 * MiB
+    expected_dir = "/Volumes/Data Disk/TinyH5 cache"
+    assert s.cache_dir() == (expected_dir if os.path.isabs(expected_dir) else "")
+    assert s.prefetch_screens() == 4
+    assert s.search_attr_names() is True
+    assert s.search_attr_values() is True
+    assert s.search_sizes() == (700, 200)
+    assert s.search_shown() is False
+    assert s.settings_page() == "search"
+
+
+CEILINGS = [1 * GiB, 4 * GiB, 8 * GiB, 64 * GiB]
+
+
+@pytest.mark.parametrize("ceiling", CEILINGS)
+def test_budget_bounds_follow_the_memory_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ceiling: int
+) -> None:
+    """The settings matrix of 8.1.2: at ceilings of 1, 4, 8 and 64 GiB the stored budget is 0
+    or a total within ``preferences.budget_bounds`` (looked up at each call); the setter refuses
+    the totals just outside with 5.3's message, and accepts 0, both ends and numpy ints."""
+    monkeypatch.setattr(sysmem, "memory_ceiling_bytes", lambda: ceiling)
+    lo, hi = preferences.budget_bounds(ceiling)
+    assert lo == 128 * MiB
+    assert hi == max(512 * MiB, ceiling * 3 // 4)
+    message = f"Enter a budget between 128 MB and {preferences.mb_text(hi)}."
+    s = Settings(tmp_path / "settings.ini")
+    for value in (lo, hi, (lo + hi) // 2, 0):
+        s.set_budget_bytes(value)
+        assert s.budget_bytes() == value
+    s.set_budget_bytes(np.int64(hi))  # type: ignore[arg-type]
+    assert s.budget_bytes() == hi
+    for value in (lo - 1, hi + 1, -1, 1):
+        with pytest.raises(ValueError, match=exact(message)):
+            s.set_budget_bytes(value)
+        assert s.budget_bytes() == hi  # nothing written
+    # a value stored on this computer, read on a computer with less memory: automatic
+    smaller = ceiling // 2
+    monkeypatch.setattr(sysmem, "memory_ceiling_bytes", lambda: smaller)
+    expected = hi if hi <= preferences.budget_bounds(smaller)[1] else 0
+    assert s.budget_bytes() == expected
+    monkeypatch.setattr(sysmem, "memory_ceiling_bytes", lambda: ceiling)
+    assert s.budget_bytes() == hi
+
+
+def test_the_budget_bound_of_this_computer_reads_in_a_subprocess(tmp_path: Path) -> None:
+    """A fresh process checks the stored budget against its own memory ceiling: the largest
+    total this computer accepts survives a restart."""
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    _lo, hi = preferences.budget_bounds(sysmem.memory_ceiling_bytes())
+    s.set_budget_bytes(hi)
+    s.sync()
+    assert read_in_subprocess(ini)["budget_bytes"] == hi
+
+
+@pytest.mark.parametrize(
+    ("grid", "results", "stored"),
+    [(420, 0, (420, 1)), (0, 0, (1, 1)), (-5, 240, (1, 240)), (9_000, 240, (BELOW_SIZE_MAX, 240)),
+     (1, 1, (1, 1)), (BELOW_SIZE_MAX, 2, (BELOW_SIZE_MAX, 2))],
+)  # fmt: skip
+def test_set_search_sizes_clamps_into_the_valid_range(
+    tmp_path: Path, grid: int, results: int, stored: tuple[int, int]
+) -> None:
+    """A layout setter clamps (a collapsed pane is kept as 1 px), never refuses a number."""
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    s.set_search_sizes(grid, results)
+    assert s.search_sizes() == stored
+    s.sync()
+    assert read_in_subprocess(ini)["search_sizes"] == list(stored)
+
+
+@pytest.mark.parametrize(
+    ("setter", "args", "message"),
+    [
+        ("set_budget_bytes", (512.0 * MiB,), "invalid memory budget"),
+        ("set_budget_bytes", ("536870912",), "invalid memory budget"),
+        ("set_budget_bytes", (True,), "invalid memory budget"),
+        ("set_budget_bytes", (None,), "invalid memory budget"),
+        ("set_budget_bytes", (127 * MiB,), "Enter a budget between 128 MB and "),
+        ("set_budget_bytes", (2**80,), "Enter a budget between 128 MB and "),
+        ("set_budget_bytes", (-1,), "Enter a budget between 128 MB and "),
+        ("set_cache_dir", ("relative/folder",), "Enter an absolute folder path."),
+        ("set_cache_dir", ("/bad\0path",), "Enter an absolute folder path."),
+        ("set_cache_dir", ("~/cache",), "Enter an absolute folder path."),
+        ("set_cache_dir", (None,), "invalid cache folder"),
+        ("set_cache_dir", (Path("/tmp"),), "invalid cache folder"),
+        ("set_cache_dir", (b"/tmp",), "invalid cache folder"),
+        ("set_prefetch_screens", (3,), "Choose Off, 1 screen, 2 screens or 4 screens."),
+        ("set_prefetch_screens", (-1,), "Choose Off, 1 screen, 2 screens or 4 screens."),
+        ("set_prefetch_screens", (1.0,), "invalid prefetch screens"),
+        ("set_prefetch_screens", (True,), "invalid prefetch screens"),
+        ("set_prefetch_screens", ("2",), "invalid prefetch screens"),
+        ("set_search_sizes", (420.0, 240), "invalid tree height"),
+        ("set_search_sizes", (420, "240"), "invalid search results height"),
+        ("set_search_sizes", (None, 240), "invalid tree height"),
+        ("set_settings_page", ("General",), "unknown settings page"),
+        ("set_settings_page", ("advanced",), "unknown settings page"),
+        ("set_settings_page", (None,), "unknown settings page"),
+    ],
+)
+def test_m5b_setters_refuse_bad_values(
+    settings: Settings, setter: str, args: tuple[Any, ...], message: str
+) -> None:
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}"):
+        getattr(settings, setter)(*args)
+    settings.sync()
+    assert read_in_subprocess(settings.path) == DEFAULTS  # nothing was written
+
+
+def test_m5b_setters_accept_numpy_values(settings: Settings, tmp_path: Path) -> None:
+    settings.set_budget_bytes(np.uint64(256 * MiB))  # type: ignore[arg-type]
+    settings.set_cache_dir(np.str_(str(tmp_path / "np")))
+    settings.set_prefetch_screens(np.int8(2))  # type: ignore[arg-type]
+    settings.set_search_attr_names(np.bool_(True))  # type: ignore[arg-type]
+    settings.set_search_sizes(np.intp(500), np.int64(250))  # type: ignore[arg-type]
+    settings.set_settings_page(np.str_("data"))  # type: ignore[arg-type]
+    settings.sync()
+    got = read_in_subprocess(settings.path)
+    assert got["budget_bytes"] == 256 * MiB
+    assert got["cache_dir"] == str(tmp_path / "np")
+    assert got["prefetch_screens"] == 2
+    assert got["search_attr_names"] is True
+    assert got["search_sizes"] == [500, 250]
+    assert got["settings_page"] == "data"
+
+
+def test_cache_dir_is_read_without_the_file_system(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache folder is checked on the I/O thread at start (3.5.3, rule 71), never by
+    ``Settings``: a stored folder that does not exist (an unmounted volume) reads as stored,
+    with no stat, and ``""`` forgets it."""
+    ini = tmp_path / "settings.ini"
+    missing = str(tmp_path / "unmounted" / "cache")
+    s = Settings(ini)
+    s.set_cache_dir(missing)
+    s.sync()
+
+    def refuse(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Settings touched the file system for cache/dir")
+
+    with monkeypatch.context() as m:
+        for name in ("exists", "isdir", "isfile", "realpath"):
+            m.setattr(os.path, name, refuse)
+        assert s.cache_dir() == missing
+        s.set_cache_dir("")
+        assert s.cache_dir() == ""
+        s.set_cache_dir(missing)
+    assert Settings(ini).cache_dir() == missing
+    assert not (tmp_path / "unmounted").exists()
+
+
+def test_settings_page_names_follow_the_dialog_order(tmp_path: Path) -> None:
+    """5.3's page list order; each name round-trips, nothing else does."""
+    ini = tmp_path / "settings.ini"
+    s = Settings(ini)
+    for page in get_args(SettingsPage):
+        s.set_settings_page(page)
+        assert s.settings_page() == page
+    s.sync()
+    assert read_in_subprocess(ini)["settings_page"] == "search"
+
+
+def test_m5b_keys_of_a_corrupt_file_read_as_defaults(tmp_path: Path) -> None:
+    ini = tmp_path / "settings.ini"
+    ini.write_bytes(
+        b"[memory\nbudget_bytes=536870912\n[grid\nprefetch_screens=4\n[settings\npage=cache\n"
+    )
+    s = Settings(ini)
+    assert not s.status_ok()
+    assert _read_back_m5b(s) == M5B_DEFAULTS
+
+
+def test_the_moved_bounds_are_re_exported() -> None:
+    """``DENSITY_THRESHOLD_MIN``/``MAX`` and ``CACHE_CAP_MAX_BYTES`` live in the Qt-free
+    ``preferences`` (R6) and ``settings.py`` re-exports them (5b 4.2.4, M13)."""
+    for name in ("DENSITY_THRESHOLD_MIN", "DENSITY_THRESHOLD_MAX", "CACHE_CAP_MAX_BYTES"):
+        assert getattr(settings_module, name) is getattr(preferences, name)
+        assert name in settings_module.__all__
+    assert (DENSITY_THRESHOLD_MIN, DENSITY_THRESHOLD_MAX) == (
+        preferences.DENSITY_THRESHOLD_MIN,
+        preferences.DENSITY_THRESHOLD_MAX,
+    )
+    assert CACHE_CAP_MAX_BYTES is preferences.CACHE_CAP_MAX_BYTES
+    for name in settings_module.__all__:
+        assert hasattr(settings_module, name), name

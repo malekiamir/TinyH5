@@ -163,6 +163,7 @@ __all__ = [
     "NodeKind",
     "ObjectAddress",
     "ScaleRef",
+    "SourceRef",
     "VirtualSource",
     "child_entries",
     "child_links",
@@ -324,6 +325,8 @@ _UNRESOLVED_MARKERS: Final = (
 )
 #: The attribute and value that mark a dataset as a dimension scale.
 _CLASS_ATTR: Final = b"CLASS"
+#: pandas HDFStore marks each key's group (and nothing else) with this attribute (5b 3.6.1).
+_PANDAS_TYPE_ATTR: Final = b"pandas_type"
 _SCALE_CLASS: Final = "DIMENSION_SCALE"
 #: Longest ``CLASS`` value read to decide whether a dataset is a scale.
 _MAX_CLASS_BYTES: Final = 64
@@ -386,6 +389,20 @@ class ScaleRef:
     #: that leads to it; ``None`` when neither does (see :func:`_scales_of`).
     path: str | None
     addr: int = field(default=-1, compare=False)  #: object address; -1 if unknown
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRef:
+    """Where one column of a table view (or its index) is stored (Milestone 5b): a real
+    dataset, the compound member holding it, the dataset's row dimension and the position of
+    the column in the other dimensions (a block column ``j`` at its column dimension), and the
+    element of an array member (table-format ``values_block_K``). Plain values only."""
+
+    path: str  #: a real dataset path
+    member: tuple[str, ...] = ()
+    axis: int = 0  #: the row dimension of the source
+    index: tuple[int, ...] = (0,)  #: one per source dimension
+    sub: int | None = None  #: element of an array member (table format blocks)
 
 
 @dataclass(frozen=True, slots=True)
@@ -542,6 +559,19 @@ class NodeInfo:
     #: fixed-length string of at most 64 bytes; ``None`` otherwise (absent, variable-length,
     #: longer, not a string, unreadable). ``"IMAGE"`` marks an image (Milestone 5a).
     class_name: str | None = None
+    #: The ``pandas_type`` attribute of a pandas HDFStore key (``"frame"``, ``"series"``,
+    #: ``"frame_table"``, ``"series_table"``...), read by the ``CLASS`` rules: a scalar
+    #: fixed-length string of at most 64 bytes, else ``None`` (Milestone 5b).
+    pandas_type: str | None = None
+    #: ``adapters.TableKind`` of a pandas key whose table was planned (the I/O inspect of a
+    #: group, and table targets), else ``None``.
+    table_kind: str | None = None
+    #: The plan's notes (5.4), or ``("Shown as raw HDF5: ...",)`` for a refused key.
+    table_notes: tuple[str, ...] = ()
+    #: Table targets: where each column is stored, in column order.
+    sources: tuple[SourceRef, ...] = ()
+    #: Table targets: where the row labels (the frame's index) are stored.
+    index_source: SourceRef | None = None
 
     # ------------------------------------------------------------------ properties
     @property
@@ -1197,6 +1227,10 @@ def _object_fields(
             )
         elif kind is NodeKind.GROUP:
             fields["index_type"] = _index_type(_link_index(obj))
+            if num_attrs:
+                fields["pandas_type"] = _optional(
+                    handle, fid, lambda: _fixed_text(obj, _PANDAS_TYPE_ATTR), None
+                )
             if opts.count_children:
                 fields["child_count"] = int(obj.get_num_objs())
         else:
@@ -1271,11 +1305,13 @@ def _dataset_fields(
             scales, labels = _optional(
                 handle, fid, lambda: _dimension_info(handle, fid, dsid, ndim, location), no_dims
             )
+            pandas_type = _optional(handle, fid, lambda: _fixed_text(dsid, _PANDAS_TYPE_ATTR), None)
             fields.update(
                 dim_scales=scales,
                 dim_labels=labels,
                 is_scale=class_name == _SCALE_CLASS,
                 class_name=class_name,
+                pandas_type=pandas_type,
             )
         if layout is Layout.VIRTUAL:
             fields.update(_virtual_sources(dcpl, _Holder(_file_path(handle, fid, dsid))))
@@ -1383,9 +1419,16 @@ def _class_name(dsid: Any) -> str | None:
     than ``DIMENSION_SCALE``: measured, every inspection of such a dataset leaked one attribute
     and one datatype identifier, the datatype outliving the file. Every identifier opened here
     is closed. A variable-length ``CLASS`` is not read (unbounded on the I/O thread)."""
-    if not h5a.exists(dsid, _CLASS_ATTR):
+    return _fixed_text(dsid, _CLASS_ATTR)
+
+
+def _fixed_text(oid: Any, attr: bytes) -> str | None:
+    """The attribute ``attr`` of ``oid`` as text by :func:`_class_name`'s rules (``CLASS``,
+    pandas' ``pandas_type``): a fixed-length string of one element and at most
+    :data:`_MAX_CLASS_BYTES` bytes, trailing NULs and spaces stripped; ``None`` otherwise."""
+    if not h5a.exists(oid, attr):
         return None
-    aid = h5a.open(dsid, _CLASS_ATTR)
+    aid = h5a.open(oid, attr)
     try:
         tid = aid.get_type()
         try:

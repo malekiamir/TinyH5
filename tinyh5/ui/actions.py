@@ -1,6 +1,6 @@
 """Every command of the main window as one ``QAction`` (contract 4.16, section 6; Milestone 3
-contract 4.7 and 6.1; Milestone 4 contract 4.5.4 and 6.1; Milestone 5a contract section 6). UI
-thread.
+contract 4.7 and 6.1; Milestone 4 contract 4.5.4 and 6.1; Milestone 5a and 5b contract section
+6). UI thread.
 
 :class:`ActionRegistry` creates the actions, gives each its explicit shortcuts for the platform
 it is built for, builds the menu bar, the tree's context menu and the data grid's context menu
@@ -21,9 +21,13 @@ handlers: the main window connects each action's ``triggered`` signal.
   ``,``, digits, Ctrl/⌘+arrows/Home/End) are handled by the grid itself; the four M2 window
   sequences among them (``go.up``, ``go.target``, ``file.open_target``, ``view.collapse_all``)
   are taken over by a focused grid through ``ShortcutOverride`` [V7].
-* **Menu roles**: ``NoRole`` everywhere except Quit (``QuitRole``) and About (``AboutRole``):
-  the default ``TextHeuristicRole`` moves items whose text looks like "Settings…", "Quit" or
-  "About" on macOS [H13].
+* **Menu roles**: ``NoRole`` everywhere except Quit (``QuitRole``), About (``AboutRole``) and,
+  on macOS only, Settings… (``PreferencesRole``: cocoa moves it to the TinyH5 menu, where macOS
+  reserves ⌘, for it; 5b 6.1): the default ``TextHeuristicRole`` moves items whose text looks
+  like "Settings…", "Quit" or "About" on macOS [H13]. Cocoa titles that item with Qt's own
+  string ``"Preferences..."`` (context ``MAC_APPLICATION_MENU``), whatever the action's text;
+  :func:`install_mac_menu_translator` (``app._run``, macOS only) maps that one string to
+  "Settings…", the action's text (5b 11.3 #5).
 * **Menu bar**: File, Edit, Go, View, Data, Plot, Image, Help. On macOS one parentless
   ``QMenuBar(None)``, which cocoa makes the native menu bar and which survives while no window is
   open [H13]; elsewhere ``window.menuBar()``.
@@ -62,6 +66,15 @@ handlers: the main window connects each action's ``triggered`` signal.
   Statistics with ``action(...).setChecked``. None of the image keys of 6.4 (R, Home, 1, +, =,
   -, arrows, Shift+arrows, Page Up/Down, Return, Enter, Escape, Menu, Shift+F10) is a window
   sequence: the canvas handles them itself (rule 0.20).
+* **Milestone 5b** (section 6): Command Palette… (⌘K / Ctrl+K) first in View and on the
+  toolbar's palette button, Search Whole File… (⇧⌘F / Ctrl+Shift+F) in Edit after Filter Tree
+  and in the tree's context menu after Copy Path, Show Search Results (checkable, persisted by
+  the window as ``sidebar/search_shown``) in View after Toggle Inspector, and Settings… (⌘, /
+  Ctrl+,) last in Edit after a separator. The palette, the results toggle and Settings are
+  always enabled; Search Whole File needs an open file; Copy also copies the selected search
+  results while the results list has focus (``ActionContext.search_focus`` and
+  ``search_selection``, 6.3). The palette's and the results pane's own keys (6.4) are handled by
+  their widgets; none is a window sequence.
 """
 
 from __future__ import annotations
@@ -74,7 +87,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QObject, Qt, QTranslator, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import QMainWindow, QMenu, QMenuBar, QWidget
 
@@ -88,6 +101,7 @@ from tinyh5.services.settings import (
     DEFAULT_IMAGE_COLORMAP,
     DEFAULT_IMAGE_CONTRAST,
     DEFAULT_PIN_INDEX,
+    DEFAULT_SEARCH_SHOWN,
     DEFAULT_STATS_PANE,
     FLOAT_DECIMALS_MAX,
 )
@@ -104,6 +118,7 @@ __all__ = [
     "IMAGE_CONTRAST_IDS",
     "IMAGE_RADIO_IDS",
     "LOG_X_HISTOGRAM_TIP",
+    "MAC_SETTINGS_TEXT",
     "PLOT_COMPLEX_IDS",
     "PLOT_RADIO_IDS",
     "PLOT_TYPE_IDS",
@@ -112,6 +127,7 @@ __all__ = [
     "ActionContext",
     "ActionRegistry",
     "GridArea",
+    "MacMenuTranslator",
     "Preference",
     "chart_for_radio",
     "colormap_for_radio",
@@ -119,6 +135,7 @@ __all__ = [
     "cycled_chart",
     "cycled_number_format",
     "cycled_part",
+    "install_mac_menu_translator",
     "number_format_for",
     "number_format_radio_ids",
     "part_for_radio",
@@ -447,6 +464,9 @@ class ActionContext:
     image_pixel: bool = False  #: a pixel of the image is selected
     stats_focus: bool = False  #: focus is on the Column Statistics pane
     export_ready: bool = False  #: the selected dataset's grid is open and ready (Export Data…)
+    # Milestone 5b (6.3)
+    search_focus: bool = False  #: focus is in the Search Results pane's list
+    search_selection: bool = False  #: a search result is selected (Copy copies its path)
 
 
 EMPTY_CONTEXT: Final = ActionContext(
@@ -464,6 +484,8 @@ class _Spec:
     checkable: bool = False
     tree: bool = False
     role: QAction.MenuRole = QAction.MenuRole.NoRole
+    #: ``role`` on macOS only; ``NoRole`` elsewhere (Settings… keeps its place in Edit, 5b 6.1)
+    mac_role_only: bool = False
 
 
 _R = QAction.MenuRole
@@ -493,12 +515,24 @@ _SPECS: Final[tuple[_Spec, ...]] = (
     _Spec("edit.copy_code", "Copy as Code", ("Ctrl+Shift+P",), ("Ctrl+Shift+P",), "code"),
     _Spec("data.select_all", "Select All", ("Ctrl+A",), ("Ctrl+A",)),
     _Spec("edit.filter", "Filter Tree", ("Ctrl+F",), ("Ctrl+F",), "filter"),
+    _Spec(  # Milestone 5b, 6.1
+        "edit.search_file", "Search Whole File…", ("Ctrl+Shift+F",), ("Ctrl+Shift+F",)
+    ),
     _Spec("edit.goto_path", "Go to Path...", ("Ctrl+L",), ("Ctrl+L",), "search"),
+    _Spec(  # Milestone 5b, 6.1: in the TinyH5 menu on macOS (the role), last in Edit elsewhere
+        "edit.settings",
+        "Settings…",
+        ("Ctrl+,",),
+        ("Ctrl+,",),
+        role=_R.PreferencesRole,
+        mac_role_only=True,
+    ),
     _Spec("go.back", "Back", ("Ctrl+[",), ("Alt+Left",), "back"),
     _Spec("go.forward", "Forward", ("Ctrl+]",), ("Alt+Right",), "forward"),
     _Spec("go.up", "Enclosing Group", ("Ctrl+Up",), ("Alt+Up",), "up"),
     _Spec("go.target", "Go to Target", ("Ctrl+Down",), ("Ctrl+Down",), "soft_link"),
     _Spec("data.goto_row", "Go to Row…", ("Ctrl+G",), ("Ctrl+G",)),
+    _Spec("view.command_palette", "Command Palette…", ("Ctrl+K",), ("Ctrl+K",)),  # 5b, 6.1
     _Spec(
         "view.sidebar", "Toggle Sidebar", ("Ctrl+B",), ("Ctrl+B",), "sidebar_left", checkable=True
     ),
@@ -508,6 +542,13 @@ _SPECS: Final[tuple[_Spec, ...]] = (
         ("Ctrl+I",),
         ("Ctrl+I",),
         "sidebar_right",
+        checkable=True,
+    ),
+    _Spec(  # Milestone 5b, 6.1 (persisted by the window as sidebar/search_shown)
+        "view.search_results",
+        "Show Search Results",
+        ("Ctrl+Alt+4",),
+        ("Alt+4",),
         checkable=True,
     ),
     _Spec("view.center_data", "Show Data", ("Ctrl+Alt+1",), ("Alt+1",)),
@@ -685,9 +726,10 @@ _THEME_IDS: Final[dict[Preference, str]] = {
     "dark": "view.theme_dark",
 }
 
-# Enablement table (4.16; M3 4.7): ids not listed here are always enabled.
+# Enablement table (4.16; M3 4.7; 5b 6.3): ids not listed here are always enabled (the palette,
+# Show Search Results and Settings… among them, 5b 6.3).
 _ROW_OF_OPEN_FILE: Final = ("edit.copy_name", "edit.copy_path", "file.reveal")
-_NEEDS_FILES: Final = ("file.close_all", "edit.filter", "edit.goto_path")
+_NEEDS_FILES: Final = ("file.close_all", "edit.filter", "edit.goto_path", "edit.search_file")
 _NEEDS_GRID: Final = (
     "data.goto_row",
     "data.fit_column",
@@ -730,6 +772,52 @@ _NEEDS_IMAGE_MAPPED: Final = (
 
 def _is_mac(platform: str) -> bool:
     return platform == "darwin"
+
+
+def _menu_role(spec: _Spec, platform: str) -> QAction.MenuRole:
+    """The menu role of ``spec`` on ``platform``: Settings…' ``PreferencesRole`` on macOS only
+    (5b 6.1: ``NoRole`` elsewhere, so it stays in Edit)."""
+    if spec.mac_role_only and not _is_mac(platform):
+        return QAction.MenuRole.NoRole
+    return spec.role
+
+
+#: The macOS application menu's title of the ``PreferencesRole`` item (the ``edit.settings``
+#: action's text, 5b 6.1 and 11.3 #5).
+MAC_SETTINGS_TEXT: Final = "Settings…"
+
+
+class MacMenuTranslator(QTranslator):
+    """Translates exactly one string: Qt's cocoa title of the application menu's
+    ``PreferencesRole`` item (context ``MAC_APPLICATION_MENU``, ``"Preferences..."``) to
+    :data:`MAC_SETTINGS_TEXT`. Every other text is left untranslated: ``None`` (a null
+    ``QString``), never ``""``, which ``QCoreApplication.translate`` would take as the
+    translation of every text. UI thread."""
+
+    def translate(  # type: ignore[override]
+        self,
+        context: str,
+        source_text: str,
+        disambiguation: str | None = None,
+        n: int = -1,
+    ) -> str | None:
+        del disambiguation, n
+        if context == "MAC_APPLICATION_MENU" and source_text == "Preferences...":
+            return MAC_SETTINGS_TEXT
+        return None
+
+
+def install_mac_menu_translator(
+    app: QCoreApplication, platform: str = sys.platform
+) -> MacMenuTranslator | None:
+    """On macOS, install a :class:`MacMenuTranslator` (parented to ``app``) before the menus
+    are built, so the TinyH5 menu shows "Settings…" rather than Qt's "Preferences..."; on other
+    platforms nothing (``None``). The caller keeps the returned translator referenced."""
+    if not _is_mac(platform):
+        return None
+    translator = MacMenuTranslator(app)
+    app.installTranslator(translator)
+    return translator
 
 
 def shortcut_table(platform: str) -> dict[str, tuple[str, ...]]:
@@ -786,7 +874,7 @@ class ActionRegistry(QObject):
                 if spec.tree
                 else Qt.ShortcutContext.WindowShortcut
             )
-            action.setMenuRole(spec.role)
+            action.setMenuRole(_menu_role(spec, platform))
             action.setIconVisibleInMenu(False)
             self._actions[spec.action_id] = action
             self._sync_tip(action)
@@ -812,6 +900,9 @@ class ActionRegistry(QObject):
         self.set_image_contrast(DEFAULT_IMAGE_CONTRAST)
         self._actions["image.colorbar"].setChecked(DEFAULT_IMAGE_COLORBAR)
         self._actions["view.column_stats"].setChecked(DEFAULT_STATS_PANE)
+        # Milestone 5b: Show Search Results shows the default until the window sets the
+        # persisted sidebar/search_shown
+        self._actions["view.search_results"].setChecked(DEFAULT_SEARCH_SHOWN)
         self.update_state(EMPTY_CONTEXT)
 
     def _radio_group(self, action_ids: Iterable[str]) -> QActionGroup:
@@ -897,7 +988,10 @@ class ActionRegistry(QObject):
         edit_menu.addAction(a["data.select_all"])
         edit_menu.addSeparator()
         edit_menu.addAction(a["edit.filter"])
+        edit_menu.addAction(a["edit.search_file"])  # 5b 6.2: after Filter Tree
         edit_menu.addAction(a["edit.goto_path"])
+        edit_menu.addSeparator()
+        edit_menu.addAction(a["edit.settings"])  # 5b 6.2: last (macOS: the TinyH5 menu)
 
         go_menu = bar.addMenu("&Go")
         go_menu.setObjectName("menuGo")
@@ -908,8 +1002,11 @@ class ActionRegistry(QObject):
 
         view_menu = bar.addMenu("&View")
         view_menu.setObjectName("menuView")
+        view_menu.addAction(a["view.command_palette"])  # 5b 6.2: first
+        view_menu.addSeparator()
         view_menu.addAction(a["view.sidebar"])
         view_menu.addAction(a["view.inspector"])
+        view_menu.addAction(a["view.search_results"])  # 5b 6.2: after Toggle Inspector
         view_menu.addSeparator()
         for action_id in (
             "view.center_data",
@@ -1083,7 +1180,13 @@ class ActionRegistry(QObject):
         self._apply_row_texts(ref, row_state, expanded)
         a = self._actions
         kind = ref.kind
-        copies = (a["edit.copy_name"], a["edit.copy_path"], a["edit.copy_code"])
+        # 5b 6.2: Search Whole File… after Copy Path (it searches the row's file)
+        copies = (
+            a["edit.copy_name"],
+            a["edit.copy_path"],
+            a["edit.search_file"],
+            a["edit.copy_code"],
+        )
         if kind in _MORE:
             menu.addAction(a["tree.activate"])
             return menu
@@ -1270,7 +1373,7 @@ class ActionRegistry(QObject):
 
     # ------------------------------------------------------------------ enablement
     def update_state(self, ctx: ActionContext) -> None:
-        """Enable each action by the tables of contract 4.16, M3 4.7, M4 4.5.4 and M5a 6.3
+        """Enable each action by the tables of contract 4.16, M3 4.7, M4 4.5.4, M5a 6.3 and 5b 6.3
         (Collapse All also only while not filtering), set the row-dependent texts, Play Slices'
         checked state (``grid_playing``: the window sets it for the shown grid or image stack),
         the Chart Type radio of the chart drawn (``plot_kind``) and Logarithmic X Axis's
@@ -1333,12 +1436,14 @@ class ActionRegistry(QObject):
             "image.show_in_data": ctx.image_pixel,
         }
         # Copy: M3's rule, or a selected point, bar or bin of the focused plot (its readout), or
-        # the focused image's selected pixel, or the focused statistics pane (its table)
+        # the focused image's selected pixel, or the focused statistics pane (its table), or the
+        # selected results of the focused search results list (their paths, 5b 6.3)
         enabled["edit.copy"] = (
             enabled["edit.copy"]
             or (ctx.plot_focus and (ctx.plot_point or ctx.plot_bin))
             or (ctx.image_focus and ctx.image_pixel)
             or ctx.stats_focus
+            or (ctx.search_focus and ctx.search_selection)
         )
         for action_id in _ROW_OF_OPEN_FILE:
             enabled[action_id] = row_of_open

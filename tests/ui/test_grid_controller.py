@@ -43,6 +43,7 @@ from tests.fakes.grid import FakeGrid
 from tests.fakes.worker import FakeWorker
 from tests.guard import allow_direct_reads
 from tests.timing import ui_limit
+from tinyh5.core.adapters import table_target
 from tinyh5.core.budget import DECODED_STRINGS, HDF5_CACHES, READ_SCRATCH, MemoryBudget
 from tinyh5.core.decimate import Selector
 from tinyh5.core.errors import FileChangedError
@@ -50,7 +51,8 @@ from tinyh5.core.util import GiB, MiB
 from tinyh5.services import cells
 from tinyh5.services.browse import BrowseService
 from tinyh5.services.cells import NumberFormat
-from tinyh5.services.colspec import UNREAD_CONVENTION_NOTE
+from tinyh5.services.colspec import TIME_KINDS, UNREAD_CONVENTION_NOTE
+from tinyh5.services.describe import display_text
 from tinyh5.services.errorinfo import ErrorInfo, plain_error
 from tinyh5.services.export_types import ExportSpec, part_path
 from tinyh5.services.goto import GotoTarget
@@ -60,6 +62,7 @@ from tinyh5.services.grid_types import (
     GridOpened,
     GridTile,
     GridTiles,
+    RowLabels,
     TileRequest,
 )
 from tinyh5.services.gridgeom import (
@@ -2362,3 +2365,312 @@ def test_an_export_of_the_selection_writes_what_copy_copies(
         handle.close()
         slicer.close()
     assert budget.used() == 0
+
+
+# =================================================================================== Milestone 5b
+# Prefetch screens (3.5.4), table targets (4.5 #3, 3.6.4, rule 65), late row labels (3.6.5).
+PANDAS_KEYS = (
+    "/fixed",
+    "/multi",
+    "/series",
+    "/table",
+    "/variants/tz_fixed",
+    "/variants/blocks_table",
+    "/variants/cat_table",
+    "/variants/strindex_fixed",
+    "/variants/series_table",
+    "/variants/multirow_fixed",
+    "/variants/multicol_fixed",
+    "/variants/empty_fixed",
+)
+
+
+@pytest.fixture
+def pandas_store(fixtures: FixtureStore) -> Path:
+    return fixtures.path("pandas_store", "pandas_store.h5")
+
+
+def _prefetch_row(rig: Rig, limit: int) -> tuple[int, int] | None:
+    """Scroll down 3 rows at a time until the first prefetch request: the visible rows then
+    (``(r0, r1)``), or None when none came before ``limit``."""
+    c = rig.controller
+
+    def prefetches() -> int:
+        return sum(1 for a in rig.port.calls("request_tiles") if a["priority"] is Priority.PREFETCH)
+
+    while not prefetches():
+        if c.rows.first_item >= limit:
+            return None
+        rig.scroll_rows(3)
+    return c.rows.visible_range()
+
+
+@pytest.mark.parametrize("screens", [0, 1, 2, 4])
+def test_prefetch_screens_set_the_margin(make_rig: Callable[..., Rig], screens: int) -> None:
+    """``set_prefetch_screens(n)`` (5b 3.5.4): the next tile row is asked for once the far
+    edge is within ``max(PREFETCH_MIN_ROWS, n × visible rows)`` of the tile's edge; 0 asks for
+    nothing ahead (visible tiles are still read)."""
+    rig = make_rig("fake", delay_ms=None)
+    assert rig.fake is not None
+    rig.fake.add_synthetic(SYN, "/m", "int32", (10**7, 8), chunks=(1024, 8))
+    c = rig.controller
+    assert c.prefetch_screens == 1  # M3's margin of one screen
+    c.set_prefetch_screens(screens)
+    assert c.prefetch_screens == screens
+    c = rig.show(SYN, "/m")
+    assert c.geometry is not None
+    tile_rows = c.geometry.tile_rows
+    found = _prefetch_row(rig, 3 * tile_rows)
+    if screens == 0:
+        assert found is None
+        assert all(a["priority"] is Priority.VISIBLE for a in rig.port.calls("request_tiles")), (
+            "Prefetch off asked for tiles ahead"
+        )
+        return
+    assert found is not None
+    r0, r1 = found
+    margin = max(40, screens * (r1 - r0))
+    assert tile_rows - margin <= r1 < tile_rows - margin + 3, (screens, r0, r1, margin)
+
+
+def test_set_prefetch_screens_refuses_other_values(make_rig: Callable[..., Rig]) -> None:
+    c = make_rig("fake").controller
+    for bad in (3, -1, 8):
+        with pytest.raises(ValueError, match=r"Choose Off, 1 screen, 2 screens or 4 screens\."):
+            c.set_prefetch_screens(bad)
+    assert c.prefetch_screens == 1
+
+
+@pytest.mark.parametrize("group", PANDAS_KEYS)
+def test_a_table_target_opens_with_its_names_sources_and_index(
+    make_rig: Callable[..., Rig], pandas_store: Path, group: str
+) -> None:
+    """A pandas key's table target in the grid (4.5 #3): headers carry the frame's column
+    names, every series is a ref of its source dataset named by the column (rule 65: no NUL,
+    a pickled column and a table without rows have none), the index labels the rows, and
+    Show Times as Numbers keeps the sources and the names (the specs come from the plan)."""
+    rig = make_rig("service")
+    target = table_target(group)
+    c = rig.show(rig.file(pandas_store), target)
+    opened = c.opened_payload
+    assert opened is not None
+    assert opened.table is not None
+    plan = opened.table
+    names = [col.name for col in plan.columns]
+    assert [display_text(c.header(i)[0] or "") for i in range(len(names))] == [
+        display_text(n) for n in names
+    ]
+    refs = [c.column_ref(i, target) for i in range(len(names))]
+    for i, (col, ref) in enumerate(zip(plan.columns, refs, strict=True)):
+        if col.refused is not None or plan.rows == 0:
+            assert ref is None, (group, col.name)
+            continue
+        assert ref is not None, (group, col.name)
+        assert "\x00" not in ref.path
+        assert ref.path == col.source
+        assert ref.name == col.name
+        assert ref.label() == display_text(col.name)
+        assert ref.element == (col.sub if col.member else None)
+        assert c.header_tooltip(i).startswith(display_text(col.name))
+    if plan.rows and plan.index is not None:
+        assert c.row_label_width > 0
+        assert c.row_labels(0, 2) is not None
+        rig.settle()
+        labels = c.row_labels(0, 2)
+        assert labels is not None
+        assert all(t for t in labels.texts), (group, labels.texts)
+        assert c.row_scale_tooltip() != ""
+    else:
+        assert c.row_labels(0, 2) is None
+        assert c.row_scale_tooltip() == ""
+    stats = c.stats_selection()
+    if stats.refs:
+        assert all("\x00" not in r.path for r in stats.refs)
+        assert all(r.name is not None for r in stats.refs)
+        assert list(stats.labels) == [r.name for r in stats.refs]
+    # a rebuild (Show Times as Numbers) keeps every source, kind hint and name
+    times = [i for i, s in enumerate(c.columns) if s.kind in TIME_KINDS]
+    before = [s.source for s in c.columns]
+    if times:
+        c.set_times_as_numbers(times[0], True)
+        assert c.columns[times[0]].kind not in TIME_KINDS
+        assert [s.source for s in c.columns] == before
+        assert c.column_ref(times[0], target) == refs[times[0]]
+        c.set_times_as_numbers(times[0], False)
+        assert c.columns[times[0]].kind in TIME_KINDS
+
+
+def test_table_cells_rows_and_refused_columns(
+    make_rig: Callable[..., Rig], pandas_store: Path
+) -> None:
+    """``/fixed``: the values of the frame's columns with its integer index as row labels,
+    the pickled ``label`` and ``obj`` columns "not loaded" (5.4), Go to Row, Copy with
+    headers (canonical TSV: the column names)."""
+    rig = make_rig("service")
+    target = table_target("/fixed")
+    c = rig.show(rig.file(pandas_store), target)
+    with allow_direct_reads(), h5py.File(pandas_store, "r") as f:
+        values = f["/fixed/block1_values"][0:3, 0]
+        index = f["/fixed/axis1"][0:3]
+    names = [c.header(i)[0] for i in range(c.layout.count)]
+    assert names == ["id", "value", "flag", "when", "label", "obj"]
+    assert rig.texts(1, 0, 3) == [repr(float(v)) for v in values]
+    assert rig.texts(4, 0, 2) == ["not loaded", "not loaded"]
+    assert c.header(4)[1] == "Python objects"
+    labels = c.row_labels(0, 3)
+    assert labels is not None
+    assert labels.texts == [f"{int(v):,}" if abs(int(v)) >= 1000 else str(int(v)) for v in index]
+    c.goto(GotoTarget(5_000, None))
+    assert c.selection.current[0] == 5_000
+    c.selection.click(0, 0)
+    c.selection.shift_click(1, 1)
+    done: list[Any] = []
+    c.copyFinished.connect(done.append)
+    decision = c.copy(headers=True)
+    assert decision.action in ("started", "copied")
+    rig.qtbot.waitUntil(lambda: bool(done), timeout=WAIT_MS)
+    copied = done[-1]
+    assert isinstance(copied, CopyText), copied
+    assert copied.text.splitlines()[0].split("\t")[-2:] == ["id", "value"]
+
+
+def test_tz_index_labels_show_their_zone(make_rig: Callable[..., Rig], pandas_store: Path) -> None:
+    """``/variants/tz_fixed``: the index is a time in Europe/Berlin (a plain-text zone); its
+    labels cross the 2024-03-31 change from CET to CEST at row 120 (wave 1-0 A-4)."""
+    rig = make_rig("service")
+    c = rig.show(rig.file(pandas_store), table_target("/variants/tz_fixed"))
+    c.goto(GotoTarget(119, None))
+    rig.settle()
+    labels = c.row_labels(119, 121)
+    assert labels is not None
+    before, after = labels.texts
+    assert before is not None
+    assert after is not None
+    assert "2024-03-31" in before
+    assert "2024-03-31" in after
+    assert before != after
+    assert "Europe/Berlin" in c.row_scale_tooltip() or "Times in" in c.row_scale_tooltip()
+
+
+def test_pytables_notes_survive_a_rebuild(make_rig: Callable[..., Rig], pandas_store: Path) -> None:
+    """``/native/table`` (PyTables): the header tooltips' PyTables lines (3.6.5) stay when the
+    specs are built again (conventions, Show Times as Numbers)."""
+    rig = make_rig("service")
+    c = rig.show(rig.file(pandas_store), "/native/table")
+    opened = c.opened_payload
+    assert opened is not None
+    assert opened.adapter is not None
+    noted = {name for name, _ in opened.adapter.column_notes}
+    assert noted
+    tips = {c.columns[i].member: c.header_tooltip(i) for i in range(len(c.columns))}
+    assert any("PyTables column" in tips[m] for m in noted if m in tips)
+    c._rebuild_specs()  # what a conventions reply or Show Times as Numbers does
+    again = {c.columns[i].member: c.header_tooltip(i) for i in range(len(c.columns))}
+    assert again == tips
+
+
+def test_late_row_labels_apply_to_the_open_view(make_rig: Callable[..., Rig], zoo: Path) -> None:
+    """``/netcdf_dsg/pressure``'s variable-length ``coordinates`` ("lat lon") is read by the
+    worker; the grid service then finds ``lat`` (3.6.5) and ``apply_row_labels`` makes it the
+    row scale of the open view: labels equal ``lat``'s values, the corner names the auxiliary
+    coordinate, a repeat or another generation changes nothing, a dimension scale is never
+    replaced."""
+    rig = make_rig("service")
+    got: list[RowLabels] = []
+    service = rig.service
+    service.rowLabelsReady.connect(got.append)
+    service.rowLabelsReady.connect(rig.controller.apply_row_labels)
+    fid = rig.file(zoo)
+    c = rig.show(fid, "/netcdf_dsg/pressure")
+    assert c.row_labels(0, 2) is None or c.scales.get(0) is not None
+    rig.qtbot.waitUntil(lambda: bool(got), timeout=WAIT_MS)
+    labels = got[-1]
+    assert labels.scale is not None
+    assert labels.scale.auxiliary
+    assert labels.scale.path == "/netcdf_dsg/lat"
+    assert labels.coordinates == ("lat", "lon")
+    rig.qtbot.waitUntil(lambda: c.scales.get(0) is not None, timeout=WAIT_MS)
+    rig.settle()
+    with allow_direct_reads(), h5py.File(zoo, "r") as f:
+        lat = f["/netcdf_dsg/lat"][0:3]
+    shown = c.row_labels(0, 3)
+    assert shown is not None
+    assert shown.texts == [repr(float(v)) for v in lat]
+    assert c.row_scale_tooltip().startswith("Row labels from the auxiliary coordinate lat")
+    version = c._scales_version
+    c.apply_row_labels(labels)  # the same labels again: nothing changes
+    assert c._scales_version == version
+    stale = RowLabels(labels.view, labels.gen - 1, labels.path, labels.scale, ())
+    c.apply_row_labels(stale)
+    assert c._scales_version == version
+    other = RowLabels(("grid", 9), labels.gen, labels.path, labels.scale, ())
+    c.apply_row_labels(other)
+    assert c._scales_version == version
+    # a dataset whose rows a dimension scale labels keeps it
+    c = rig.show(fid, "/netcdf/temperature")
+    before = dict(c.scales)
+    gen = c._gen
+    assert gen is not None
+    fake = RowLabels(c.view_key, gen, "/netcdf/temperature", labels.scale, ("lat",))
+    c.apply_row_labels(fake)
+    assert dict(c.scales) == before
+
+
+def test_late_row_labels_survive_a_bump_before_they_arrive(
+    make_rig: Callable[..., Rig], zoo: Path
+) -> None:
+    """Review finding 5 (gate 3): a bump of the view between the conventions reply and the row
+    labels (here a granted raise, made by a slot that runs right after the controller applied
+    the conventions) makes the service's answer stale and the service drops it; the controller
+    asks again for its new generation, so the auxiliary coordinate still labels the rows."""
+    rig = make_rig("service")
+    service = rig.service
+    c = rig.controller
+    got: list[RowLabels] = []
+    service.rowLabelsReady.connect(got.append)
+    service.rowLabelsReady.connect(c.apply_row_labels)
+    gens: list[int | None] = []
+
+    def bump_once(_conventions: object) -> None:
+        if not gens:
+            gens.append(c._gen)
+            c.raise_budget(MiB)
+            gens.append(c._gen)
+
+    service.conventionsReady.connect(bump_once)
+    try:
+        rig.show(rig.file(zoo), "/netcdf_dsg/pressure", settle=False)
+        rig.qtbot.waitUntil(lambda: len(gens) == 2, timeout=WAIT_MS)
+        assert gens[0] != gens[1]
+        rig.qtbot.waitUntil(
+            lambda: c.scales.get(0) is not None and c.scales[0].auxiliary, timeout=WAIT_MS
+        )
+        assert [labels.gen for labels in got] == [gens[1]]
+        assert c.scales[0].path == "/netcdf_dsg/lat"
+        assert c._labels_wanted is None
+        rig.settle()
+        with allow_direct_reads(), h5py.File(zoo, "r") as f:
+            lat = f["/netcdf_dsg/lat"][0:3]
+        shown = c.row_labels(0, 3)
+        assert shown is not None
+        assert shown.texts == [repr(float(v)) for v in lat]
+        c.stop_raise()  # a later bump asks nothing more (the labels were answered)
+        rig.settle()
+        assert len(got) == 1
+    finally:
+        service.conventionsReady.disconnect(bump_once)
+
+
+def test_fixed_coordinates_label_rows_at_open(make_rig: Callable[..., Rig], zoo: Path) -> None:
+    """``/netcdf_dsg/temperature`` (fixed-length ``coordinates``): the time-like ``time``
+    labels its rows from the open (3.6.5), and the corner's tooltip says so."""
+    rig = make_rig("service")
+    c = rig.show(rig.file(zoo), "/netcdf_dsg/temperature")
+    scale = c.scales.get(0)
+    assert scale is not None
+    assert scale.auxiliary
+    assert scale.path == "/netcdf_dsg/time"
+    assert c.row_scale_tooltip().startswith("Row labels from the auxiliary coordinate time")
+    labels = c.row_labels(0, 2)
+    assert labels is not None
+    assert all(labels.texts)

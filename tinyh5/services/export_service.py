@@ -44,12 +44,14 @@ import dataclasses
 import functools
 import logging
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Final
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from tinyh5.services.describe import display_text
 from tinyh5.services.errorinfo import ErrorInfo, plain_error
 from tinyh5.services.export_jobs import job_export_cleanup
 from tinyh5.services.export_types import (
@@ -94,6 +96,8 @@ _UNAVAILABLE: Final = "WorkerUnavailable"
 #: Replies after which the process may have died with the part file open.
 _DEAD_WORKER: Final = frozenset({_RESTARTED, _CRASHED, _UNAVAILABLE})
 _ELLIPSIS: Final = "…"
+#: The part of a table target after its group (``core.adapters.TABLE_SEP`` + the part).
+_TARGET_PART_RE: Final = re.compile("\x00(?:table|index)")
 
 
 # ---------------------------------------------------------------------------------- texts
@@ -114,9 +118,20 @@ def _shorten(text: str, limit: int) -> str:
 
 def task_label(name: str, fmt: ExportFormat) -> str:
     """The export's task, "Exporting '{name}' to CSV" / "… to NPY" (5.3), at most
-    :data:`LABEL_CHARS` characters (a long name is cut in its middle)."""
+    :data:`LABEL_CHARS` characters (a long name is cut in its middle). A table target given as
+    ``name`` is named by its group's path (Milestone 5b, rule 64)."""
     prefix, suffix = "Exporting '", f"' to {fmt.upper()}"
+    name = _plain_label(name)
     return prefix + _shorten(name, LABEL_CHARS - len(prefix) - len(suffix)) + suffix
+
+
+def _plain_label(text: str) -> str:
+    """``text`` with every table target in it named by its group (``"/g\\x00table"`` ->
+    ``"/g"``) and any other control character escaped: a task label never shows a NUL
+    (rule 64)."""
+    if "\x00" in text:
+        text = _TARGET_PART_RE.sub("", text)
+    return display_text(text)
 
 
 def busy_text(out_path: str) -> str:
@@ -266,7 +281,7 @@ class ExportService(QObject):
         ex = _Export(
             spec=spec,
             file_id=int(file_id),
-            label=_shorten(str(label), LABEL_CHARS),
+            label=_shorten(_plain_label(str(label)), LABEL_CHARS),
             file_path="" if opened is None else opened.path,
             file_key=(0, 0, 0, 0) if opened is None else opened.file_key,
             swmr=False if opened is None else bool(opened.is_swmr),

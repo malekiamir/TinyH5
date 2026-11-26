@@ -40,6 +40,14 @@ an attribute replaces the selection's. The update runs on a 0 ms coalescing time
 selection builds one snippet per event-loop pass, not one per mouse move) and only while the
 panel is visible; a hidden Inspector catches up when it is shown again.
 
+Milestone 5b (5.4): the Overview's "Table" row of a pandas key counts its rows and columns, and
+a PyTables table's "Table" row and a NetCDF variable's "Coordinates" row appear, from what the
+data grid's open of the shown object found (its ``GridOpened``: the plan, PyTables and CF
+coordinate facts): :meth:`InspectorPanel.set_grid_facts` names where to ask
+(``GridController.opened_payload``, the window sets it) and :meth:`InspectorPanel.grid_opened`
+builds the rows again when the grid opens the shown object or the shown key's table. Without
+the grid's open, a key's row names its kind only.
+
 The panel connects itself to the browse object's result signals (``BrowseService`` and
 ``FakeBrowse`` have them); construct it after ``connect_browse(model, browse)``. UI thread only.
 """
@@ -50,6 +58,7 @@ import dataclasses
 import os
 import posixpath
 from collections import OrderedDict
+from collections.abc import Callable
 from typing import Final, Literal
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -65,12 +74,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from tinyh5.core.adapters import TablePlan, table_target
 from tinyh5.core.budget import DECODED_STRINGS, BudgetLease, MemoryBudget
 from tinyh5.core.nodeinfo import NodeInfo, NodeKind, normalize_path
 from tinyh5.core.util import fmt_bytes
 from tinyh5.services.codegen import snippet_for
-from tinyh5.services.describe import OverviewRow, display_text, overview_rows
+from tinyh5.services.describe import AdapterFacts, OverviewRow, display_text, overview_rows
 from tinyh5.services.errorinfo import ErrorInfo, plain_error
+from tinyh5.services.grid_types import GridOpened
 from tinyh5.services.gridgeom import GridSelection
 from tinyh5.services.ports import BrowsePort, WorkerState
 from tinyh5.services.requests import ViewKey
@@ -233,6 +244,8 @@ class InspectorPanel(QWidget):
         icons = theme.icons
 
         self._mode: _Mode = "empty"
+        #: 5b: where the Overview finds the data grid's open of the shown object (set_grid_facts)
+        self._grid_facts: Callable[[], GridOpened | None] | None = None
         self._waiting_mode: _Mode = "object"  # what to show once a file opening finishes
         self._current: tuple[int, str] | None = None
         self._info: NodeInfo | None = None
@@ -436,6 +449,24 @@ class InspectorPanel(QWidget):
         """(file id, path) shown, or ``None``."""
         return self._current
 
+    def set_grid_facts(self, source: Callable[[], GridOpened | None] | None) -> None:
+        """Where the Overview finds what the data grid's open of the shown object found (5b,
+        5.4: a pandas key's plan, PyTables and CF coordinate facts): the grid's
+        ``GridController.opened_payload`` (the window sets it); ``None`` uses none. Nothing is
+        kept: it is asked each time the rows are built."""
+        self._grid_facts = source
+
+    @guarded
+    def grid_opened(self, opened: object) -> None:
+        """The data grid opened ``opened`` (a ``GridOpened``): when it is the object shown, or
+        the shown pandas key's table, the Overview rows are built again with its facts."""
+        if not isinstance(opened, GridOpened) or self._mode != "object":
+            return
+        if self._info is None or self._current is None or opened.file_id != self._current[0]:
+            return
+        if normalize_path(opened.path) == self._facts_path():
+            self._render_overview()
+
     def info(self) -> NodeInfo | None:
         """The ``NodeInfo`` shown (cached or fresh), or ``None``."""
         return self._info
@@ -618,7 +649,10 @@ class InspectorPanel(QWidget):
         info = self._info
         if info is None:
             return
-        rows: list[OverviewRow] = overview_rows(info, budget_total=self._budget.total)
+        table, adapter = self._facts()
+        rows: list[OverviewRow] = overview_rows(
+            info, budget_total=self._budget.total, table=table, adapter=adapter
+        )
         if info.storage_pending and self._storage_failure is not None:
             rows = [
                 dataclasses.replace(r, value=self._storage_failure, severity="warning")
@@ -637,6 +671,29 @@ class InspectorPanel(QWidget):
             self.note_banner.show()
         else:
             self.note_banner.hide()
+
+    def _facts_path(self) -> str | None:
+        """The path whose grid facts the shown object uses: a pandas key's table target, the
+        object's own path otherwise (None without an object)."""
+        info, current = self._info, self._current
+        if info is None or current is None:
+            return None
+        if info.is_group and info.table_kind is not None:
+            return normalize_path(table_target(current[1]))
+        return normalize_path(current[1])
+
+    def _facts(self) -> tuple[TablePlan | None, AdapterFacts | None]:
+        """``(table, adapter)`` for ``overview_rows``: the grid's open of the shown object (or
+        of the shown key's table) when the grid holds it, else ``(None, None)``."""
+        source, current = self._grid_facts, self._current
+        if source is None or current is None:
+            return None, None
+        opened = source()
+        if opened is None or opened.file_id != current[0]:
+            return None, None
+        if normalize_path(opened.path) != self._facts_path():
+            return None, None
+        return opened.table, opened.adapter
 
     @guarded
     def _on_storage_size(self, ev: StorageSize) -> None:

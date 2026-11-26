@@ -62,6 +62,21 @@ Added by M5a wave 4 (W4-A):
   then wait until the image settled: its phase ``ready``, ``stopped``, ``empty`` or ``error``,
   nothing left to map and no sharper view loading), ``wait_image``, ``image_panel`` / ``image``
   (the ``ImageController``) / ``canvas`` (the ``ImageCanvas``), ``stats_pane``.
+
+Added by M5b wave 3 (W3-A):
+
+* ``services`` holds the whole-file search service too (``services.search``, stopped first of
+  all by ``AppServices.shutdown``); ``services.cache_check`` is None (the test INI stores no
+  cache folder).
+* ``make_main_window``: after every window made is released, the search results' and the
+  palette's ``decoded_strings`` leases are back to 0 (each window's search model and palette
+  arena), before the services shut down.
+* ``search_window``: a :class:`SearchWindow`, the ``image_window`` with the Search Results
+  pane's helpers: ``start_search(text)`` (the pane shown, its field filled, Return),
+  ``wait_search`` (until the search ended and every hit is appended), ``search_pane`` /
+  ``search`` (the ``SearchController``) / ``results`` (its ``SearchResultsModel``),
+  ``table(file_id, group)`` (select a pandas key's group and wait until the Data tab shows its
+  table's grid).
 """
 
 from __future__ import annotations
@@ -294,14 +309,21 @@ def make_main_window(
     finally:
         from tinyh5.core.budget import PLOT_BUFFERS
 
+        leases: list[tuple[str, Any]] = []
         for window in made:
             if shiboken6.isValid(window):
+                # 5b: the search results' and the palette arena's decoded_strings leases
+                leases.append(("search results", window.search_controller().model))
+                leases.append(("palette arena", window.palette_objects()))
                 window.release()
                 window.close()
                 shiboken6.delete(window)
         if made:  # the plot's and the image's layers are back once the windows released them
             used = services.budget.used(PLOT_BUFFERS)
             assert used == 0, f"plot_buffers holds {used} bytes after the windows' release()"
+        for name, holder in leases:
+            held = holder.nbytes if name == "search results" else holder.lease_bytes
+            assert held == 0, f"the {name} lease holds {held} bytes after release()"
 
 
 @pytest.fixture
@@ -575,3 +597,77 @@ def image_window(
     window.activateWindow()
     qtbot.waitUntil(window.isActiveWindow, timeout=10_000)
     return ImageWindow(qtbot, window, ci_fixture_path)
+
+
+# ---------------------------------------------------------------------------------------------
+# M5b wave 3: the Search Results pane and pandas tables
+# ---------------------------------------------------------------------------------------------
+@dataclass
+class SearchWindow(ImageWindow):
+    """The ``image_window`` with helpers for the Search Results pane under the tree and for
+    pandas tables (``search_window``)."""
+
+    @property
+    def search_pane(self) -> Any:
+        """The window's ``SearchPane``."""
+        return self.window.search_pane()
+
+    @property
+    def search(self) -> Any:
+        """The pane's ``SearchController``."""
+        return self.window.search_controller()
+
+    @property
+    def results(self) -> Any:
+        """The pane's ``SearchResultsModel``."""
+        return self.search.model
+
+    def start_search(self, text: str) -> None:
+        """Show the pane, type ``text`` into its field and press Return (the search starts)."""
+        from PySide6.QtCore import Qt
+        from PySide6.QtTest import QTest
+
+        window = self.window
+        action = window.registry.action("view.search_results")
+        if not action.isChecked():
+            action.trigger()
+        pane = self.search_pane
+        self.qtbot.waitUntil(pane.isVisible, timeout=GRID_WAIT_MS)
+        pane.field.setText(text)
+        pane.field.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.qtbot.waitUntil(pane.field.hasFocus, timeout=GRID_WAIT_MS)
+        QTest.keyClick(pane.field, Qt.Key.Key_Return)
+
+    def wait_search(self) -> Any:
+        """Wait until the search ended (any phase but ``running``) and every hit received is
+        appended; returns the controller's ``SearchViewState``."""
+        controller = self.search
+        self.qtbot.waitUntil(
+            lambda: controller.state().phase != "running" and controller.pending() == 0,
+            timeout=GRID_WAIT_MS,
+        )
+        return controller.state()
+
+    def table(self, file_id: int, group: str, *, settle: bool = True) -> Any:
+        """Select the pandas key ``group`` and wait until the Data tab shows its table's grid
+        (the table target ``"<group>\\x00table"``) opened; returns the grid panel."""
+        from tinyh5.core.adapters import table_target
+
+        self.go(file_id, group)
+        self.qtbot.waitUntil(
+            lambda: self.window.table_shown() == (file_id, group), timeout=GRID_WAIT_MS
+        )
+        return self.wait_shown(file_id, table_target(group), settle=settle)
+
+
+@pytest.fixture
+def search_window(
+    qtbot: Any, make_main_window: Callable[..., Any], ci_fixture_path: Callable[[str], Path]
+) -> SearchWindow:
+    """A shown, active 1200 x 800 ``MainWindow`` with the helpers of :class:`SearchWindow`."""
+    window = make_main_window()
+    window.resize(1200, 800)
+    qtbot.waitUntil(lambda: window.splitter().width() == 1200, timeout=10_000)
+    window.activateWindow()
+    qtbot.waitUntil(window.isActiveWindow, timeout=10_000)
+    return SearchWindow(qtbot, window, ci_fixture_path)

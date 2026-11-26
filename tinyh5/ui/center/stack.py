@@ -33,6 +33,14 @@ summary, empty)``, M3's ``CenterStack(..., data=panel)`` and M4's ``plot=`` form
 without a data page ``show_dataset`` shows the summary for ``"data"``; without a plot page
 ``"plot"`` behaves as ``"data"``; without an image page ``"image"`` behaves as ``"data"``.
 
+**pandas tables** (Milestone 5b, 4.5 #5): :meth:`CenterStack.show_dataset` also takes a table
+target (``"<group>\x00table"``, ``core.adapters.table_target``): the data, plot and image pages
+see an ordinary path, the Summary tab shows the key's group (``split_target``: a path holding
+a NUL is never shown, rule 64), and the Image tab is never used for a table (``"image"`` shows
+the data). The summary asks the ``GridPanel`` what its open found
+(``ObjectSummaryPage.set_grid_facts``: a table's plan, PyTables and CF coordinate facts) and
+builds its cards again when the grid opens the object it shows.
+
 The plot page is typed by the local :class:`PlotPage` Protocol: ``ui/plot/panel.py`` is written
 after this module (M4 wave 3a), and naming it here, even under ``TYPE_CHECKING``, would make the
 stack depend on a module that does not exist yet [CP5]. The image page is typed by the local
@@ -42,10 +50,13 @@ wave as this change, M5a rule 62).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol
 
+import shiboken6
 from PySide6.QtWidgets import QSplitter, QStackedWidget, QVBoxLayout, QWidget
 
+from tinyh5.core.adapters import split_target
 from tinyh5.core.nodeinfo import normalize_path
 from tinyh5.services.errorinfo import ErrorInfo
 from tinyh5.services.settings import DatasetTab
@@ -56,6 +67,7 @@ from tinyh5.ui.theme.icons import IconSet
 from tinyh5.ui.widgets.states import EmptyState
 
 if TYPE_CHECKING:
+    from tinyh5.services.grid_types import GridOpened
     from tinyh5.ui.grid.panel import GridPanel
 
 __all__ = [
@@ -152,6 +164,29 @@ def _show_grid(
         data.show_dataset(file_id, path, pending_bbox=pending_bbox, pending_column=pending_column)
 
 
+def _summary_key(file_id: int, path: str) -> tuple[tuple[int, str], str]:
+    """``(key, path)`` the summary shows for ``path``: a table target's group (5b 4.5 #5)."""
+    target = split_target(path)
+    shown = target[0] if target is not None else path
+    return (file_id, normalize_path(shown)), shown
+
+
+def _grid_facts(data: object) -> Callable[[], GridOpened | None] | None:
+    """What the summary asks of the ``GridPanel``: its controller's ``opened_payload`` (None
+    once the grid or its controller is gone, or for a stand-in without one)."""
+    controller = getattr(data, "controller", None)
+    if controller is None or not hasattr(controller, "opened_payload"):
+        return None
+
+    def facts() -> GridOpened | None:
+        if not shiboken6.isValid(controller):
+            return None
+        opened: GridOpened | None = controller.opened_payload
+        return opened
+
+    return facts
+
+
 def _close_other(page: PlotPage | ImagePage | None, key: tuple[int, str]) -> None:
     """Close ``page`` when it shows a dataset other than ``key`` (one dataset view at a time);
     a page showing ``key``, or nothing, is left alone."""
@@ -209,6 +244,12 @@ class CenterStack(QStackedWidget):
             layout.addWidget(data)
             self.data_page = container
             self.addWidget(container)
+            facts = _grid_facts(data)
+            if facts is not None:  # 5b: the summary's Table card uses the grid's plan
+                summary.set_grid_facts(facts)
+                opened = getattr(getattr(data, "controller", None), "opened", None)
+                if opened is not None:
+                    opened.connect(summary.grid_opened)
         if isinstance(plot, QWidget):
             self._plot_widget = plot
             self.addWidget(plot)
@@ -291,6 +332,9 @@ class CenterStack(QStackedWidget):
         if tab not in _TABS:
             raise ValueError(f"unknown dataset tab {tab!r}")
         key = (file_id, normalize_path(path))
+        summary_key, summary_path = _summary_key(file_id, path)
+        if tab == "image" and summary_path != path:
+            tab = "data"  # a table target never shows as an image (5b 4.5 #5)
         image, image_widget = self.image, self._image_widget
         if tab == "image":
             if image is not None and image_widget is not None:
@@ -309,11 +353,12 @@ class CenterStack(QStackedWidget):
         if tab == "summary" or data is None or page is None:
             if data is not None and not _same(data.current(), key):
                 self._close_grid()
-            if self.currentWidget() is self.summary or not _same(self.summary.current(), key):
-                self.summary.show_object(file_id, path)
+            current = self.summary.current()
+            if self.currentWidget() is self.summary or not _same(current, summary_key):
+                self.summary.show_object(file_id, summary_path)
             self.setCurrentWidget(self.summary)
             return
-        if not _same(self.summary.current(), key):
+        if not _same(self.summary.current(), summary_key):
             self.summary.clear()  # releases the replaced object's NodeInfo reservation
         self._grid_home()
         shown = _same(data.current(), key)
@@ -384,7 +429,7 @@ class CenterStack(QStackedWidget):
         """The Image tab: the views of another dataset close (grid, plot, summary), the grid
         holding this dataset stays where it is (hidden, also under the plot) and takes a pending
         target; the image page shows the dataset unless it already does (a tab switch)."""
-        if not _same(self.summary.current(), key):
+        if not _same(self.summary.current(), _summary_key(file_id, path)[0]):
             self.summary.clear()  # releases the replaced object's NodeInfo reservation
         _close_other(self.plot, key)
         data = self.data
@@ -408,7 +453,7 @@ class CenterStack(QStackedWidget):
         pending_bbox: tuple[tuple[int, int], ...] | None,
         pending_column: int | None,
     ) -> None:
-        if not _same(self.summary.current(), key):
+        if not _same(self.summary.current(), _summary_key(file_id, path)[0]):
             self.summary.clear()
         data = self.data
         pending = pending_bbox is not None or pending_column is not None

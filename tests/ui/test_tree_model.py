@@ -847,6 +847,41 @@ def test_collapsed_group_count_arrives(
         r.close()
 
 
+def test_pandas_badges_keep_their_word_before_a_count(
+    qtbot: QtBot,
+    icons_theme: Any,
+    ci_fixture_path: Callable[[str], Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Milestone 5b 5.4: a pandas key's badge is "pandas DataFrame" / "pandas Series" /
+    "pandas table" then " · " and the group's count text, also once the model learns the count
+    of a collapsed group (a painted row) or of an expanded one; other groups keep the count."""
+    monkeypatch.setattr(model_mod, "COUNT_PAINT_MS", 30)
+    r = Rig(qtbot, theme=icons_theme, delay_ms=0)
+    try:
+        fid = r.open(ci_fixture_path("pandas_store.h5"))
+        m = r.model
+
+        def badge(path: str) -> object:
+            return m.index(r.flat(fid, path), 1).data(BADGE_ROLE)
+
+        expected = {
+            "/fixed": "pandas DataFrame · 14 items",
+            "/series": "pandas Series · 2 items",
+            "/table": "pandas table · 2 items",
+            "/native": "6 items",
+        }
+        r.qtbot.waitUntil(
+            lambda: all(badge(p) == text for p, text in expected.items()), timeout=WAIT_MS
+        )
+        r.expand(fid, "/table")
+        assert r.node(fid, "/table").total == 2
+        assert badge("/table") == "pandas table · 2 items"
+        assert badge("/native") == "6 items"
+    finally:
+        r.close()
+
+
 def test_expanded_group_count(mrig: Rig, ci_fixture_path: Callable[[str], Path]) -> None:
     fid = mrig.open(ci_fixture_path("wide_group.h5"))
     mrig.fake.op_delays["request_count"] = 100

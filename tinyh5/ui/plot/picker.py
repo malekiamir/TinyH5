@@ -37,6 +37,13 @@ itself [UX3]. [Add] (or [Use as X]) emits ``chosen(path)`` and keeps the dialog 
 owner calls :meth:`AddDatasetDialog.finish` once the dataset was added, or
 :meth:`AddDatasetDialog.show_mismatch` with 4.2.4's message to show it under the field.
 
+Milestone 5b (4.5 #4, rule 65): every ``ColumnRef`` built from a column spec or a scale goes
+through ``services.tables.column_ref`` / ``scale_ref``: for a pandas table target
+(``set_columns(..., path=target)``) a column is a ref of its source dataset named by the
+column, a pickled ("refused") column has no ref and is listed disabled with M4's words for
+pickles ("'{name}' holds pandas Python objects (pickles), which cannot be plotted."), and the
+table's index is an X choice "{name} (index)".
+
 No pyqtgraph (rule 26). Thread: UI only.
 """
 
@@ -73,6 +80,7 @@ from tinyh5.core.decimate import Selector
 from tinyh5.core.nodeinfo import normalize_path
 from tinyh5.core.stats import BIN_CHOICES, snap_bins
 from tinyh5.services import plot_axes as pa
+from tinyh5.services import tables
 from tinyh5.services.colspec import ColumnSpec
 from tinyh5.services.describe import display_text
 from tinyh5.services.goto import GotoError, parse_index
@@ -99,6 +107,7 @@ __all__ = [
     "PICKER_LIST_MAX",
     "AddDatasetDialog",
     "SeriesPanel",
+    "refused_reason",
 ]
 
 log = logging.getLogger(__name__)
@@ -126,10 +135,21 @@ _X_OTHER: Final = "other"
 _SWATCH_PX: Final = 12
 _REF_ROLE: Final = Qt.ItemDataRole.UserRole + 1
 _MENU_KEYS: Final = frozenset({Qt.Key.Key_Menu})
+#: Why a table column without a ref cannot be plotted when no kind says it (no rows).
+_NO_VALUES: Final = "no values"
 
 
 def _too_many(n: int) -> str:
     return f"Plot at most {MAX_SERIES} series at once ({n:,} columns are selected)."
+
+
+def refused_reason(spec: ColumnSpec) -> str:
+    """Why a column cannot be plotted, in 4.6's kind words (``""`` when it can): a pickled
+    pandas column (``"refused"``, 5b) has M4's words for pickles, "pandas Python objects
+    (pickles)"; any other column ``plot_axes.plottable``'s."""
+    if spec.kind == "refused":
+        spec = dataclasses.replace(spec, kind="pickled")
+    return pa.plottable(spec) or ""
 
 
 def _swatch(color: str, *, hidden: bool = False) -> QIcon:
@@ -141,7 +161,7 @@ def _swatch(color: str, *, hidden: bool = False) -> QIcon:
     return QIcon(pm)
 
 
-type _Choice = tuple[ColumnRef, str, str | None]
+type _Choice = tuple[ColumnRef | None, str, str | None]
 
 
 class _MatrixChoices(Sequence[_Choice]):
@@ -243,6 +263,8 @@ class SeriesPanel(QWidget):
         self._spec: PlotSpec | None = None
         self._styles: tuple[SeriesStyle, ...] = ()
         self._path = ""
+        #: the plotted dataset's path the column refs are built from (a table target, 5b)
+        self._dataset = ""
         self._base: ColumnRef | None = None
         self._columns: tuple[ColumnSpec, ...] = ()
         self._choices: Sequence[_Choice] = ()  # (ref, label, reason)
@@ -354,18 +376,22 @@ class SeriesPanel(QWidget):
         scales: Sequence[ScaleSpec],
         *,
         matrix_columns: int | None = None,
+        path: str | None = None,
     ) -> None:
         """Fill the X combo and the Y list for the plotted dataset of ``opened``: its column
         specs ``columns`` (a compound's fields, or the one spec of a plain dataset), its
         dimension ``scales``, and for a 2-D plain dataset the number of matrix columns
-        (``matrix_columns``, an addition: the Y list then lists "column {c:,}")."""
+        (``matrix_columns``, an addition: the Y list then lists "column {c:,}"). ``path`` (an
+        addition, 5b) is the plotted dataset's path when it is not the first series' (a table
+        target, whose columns carry their sources): the refs are built from it."""
         self._updating = True
         try:
             base = opened.ys[0].ref if opened.ys else None
             self._base = base
             self._path = normalize_path(base.path) if base is not None else ""
+            self._dataset = path if path is not None else (base.path if base is not None else "")
             self._columns = tuple(columns)
-            self._choices = self._build_choices(base, self._columns, matrix_columns)
+            self._choices = self._build_choices(base, self._columns, matrix_columns, self._dataset)
             self._ncols = len(self._choices)
             self._large = self._ncols > PICKER_LIST_MAX
             self.columns_field.setVisible(self._large)
@@ -377,8 +403,20 @@ class SeriesPanel(QWidget):
             self._updating = False
 
     @staticmethod
+    def _column_ref(path: str, spec: ColumnSpec, base: ColumnRef) -> ColumnRef | None:
+        """The ref of a compound's (or a table's) column: ``services.tables.column_ref``
+        (rule 65); None for a pickled column or a malformed source."""
+        try:
+            return tables.column_ref(path, spec, base.axis, base.index)
+        except ValueError:
+            return None
+
+    @staticmethod
     def _build_choices(
-        base: ColumnRef | None, columns: tuple[ColumnSpec, ...], matrix_columns: int | None
+        base: ColumnRef | None,
+        columns: tuple[ColumnSpec, ...],
+        matrix_columns: int | None,
+        path: str = "",
     ) -> Sequence[_Choice]:
         if base is None:
             return []
@@ -386,9 +424,12 @@ class SeriesPanel(QWidget):
         compound = any(spec.member_path for spec in columns)
         if compound:
             for spec in columns:
-                ref = ColumnRef(base.path, spec.member_path, base.axis, base.index)
+                ref = SeriesPanel._column_ref(path or base.path, spec, base)
                 name = display_text(spec.name)
-                out.append((ref, name, pa.plottable(spec)))
+                reason = refused_reason(spec) or None
+                if ref is None and reason is None:
+                    reason = _NO_VALUES
+                out.append((ref, name, reason))
             return out
         plain = columns[0] if columns else None
         reason = pa.plottable(plain) if plain is not None else None
@@ -409,18 +450,26 @@ class SeriesPanel(QWidget):
         combo.addItem(_ROW_INDEX, _X_ROW)
         row_dim = base.axis if base is not None else 0
         for scale in scales:
-            if scale.dim != row_dim or scale.phantom or scale.column is None:
+            if scale.phantom or scale.column is None or not pa.x_capable(scale.column):
                 continue
-            if not pa.x_capable(scale.column):
+            if scale.source is None and scale.dim != row_dim:
+                continue  # (a table's index labels the table's rows, whatever its source's axis)
+            try:
+                x = tables.scale_ref(scale)
+            except ValueError:
+                x = None
+            if x is None:
                 continue
-            combo.addItem(f"{display_text(scale.name)} (dimension scale)", ColumnRef(scale.path))
+            kind = "index" if scale.source is not None else "dimension scale"
+            combo.addItem(f"{display_text(scale.name)} ({kind})", x)
         if base is not None:
             compound = any(spec.member_path for spec in columns)
             if compound:
                 for spec in columns:
-                    if pa.x_capable(spec):
-                        ref = ColumnRef(base.path, spec.member_path, base.axis, base.index)
-                        combo.addItem(f"{display_text(spec.name)} ({spec.type_text})", ref)
+                    if spec.kind != "refused" and pa.x_capable(spec):
+                        ref = self._column_ref(self._dataset or base.path, spec, base)
+                        if ref is not None:
+                            combo.addItem(f"{display_text(spec.name)} ({spec.type_text})", ref)
             elif (
                 len(base.index) == 2
                 and matrix_columns is not None
@@ -728,10 +777,13 @@ class SeriesPanel(QWidget):
     def _is_complex(self, ref: ColumnRef) -> bool:
         if ref.part is not Selector.VALUE:
             return True
-        if normalize_path(ref.path) != self._path:
-            return False
         for spec in self._columns:
-            if spec.member_path == ref.member:
+            if spec.source is not None:  # a table's column: matched by its ref (5b)
+                base = self._base
+                if base is not None and self._column_ref(self._dataset, spec, base) == ref:
+                    return spec.kind == "complex"
+                continue
+            if normalize_path(ref.path) == self._path and spec.member_path == ref.member:
                 return spec.kind == "complex"
         return False
 
@@ -784,8 +836,9 @@ class SeriesPanel(QWidget):
         refs: list[ColumnRef] = []
         for index in indices:
             ref, label, reason = self._choices[index]
-            if reason is not None:
-                self.columns_error.setText(f"'{label}' holds {reason}, which cannot be plotted.")
+            if reason is not None or ref is None:
+                why = reason or _NO_VALUES
+                self.columns_error.setText(f"'{label}' holds {why}, which cannot be plotted.")
                 self.columns_error.setVisible(True)
                 return
             refs.append(ref)

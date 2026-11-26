@@ -8,9 +8,11 @@
 ``PlotService`` and ``tests.fakes.plot.FakePlot``; :class:`ImagePort`, :class:`StatsPort` and
 :class:`ExportPort` (Milestone 5a contract 4.3) by ``ImageService``, ``StatsService`` and
 ``ExportService`` and by ``tests.fakes.image.FakeImage``, ``tests.fakes.stats.FakeStats`` and
-``tests.fakes.export.FakeExport``. Every method is called on the UI thread. The result signals
-of a BrowsePort implementation are documented on ``BrowseService`` (contract 4.4) and those of
-a GridPort on ``GridService``, each a ``Signal(object)`` carrying a ``grid_types`` record:
+``tests.fakes.export.FakeExport``; :class:`SearchPort` (Milestone 5b contract 4.3.2) by
+``SearchService`` and ``tests.fakes.search.FakeSearch``. Every method is called on the UI
+thread. The result signals of a BrowsePort implementation are documented on ``BrowseService``
+(contract 4.4) and those of a GridPort on ``GridService``, each a ``Signal(object)`` carrying a
+``grid_types`` record:
 ``opened`` (``GridOpened``),
 ``tilesReady`` (``GridTiles``), ``conventionsReady`` (``Conventions``), ``pathsReady``
 (``LocatedAddrs``), ``cellReady`` (``CellValue``), ``copyProgress`` (``CopyProgress``),
@@ -39,6 +41,7 @@ from tinyh5.services.plot_types import (
     ViewRequest,
 )
 from tinyh5.services.requests import Priority, ViewKey
+from tinyh5.services.search_types import SearchQuery
 from tinyh5.services.stats_types import StatsRequest
 from tinyh5.services.types import FileOpened, GroupHint
 from tinyh5.services.worker_protocol import WOp, WProgress, WReply
@@ -49,6 +52,7 @@ __all__ = [
     "GridPort",
     "ImagePort",
     "PlotPort",
+    "SearchPort",
     "StatsPort",
     "WorkerPort",
     "WorkerState",
@@ -186,7 +190,9 @@ class GridPort(Protocol):
     """What ``tinyh5/ui`` needs from the grid service (M3 contract 4.3). Results arrive through
     the implementation's signals; ``bump`` changes the view's generation (a new dataset, slice
     or dimensions, a refresh, a granted raise; never a scroll, 3.3 #5) and every result of an
-    older generation is dropped and released."""
+    older generation is dropped and released. Milestone 5b adds ``rowLabelsReady``
+    (``RowLabels``: a variable-length CF ``coordinates`` attribute resolved after the
+    ``conventionsReady`` reply, 3.6.5), for ``GridController.apply_row_labels``."""
 
     def bump(self, view: ViewKey) -> int:
         """Make every earlier open and tile request of ``view`` stale; the new generation."""
@@ -225,6 +231,14 @@ class GridPort(Protocol):
         """Read the variable-length convention attributes of ``pending`` (``GridOpened``'s)
         in the worker: ``conventionsReady``, also when the worker fails (every value ``None``
         with the error's text)."""
+        ...
+
+    def request_row_labels(
+        self, view: ViewKey, gen: int, file_id: int, path: str, coordinates: str
+    ) -> None:
+        """Resolve the CF ``coordinates`` text of the view's dataset ``path`` again:
+        ``rowLabelsReady`` (``RowLabels``) when it still applies. The view's owner calls it
+        after a bump of its own while an answer was outstanding (Milestone 5b, gate 3)."""
         ...
 
     def locate(self, file_id: int, addrs: Collection[int]) -> None:
@@ -509,4 +523,36 @@ class ExportPort(Protocol):
     def worker_available(self) -> bool:
         """Whether the background worker can take exports (the dialog's Export… otherwise
         disabled)."""
+        ...
+
+
+class SearchPort(Protocol):
+    """What the Search Results pane needs from the search service (Milestone 5b contract 4.3.1,
+    4.3.2, 3.3). Results arrive through the implementation's signals, each a ``Signal(object)``
+    carrying a ``search_types`` record: ``partReady`` (``SearchPart``: the hits found since the
+    last part and the counters, the current search only), ``finished`` (``SearchDone``: the
+    hits not yet sent, the counters, the error samples and why it stopped early) and ``failed``
+    (``SearchFailed``: the user's stop, kind ``"Cancelled"``; the file closed, refreshed or
+    changed with the 5.1 texts, kinds ``"FileClosedError"``, ``"FileRefreshedError"``,
+    ``"FileChangedError"``, ``"FileGoneError"``; ``"WorkerRestarted"`` (never sent again),
+    ``"WorkerCrashed"``, ``"WorkerUnavailable"``; any other error of the walk). Each started
+    search ends with exactly one ``finished`` or ``failed``, except one replaced by a newer
+    :meth:`start` or ended by ``shutdown``, which ends silently. Thread: UI (every method)."""
+
+    def start(self, file_id: int, query: SearchQuery) -> int:
+        """Search the whole file ``file_id`` for ``query`` in the background worker; returns
+        the new search id. The previous search, if any, is cancelled first (one at a time)."""
+        ...
+
+    def cancel(self) -> None:
+        """Stop the current search: ``failed`` with kind ``"Cancelled"`` follows on a later
+        event-loop pass (the pane's "stopped" state); nothing more is delivered for it."""
+        ...
+
+    def current(self) -> tuple[int, int] | None:
+        """``(search id, file id)`` of the search running now, ``None`` when none runs."""
+        ...
+
+    def available(self) -> bool:
+        """Whether the background worker can take a search."""
         ...

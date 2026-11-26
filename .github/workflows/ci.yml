@@ -114,6 +114,8 @@ jobs:
             libxcb-xkb1 \
             fonts-dejavu-core
 
+      # The key follows the generator's sources, so a changed generator (Milestone 5b's pandas
+      # variants and zoo's /netcdf_dsg) misses the cache and the next step regenerates the set.
       - name: Restore generated fixtures
         uses: actions/cache@v6
         with:
@@ -128,8 +130,11 @@ jobs:
       # with a lower peak per process, and a failure is named by its group. Together they select
       # every test of `-m "not memory and not large_fixtures"` exactly once: (a) and (b) the
       # tests that are not slow, by directory (tests/system holds test_session_command.py, a
-      # gui, darwin-only test that runs the memory session's command with its plot steps),
-      # (c) every slow one. The later two run even when an earlier one failed.
+      # gui, darwin-only test that runs the memory session's command with its plot, Milestone 5a
+      # and Milestone 5b steps), (c) every slow one (the robustness walk among them). The later
+      # two run even when an earlier one failed. Milestone 5b's tests fall into the same three
+      # steps; the session-wide 200,000-name file of tests/conftest.py (scenario F2, about
+      # 23 MB) is written under pytest's base temp and deleted when its session ends.
       # Per-test limits (pyproject.toml has the local ones): pytest-timeout fails a test after
       # 900 s, and faulthandler dumps every thread's stack at 840 s first, for hangs inside C code
       # that the timeout signal cannot interrupt (on Windows the timeout ends the whole run).
@@ -294,6 +299,71 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  # Milestone 5b's measurements (M5b contract 8.7, 8.8), on request only and never failing the
+  # run: scripts/measure_m5b.py generates an old-style and a dense file of 400,000 links each
+  # in its work folder (about 62 MB, only with 2 GiB free; deleted after its part and with
+  # --clean), measures the whole-file search through the real worker, the command palette at
+  # 200,000 names, the live Settings changes and the pandas tables, and uploads its JSON
+  # without writing docs/PERFORMANCE.md (--no-write). Its 10-minute `soak` part is not run here.
+  perf-m5b:
+    name: perf-m5b (macos-latest, measurements)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      # tests/conftest.py and the measurement children need it on macOS (rule 0.24).
+      MallocLargeCache: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Show free disk
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Measure the search, palette, settings and tables (generate, search, palette, settings, tables)
+        run: >-
+          uv run python scripts/measure_m5b.py
+          --only generate,search,palette,settings,tables
+          --results out
+          --clean
+          --no-write
+
+      - name: Upload the measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-m5b-results
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
+
   # The scripted memory session (M3 contract 8.6, 8.8; tests/system/test_memory_session.py) runs
   # in its own jobs: the main matrix excludes the `memory` marker. None of these jobs has run yet
   # (the repository has no remote), so they do not fail the workflow until their first numbers
@@ -310,6 +380,9 @@ jobs:
   # Since Milestone 5a the session also exports 1 GB of CSV, which needs 3 GiB free on the work
   # folder's volume; TINYH5_REQUIRE_EXPORT_STEP=1 fails a session that had to skip it (hosted
   # runners have about 14 GB free, M5a 8.6, 8.7), and each session step prints `df -h` first.
+  # Since Milestone 5b the session also searches wide_group.h5 and shows pandas_store.h5's
+  # /table with its plot (steps 11-12), and fails when the worker's footprint at the end exceeds
+  # its footprint after step 1 by more than 64 MB (M5b 3.10, 8.6).
   memory-cap:
     name: memory session under MemoryMax (Linux, no swap)
     runs-on: ubuntu-24.04

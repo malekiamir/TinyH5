@@ -123,6 +123,30 @@ The Image tab's step jobs (Milestone 5a contract 3.3, 3.4, 3.7), both on ``image
   a plan or step refused for memory is retried once after making room, as a scan's is, and a
   refusal that stands is the job's ``BudgetExceededError`` (with ``required_raise``).
 
+The whole-file search (Milestone 5b contract 3.3, 3.7, rule 67):
+
+* ``SEARCH`` (``WRequest.spec`` a ``search_types.SearchSpec``, METADATA) is a step job of the
+  same shape on ``search_scan`` (``core.linkwalk``): ``plan_search`` (a step, with room: a plan
+  refused for memory is retried once after making room), then one ``search_step`` per step with
+  the handle taken afresh (no h5py object is held between steps: the walk reopens its current
+  group by path), each yielding the ``SearchPart`` (its hits may be empty: the counters move);
+  the reply is the ``SearchDone`` with the hits not yet sent. The generator's ``finally`` calls
+  ``close_search`` (the walk's lease in ``read_scratch`` is released). A step that raised is
+  never retried (a walk state that raised is not stepped again), so a step refused for memory
+  ends the search with that error.
+* **When a step ends** is ``search_scan.yield_due``'s rule, asked at the walk's checks (every
+  256 work units) with :meth:`WorkerLoop.better_waiting` (the search's own priority) and
+  :meth:`WorkerLoop.others_waiting`. Both drain the pipe without blocking (as
+  :meth:`WorkerLoop.interrupted` does, so a tree page sent during a search is seen at the next
+  check) and count only **live** queued jobs: a heap entry whose job is still queued under that
+  ``seq`` and is not the running job. Stale entries of re-queued step jobs, cancelled jobs and the
+  search itself never count. A scan of the heap that meets many stale entries compacts it
+  (they would only be skipped by :meth:`WorkerLoop.run_next`).
+* **Files.** Each step's ``_handle_for`` checks the request's key: a file replaced on disk and
+  reopened for a newer key (the UI refreshed it) ends the search with ``FileChangedError``; a file
+  unlinked on POSIX stays readable through the open handle, and the UI's file events cancel the
+  search then (3.3 #7). ``CLOSE_FILE`` closes a live search first (``Cancelled``).
+
 Every exception is converted to an :class:`ErrorInfo` here, where it was raised; the reply
 holds only plain values.
 """
@@ -151,7 +175,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol
 import numpy as np
 from numpy.typing import NDArray
 
-from tinyh5.core.budget import MIN_TOTAL, MemoryBudget
+from tinyh5.core.budget import MIN_TOTAL, READ_SCRATCH, MemoryBudget
 from tinyh5.core.decimate import NAT, PyramidLevel
 from tinyh5.core.errors import (
     BudgetExceededError,
@@ -162,6 +186,7 @@ from tinyh5.core.errors import (
 )
 from tinyh5.core.filehandle import WORKER_MDC_MAX, WORKER_MDC_SLACK, FileKey, LocalH5File
 from tinyh5.core.nodeinfo import (
+    NodeInfo,
     child_entries,
     count_children,
     list_attrs,
@@ -172,7 +197,7 @@ from tinyh5.core.nodeinfo import (
 from tinyh5.core.pyramidfile import PyramidWriter
 from tinyh5.core.refs import locate_addresses
 from tinyh5.core.slicer import PlaneTiles, ReadRequest, Slicer
-from tinyh5.services import export_jobs, image_scan, plot_scan
+from tinyh5.services import export_jobs, image_scan, plot_scan, search_scan
 from tinyh5.services.badges import BadgeRows, compute_badges
 from tinyh5.services.colspec import (
     CONVENTION_NAMES,
@@ -202,6 +227,7 @@ from tinyh5.services.plot_cache import CacheKey, PlotCache
 from tinyh5.services.plot_types import ColumnRef, RangeSpec, ScanSpec, ViewResult
 from tinyh5.services.requests import Cancelled
 from tinyh5.services.runtime import MALLOC_LARGE_CACHE_ENV
+from tinyh5.services.search_types import SearchDone, SearchSpec
 from tinyh5.services.worker_protocol import (
     JOB_OPS,
     STEP_OPS,
@@ -235,6 +261,7 @@ __all__ = [
     "cell_text",
     "convention_text",
     "dataset_columns",
+    "dataset_conventions",
     "keys_match",
     "leaf_path",
     "read_conventions",
@@ -282,6 +309,11 @@ CONVENTION_VALUE_LIMIT: Final = 4_096
 ORIGIN_ROWS_MAX: Final = 1 << 16
 #: Axis kinds whose plot coordinates depend on the series' origin.
 _ORIGIN_KINDS: Final = frozenset({"time", "duration"})
+#: A scan of the job heap by :meth:`WorkerLoop.better_waiting` or
+#: :meth:`WorkerLoop.others_waiting` that met at least this many stale entries (cancelled jobs,
+#: older entries of re-queued step jobs) rebuilds the heap without them, so the search's checks
+#: (every 256 work units) never keep walking a heap full of dead entries.
+_HEAP_STALE_COMPACT: Final = 64
 
 
 def run_child_hook(spec: str | None) -> bool:
@@ -560,6 +592,21 @@ def dataset_columns(
     fixed-size convention attributes (``IoContext.root_attrs``' rule). A listing that fails
     (other than the file changing or going) gives no conventions. Raises
     :class:`ObjectNotFoundError` for anything but a dataset."""
+    info, attrs, root = dataset_conventions(slicer, handle, path, budget, check=check)
+    return column_specs(info, attrs, root)
+
+
+def dataset_conventions(
+    slicer: Slicer,
+    handle: FileHandle,
+    path: str,
+    budget: MemoryBudget,
+    *,
+    check: Callable[[], None] | None = None,
+) -> tuple[NodeInfo, dict[str, object], dict[str, object]]:
+    """The dataset's NodeInfo, its convention attributes and the root's, as
+    :func:`dataset_columns` builds its specs with them (Milestone 5b: an element ref's spec,
+    ``plot_scan.column_of_ref``, needs them too)."""
     info = slicer.info(handle, path)
     if not info.is_dataset or info.dtype_info is None:
         raise ObjectNotFoundError(path, detail=f"'{info.path}' is not a dataset")
@@ -591,7 +638,7 @@ def dataset_columns(
     if vlen:
         texts = read_conventions(handle, budget, (info.path,), sorted(vlen), check=check)
         attrs.update({name: text for _path, name, text, _error in texts})
-    return column_specs(info, attrs, root)
+    return info, attrs, dict(root)
 
 
 def _column_for(ref: ColumnRef, columns: Sequence[ColumnSpec]) -> ColumnSpec:
@@ -656,9 +703,7 @@ def series_origin(
             allow_temporary_budget=allow_temporary_budget,
         )
         with slicer.read(handle, request) as result:
-            values: Any = result.array
-            for name in ref.member:
-                values = values[name]
+            values: Any = plot_scan.ref_values(result.array, ref)
             agg = numeric_block(np.asarray(values).reshape(-1), spec, ref.part)
             del values
         good = np.flatnonzero(_finite_mask(agg))
@@ -669,9 +714,7 @@ def series_origin(
     if fill is None or fill.fill is None:
         return None
     try:
-        leaf: Any = fill.fill
-        for name in ref.member:
-            leaf = leaf[name]
+        leaf: Any = plot_scan.ref_values(fill.fill, ref)
         agg = numeric_block(np.asarray(leaf).reshape(1), spec, ref.part)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError):
         return None
@@ -975,6 +1018,78 @@ class WorkerLoop:
         if self.interrupted():
             raise Cancelled("cancelled by the client")
 
+    def better_waiting(self, priority: int) -> bool:
+        """Whether a live queued job has a smaller priority number than ``priority`` (the
+        search's yield rule (a), Milestone 5b 3.7). Drains the pipe first without blocking, as
+        :meth:`interrupted` does. A live entry is one whose job is still queued under that
+        ``seq`` and is not the running job: stale entries of re-queued step jobs, cancelled jobs
+        and the running search itself never count. True as well once the running job was
+        cancelled or SHUTDOWN arrived, so its step ends at once."""
+        self._poll_pipe()
+        if self._current_cancelled or self.stopped:
+            return True
+        heap = self._heap
+        limit = int(priority)
+        todo = [0] if heap else []
+        stale = 0
+        while todo:
+            i = todo.pop()
+            entry = heap[i]
+            if entry[0] >= limit:
+                continue  # a heap node's subtree holds no smaller priority
+            if self._live_entry(entry):
+                return True
+            stale += 1
+            todo.extend(c for c in (2 * i + 1, 2 * i + 2) if c < len(heap))
+        self._compact_if_stale(stale)
+        return False
+
+    def others_waiting(self) -> bool:
+        """Whether any other live queued job waits (the search's yield rule (b)); drains the
+        pipe first, counts live entries only (:meth:`better_waiting`). True as well once the
+        running job was cancelled or SHUTDOWN arrived."""
+        self._poll_pipe()
+        if self._current_cancelled or self.stopped:
+            return True
+        stale = 0
+        for entry in self._heap:
+            if self._live_entry(entry):
+                return True
+            stale += 1
+        self._compact_if_stale(stale)
+        return False
+
+    def _poll_pipe(self) -> None:
+        """Apply what waits on the pipe (cancels, new jobs) without blocking; the shared cancel
+        slot is read too, as :meth:`interrupted` reads it."""
+        current = self._current
+        if current and self._cancel_rid.value == current:
+            self._current_cancelled = True
+        if not self.stopped:
+            self.drain(0.0)
+
+    def _live_entry(self, entry: tuple[int, int, int, int]) -> bool:
+        """``entry`` is the current heap entry of a queued job that is not the running one."""
+        _priority, seq, _arrival, rid = entry
+        if rid == self._current:
+            return False
+        job = self._queued.get(rid)
+        return job is not None and job.seq == seq
+
+    def _compact_if_stale(self, stale: int) -> None:
+        """Rebuild the heap without its stale entries once a scan met
+        :data:`_HEAP_STALE_COMPACT` of them (:meth:`run_next` would only skip them)."""
+        if stale < _HEAP_STALE_COMPACT:
+            return
+        queued = self._queued
+        kept = [
+            entry
+            for entry in self._heap
+            if (job := queued.get(entry[3])) is not None and job.seq == entry[1]
+        ]
+        heapq.heapify(kept)
+        self._heap = kept
+
     # ------------------------------------------------------------------ messages
     def _apply(self, msg: object) -> None:
         if not isinstance(msg, WRequest):
@@ -1200,6 +1315,8 @@ class WorkerLoop:
             return self._overview_job(job)
         if op is WOp.IMAGE_REGION:
             return self._region_job(job)
+        if op is WOp.SEARCH:
+            return self._search_job(job)
         raise ValueError(f"{op} is not a step job this worker runs")
 
     def _step_slicer(self) -> Slicer:
@@ -1474,6 +1591,41 @@ class WorkerLoop:
             if spec.allow_temporary_budget > 0:
                 self._release_raised_paths(job.path, (spec.path,))
 
+    def _search_job(self, job: _Job) -> Generator[object, None, object]:
+        """``SEARCH``: the plan (a step, with room), then one ``search_step`` per step with the
+        handle taken afresh, each yielding the ``SearchPart`` (the step's hits and the
+        counters); returns the ``SearchDone`` (module docstring). A step ends by
+        ``search_scan.yield_due`` with :meth:`better_waiting` at the request's priority and
+        :meth:`others_waiting`."""
+        req = job.request
+        spec = req.spec
+        if not isinstance(spec, SearchSpec):
+            raise ValueError("a SEARCH request carries a search_types.SearchSpec")
+        self.check()
+        handle = self._handle_for(req)
+        self._make_room(job.path)
+        state: search_scan.SearchState | None = None
+        try:
+            state = self._with_room(
+                job.path, functools.partial(search_scan.plan_search, handle, spec, self.budget)
+            )
+            del handle  # each step takes the handle afresh (no handle held between steps)
+            yield None
+            better = functools.partial(self.better_waiting, int(req.priority))
+            while search_scan.search_step(
+                state,
+                self._handle_for(req),
+                check=self.check,
+                better_waiting=better,
+                others_waiting=self.others_waiting,
+            ):
+                yield search_scan.search_partial(state)
+            done: SearchDone = search_scan.search_result(state)
+            return done
+        finally:
+            if state is not None:
+                search_scan.close_search(state)
+
     def _plan_overview(
         self, slicer: Slicer, handle: FileHandle, file: str, spec: OverviewSpec
     ) -> image_scan.OverviewState:
@@ -1540,7 +1692,16 @@ class WorkerLoop:
             if columns is None:
                 columns = dataset_columns(slicer, handle, ref.path, self.budget, check=self.check)
                 self._columns[key] = columns
-            out.append(_column_for(ref, columns))
+            spec = _column_for(ref, columns)
+            if ref.element is not None:  # an element of an array member (Milestone 5b, 4.1.5)
+                _info, attrs, _root = dataset_conventions(
+                    slicer, handle, ref.path, self.budget, check=self.check
+                )
+                try:
+                    spec = plot_scan.column_of_ref(ref, (spec,), attrs)
+                except ValueError as exc:
+                    raise ObjectNotFoundError(ref.path, detail=str(exc)) from None
+            out.append(spec)
         return out
 
     def _axis_of(  # noqa: PLR0917  (the job's context)
@@ -1651,7 +1812,9 @@ class WorkerLoop:
     def _ping_info(self) -> dict[str, object]:
         """What PING reports: the process, whether any Qt module is loaded, the budget, the
         allocator policy it started with (``env_malloc``: its ``MallocLargeCache``, M3 contract
-        3.7) and the start hook that ran (``child_hook``)."""
+        3.7), the start hook that ran (``child_hook``), and the bytes held in ``read_scratch``
+        with the number of live step jobs (``read_scratch``, ``steps_live``: 0 and 0 once every
+        step job ended, so a search lease left behind shows; the memory session's step 11)."""
         qt = sorted(name for name in sys.modules if name.partition(".")[0] in QT_MODULES)
         return {
             "pid": os.getpid(),
@@ -1663,6 +1826,8 @@ class WorkerLoop:
             "threads": threading.active_count(),
             "env_malloc": os.environ.get(MALLOC_LARGE_CACHE_ENV),
             "child_hook": self.child_hook,
+            "read_scratch": self.budget.used(READ_SCRATCH),
+            "steps_live": len(self.live_steps()),
         }
 
     def _locate_addrs(self, handle: LocalH5File, req: WRequest) -> tuple[tuple[int, str], ...]:

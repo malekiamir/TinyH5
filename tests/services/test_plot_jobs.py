@@ -1200,3 +1200,248 @@ def test_open_through_a_manual_io_service(
     finally:
         io_service.close()
     assert budget.used() == 0
+
+
+# ---------------------------------------------------------------------------------- 5b: elements
+BLOCKS = "/variants/blocks_table/table"
+
+
+@pytest.fixture
+def store(fixtures: FixtureStore) -> Path:
+    return fixtures.path("pandas_store", "pandas_store.h5")
+
+
+def blocks_column(path: Path, member: str, element: int) -> Array:
+    out: Array = np.ascontiguousarray(direct(path, BLOCKS)[member][:, element])
+    return out
+
+
+def test_an_element_of_a_values_block_is_plotted_like_a_column(store: Path, ctx: IoContext) -> None:
+    """Contract 4.1.5 (M8): ``b2``, element 1 of ``values_block_1`` of
+    ``/variants/blocks_table/table``: the open describes it with ``element_spec`` (float64, its
+    name), flow C's scan, the coarse preview, the view, the points and the value read
+    ``[..., 1]`` of the member (the read names only the top-level field) and equal NumPy over
+    h5py; the cache key's column carries the element; the label is the ref's name."""
+    open_file(ctx, store)
+    ref = ColumnRef(BLOCKS, ("values_block_1",), element=1, name="b2")
+    values = blocks_column(store, "values_block_1", 1)
+    n = len(values)
+    opened, _ = plot_open(ctx, request([ref]))
+    assert opened.flow == "io_scan"
+    (info,) = opened.ys
+    assert info.reason is None
+    assert (info.column.kind, info.column.name) == ("float", "values_block_1[1]")
+    assert (info.n, info.dtype) == (n, "float64")
+    assert info.axis.title == "b2"
+    assert ref.label([info.column]) == "b2"
+    spec = ScanSpec(
+        VIEW, 0, 5, BLOCKS, (ref,), ("y",), n, True, 1, 1, (), None, 0, 0, None, None, 0.0,
+        None, None, (), 0.0, 0.0, 0.0,
+    )  # fmt: skip
+    out = drain(ctx, functools.partial(pj.job_plot_scan, spec=spec, file_id=1))
+    result = out.final
+    assert isinstance(result, ScanResult)
+    stats = result.stats[0]
+    assert stats.exact
+    assert stats.n_finite == int(np.isfinite(values).sum())
+    assert (stats.min, stats.max) == (float(np.nanmin(values)), float(np.nanmax(values)))
+    assert stats.mean is not None
+    assert math.isclose(stats.mean, float(np.nanmean(values)), rel_tol=1e-12, abs_tol=1e-12)
+    deltas = [cast(ScanPartial, p).deltas[0] for p in out.partials] + [result.deltas[0]]
+    for level, buf in scan_levels(deltas, n, np.dtype("f8")).items():
+        assert orc.compare_records(records(buf.view()), orc.reduceat_level(values, level)) == []
+    coarse = drain(
+        ctx,
+        functools.partial(
+            pj.job_plot_coarse, request=CoarseRequest(VIEW, 0, 1, (ref,), n, 60_000.0)
+        ),
+    )
+    spans = [s for p in coarse.partials for s in cast(CoarsePart, p).spans]
+    assert spans
+    for s in spans:
+        edges = dm.even_edges(s.r0, s.r1, min(s.r1 - s.r0, ps.COARSE_SPAN_BUCKETS))
+        want = orc.brute_m4(values[s.r0 : s.r1], s.r0, edges)
+        assert orc.compare_records(s.records[0], want) == []
+    view = ViewRequest(VIEW, 0, 1, 1, (ref,), None, 0.0, float(n), 0, n, GRID, (1,), (None,))
+    shown = drain(ctx, functools.partial(pj.job_plot_view, request=view)).final
+    assert isinstance(shown, ViewResult)
+    assert shown.served
+    assert shown.exact
+    points = shown.points[0]
+    assert np.array_equal(points.values, values[points.rows])
+    got = drain(
+        ctx, functools.partial(pj.job_plot_points, request=PointsRequest(VIEW, 0, 1, ref, None, n))
+    ).final
+    assert isinstance(got, PointsResult)
+    finite = np.isfinite(values)
+    assert np.array_equal(got.yv, values[finite])
+    one = pj.job_plot_value(ctx, token(), request=ValueRequest(VIEW, 0, 1, 7, ref, None))
+    assert one.y_value == values[7]
+    column = ref.cache_column()
+    assert column.endswith("|element=1")
+    assert column != ColumnRef(BLOCKS, ("values_block_1",), element=0).cache_column()
+
+
+def test_elements_take_their_time_hint_and_their_reasons(store: Path, ctx: IoContext) -> None:
+    """``values_block_3`` element 0 (``values_block_3_dtype = datetime64[us]``) is a time series
+    with its origin at the first value; ``values_block_4``'s a duration; the bytes element of
+    ``values_block_5`` is "text" (4.6); an element beyond the array or of a member that is no
+    array raises ``SelectionError``; the table's ``index`` (``index_kind``) is a time X."""
+    open_file(ctx, store)
+    t_naive = ColumnRef(BLOCKS, ("values_block_3",), element=0)
+    duration = ColumnRef(BLOCKS, ("values_block_4",), element=0)
+    text = ColumnRef(BLOCKS, ("values_block_5",), element=0)
+    index = ColumnRef(BLOCKS, ("index",))
+    opened, _ = plot_open(ctx, request([t_naive, duration, text], index))
+    first, second, third = opened.ys
+    stored = blocks_column(store, "values_block_3", 0)
+    assert (first.column.kind, first.column.time_unit) == ("pandas_datetime", "us")
+    assert first.axis.kind == "time"
+    assert first.axis.origin == int(stored[0])
+    assert first.axis.title == "values_block_3[0] (UTC)"
+    assert (second.column.kind, second.axis.kind) == ("pandas_timedelta", "duration")
+    assert third.reason == pj.kind_text("text")
+    assert third.column.kind == "text"
+    assert opened.x is not None
+    assert opened.x.axis.kind == "time"
+    assert opened.monotonic is None  # decided by the scan (flow C)
+    for bad, match in (
+        (ColumnRef(BLOCKS, ("values_block_1",), element=2), "outside the 2 elements"),
+        (ColumnRef(BLOCKS, ("index",), element=0), "not an array"),
+    ):
+        with pytest.raises(SelectionError, match=match):
+            plot_open(ctx, request([bad]))
+    whole = ColumnRef(BLOCKS, ("values_block_1",))  # the array itself stays unplottable
+    refused, _ = plot_open(ctx, request([whole]))
+    assert refused.ys[0].reason == pj.kind_text("fixed-size arrays")
+
+
+def test_rebuilt_specs_keep_the_element(store: Path, ctx: IoContext) -> None:
+    open_file(ctx, store)
+    refs = (
+        ColumnRef(BLOCKS, ("values_block_3",), element=0),
+        ColumnRef(BLOCKS, ("values_block_1",), element=1),
+        ColumnRef(BLOCKS, ("index",)),
+    )
+    plot_open(ctx, request(list(refs)))
+    specs = pj.job_plot_specs(ctx, token(), file_id=1, refs=refs, values=())
+    assert [s.name for s in specs] == ["values_block_3[0]", "values_block_1[1]", "index"]
+    assert [s.kind for s in specs] == ["pandas_datetime", "float", "pandas_datetime"]
+
+
+# ---------------------------------------------------------------------------------- 5b: cache ops
+def _commit(cache_root: Path, column: str, nbytes: int, *, age_s: float = 0.0) -> Path:
+    key = CacheKey("/x.h5", 1, 2, "/d", column, "<f8", (5,))
+    cache_root.mkdir(parents=True, exist_ok=True)
+    path = cache_root / key.name()
+    path.write_bytes(b"\0" * nbytes)
+    when = time.time() - age_s
+    os.utime(path, (when, when))
+    return path
+
+
+def test_cache_ops_evict_clear_root_drop_and_set_root(
+    ctx: IoContext, bare: IoContext, tmp_path: Path
+) -> None:
+    """Contract 4.2.5: ``evict`` to a lower cap; ``set_root`` swaps the folder (its size,
+    ``op="set_root"``); ``clear_root`` empties a former folder (live temporaries kept, the
+    folder removed when empty); ``drop`` deletes one file of a former folder; neither touches
+    the current folder, also spelled otherwise; without a current cache they still work."""
+    cache = ctx.plot_cache
+    assert cache is not None
+    old_root = cache.root
+    files = [_commit(old_root, f"c{k}", 1_000, age_s=100 - k) for k in range(4)]
+    pj.job_plot_set_cap(ctx, token(), cap=2_500)
+    evicted = pj.job_plot_cache(ctx, token(), op="evict")
+    assert (evicted.nbytes, evicted.files, evicted.freed, evicted.op) == (2_000, 2, 2_000, "evict")
+    assert [p.exists() for p in files] == [False, False, True, True]
+    new_root = tmp_path / "moved" / "pyramids"
+    kept = _commit(new_root, "kept", 10)
+    moved = pj.job_plot_set_root(ctx, token(), root=str(new_root))
+    assert (moved.nbytes, moved.files, moved.freed, moved.op) == (10, 1, 0, "set_root")
+    assert ctx.cache_root == new_root
+    assert ctx.plot_cache is not None
+    assert ctx.plot_cache.cap == 2_500
+    live = old_root / f"{CacheKey('/x.h5', 1, 2, '/d', 'l', '<f8', (5,)).name()}.tmp.9.0badc0de"
+    live.write_bytes(b"\0" * 50)
+    dropped_file = files[3]
+    drop = pj.job_plot_cache(ctx, token(), op="drop", path=str(dropped_file))
+    assert (drop.freed, drop.op, drop.nbytes) == (1_000, "drop", 10)
+    assert not dropped_file.exists()
+    cleared = pj.job_plot_cache(ctx, token(), op="clear_root", root=str(old_root))
+    assert (cleared.freed, cleared.nbytes, cleared.files, cleared.op) == (
+        1_000,
+        10,
+        1,
+        "clear_root",
+    )
+    assert old_root.exists()  # the live temporary keeps it
+    assert [p.name for p in old_root.iterdir()] == [live.name]
+    past = time.time() - 120
+    os.utime(live, (past, past))
+    assert pj.job_plot_cache(ctx, token(), op="clear_root", root=str(old_root)).freed == 50
+    assert not old_root.exists()
+    # the current folder is never cleared or dropped, whatever the spelling
+    spelled = str(new_root) + os.sep + "." + os.sep
+    assert pj.job_plot_cache(ctx, token(), op="clear_root", root=spelled).freed == 0
+    assert pj.job_plot_cache(ctx, token(), op="drop", path=str(kept)).freed == 0
+    assert kept.exists()
+    for bad in ("", "relative", "/a\x00b"):
+        with pytest.raises(ValueError, match="absolute"):
+            pj.job_plot_cache(ctx, token(), op="clear_root", root=bad)
+        with pytest.raises(ValueError, match="absolute"):
+            pj.job_plot_set_root(ctx, token(), root=bad)
+    with pytest.raises(ValueError, match="unknown"):
+        pj.job_plot_cache(ctx, token(), op=cast(Any, "bogus"))
+    # no current cache: former folders are still cleared, answers report an empty cache
+    other = tmp_path / "other" / "pyramids"
+    leftover = _commit(other, "x", 7)
+    assert pj.job_plot_cache(bare, token(), op="drop", path=str(leftover)) == CacheInfo(0, 0, 7)
+    _commit(other, "y", 3)
+    assert pj.job_plot_cache(bare, token(), op="clear_root", root=str(other)) == CacheInfo(0, 0, 3)
+    assert not other.exists()
+    assert pj.job_plot_cache(bare, token(), op="evict") == CacheInfo(0, 0, 0)
+    off = pj.job_plot_set_root(ctx, token(), root=None)
+    now: tuple[object, object] = (ctx.cache_root, ctx.plot_cache)
+    assert (off, now) == (CacheInfo(0, 0, 0), (None, None))
+
+
+def test_clear_root_closes_the_readers_of_its_files(ctx: IoContext, tmp_path: Path) -> None:
+    from tests.services.test_io_context import _pyramid_file
+
+    cache = ctx.plot_cache
+    assert cache is not None
+    old_root = cache.root
+    old_root.mkdir(parents=True, exist_ok=True)
+    name = CacheKey("/x.h5", 1, 2, "/d", "r", "<f8", (100,)).name()
+    path = _pyramid_file(old_root / name)
+    reader = ctx.pyramid_reader(str(path))
+    other = _pyramid_file(tmp_path / "keep.pyr")
+    kept = ctx.pyramid_reader(str(other))
+    pj.job_plot_set_root(ctx, token(), root=str(tmp_path / "new" / "pyramids"))
+    assert reader.closed  # the move closed the old root's readers
+    reopened = ctx.pyramid_reader(str(path))  # a late view of the old root
+    pj.job_plot_cache(ctx, token(), op="clear_root", root=str(old_root))
+    assert reopened.closed
+    assert not path.exists()
+    assert not kept.closed
+    assert ctx.reader_paths() == [str(other)]
+
+
+def test_cache_dir_check_job(ctx: IoContext, bare: IoContext, tmp_path: Path) -> None:
+    """``job_cache_dir_check`` compares with the context's current root."""
+    cache = ctx.plot_cache
+    assert cache is not None
+    folder = cache.root.parent
+    inside = pj.job_cache_dir_check(ctx, token(), path=str(folder / "sub"))
+    assert (inside.ok, inside.problem) == (False, "This folder is inside the current cache folder.")
+    same = pj.job_cache_dir_check(ctx, token(), path=str(folder))
+    assert (same.ok, same.same) == (True, True)
+    fresh = pj.job_cache_dir_check(bare, token(), path=str(folder / "sub"))
+    assert fresh.ok
+    start = pj.job_cache_dir_check(
+        bare, token(), path=str(tmp_path / "gone" / "x"), create_parents=False
+    )
+    assert not start.ok
+    assert not (tmp_path / "gone").exists()
+    assert_plain(start, max_items=None)

@@ -3,7 +3,9 @@ real core records (pyramid levels of a ``PyramidBuilder``, M4 records, line poin
 statistics, the ``FillRuns`` of ci fixtures), passes ``check_plain(max_items=None)`` and
 pickles bit for bit, also into a fresh interpreter that loads no Qt (the worker's side of the
 pipe); positions become Python ints and arrays are owned; ``ColumnRef.cache_column()`` is
-stable and differs for each part, member, axis and index; ``ColumnRef.label()`` follows 5.3."""
+stable and differs for each part, member, axis and index; ``ColumnRef.label()`` follows 5.3.
+Milestone 5b (W1-D, 4.1.5): ``ColumnRef.element`` and ``name``, the refusal of table targets,
+``CacheInfo.op``."""
 
 from __future__ import annotations
 
@@ -40,7 +42,13 @@ from tinyh5.core.slicer import FillRuns, Slicer
 from tinyh5.core.stats import FINE_BINS, ColumnStats, Density2D, FixedHistogram, Moments
 from tinyh5.core.util import MiB
 from tinyh5.services import plot_types as pt
-from tinyh5.services.colspec import CONVENTION_NAMES, ColumnSpec, column_specs, convention_names
+from tinyh5.services.colspec import (
+    CONVENTION_NAMES,
+    ColumnSpec,
+    column_specs,
+    convention_names,
+    element_spec,
+)
 from tinyh5.services.errorinfo import error_info, plain_error
 from tinyh5.services.grid_types import ScaleSpec
 from tinyh5.services.plot_axes import ROW_AXIS, AxisSpec, axis_for
@@ -85,6 +93,13 @@ def slicer(budget: MemoryBudget) -> Slicer:
 @pytest.fixture(scope="module")
 def zoo(fixtures: FixtureStore, budget: MemoryBudget) -> Iterator[LocalH5File]:
     handle = open_file(fixtures.path("zoo", "zoo.h5"), budget)
+    yield handle
+    handle.close()
+
+
+@pytest.fixture(scope="module")
+def store(fixtures: FixtureStore, budget: MemoryBudget) -> Iterator[LocalH5File]:
+    handle = open_file(fixtures.path("pandas_store", "pandas_store.h5"), budget)
     yield handle
     handle.close()
 
@@ -691,6 +706,99 @@ def test_column_ref_labels(zoo: LocalH5File, slicer: Slicer) -> None:
     assert pt.ColumnRef("/dtypes/complex64").label() == "complex64"
     floats = specs_of(zoo, slicer, "/dtypes/float64")
     assert pt.ColumnRef("/dtypes/float64", part=Selector.REAL).label(floats) == "float64"
+
+
+def test_column_ref_refuses_a_table_target() -> None:
+    """Rule 65: a path holding a NUL (``core.adapters.table_target``) never becomes a column
+    of a plot or statistics: ``ValueError``."""
+    for path in ("/fixed\x00table", "/t\x00index", "\x00", "/a/b\x00"):
+        with pytest.raises(ValueError, match="NUL"):
+            pt.ColumnRef(path)
+        with pytest.raises(ValueError, match="NUL"):
+            pt.ColumnRef(path, ("value",), element=0, name="value")
+    assert pt.ColumnRef("/fixed/table").path == "/fixed/table"
+
+
+def test_column_ref_element_is_part_of_equality_and_the_cache_column() -> None:
+    """Contract 4.1.5: ``element`` (an element of a 1-D array member) distinguishes refs and
+    their ``cache_column`` ("|element=i" appended); refs without one keep M4's text."""
+    member = ("values_block_1",)
+    whole = pt.ColumnRef("/t", member)
+    first = pt.ColumnRef("/t", member, element=0)
+    second = pt.ColumnRef("/t", member, element=loose(np.int64(1)))
+    assert type(second.element) is int
+    assert len({whole, first, second}) == 3
+    assert whole.cache_column() == "values_block_1|axis=0|index=0|part=value"
+    assert first.cache_column() == "values_block_1|axis=0|index=0|part=value|element=0"
+    assert second.cache_column() == "values_block_1|axis=0|index=0|part=value|element=1"
+    assert len({r.cache_column() for r in (whole, first, second)}) == 3
+    assert roundtrip(second) == second
+    assert_plain(second, max_items=None)
+    with pytest.raises(ValueError, match="at least 0"):
+        pt.ColumnRef("/t", member, element=-1)
+    with pytest.raises(TypeError):
+        pt.ColumnRef("/t", member, element=True)
+    with pytest.raises(TypeError):
+        pt.ColumnRef("/t", member, element=loose(1.0))
+    # positional construction of M4 still works; the new fields come after ``part``
+    assert pt.ColumnRef("/t", member, 0, (0,), Selector.VALUE, 1) == second
+
+
+def test_column_ref_name_is_outside_equality_and_labels_the_series(
+    zoo: LocalH5File, slicer: Slicer
+) -> None:
+    """Contract 4.1.5: ``name`` (an adapter's column name) is not part of equality, hashing or
+    ``cache_column``; ``label`` returns it, plus the complex part's suffix; an element ref
+    without a name is labelled "{member}[{element}]"."""
+    plain = pt.ColumnRef("/fixed/block1_values", axis=0, index=(0, 1))
+    named = pt.ColumnRef("/fixed/block1_values", axis=0, index=(0, 1), name="value")
+    assert named == plain
+    assert hash(named) == hash(plain)
+    assert {named: 1}[plain] == 1
+    assert named.cache_column() == plain.cache_column()
+    assert plain.label() == "column 1"
+    assert named.label() == "value"
+    assert named.label([]) == "value"
+    roundtripped = roundtrip(named)
+    assert isinstance(roundtripped, pt.ColumnRef)
+    assert roundtripped.name == "value"
+    assert_plain(named, max_items=None)
+    element = pt.ColumnRef("/t", ("values_block_1",), element=1)
+    assert element.label() == "values_block_1[1]"
+    assert pt.ColumnRef("/t", ("values_block_1",), element=1, name="b2").label() == "b2"
+    assert pt.ColumnRef("/t", ("x",), name="a\nb").label() == "a\\nb"  # escaped like names
+    assert pt.ColumnRef("/t", ("x",), name="").label() == ""
+    complex64 = specs_of(zoo, slicer, "/dtypes/complex64")
+    named_complex = pt.ColumnRef("/dtypes/complex64", name="z")
+    assert named_complex.label(complex64) == "z · |z|"
+    assert pt.ColumnRef("/dtypes/complex64", part=Selector.REAL, name="z").label() == "z · Re z"
+    with pytest.raises(TypeError, match="name"):
+        pt.ColumnRef("/t", name=loose(b"value"))
+
+
+def test_column_ref_labels_of_array_elements(store: LocalH5File, slicer: Slicer) -> None:
+    """With the dataset's specs an element ref takes the member's stored name and "[e]" once,
+    whether the specs hold the array's spec or the element's own (``element_spec``)."""
+    path = "/variants/blocks_table/table"
+    specs = specs_of(store, slicer, path)
+    array = next(s for s in specs if s.name == "values_block_1")
+    ref = pt.ColumnRef(path, ("values_block_1",), element=1)
+    assert ref.label(specs) == "values_block_1[1]"
+    own = element_spec(array, 1, {})
+    assert own is not None
+    assert ref.label([own]) == "values_block_1[1]"
+    assert pt.ColumnRef(path, ("values_block_1",), element=1, name="b2").label(specs) == "b2"
+
+
+def test_cache_info_op_is_outside_equality() -> None:
+    info = pt.CacheInfo(10, 1, 0, "clear_root")
+    assert info == pt.CacheInfo(10, 1, 0)
+    assert info.op == "clear_root"
+    assert pt.CacheInfo(10, 1, 0).op == ""
+    assert roundtrip(info) == info
+    assert_plain(info, max_items=None)
+    with pytest.raises(TypeError):
+        pt.CacheInfo(10, 1, 0, loose(3))
 
 
 def test_positions_become_python_ints_and_floats_are_refused(core: Core) -> None:

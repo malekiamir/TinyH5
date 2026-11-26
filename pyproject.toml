@@ -100,8 +100,11 @@ enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 exclude = ["^fixtures/", "^build/", "^dist/"]
 
 [[tool.mypy.overrides]]
-# The Qt layer is typed best-effort: PySide6 stubs are incomplete.
-module = "tinyh5.ui.*"
+# The Qt layer is typed best-effort: PySide6 stubs are incomplete. Milestone 5b's search pane,
+# command palette and Settings dialog packages are named too (contract 2.5; ``tinyh5.ui.*``
+# already covers them, no pyqtgraph there, so no subclassing relaxation). The overrides only
+# relax: every 5b module written in wave 1 or 2 must pass mypy without them.
+module = ["tinyh5.ui.*", "tinyh5.ui.search.*", "tinyh5.ui.palette.*", "tinyh5.ui.settings.*"]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
 disallow_untyped_calls = false
@@ -127,12 +130,14 @@ disallow_subclassing_any = false
 # plot_scan, plot_jobs and plot_cache and Milestone 5a's image, statistics and export records
 # and jobs included; PlotService and 5a's ImageService, StatsService and ExportService are
 # QObjects). The overrides only relax: each 5a module passes without them (contract 2.5).
+# Milestone 5b: SearchService is a QObject (5b contract 2.5); the Qt-free 5b services (search
+# records and scan, fuzzy matching, palette records, preferences, table helpers) stay strict.
 module = [
   "tinyh5.services.io_service", "tinyh5.services.budget_bridge", "tinyh5.services.browse",
   "tinyh5.services.worker_client", "tinyh5.services.tasks", "tinyh5.services.settings",
   "tinyh5.services.grid_service", "tinyh5.services.plot_service",
   "tinyh5.services.image_service", "tinyh5.services.stats_service",
-  "tinyh5.services.export_service",
+  "tinyh5.services.export_service", "tinyh5.services.search_service",
   "tests.ui.*", "tests.fakes.*", "tests.system.*",
 ]
 disallow_untyped_defs = false

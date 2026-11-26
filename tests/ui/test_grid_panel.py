@@ -1646,3 +1646,47 @@ def test_the_stats_pane_sits_below_the_grid(
     panel.set_stats_visible(True)  # shown again: the size the user left, not the saved one
     rig.qtbot.waitUntil(pane.isVisible, timeout=WAIT_MS)
     assert cells_top_left(panel) == top
+
+
+# =================================================================================== Milestone 5b
+def test_prefetch_screens_start_from_the_setting_and_follow_it(
+    make_rig: Callable[..., Rig], settings: Settings
+) -> None:
+    """Settings > Data > Prefetch (3.5.4): the panel starts with ``grid/prefetch_screens`` and
+    ``set_prefetch_screens`` passes a new value to its controller; another value is refused."""
+    settings.set_prefetch_screens(4)
+    rig = make_rig()
+    assert rig.panel.prefetch_screens() == 4
+    assert rig.c.prefetch_screens == 4
+    rig.panel.set_prefetch_screens(0)
+    assert rig.c.prefetch_screens == 0
+    with pytest.raises(ValueError, match="Choose Off"):
+        rig.panel.set_prefetch_screens(3)
+    assert rig.panel.prefetch_screens() == 0
+
+
+def test_late_row_labels_show_a_label_column(make_rig: Callable[..., Rig], zoo: Path) -> None:
+    """``/netcdf_dsg/pressure`` (a variable-length ``coordinates``): the panel listens to the
+    port's ``rowLabelsReady`` and applies it (3.6.5): the label column appears beside the index
+    with ``lat``'s values, without a re-open; ``apply_row_labels`` of the same labels again
+    changes nothing."""
+    rig = make_rig()
+    labels_seen: list[Any] = []
+    rig.service.rowLabelsReady.connect(labels_seen.append)
+    opens: list[Any] = []
+    rig.service.opened.connect(opens.append)
+    panel = rig.show(rig.file(zoo), "/netcdf_dsg/pressure")
+    rig.qtbot.waitUntil(lambda: bool(labels_seen), timeout=WAIT_MS)
+    grid = panel.grid
+    rig.qtbot.waitUntil(grid.labels.isVisible, timeout=WAIT_MS)
+    rig.settle()
+    assert len(opens) == 1  # no re-open
+    with allow_direct_reads(), h5py.File(zoo, "r") as f:
+        lat = f["/netcdf_dsg/lat"][0:2]
+    shown = rig.c.row_labels(0, 2)
+    assert shown is not None
+    assert shown.texts == [repr(float(v)) for v in lat]
+    assert grid.labels.accessibleName() == "Row labels: lat"
+    version = rig.c._scales_version
+    panel.apply_row_labels(labels_seen[-1])
+    assert rig.c._scales_version == version

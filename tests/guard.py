@@ -1,9 +1,10 @@
 """Runtime half of the read-path guard.
 
 While installed, every Python-level way of reading dataset values through h5py raises
-:class:`ReadPathViolation` unless ``tinyh5/core/slicer.py`` is on the call stack. Tests that
-need reference values read them inside :func:`allow_direct_reads`. Every guarded call is also
-counted, so a test can assert that an operation read no data at all.
+:class:`ReadPathViolation` unless ``tinyh5/core/slicer.py`` is on the call stack, with no frame
+of a non-reader module (``core/tables.py``, ``core/linkwalk.py``) nearer than the Slicer's.
+Tests that need reference values read them inside :func:`allow_direct_reads`. Every guarded
+call is also counted, so a test can assert that an operation read no data at all.
 
 h5py's Cython fast path (``_selector.Reader``) and ``DatasetID.read`` cannot be patched; the
 static half of the guard (rule R4 of ``tests/architecture.py``, run by
@@ -28,6 +29,13 @@ import h5py
 import h5py._hl.dataset as _hl_dataset
 
 SLICER_SUFFIX = os.path.join("tinyh5", "core", "slicer.py")
+#: Modules that read no values (Milestone 5b rule 64, R4's non-readers) although they run beneath
+#: the Slicer (``Slicer.info``/``read`` call ``core.tables``): a read made by one of their
+#: frames nearer than the Slicer's is theirs, not the Slicer's, and is refused.
+NON_READER_SUFFIXES = (
+    os.path.join("tinyh5", "core", "tables.py"),
+    os.path.join("tinyh5", "core", "linkwalk.py"),
+)
 
 
 class ReadPathViolation(AssertionError):
@@ -58,7 +66,10 @@ def _caller_is_slicer() -> bool:
         return True
     frame: FrameType | None = sys._getframe(2)
     while frame is not None:
-        if frame.f_code.co_filename.endswith(SLICER_SUFFIX):
+        name = frame.f_code.co_filename
+        if name.endswith(NON_READER_SUFFIXES):
+            return False
+        if name.endswith(SLICER_SUFFIX):
             return True
         frame = frame.f_back
     return False

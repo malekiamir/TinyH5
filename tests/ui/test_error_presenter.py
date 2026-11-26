@@ -3,7 +3,9 @@
 context and its three raise bands (M3 contract 4.5.5, lead note 13 L-1); M4's "plot" context
 (M4 contract 4.5.4, 4.6 "Error" [UX17]) with its title, raise bands and "Plot with a temporary
 {size} raise"; Milestone 5a's "image", "export" and "stats" contexts (M5a contract 4.5 #5, gate 1
-(f)) with their titles, raise bands and the raise verbs Show, Export and Compute."""
+(f)) with their titles, raise bands and the raise verbs Show, Export and Compute; Milestone 5b's
+"search" context (5b contract 4.5 #2, 5.1): its title, "Search Again" as every retry, and no
+temporary raise in it at all."""
 
 from __future__ import annotations
 
@@ -65,7 +67,9 @@ from tinyh5.ui.errors import (
     without_settings,
 )
 
-CONTEXTS = ("file", "object", "attr", "page", "data", "plot", "image", "export", "stats")
+CONTEXTS = (
+    "file", "object", "attr", "page", "data", "plot", "image", "export", "stats", "search"
+)  # fmt: skip
 
 
 def _info(exc: BaseException, **kwargs: str) -> ErrorInfo:
@@ -872,7 +876,8 @@ def test_each_context_keeps_its_own_verb(tmp_path: Path, ci_fixture_path) -> Non
         "object": "Read", "attr": "Read", "page": "Read", "data": "Read",
         "plot": "Plot", "image": "Show", "export": "Export", "stats": "Compute",
     }  # fmt: skip
-    assert set(expected) == set(CONTEXTS) - {"file"}  # a failed open offers Close / Try Again
+    # a failed open offers Close / Try Again; a search never offers a raise (5b 4.5 #2)
+    assert set(expected) == set(CONTEXTS) - {"file", "search"}
     for context, verb in expected.items():
         p = _present(chunk, context)
         assert p.actions == (
@@ -897,3 +902,83 @@ def test_m2_contexts_ignore_the_bands_and_5a_contexts_apply_them() -> None:
         )
         assert _ids(bounded) == [COPY_DETAILS], context
         assert bounded != _present(error, context)
+
+
+# ------------------------------------------------------------------ the 5b search context (4.5 #2)
+SEARCH_AGAIN = ((RETRY, "Search Again"),)
+
+
+def test_search_context_has_its_title_and_search_again() -> None:
+    """5.1's Failure row: title "Cannot search this file", the error's message and hint, Details
+    and Copy, and "Search Again" (the [retry] action of every row that retries)."""
+    error = _info(ReadTooExpensiveError(10 * GiB, GiB))
+    p = _present(error, "search")
+    assert p.title == "Cannot search this file"
+    assert p.message == error.user_message
+    assert p.hint == error.hint
+    assert p.actions == SEARCH_AGAIN
+    assert p.copy_text == error.full_text()
+    assert error.technical.rstrip("\n") in p.details
+    assert _present(_worker_crashed(), "search").actions == SEARCH_AGAIN
+    assert _present(_worker_crashed(), "search").title == "Background worker stopped"
+    corrupt = _present(_info(CorruptFileError("/d/zoo.h5", where="/groups")), "search")
+    assert (corrupt.title, corrupt.actions) == ("Part of this file is damaged", SEARCH_AGAIN)
+    linked = _info(LinkedFileError("/vds/missing", "is missing", files=["/d/vds_src_3.h5"]))
+    assert _present(linked, "search").actions == SEARCH_AGAIN
+    # the other contexts keep "Retry"
+    for context in ("object", "page", "data", "plot", "image", "export", "stats"):
+        assert _present(error, context).actions == ((RETRY, "Retry"),), context
+
+
+def test_search_context_never_offers_a_raise() -> None:
+    """A search reads no values and is never refused for memory with a raise (5b 3.8): a
+    ``ChunkTooLargeError`` (a raise in every other context) and a ``BudgetExceededError`` (a
+    raise in the value contexts) both answer "Search Again", even with room for any raise."""
+    chunk = _chunk_error(int(1.5 * GiB))
+    budget = _budget_refusal(80 * MiB, 10 * MiB)
+    for error in (chunk, _chunk_error(None), budget, plain_error("BudgetExceededError", "x")):
+        p = ErrorPresenter.present(
+            error, context="search", raise_room=100 * GiB, raise_warn_room=100 * GiB
+        )
+        assert p.actions == SEARCH_AGAIN, error.kind
+        assert RAISE_BUDGET not in _ids(p)
+        assert not any("raise" in label for _, label in p.actions)
+    p = _present(chunk, "search")
+    assert p.title == "Chunk too large for memory budget"
+    assert p.message == "Chunk too large for memory budget (2.0 GB chunk, 512 MB budget)"
+    assert _present(budget, "search").hint == "Close files you are not using."
+    assert _present(chunk, "object").actions[0][0] == RAISE_BUDGET  # unchanged elsewhere
+
+
+def test_search_context_keeps_the_rows_of_other_states() -> None:
+    """The file rows (changed, gone, not responding), a broken link, a missing object, the
+    worker states and internal errors keep their M2-M5a titles and actions in the search
+    context; a file the worker cannot open offers Close and "Search Again"."""
+    changed = _present(_info(FileChangedError("/d/zoo.h5"), file_path="/d/zoo.h5"), "search")
+    assert changed.title == "'zoo.h5' changed on disk"
+    assert changed.actions == ((REFRESH, "Refresh File"), (CLOSE, "Close File"))
+    gone = _present(_info(FileGoneError("/d/zoo.h5"), file_path="/d/zoo.h5"), "search")
+    assert gone.actions == ((CLOSE, "Close File"),)
+    unreachable = plain_error(UNREACHABLE_KIND, "'zoo.h5' is not responding.")
+    assert _present(unreachable, "search").actions == ((CLOSE, "Close File"),)
+    assert _ids(_present(_worker_unavailable(), "search")) == [RESTART_WORKER]
+    missing = _present(_info(ObjectNotFoundError("/x/y")), "search")
+    assert missing.actions == ((GOTO_PARENT, "Go to Enclosing Group"),)
+    internal = _present(_info(ValueError("boom")), "search")
+    assert (internal.title, internal.message) == ("Internal error", INTERNAL_PRESENTED)
+    assert _ids(internal) == [COPY_DETAILS]
+    opened = _info(FileOpenError("/d/zoo.h5", "permission denied"), file_path="/d/zoo.h5")
+    p = _present(opened, "search")
+    assert p.title == "Cannot open 'zoo.h5'"
+    assert p.actions == ((REMOVE, "Close"), (RETRY, "Search Again"))
+    assert _present(opened, "file").actions == ((REMOVE, "Close"), (RETRY, "Try Again"))
+
+
+def test_search_context_mentions_no_settings(tmp_path: Path, ci_fixture_path) -> None:
+    """Every row of 7.5 in the search context: no field names Settings and no label offers a
+    raise (or another context's verb)."""
+    for error in every_error(tmp_path, ci_fixture_path):
+        p = _present(error, "search")
+        assert not any("Settings" in text for text in _all_text(p)), (error.kind, p)
+        assert not any(" raise" in label for _, label in p.actions), (error.kind, p)
+        assert not any(label in ("Retry", "Try Again") for _, label in p.actions), (error.kind, p)

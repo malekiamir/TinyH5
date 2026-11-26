@@ -613,7 +613,8 @@ def test_count_rules(h: Harness, qtbot: QtBot, zoo: Path, wide: Path) -> None:
     assert h.io.pending_count() == 0
     assert h.of("countReady") == []  # never inside the call
     wait(qtbot, lambda: len(h.of("countReady")) == 1)
-    assert h.of("countReady") == [GroupCount(zoo_id, "/", 12, "page")]
+    # 13 root links: M1's 12 plus 5b's /netcdf_dsg (wave 1-0, contract 8.1.1)
+    assert h.of("countReady") == [GroupCount(zoo_id, "/", 13, "page")]
     # Creation order tracked and indexed: counted on the I/O thread.
     h.browse.request_count(zoo_id, "/groups/dense_5000", GroupHint("creation_order"))
     assert h.io.pending_count() == 1

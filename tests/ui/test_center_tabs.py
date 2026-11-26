@@ -200,3 +200,32 @@ def test_the_arrow_keys_skip_a_hidden_image_tab(qtbot: QtBot, tabs: CenterTabs) 
     qtbot.keyClick(tabs, Qt.Key.Key_Right)  # no tab after Image
     qtbot.keyClick(tabs, Qt.Key.Key_Left)
     assert seen == ["image", "summary"]
+
+
+# =================================================================================== Milestone 5b
+def test_a_table_has_no_image_tab(tabs: CenterTabs) -> None:
+    """``set_tabs_for("table")`` (5b 4.5 #5): Data, Plot and Summary only; the Image tab stays
+    hidden whatever ``set_image_available`` says, and the bar moves from Image to Data without
+    ``tabChosen``; back to ``"dataset"`` the Image tab shows again when the dataset qualifies."""
+    seen = _chosen(tabs)
+    assert tabs.tabs_kind() == "dataset"
+    tabs.set_image_available(True)
+    tabs.set_tab("image")
+    tabs.set_tabs_for("table")
+    assert tabs.tabs_kind() == "table"
+    assert tabs.tabs() == ("data", "plot", "summary")
+    assert tabs.tab() == "data"
+    assert not tabs.image_available()
+    tabs.set_image_available(True)  # a window that asks anyway: still no Image for a table
+    assert not tabs.image_available()
+    with pytest.raises(ValueError, match="hidden"):
+        tabs.set_tab("image")
+    tabs.set_tabs_for("dataset")
+    assert tabs.tabs() == ("data", "plot", "summary", "image")
+    tabs.set_image_available(False)
+    tabs.set_tabs_for("table")
+    tabs.set_tabs_for("dataset")
+    assert tabs.tabs() == ("data", "plot", "summary")
+    assert seen == []
+    with pytest.raises(ValueError, match="unknown tab set"):
+        tabs.set_tabs_for("image")  # type: ignore[arg-type]

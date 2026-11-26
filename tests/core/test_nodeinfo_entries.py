@@ -165,10 +165,11 @@ def test_zoo_walk_matches_child_links_and_kinds(zoo: LocalH5File) -> None:
             start += len(page.names)
             if page.exhausted:
                 break
-    # Besides the root: 5,135 objects, 5,020 groups, 113 datasets, 2 others (M2 fact C9: 5,118
-    # objects with 96 datasets; Milestone 3 added 13 /dtypes and 4 /shapes datasets).
-    assert groups == 1 + 5_020
-    assert objects == 5_135
+    # Besides the root: 5,142 objects, 5,021 groups, 119 datasets, 2 others (M2 fact C9: 5,118
+    # objects with 96 datasets; Milestone 3 added 13 /dtypes and 4 /shapes datasets, Milestone
+    # 5b the group /netcdf_dsg and its 6 datasets).
+    assert groups == 1 + 5_021
+    assert objects == 5_142
     assert guard.read_counts() == {}  # metadata only: no dataset value was read
 
 

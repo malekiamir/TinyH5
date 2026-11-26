@@ -6,8 +6,9 @@ So this test, not marked ``memory``, runs :mod:`tests.system.session_main` with 
 command and environment those jobs give it (:func:`~tests.system.session_main.session_argv`,
 :func:`~tests.system.session_main.session_env`, without ``systemd-run``) on a 3-jump step list
 followed by the plot steps of M4 8.6 (plot 3 columns full-range, zoom 20x, build a histogram,
-plot a 10^9-point column) and the Milestone 5a steps of M5a 8.6 (export to CSV, image overview
-and zoom, column statistics), and checks the session's pass rule, the plot and M5a checks
+plot a 10^9-point column), the Milestone 5a steps of M5a 8.6 (export to CSV, image overview
+and zoom, column statistics) and the Milestone 5b steps of M5b 8.6 (search whole file, pandas
+table), and checks the session's pass rule, the plot and M5a checks
 included, on its JSON; ``test_memory_session.py`` runs the 500 jumps and the 1 GB export. Here
 the export step writes :data:`SHORT_EXPORT_ROWS` rows (about 13 MB, read back line by line in
 the child) instead of the 1 GB file, so every local suite run exercises the step's whole path
@@ -26,12 +27,20 @@ from tests.conftest import FixtureStore, require_free_disk
 from tests.system.session_main import (
     DATASETS,
     M5A_STEPS,
+    M5B_STEPS,
     MODULE,
     PLOT_STEPS,
     SEED,
+    STEPS,
     export_free_needed,
+    plot_column_step,
 )
-from tests.system.test_memory_session import check_session, run_session, summary
+from tests.system.test_memory_session import (
+    check_m5b_order,
+    check_session,
+    run_session,
+    summary,
+)
 
 pytestmark = [
     pytest.mark.gui,
@@ -71,12 +80,13 @@ def test_the_session_command_runs_end_to_end(fixtures: FixtureStore, tmp_path: P
         "jump to the end of each dataset",
         *PLOT_STEPS,
         *M5A_STEPS,
+        *M5B_STEPS,
     ]
     assert result["export_rows"] == SHORT_EXPORT_ROWS
     assert result["datasets"] == [f"{f}:{p}" for f, p in DATASETS]
     for key in ("baseline", "files_open", "end", "watchdog", "budget", "latency_ms", "plot"):
         assert key in result, key
-    assert [step["step"] for step in result["plot"]] == [*PLOT_STEPS, *M5A_STEPS]
+    assert [step["step"] for step in result["plot"]] == [*PLOT_STEPS, *M5A_STEPS, *M5B_STEPS]
     export = next(step for step in result["plot"] if step["step"] == M5A_STEPS[0])
     assert export["skipped"] is None, export  # the free disk was checked above
     assert export["lines"] == SHORT_EXPORT_ROWS + 1, export
@@ -84,3 +94,24 @@ def test_the_session_command_runs_end_to_end(fixtures: FixtureStore, tmp_path: P
         result["watchdog"]["stalls_longest"], key=lambda stall: -stall[0]
     )
     check_session(result, jumps=SHORT_JUMPS)  # the watchdog's limits need the 500-jump window
+
+
+def test_the_5b_steps_follow_5a_and_only_the_plot_column_step_may_follow_them() -> None:
+    """``check_m5b_order`` (the wave-4 review's finding 1): the session's own step list passes,
+    and so does a ``--plot-column`` session's (``measure_m4``'s memory part appends
+    ``plot_column_step()`` after the 5b steps); a 5b step missing, repeated, out of order or
+    followed by another step fails."""
+    names = [name for name, _step in STEPS]
+    column = plot_column_step()[0]
+    check_m5b_order(names)
+    check_m5b_order([*names, column])
+    bad = [
+        names[:-1],
+        [*names[:-2], names[-1], names[-2]],
+        [*names, names[-1]],
+        [*names, "jumps"],
+        [*names[:-3], *names[-2:], names[-3]],
+    ]
+    for steps in bad:
+        with pytest.raises(AssertionError):
+            check_m5b_order(steps)
