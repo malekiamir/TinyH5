@@ -47,9 +47,11 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   ``stats``, ``imaging`` and ``adapters``): every HDF5 call runs on the I/O thread or in the
   worker.
 * **R6** The Qt-free services modules (:data:`QT_FREE_SERVICES`, Milestone 5a's image, statistics
-  and export records and jobs and Milestone 5b's search, palette, preferences and table helpers
-  included) import no Qt module (R2's list): they run on the I/O
-  thread and in the spawned worker, which must not load Qt.
+  and export records and jobs, Milestone 5b's search, palette, preferences and table helpers and
+  Milestone 6's file-type table and Linux desktop integration included) import no Qt module
+  (R2's list): they run on the I/O thread and in the spawned worker, which must not load Qt
+  (the two Milestone 6 modules run before Qt: ``ship.meta`` reads the table by path, and the
+  desktop integration runs from the command line before Qt starts).
 * **R7** No call to an attribute named ``processEvents`` anywhere under ``tinyh5/``
   (re-entrant event processing; the code synchronises through signals).
 * **R8** No ``QSettings()`` call without positional arguments under ``tinyh5/``: settings live
@@ -109,6 +111,13 @@ Rules (``relpath`` is relative to the repository root; backslashes are accepted)
   by ``tinyh5/services/worker_main.py`` (its exception types for sends); no reference to
   ``pickle.load``, ``pickle.loads``, ``pickle.Unpickler`` or ``pickle._Unpickler`` (also there);
   no keyword ``allow_pickle`` with any value but the constant ``False``.
+* **R18** (Milestone 6, rule 77) Frozen-mode facts are read in one place: outside
+  ``tinyh5/services/runtime.py`` no reference to ``sys.frozen`` or ``sys._MEIPASS`` anywhere
+  under ``tinyh5/`` (an attribute, ``from sys import frozen``, or a constant ``getattr`` /
+  ``hasattr``); every other module asks ``runtime.is_frozen()``, ``runtime.bundle_root()``,
+  ``runtime.licenses_dir()``, ``runtime.external_environ()`` or ``runtime.dll_directory_reset()``.
+  ``tinyh5/selftest.py`` is a top-level composition module like ``tinyh5/app.py``: every rule
+  applies to it as to ``app.py`` (no h5py, no pyqtgraph, no frozen facts of its own).
 
 Imports are resolved through aliases (``import h5py as h``, ``from h5py import h5d as d``),
 relative imports are resolved against the module's package, ``importlib.import_module`` /
@@ -243,6 +252,10 @@ QT_FREE_SERVICES: Final = frozenset(
         "palette_types",
         "preferences",
         "tables",
+        # Milestone 6 (contract 2.7, R6): the file-type table and the AppImage's desktop
+        # integration (both run without Qt)
+        "associations",
+        "desktop_integration",
     )
 )
 #: Signal factories R10 looks at (the last component of the called name).
@@ -356,6 +369,13 @@ PICKLE_RELPATH: Final = "tinyh5/services/worker_main.py"
 PICKLE_LOADERS: Final = frozenset({"load", "loads", "Unpickler", "_Unpickler"})
 #: The keyword that lets NumPy unpickle object arrays (R17).
 ALLOW_PICKLE: Final = "allow_pickle"
+#: The one module that reads the frozen-mode facts (R18, Milestone 6 rule 77) and the ``sys``
+#: attributes it reads.
+RUNTIME_RELPATH: Final = "tinyh5/services/runtime.py"
+FROZEN_ATTRS: Final = frozenset({"frozen", "_MEIPASS"})
+SYS_MODULE: Final = "sys"
+#: Built-ins whose constant-name form reads an attribute (R18).
+ATTRIBUTE_READERS: Final = frozenset({"getattr", "hasattr"})
 _TYPE_CHECKING: Final = "TYPE_CHECKING"
 
 
@@ -584,6 +604,7 @@ class _Checker:
         self.may_use_npy_format = relpath == NUMPY_FORMAT_RELPATH  # R16
         self.non_reader = relpath in NON_READER_RELPATHS  # R4 (5b)
         self.may_import_pickle = relpath == PICKLE_RELPATH  # R17
+        self.may_read_frozen = relpath == RUNTIME_RELPATH  # R18
         self.layer: str | None = None
         self.forbidden_layers: tuple[str, ...] = ()
         for layer, forbidden in FORBIDDEN_LAYERS.items():
@@ -835,6 +856,36 @@ class _Checker:
                 self._add_forbidden_pg(node, parts[-1], text)
             self._check_numpy_name(node, target, text)
             self._check_pickle_name(node, target, text, imported=True)
+            if target.rpartition(".")[0] == SYS_MODULE:
+                self._check_frozen_name(node, target.rpartition(".")[2], text)
+
+    # -- frozen-mode facts (R18) ------------------------------------------------------------
+
+    def _check_frozen_name(self, node: ast.AST, attr: str, text: str) -> None:
+        """R18: ``sys.<attr>`` for ``frozen`` and ``_MEIPASS`` outside the runtime module."""
+        if attr not in FROZEN_ATTRS or self.may_read_frozen:
+            return
+        self._add(
+            node,
+            "R18",
+            f"sys.{attr} is read only by {RUNTIME_RELPATH}; ask runtime.is_frozen(), "
+            f"runtime.bundle_root() or runtime.licenses_dir() (rule 77): `{text}`",
+        )
+
+    def _check_frozen_reference(self, node: ast.expr, owner: ast.expr, attr: str) -> None:
+        """R18 on ``owner.attr`` (an attribute, or a constant ``getattr``/``hasattr``)."""
+        if attr in FROZEN_ATTRS and self._qualified(owner) == SYS_MODULE:
+            self._check_frozen_name(node, attr, _snippet(node))
+
+    def _check_frozen_getattr(self, call: ast.Call) -> None:
+        """``getattr(sys, "frozen", False)`` and ``hasattr(sys, "_MEIPASS")`` (R18)."""
+        if not (isinstance(call.func, ast.Name) and call.func.id in ATTRIBUTE_READERS):
+            return
+        if len(call.args) < 2 or any(isinstance(a, ast.Starred) for a in call.args):
+            return
+        name = _const_str(call.args[1])
+        if name is not None:
+            self._check_frozen_reference(call, call.args[0], name)
 
     # -- unpickling (R17) -------------------------------------------------------------------
 
@@ -1321,9 +1372,11 @@ class _Checker:
                 self._check_numpy_getattr(node)
                 self._check_pickle_getattr(node)
                 self._check_allow_pickle(node)
+                self._check_frozen_getattr(node)
             if isinstance(node, ast.Attribute):
                 self._check_numpy_reference(node, node.value, node.attr)
                 self._check_pickle_reference(node, node.value, node.attr)
+                self._check_frozen_reference(node, node.value, node.attr)
             if self.non_reader and isinstance(node, ast.Subscript):
                 self._check_non_reader_subscript(node)
             if self.is_pure:

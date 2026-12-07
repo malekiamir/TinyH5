@@ -8,13 +8,23 @@ shuts down in order.
 Allocator policy (Milestone 3 contract 3.7, :func:`apply_allocator_policy`). On macOS every
 decode of a gzip chunk otherwise leaves about its decoded size in the process footprint, and
 libmalloc reads ``MallocLargeCache`` only when a process starts [RD8]: so the UI process, when
-the variable is not ``"0"`` (and not frozen, not under ``TINYH5_NO_REEXEC``, with a known
-command line: ``runtime.needs_reexec``), logs it, sets the variable and re-executes itself with
-``os.execv(sys.executable, runtime.reexec_argv())`` before Qt, NumPy or h5py is imported (launch
-to ``main`` 39.6 ms instead of 20.0 ms [L1]); every plain argument stays on the new command line,
-so ``qt_argv`` still lets Qt drop Cocoa's launch echoes. A failing ``execv`` is logged once and
-the app runs without the policy. On Linux ``runtime.apply_malloc_policy()`` sets the glibc
-equivalent in this process (no re-exec).
+the variable is not ``"0"`` (and not under ``TINYH5_NO_REEXEC``, not started by LaunchServices
+without the bundle's ``LSEnvironment``, frozen or with a known command line:
+``runtime.needs_reexec``, Milestone 6 3.4), logs it, sets the variable and re-executes itself
+with ``os.execv(sys.executable, runtime.reexec_argv())`` before Qt, NumPy or h5py is imported
+(launch to ``main`` 39.6 ms instead of 20.0 ms [L1]); every plain argument stays on the new
+command line, so ``qt_argv`` still lets Qt drop Cocoa's launch echoes. The new image also gets
+``TINYH5_REEXECED=1`` and, in a frozen app, ``PYINSTALLER_RESET_ENVIRONMENT=1`` (PyInstaller's
+way for an app that restarts itself to start as a new top-level instance [PY5]), which ``main``
+removes again at once so the worker and the resource tracker start as ordinary sub-processes. A
+failing ``execv`` is logged once, the environment is restored and the app runs without the
+policy. A LaunchServices launch without ``LSEnvironment`` is not re-executed (an ``execv`` could
+lose its pending open-document event); the log says so. On Linux
+``runtime.apply_malloc_policy()`` sets the glibc equivalent in this process (no re-exec).
+
+Frozen apps (Milestone 6 3.2, 3.12): right after the ``QApplication`` exists, and so after Qt
+has computed its library paths, ``runtime.forget_bundle_qt_environ()`` removes the bundle's
+``QT_PLUGIN_PATH`` from the process environment, so no program started later inherits it.
 
 Nothing here imports Qt at module level: the background worker is started with ``spawn``, and
 the child re-imports the main module (``__mp_main__``). The ``tinyh5`` console script imports
@@ -36,8 +46,23 @@ within 1 s (a long HDF5 call holds h5py's lock), interpreter finalization would 
 lock [Q10b], so the settings are written, logging is flushed and the process ends with
 ``os._exit``.
 
+Milestone 6 (contract 4.3, 4.4, 3.8): ``main`` hands ``--install-desktop-integration`` and
+``--remove-desktop-integration`` to ``services.desktop_integration.run_cli`` before logging and
+Qt start (Linux AppImage, 6.4). ``--self-test`` runs offscreen unless ``QT_QPA_PLATFORM`` names
+a platform, in a fresh temporary app folder unless ``TINYH5_APP_DIR`` is set (named in
+``TINYH5_SELFTEST_TMP`` too, so both survive the macOS re-exec; the image that finishes removes
+the folder after logging has shut down), and calls ``tinyh5.selftest.run`` instead of the event
+loop of ``_run``. :func:`build_app` builds the application, the services, the theme, the
+settings and the window for both, so the self-test cannot drift from the real start-up; it gives
+the application TinyH5's icon (``ui.theme.app_icon``) and the desktop file name
+``org.tinyh5.TinyH5`` (Wayland and X11 desktops match windows to the desktop entry by it) before
+the window exists.
+
 ``TINYH5_TEST_QUIT_AFTER_MS`` (tests only): quit that many milliseconds after the first file
 opened or failed to open (after start-up when the command line names no file).
+``TINYH5_TEST_EXPECT_FILES=1`` (tests only, with it): wait for the first file even when the
+command line names none: macOS delivers a LaunchServices document as a ``QFileOpenEvent`` some
+time after start-up (contract 3.8).
 """
 
 from __future__ import annotations
@@ -47,9 +72,13 @@ import functools
 import logging
 import logging.handlers
 import os
+import shutil
 import sys
+import tempfile
 import threading
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, MutableMapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
 from typing import IO, TYPE_CHECKING, Any, Final
@@ -57,22 +86,32 @@ from typing import IO, TYPE_CHECKING, Any, Final
 import tinyh5
 from tinyh5.services import runtime
 from tinyh5.services.cli import CliArgs, parse_cli
-from tinyh5.services.paths import AppPaths
+from tinyh5.services.paths import APP_DIR_ENV, AppPaths
 from tinyh5.services.runtime import enable_fault_log, rotate_fault_log
 
 if TYPE_CHECKING:
+    from PySide6.QtCore import QTranslator
+    from PySide6.QtWidgets import QApplication
+
     from tinyh5.core.budget import MemoryBudget
     from tinyh5.services.io_context import IoContext
     from tinyh5.services.page_cost import PageRouter
     from tinyh5.services.settings import Settings
     from tinyh5.services.statprobe import StatProbe
+    from tinyh5.ui.crash import CrashHandler
     from tinyh5.ui.main_window import AppServices, MainWindow
+    from tinyh5.ui.open_flows import AppEventFilter
 
 __all__ = [
+    "EXPECT_FILES_ENV",
     "LOG_BACKUPS",
     "LOG_MAX_BYTES",
     "QUIT_AFTER_ENV",
+    "SELFTEST_TMP_ENV",
+    "SELFTEST_TMP_PREFIX",
+    "AppParts",
     "apply_allocator_policy",
+    "build_app",
     "build_services",
     "hand_grid_settings",
     "main",
@@ -88,6 +127,19 @@ LOG_MAX_BYTES: Final = 1_000_000
 LOG_BACKUPS: Final = 3
 #: Test hook: quit this many ms after the first file opened (or failed to open).
 QUIT_AFTER_ENV: Final = "TINYH5_TEST_QUIT_AFTER_MS"
+#: Test hook (with :data:`QUIT_AFTER_ENV`): ``"1"`` waits for the first file from any source
+#: even when the command line names none (a LaunchServices document, contract 3.8).
+EXPECT_FILES_ENV: Final = "TINYH5_TEST_EXPECT_FILES"
+#: The self-test's temporary app folder (contract 4.3): named here as well as in
+#: ``TINYH5_APP_DIR``, so the image that finishes (after a macOS re-exec too) removes it.
+SELFTEST_TMP_ENV: Final = "TINYH5_SELFTEST_TMP"
+#: The name prefix of that folder (``tempfile.mkdtemp``'s ``prefix``).
+SELFTEST_TMP_PREFIX: Final = "tinyh5-selftest-"
+#: A removal of that folder that fails is tried once more after this many seconds (an open
+#: file blocks it on Windows for a moment after its handle closed).
+_SELFTEST_TMP_RETRY_S: Final = 0.5
+#: ``QT_QPA_PLATFORM`` of a self-test that names no platform.
+_SELFTEST_PLATFORM: Final = "offscreen"
 #: The quit hook never waits longer than this for the first file (ms).
 _QUIT_HOOK_CAP_MS: Final = 60_000
 _HANDLER_MARK: Final = "_tinyh5_app_handler"
@@ -187,11 +239,13 @@ def apply_allocator_policy(platform: str = sys.platform) -> bool:
     """Give this process the allocator policy of contract 3.7 before Qt, NumPy or h5py is
     imported; True when it holds afterwards.
 
-    macOS: when ``runtime.needs_reexec()`` the process logs it, sets ``MallocLargeCache=0`` and
-    re-executes itself (``os.execv`` does not return); an ``OSError`` from ``execv`` restores the
-    environment, is logged once and the app continues without the policy (False). Otherwise True
-    when the variable is ``"0"``. Linux: ``runtime.apply_malloc_policy()`` (glibc ``mallopt``,
-    in-process). Elsewhere False, doing nothing. Main thread, once, after logging is set up."""
+    macOS: when ``runtime.needs_reexec()`` the process logs it, sets ``MallocLargeCache=0``,
+    ``TINYH5_REEXECED=1`` and, frozen, ``PYINSTALLER_RESET_ENVIRONMENT=1``, and re-executes itself
+    (``os.execv`` does not return); an ``OSError`` from ``execv`` restores the environment, is
+    logged once and the app continues without the policy (False). Otherwise True when the
+    variable is ``"0"`` (a LaunchServices launch without ``LSEnvironment`` logs why it runs
+    without it). Linux: ``runtime.apply_malloc_policy()`` (glibc ``mallopt``, in-process).
+    Elsewhere False, doing nothing. Main thread, once, after logging is set up."""
     if platform.startswith("linux"):
         applied = runtime.apply_malloc_policy(platform)
         log.info("allocator policy: glibc mallopt %s", "applied" if applied else "not applied")
@@ -201,9 +255,25 @@ def apply_allocator_policy(platform: str = sys.platform) -> bool:
     name = runtime.MALLOC_LARGE_CACHE_ENV
     if not runtime.needs_reexec(platform=platform):
         value = os.environ.get(name)
-        log.info("allocator policy: %s=%s", name, "unset" if value is None else value)
+        shown = "unset" if value is None else value
+        if (
+            value != "0"
+            and runtime.REEXEC_GUARD_ENV not in os.environ
+            and runtime.started_by_launchservices()
+        ):
+            log.info(
+                "allocator policy: %s=%s; started by LaunchServices without LSEnvironment, "
+                "not re-executing",
+                name,
+                shown,
+            )
+        else:
+            log.info("allocator policy: %s=%s", name, shown)
         return value == "0"
     env = runtime.malloc_env(platform)
+    env[runtime.REEXEC_MARK_ENV] = "1"  # the new image knows it is one (M6 3.4)
+    if runtime.is_frozen():  # start the bundle again as a new top-level instance [PY5]
+        env[runtime.PYI_RESET_ENV] = "1"
     saved = {key: os.environ.get(key) for key in env}
     argv = runtime.reexec_argv()
     log.info("re-executing the app with %s=0 for the macOS allocator policy", name)
@@ -366,10 +436,35 @@ def _default_io_context(
 # ---------------------------------------------------------------------------------------------
 def main(argv: Sequence[str] | None = None) -> int:
     """Run TinyH5; returns the process exit code. ``argv`` excludes the program name
-    (default ``sys.argv[1:]``)."""
+    (default ``sys.argv[1:]``).
+
+    Order (contract 4.3): parse; ``--help``/``--version`` return; the desktop integration
+    returns its exit code before logging and Qt; ``--self-test`` prepares its environment
+    (:func:`_prepare_self_test`); then logging, the allocator policy (the macOS re-exec happens
+    there), the fault log, and :func:`tinyh5.selftest.run` or :func:`_run`. A self-test's
+    temporary app folder is removed last, after logging has shut down and the fault log is
+    closed (:func:`_remove_selftest_tmp`)."""
+    # M6 3.4: after a frozen re-exec the bootloader may leave this variable; the worker and the
+    # resource tracker must start as ordinary PyInstaller sub-processes of this image.
+    os.environ.pop(runtime.PYI_RESET_ENV, None)
     args = parse_cli(sys.argv[1:] if argv is None else list(argv))
     if args.exit_code is not None:
         return args.exit_code
+    if args.desktop_integration is not None:
+        from tinyh5.services import desktop_integration  # noqa: PLC0415  (Qt-free, Linux only)
+
+        return desktop_integration.run_cli(args.desktop_integration)
+    if args.self_test:
+        _prepare_self_test()
+    try:
+        return _main(args)
+    finally:
+        if args.self_test:
+            _remove_selftest_tmp()
+
+
+def _main(args: CliArgs) -> int:
+    """Logging, the allocator policy, the fault log, then the self-test or the app."""
     paths = AppPaths.default()
     setup_logging(paths)
     apply_allocator_policy()  # on macOS this may re-execute the process (it then never returns)
@@ -385,11 +480,86 @@ def main(argv: Sequence[str] | None = None) -> int:
     if rotated is not None:
         log.warning("the previous session ended abnormally; its fault log is %s", rotated)
     try:
+        if args.self_test:
+            from tinyh5.selftest import run as run_self_test  # noqa: PLC0415  (--self-test)
+
+            return run_self_test(args, paths)
         return _run(args, paths)
     finally:
         threads.uninstall()
         _close_fault_log(fault_file)
         logging.shutdown()
+
+
+def _prepare_self_test(environ: MutableMapping[str, str] = os.environ) -> None:
+    """``--self-test`` (contract 4.3): offscreen unless ``QT_QPA_PLATFORM`` names a platform
+    (CI's native runs set ``cocoa``, ``windows`` or ``xcb``), and, when ``TINYH5_APP_DIR`` is
+    unset, a fresh ``tinyh5-selftest-*`` folder in the temporary folder as the app folder, named
+    in ``TINYH5_SELFTEST_TMP`` too: the self-test never touches the user's settings, recent
+    files or caches, and the macOS re-exec keeps both variables."""
+    if not environ.get("QT_QPA_PLATFORM"):
+        environ["QT_QPA_PLATFORM"] = _SELFTEST_PLATFORM
+    if environ.get(APP_DIR_ENV, "").strip():
+        return
+    folder = tempfile.mkdtemp(prefix=SELFTEST_TMP_PREFIX)
+    environ[APP_DIR_ENV] = folder
+    environ[SELFTEST_TMP_ENV] = folder
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    try:
+        return a.resolve() == b.resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def _remove_selftest_tmp(
+    environ: MutableMapping[str, str] = os.environ,
+    *,
+    rmtree: Callable[[Path], object] = shutil.rmtree,
+    sleep: Callable[[float], object] = time.sleep,
+) -> bool:
+    """Remove the self-test's temporary app folder (``TINYH5_SELFTEST_TMP``) when its name
+    starts with ``tinyh5-selftest-``, it lies directly in ``tempfile.gettempdir()`` and it is
+    ``TINYH5_APP_DIR``; otherwise, or when it is gone, nothing. A failed removal is tried once
+    more after 0.5 s and then left to the system's cleanup of its temporary folder. Runs after
+    ``logging.shutdown()`` and logs nothing; TinyH5's own log handlers are detached first, so
+    none reopens a file in the folder. True when the folder was removed. ``rmtree`` and
+    ``sleep`` are for tests."""
+    named = environ.get(SELFTEST_TMP_ENV, "")
+    if not named:
+        return False
+    folder = Path(named)
+    app_dir = environ.get(APP_DIR_ENV, "").strip()
+    if (
+        not folder.name.startswith(SELFTEST_TMP_PREFIX)
+        or not app_dir
+        or not _same_path(folder.parent, Path(tempfile.gettempdir()))
+        or not _same_path(folder, Path(app_dir).expanduser().absolute())
+        or not folder.is_dir()
+    ):
+        return False
+    _detach_log_handlers()
+    for attempt in range(2):
+        try:
+            rmtree(folder)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt == 0:
+                sleep(_SELFTEST_TMP_RETRY_S)
+            continue
+        return True
+    return False
+
+
+def _detach_log_handlers() -> None:
+    """Remove (and close) the handlers :func:`setup_logging` added to the ``tinyh5`` logger."""
+    logger = logging.getLogger("tinyh5")
+    for handler in list(logger.handlers):
+        if getattr(handler, _HANDLER_MARK, False):
+            logger.removeHandler(handler)
+            handler.close()
 
 
 def _close_fault_log(handle: IO[str] | None) -> None:
@@ -418,29 +588,73 @@ def qt_argv(argv: Sequence[str] | None = None, orig_argv: Sequence[str] | None =
     return [*program, *(arg for arg in real[1:] if arg and not arg.startswith("-"))]
 
 
-def _run(args: CliArgs, paths: AppPaths) -> int:
-    """Everything that needs Qt (UI thread)."""
-    from PySide6.QtCore import QCoreApplication, QTimer  # noqa: PLC0415
+@dataclass(eq=False, slots=True)
+class AppParts:
+    """What :func:`build_app` built (UI thread): the application, the window and its services,
+    the settings, the crash hooks, the application event filter and the macOS menu translator
+    (kept referenced while the event loop runs). :meth:`finish` runs after the event loop."""
+
+    app: QApplication
+    window: MainWindow
+    services: AppServices
+    settings: Settings
+    crash: CrashHandler
+    events: AppEventFilter
+    menu_translator: QTranslator | None
+
+    def finish(self) -> None:
+        """After the event loop: the crash hooks go, the settings are written, the translator
+        is no longer needed."""
+        self.menu_translator = None
+        self.crash.uninstall()
+        self.settings.sync()
+
+
+def build_app(args: CliArgs, paths: AppPaths) -> AppParts:
+    """Everything the app needs before its window is shown (UI thread), for :func:`_run` and
+    ``tinyh5.selftest.run`` alike: the ``QApplication`` (Qt gets no option, only the plain
+    arguments, :func:`qt_argv`), the bundle's Qt folders forgotten (M6 3.2, 3.12), the
+    application icon and desktop file name, the macOS Settings… translator, the application
+    event filter (before ``exec()``: macOS file-open events are buffered [S20]), the crash
+    hooks, the runtime switches, the settings, icons, theme and data font, the memory budget
+    (5b 3.5.2), the services (the worker starts on the next event-loop pass), the window with
+    the grid settings and its saved layout, and the frozen garbage collector. ``args`` only
+    says whether a self-test is starting (logged)."""
+    from PySide6.QtCore import QCoreApplication  # noqa: PLC0415  (no Qt at module level)
+    from PySide6.QtGui import QGuiApplication  # noqa: PLC0415
     from PySide6.QtWidgets import QApplication  # noqa: PLC0415
 
     from tinyh5.core.budget import MemoryBudget  # noqa: PLC0415
+    from tinyh5.services.associations import APP_ID  # noqa: PLC0415
     from tinyh5.services.runtime import configure_runtime, freeze_gc  # noqa: PLC0415
     from tinyh5.services.settings import Settings  # noqa: PLC0415
     from tinyh5.ui.actions import install_mac_menu_translator  # noqa: PLC0415
     from tinyh5.ui.crash import CrashHandler  # noqa: PLC0415
     from tinyh5.ui.main_window import MainWindow  # noqa: PLC0415
     from tinyh5.ui.open_flows import AppEventFilter  # noqa: PLC0415
+    from tinyh5.ui.theme.app_icon import app_icon  # noqa: PLC0415
     from tinyh5.ui.theme.fonts import data_font  # noqa: PLC0415
     from tinyh5.ui.theme.icons import IconSet  # noqa: PLC0415
     from tinyh5.ui.theme.manager import ThemeManager  # noqa: PLC0415
     from tinyh5.ui.watchdog import env_enabled  # noqa: PLC0415
 
+    if args.self_test:
+        log.info("building the window for the self-test")
     QCoreApplication.setOrganizationName("TinyH5")
     QCoreApplication.setApplicationName("TinyH5")
     existing = QApplication.instance()
     # Qt gets no option: "-platform offscreen a.h5" style arguments are TinyH5's, and parse_cli
     # already consumed them [S17]; the plain arguments stop macOS from opening them again.
     app = existing if isinstance(existing, QApplication) else QApplication(qt_argv())
+    # M6 3.2, 3.12: Qt has its library paths now; programs started later (the desktop's opener,
+    # anything Qt starts itself) must not inherit the bundle's plugin folder
+    forgotten = runtime.forget_bundle_qt_environ()
+    if forgotten:
+        log.debug("removed %s from the environment (the bundle's Qt folders)", ", ".join(forgotten))
+    # M6 (contract 2.1): title bars, the taskbar and the Dock while TinyH5 runs show its icon, and
+    # Wayland/X11 desktops match its windows to the desktop entry org.tinyh5.TinyH5.desktop
+    app.setWindowIcon(app_icon())
+    QGuiApplication.setDesktopFileName(APP_ID)
     # 5b 11.3 #5: the TinyH5 menu's PreferencesRole item reads "Settings…" (macOS only; before
     # the window builds its menus; kept referenced while the event loop runs)
     menu_translator = install_mac_menu_translator(app)
@@ -487,15 +701,23 @@ def _run(args: CliArgs, paths: AppPaths) -> int:
         worker_state.connect(lambda state: _log_worker_state(services, state))
     window.restore_layout()
     freeze_gc()
+    return AppParts(app, window, services, settings, crash, events, menu_translator)
+
+
+def _run(args: CliArgs, paths: AppPaths) -> int:
+    """The app (UI thread): :func:`build_app`, the window shown, the command line opened, the
+    event loop; ``aboutToQuit`` shuts down in order (:func:`shutdown_app`)."""
+    from PySide6.QtCore import QTimer  # noqa: PLC0415  (no Qt at module level, see module doc)
+
+    parts = build_app(args, paths)
+    app, window, services, settings = parts.app, parts.window, parts.services, parts.settings
     window.show()
     window.process_cli(args)
     _install_quit_hook(app, window, args)
     app.aboutToQuit.connect(lambda: shutdown_app(window, services, settings))
     QTimer.singleShot(0, lambda: log.info("event loop running"))
     code = int(app.exec())
-    del menu_translator
-    crash.uninstall()
-    settings.sync()
+    parts.finish()
     log.info("TinyH5 exited with code %d", code)
     return code
 
@@ -510,15 +732,21 @@ def hand_grid_settings(window: MainWindow, settings: Settings) -> None:
 
 
 def shutdown_app(
-    window: MainWindow, services: AppServices, settings: Settings, *, timeout: float = 1.0
+    window: MainWindow,
+    services: AppServices,
+    settings: Settings,
+    *,
+    timeout: float = 1.0,
+    exit_code: int = 0,
 ) -> bool:
     """The ``aboutToQuit`` path (contract 4.18): save the window state, release what the window
     holds, stop the services in order. True when the I/O thread ended within ``timeout``.
 
     Otherwise the I/O thread is still inside an HDF5 call and interpreter finalization would
     hang on h5py's lock [Q10b]: the settings are written, logging is flushed and the process
-    ends at once with ``os._exit(0)`` (scenario R8 monkeypatches ``os._exit`` and
-    ``logging.shutdown`` to record this path)."""
+    ends at once with ``os._exit(exit_code)`` (scenario R8 monkeypatches ``os._exit`` and
+    ``logging.shutdown`` to record this path; the self-test passes 1, so a run that ends this
+    way never exits 0)."""
     try:
         window.save_layout()
     except Exception:
@@ -533,7 +761,7 @@ def shutdown_app(
         log.exception("writing the settings failed")
     logging.shutdown()
     exit_now: Callable[[int], object] = os._exit  # looked up now: tests replace os._exit
-    exit_now(0)
+    exit_now(exit_code)
     return False  # reached only when os._exit was replaced
 
 
@@ -554,7 +782,9 @@ def _log_worker_state(services: AppServices, state: object) -> None:
 
 def _install_quit_hook(app: Any, window: Any, args: CliArgs) -> None:
     """``TINYH5_TEST_QUIT_AFTER_MS`` (tests): quit that many ms after the first file opened or
-    failed (at once when the command line names none), once the background worker answered;
+    failed (at once when the command line names none, unless ``TINYH5_TEST_EXPECT_FILES=1``
+    asks to wait for a file from any source: a LaunchServices document arrives as a
+    ``QFileOpenEvent`` after start-up, contract 3.8), once the background worker answered;
     never later than one minute after start. The log says what was selected at that moment."""
     raw = os.environ.get(QUIT_AFTER_ENV, "").strip()
     if not raw:
@@ -569,7 +799,8 @@ def _install_quit_hook(app: Any, window: Any, args: CliArgs) -> None:
     services = window.services
     browse = services.browse
     worker = services.worker
-    state = {"file": not args.requests, "done": False}
+    expect_files = os.environ.get(EXPECT_FILES_ENV, "").strip() == "1"
+    state = {"file": not args.requests and not expect_files, "done": False}
 
     def worker_settled() -> bool:
         return getattr(worker, "state", "ready") in ("ready", "unavailable", "stopped")

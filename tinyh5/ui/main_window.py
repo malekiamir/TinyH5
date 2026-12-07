@@ -145,7 +145,6 @@ from PySide6.QtGui import (
     QAction,
     QCloseEvent,
     QColor,
-    QDesktopServices,
     QFont,
     QGuiApplication,
     QKeySequence,
@@ -179,6 +178,7 @@ from tinyh5.core.budget import BudgetSnapshot, MemoryBudget, default_total
 from tinyh5.core.decimate import Selector
 from tinyh5.core.nodeinfo import NodeInfo, normalize_path
 from tinyh5.core.util import fmt_bytes, library_versions
+from tinyh5.services import runtime
 from tinyh5.services.browse import BrowseService
 from tinyh5.services.budget_bridge import BudgetBridge
 from tinyh5.services.cells import NumberFormat
@@ -218,7 +218,7 @@ from tinyh5.services.types import (
     RequestFailed,
 )
 from tinyh5.services.worker_client import WorkerClient
-from tinyh5.ui import errors
+from tinyh5.ui import errors, external
 from tinyh5.ui.about import AboutDialog
 from tinyh5.ui.actions import (
     DATA_FORMAT_IDS,
@@ -741,8 +741,9 @@ class _Splitter(QSplitter):
 
 
 def _open_url(url: QUrl) -> bool:
-    """Open ``url`` with the desktop (tests replace this function)."""
-    return bool(QDesktopServices.openUrl(url))
+    """Open ``url`` with the desktop (tests replace this function): ``external.open_url``, which
+    gives a frozen app's opener a clean environment (Milestone 6 4.5.6, rule 93)."""
+    return external.open_url(url)
 
 
 _LABEL_SELECTABLE: Final = (
@@ -4659,7 +4660,13 @@ class MainWindow(QMainWindow):
         """Non-modal: ``show()``, never ``exec()`` (``open()`` would make it window-modal)."""
         dialog = self._about
         if dialog is None or not shiboken6.isValid(dialog):
-            dialog = AboutDialog(self._services.paths, library_versions(), self, open_url=_open_url)
+            dialog = AboutDialog(
+                self._services.paths,
+                library_versions(),
+                self,
+                open_url=_open_url,
+                licenses_dir=runtime.licenses_dir(),  # Milestone 6 4.5.5: frozen apps only
+            )
             dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
             self._about = dialog
         dialog.show()

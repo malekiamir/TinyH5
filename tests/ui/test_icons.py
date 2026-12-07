@@ -106,6 +106,20 @@ def test_generator_writes_to_a_folder(tmp_path: Path) -> None:
     assert len(list((tmp_path / "out").glob("*.svg"))) == len(EXISTING | NEW)
 
 
+def test_generator_help_prints_usage_and_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--help`` is an option, not an output folder named ``--help`` (the docs' checks run every
+    script with ``--help`` from the checkout)."""
+    monkeypatch.chdir(tmp_path)
+    module = _load_make_icons()
+    with pytest.raises(SystemExit) as exit_info:
+        module.main(["make_icons.py", "--help"])
+    assert exit_info.value.code == 0
+    assert "usage: make_icons.py [-h] [outdir]" in capsys.readouterr().out
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_icons_load_through_importlib_resources(qapp: QApplication) -> None:
     assert ICON_DIR.is_dir()
     icons = IconSet()

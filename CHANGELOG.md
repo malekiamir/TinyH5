@@ -6,6 +6,407 @@ cut, if anything, so nothing is left as a silent gap.
 
 ## [Unreleased]
 
+### Milestone 6: Ship
+
+The last milestone: installers for macOS, Windows and Linux built in CI, file associations, an
+app icon, optional signing and notarization, the performance report and a README with
+screenshots. It delivers what Milestones 2-5b deferred to it (installers, file associations,
+`LSEnvironment`, the PyInstaller spec that keeps pyqtgraph's Qt modules, signing, the
+performance report as a release artifact and README screenshots). The release version is 0.1.0;
+no tag has been cut and CI has not run yet (the repository has no remote).
+
+#### Added
+
+- **Installers for four targets**, each made from one PyInstaller one-folder bundle
+  (`packaging/tinyh5.spec`) by `scripts/build_release.py`:
+  - macOS: a disk image per architecture, `TinyH5-<version>-macos-arm64.dmg` (Apple silicon) and
+    `TinyH5-<version>-macos-x86_64.dmg` (Intel), each holding TinyH5 and a link to Applications;
+    macOS 12 or later. Each is built for its own architecture (no universal2 app).
+  - Windows: `TinyH5-<version>-windows-x64-setup.exe` (Inno Setup; Windows 10 version 1809 or
+    later). It installs for the current user without an administrator prompt, or for all users
+    when chosen in its dialog or with `/ALLUSERS`, adds a Start-menu entry and, on request, a
+    desktop icon, shows the MIT licence, closes a running TinyH5 before updating, and its
+    uninstaller removes everything it added.
+  - Linux: `TinyH5-<version>-linux-x86_64.AppImage`, built inside the `manylinux_2_28` container
+    (glibc 2.28) for desktops with glibc 2.31 or later.
+  - The bundles leave out the Qt modules and translations TinyH5 does not use, the tests and the
+    fixtures: on this Mac the app is 133.7 MiB (357 files) and its disk image 41.1 MB, within the
+    limits of 150 MiB and 50 MB.
+- **The installed app behaves as the source app.** The background worker still starts as a
+  separate process without Qt (TinyH5's own PyInstaller runtime hook replaces PySide6's, which
+  imported Qt into every process); hdf5plugin's twelve compression filters load in the window's
+  process and in the worker; logs, crash logs, settings and the plot cache stay in the same
+  per-user folders, and nothing is written into the install folder, which may be read-only
+  (Program Files, a mounted disk image, an AppImage). Files open from the command line, from
+  Finder and "Open With" (macOS open-document events) and by drag and drop as before. On macOS
+  the app's `Info.plist` sets `MallocLargeCache=0` for launches from Finder, the Dock and file
+  associations (`LSEnvironment`), so they start with the memory policy and never restart; a
+  launch of the app's executable from a terminal restarts it once, as a source run does.
+- **Programs TinyH5 starts get a clean environment** in the installed app: the browser, the file
+  manager and the folder opener (About links, Show Log Folder, Show Licence Files) and the Linux
+  desktop-database tools never inherit the bundle's library path, Qt plugin path or PyInstaller
+  variables, so they cannot load TinyH5's copies of Qt or of system libraries. The worker keeps
+  them (it is the bundle's own program).
+- **Self-test**: `TinyH5 --self-test [FILE [/OBJECT]] [--self-test-report PATH]
+  [--self-test-shot PATH]` opens FILE (default: the bundled sample) in the real window,
+  offscreen, and runs ten phases: the runtime (on macOS the memory policy; in an installed app the
+  clean environment for outside programs), the bundled icons, image plugins and licence files,
+  the hdf5plugin filters, opening the file, a grid read, the background worker (started, and free
+  of Qt), a worker read of one value compared with the window's own reading of it, a plot,
+  importing every TinyH5 module, and a clean shutdown. It prints one line per phase, writes a
+  JSON report (and with `--self-test-shot` a picture of the window), and exits 0 only when every
+  phase passed. It runs in a temporary application folder that it removes, so it never touches
+  the user's settings, recent files or cache. From the built app on this Mac, 7 of 7 self-tests
+  on `zoo.h5 /filters/zstd` passed, the slowest exiting after 1,554 ms (60 s allowed).
+- **Release workflow** (`.github/workflows/release.yml`). It builds every installer on GitHub's
+  `macos-15` (Apple silicon), `macos-15-intel`, `windows-2025` and `ubuntu-24.04` runners (Linux
+  inside the `manylinux_2_28` container, pinned by its digest), checks each bundle (required
+  files, forbidden files, its size, and that every binary meets the platform's floor: macOS 12.0
+  and the target's architecture, glibc 2.31 and GLIBCXX 3.4.28, 64-bit Windows), then installs or
+  mounts each artifact and runs the self-test from it, offscreen and on the platform's own Qt
+  plugin (cocoa; windows; xcb under Xvfb with the GNOME desktop and the GTK theme):
+  - macOS: from the mounted disk image and from a copy in a folder named `Apps Ü` (a space and a
+    non-ASCII letter), the signature checked, plus a Finder-style launch with a document (the
+    memory policy set, no restart, the file opened).
+  - Windows: silent per-user and all-users installs into folders named `TinyH5 Prüfung`, the
+    registry entries checked after installing, and after a silent uninstall the folder, every
+    TinyH5 key and value and every extension key the install created gone.
+  - Linux: the AppImage extracted and run in the build container and again on a plain Ubuntu
+    24.04 runner, with an `ldd` check of every bundled library and both desktop-integration
+    options.
+  - It uploads each installer once (already compressed, so stored as is) with its bundle and
+    self-test reports and screenshots, then `SHA256SUMS.txt` and `release-report.md` (each
+    target's installer and bundle sizes, largest parts, tool versions and self-test phases, also
+    shown as the run's summary: the performance report as a release artifact).
+  - It runs on version tags `v*`, on demand (with a `sign` choice), and on pull requests that
+    touch packaging while they carry the label `release`; artifacts are kept 3 days, 30 for a
+    tag. Every action is pinned by its full commit SHA.
+- `ci.yml` runs the new `tests/packaging` group, uses `ubuntu-24.04` (`ubuntu-latest` now means
+  26.04), and runs its Intel macOS leg and its `memory` job on pushes to `main` and on demand,
+  not on pull requests.
+- **File associations** from one table (`tinyh5/services/associations.py`). TinyH5 may be the
+  default application for `.h5`, `.hdf5` and `.he5`, and is offered under "Open With" for `.hdf`,
+  `.nc`, `.nc4`, `.mat` and `.h5ad`.
+  - macOS: document types and imported type declarations in the app's `Info.plist` (macOS has no
+    type of its own for HDF5).
+  - Windows: the program identifiers `TinyH5.HDF5File` ("HDF5 file") and `TinyH5.DataFile`
+    ("Scientific data file (TinyH5)"), "Open With" entries for every extension, and the
+    installer task "Open .h5, .hdf5 and .he5 files with TinyH5" (checked by default).
+    Uninstalling removes every key and value the installer added and keeps another program's
+    later choice.
+  - Linux: the desktop entry lists `application/x-hdf`, `application/x-hdf5` and
+    `application/x-netcdf`; a small shared-mime-info package adds `application/x-hdf5` for
+    `*.he5` (a kind of `application/x-hdf`, without a magic rule, so other programs' files are
+    detected as before) and a `*.nc4` pattern for NetCDF.
+- **Linux desktop integration on request.** Running an AppImage registers nothing: no menu
+  entry, icon, MIME type or default. It cannot register system-wide or make itself the default.
+  On request, `TinyH5-<v>-linux-x86_64.AppImage --install-desktop-integration` adds, for the
+  current user only, the menu entry (with `Exec` = the AppImage's current path), the icons and the
+  MIME package, and refreshes the desktop databases; TinyH5 then appears under "Open With" for
+  HDF5, HDF and NetCDF files, and the desktop decides the default. Moving the AppImage breaks the
+  entry until the option runs again; `--remove-desktop-integration` undoes it. Integration tools
+  (AppImageLauncher, Gear Lever) work as with any AppImage. The option never writes
+  `mimeapps.list` and never creates a GTK icon cache (one that exists is refreshed).
+- **App icon**: original artwork (a rounded tile in two blues holding a white hierarchy: a
+  group, two datasets, a table and a line plot; no letters), `packaging/icons/tinyh5.svg`,
+  rendered by `scripts/make_app_icon.py` into the window icon (eight sizes), `TinyH5.icns` and
+  `TinyH5.ico`; it is the window, Dock and taskbar icon, the bundle and installer icon and the
+  Linux desktop icon. `make_app_icon.py --check` compares the committed files with a fresh
+  rendering.
+- **Optional signing and notarization in CI**, driven by repository secrets (listed in
+  `docs/RELEASING.md`):
+  - macOS: every binary signed with a Developer ID and the hardened runtime (one entitlement,
+    `disable-library-validation`, so users' own HDF5 plugins still load), the disk image signed,
+    notarized with an App Store Connect API key and stapled.
+  - Windows: `signtool` signs the program, its unsigned libraries, the installer and the
+    uninstaller with a code-signing certificate that a step imports into the runner's
+    certificate store; no password reaches a command line.
+  - Signing runs only on version tags and on manual runs with `sign` chosen, never on pull
+    requests. A run with only some of a group's secrets fails, and so does a tag that would sign
+    macOS without notarizing it. Without secrets each step prints a notice and the build goes on:
+    the macOS app is then signed ad hoc with the hardened runtime and the Windows installer is
+    unsigned.
+- **Licence files in every installer** (`licenses/`, opened by the About dialog's new "Show
+  Licence Files" button in an installed app): `THIRD_PARTY_NOTICES.txt` (each component's name,
+  version, licence, files and source), the LGPL 3.0 and GPL 3.0 texts, how to replace the Qt
+  libraries (`LGPL-RELINKING.txt`, with the Qt and PySide6 versions and their sources), every
+  bundled distribution's own licence files, Python's licence and those of the libraries built
+  into the Python runtime (OpenSSL, libffi, expat, SQLite and others, `PYTHON-RUNTIME.txt`), the
+  PyInstaller bootloader's, each hdf5plugin filter's and those of the libraries it embeds, Qt's
+  own third-party components (`QT-THIRD-PARTY.txt`), and `SOURCES.md` (where each committed text
+  came from). The About dialog gains rows for pyqtgraph, colorama, Python, the PyInstaller
+  bootloader and the AppImage runtime, and notes on the libraries NumPy, h5py, Qt and hdf5plugin
+  bundle.
+- **One version number**: the release version lives only in `pyproject.toml`;
+  `tinyh5.__version__`, `--version`, the About dialog, the macOS `Info.plist`, the Windows version
+  resource, the installer and the artifact names derive from it, and a release tag must be
+  `v<version>`.
+- **Performance summary at the top of `docs/PERFORMANCE.md`** (`scripts/measure_m6.py`): the
+  PROMPT 7 targets with the numbers quoted from the milestone sections (29 rows: 26 meet; 3 miss,
+  Milestone 3's uncached thumb storm on `/bigchunk_128m` and Milestone 4's responsiveness
+  scenarios P1-P6 and memory-session responsiveness), the shipped app's sizes, start-up and
+  self-test phases on this Mac, and, once CI has run, each CI target's sizes and self-tests
+  (`--ci-reports`); the hand-written "Milestones 1-5 in brief" follows it, and `measure_m1.py`
+  keeps everything above its own title.
+  Start-up of the built app on this Mac (`zoo.h5 /dtypes`, medians of 7): the event loop ran
+  875 ms after a terminal launch (with its one restart) and 833 ms after a Finder-style launch,
+  against 625 ms from source; the background worker was ready after 1,283 and 1,240 ms, against
+  850 ms.
+- **README rewritten for users** (install per operating system with the first-run steps of
+  unsigned builds, usage, shortcuts, limits, building and testing) with four screenshots, light
+  and dark (browsing a table, a plot of `/series_1e9`, an image with its colour bar, a whole-file
+  search), made offscreen by `scripts/make_screenshots.py` from the ci fixtures; new
+  `docs/RELEASING.md` (cutting a release, the secrets, signing and notarization, the CI budget,
+  the first CI run).
+- **Ship tools** (`scripts/ship/`, standard library only, so a bare Python on a fresh runner runs
+  the smoke test): `build_release.py` (build, sign and package one target; `--dry-run` prints
+  every command and runs none), `smoke_release.py` (mount or install an artifact, self-test it,
+  check the registry or the desktop files, uninstall; `--summarize` writes the release report),
+  `check_bundle.py` (required and forbidden files, sizes, and the platform floor read from each
+  Mach-O, ELF and PE header). Builds never write into the repository.
+- Code: `tinyh5/selftest.py`; `services/runtime.py` answers every frozen-app question
+  (architecture rule R18: no other module reads `sys.frozen` or `sys._MEIPASS`);
+  `services/associations.py` and `services/desktop_integration.py` (both Qt-free, rule R6);
+  `ui/external.py` (the one opener of URLs and folders); `ui/theme/app_icon.py`;
+  `app.build_app` builds the window for the app and the self-test alike. `packaging/` holds the
+  spec, the runtime hook, the entitlements, the Inno Setup script, the Linux desktop files and
+  the committed licence texts.
+- On this Mac the arm64 build passed every local acceptance check in a quiet run: the bundle
+  check, self-tests from the mounted disk image without the memory variable (each restarted once
+  and ran with the policy), from the `Apps Ü` copy and once on the native cocoa platform, the ad
+  hoc hardened-runtime signature, and a Finder-style launch with `zoo.h5` as the document (the
+  policy set, no restart, the file opened); PyInstaller's cache stayed in the build's work
+  folder. A second quiet build, for the measurements above (2026-11-29), gave an app of the same
+  size. The final check built it once more from the final tree (2026-12-07, quiet: build 65 s,
+  disk image 30 s) and repeated every one of these checks, all passed: the app was again
+  140,240,391 bytes in 357 files, and its disk image is the 41.1 MB one quoted above (the same
+  app's disk image measured 41,032,407, 41,033,362 and 41,057,663 bytes in the three builds).
+  The start-up and self-test medians above are those of 2026-11-29, measured on an app of the
+  same size; `docs/PERFORMANCE.md` dates each part's run.
+- Tests: **1,168 tests in Milestone 6's new test files**, 653 for its code (the workflows 111;
+  the ship tools, packaging files, runtime hook and icon script 370; the desktop integration 37;
+  the measurement and screenshot scripts 50; the self-test 11; the version, About,
+  outside-program opener and app icon 44; the documentation checks 27; and 3 that run against a
+  built bundle named in `TINYH5_BUNDLE`) and 515 in the cross-test files of the four integration
+  checks (197, 193, 21 and 104), besides additions to the tests of the runtime, the command line,
+  the start-up, the architecture rules and the icon generator. The final check's whole-suite run
+  (2026-12-07, CI's three steps, every cross-test file included): 14,238 passed, 15 skipped on
+  this OS, 2 strict xfails and 6 failed (14,261 collected). The six failures were the
+  `make_icons.py` bug listed under Fixed (three tests) and three statements of `README.md` and
+  this entry written before that run (the suite size, the per-check test counts and one word of
+  the AppImage text); all are fixed, and every Milestone 6 test file, cross-test files included,
+  then passed again with the tests of the modules the fixes touched (1,231 passed, 9 skipped for
+  a missing bundle, Windows or Linux tool). pytest now collects 14,274 tests (14,270 without the
+  memory and full-profile tests, as CI runs them). New: the self-test from source on every
+  filtered dataset of `zoo.h5`; the replacement runtime hook run as the bootloader runs it, with
+  no Qt module imported; the floor readers on synthetic and real Mach-O, ELF and PE files; the
+  licence inventory against the real environment for macOS and Linux; the Windows registry
+  checks against a fake registry; the AppImage layout and its `ldd` check on canned output;
+  both workflows parsed, with every script call checked against the script's real options;
+  `build_release.py --dry-run` for every target with all secrets set and none printed; the
+  documentation's links, quoted options, shortcut table, job and step names and quoted
+  measurements against the files, programs and generated report they describe.
+
+#### Changed from the specification
+
+- **`.nc`, `.nc4`, `.mat`, `.hdf` and `.h5ad` are "Open With" associations, not defaults**
+  (PROMPT 4.1 lists `.nc`, `.nc4` and `.mat` among the operating-system associations):
+  NetCDF-3, HDF4 and MAT v5 files cannot be opened, so TinyH5 never declares itself their
+  default; only `.h5`, `.hdf5` and `.he5` may be.
+- **Windows 10 means version 1809 or later** (Qt 6.9's floor); the installer refuses older
+  versions.
+- **An AppImage registers file types only when asked** (`--install-desktop-integration`, for the
+  current user).
+- **The Linux floor is met by building on glibc 2.28** (manylinux_2_28), but Qt 6.9's own
+  reference distributions start at RHEL 8, Ubuntu 22.04 and Debian 11 (preview): glibc-2.31
+  systems such as Ubuntu 20.04 run the AppImage but are outside Qt's tested set.
+- **The installers are unsigned unless certificates are added.** Buying an Apple Developer ID,
+  creating the App Store Connect API key and choosing a Windows signing service are the user's
+  (`docs/RELEASING.md`). Unsigned macOS builds are signed ad hoc with the hardened runtime;
+  Gatekeeper asks the user to allow them.
+- **Windows signing covers a certificate delivered as a PFX file only, and no publicly trusted
+  one can still be valid.** Since 2023-06-01 the keys of publicly trusted code-signing
+  certificates live in hardware modules and are no longer issued as PFX files, and the last
+  certificates issued before then (valid for at most 39 months) expired by 2026-08-31. The wired
+  path therefore signs only with a certificate of the user's own certificate authority, which
+  SmartScreen and Smart App Control do not trust. Public Windows signing needs a cloud signer
+  (Azure Artifact Signing, DigiCert KeyLocker, SSL.com eSigner), the user's account and a
+  `signtool /dlib` variant, which `docs/RELEASING.md` describes but the workflow does not wire;
+  until then the Windows installer is unsigned.
+- **The AppImage is not signed** (appimagetool's GPG signing is not used).
+- **Only the disk image is notarized and stapled**, not the app inside it (one notarization per
+  release).
+- **The disk image has no background picture or icon layout**: a plain window with TinyH5 and an
+  Applications link.
+- **Qt's own third-party components** (PCRE2, double-conversion, HarfBuzz, FreeType, md4c and
+  others inside the Qt libraries) are covered by one committed `QT-THIRD-PARTY.txt`, generated
+  once from the `qt_attribution.json` files of the qtbase, qtsvg and qtwayland 6.9.3 sources: a
+  superset of what the bundle links (PySide6's wheels ship no licence texts). A Qt update
+  regenerates it by the steps in `packaging/licenses/SOURCES.md`.
+- **On Windows `--help` and `--version` print nothing**: `TinyH5.exe` is a windowed program
+  without a console. About shows the version, and the self-test writes its report to a file.
+- **Release builds run on version tags, on demand and on pull requests labelled `release`**,
+  not on every push to `main` or every pull-request push: a release run uses two macOS runners,
+  and a private repository's included CI minutes cover only a few runs a month
+  (`docs/RELEASING.md`).
+- **The macOS x86_64 app and every Windows and Linux installer are built and tested in CI
+  only**: this Mac builds and tests `macos-arm64` alone (no Rosetta build, no Windows or Linux
+  machine, no Docker).
+- **colorama ships, with its licence and an About row**: pyqtgraph 0.14.0 requires and imports
+  it, so every bundle carries it.
+- **Qt for Python's Windows wheels carry Qt's commercial terms** (`LicenseRef-Qt-Commercial.txt`),
+  which TinyH5 does not use and does not ship: PySide6 and shiboken6 are always listed under the
+  LGPL 3.0 with the Qt texts.
+- **The Linux AppImage carries more licence texts**: ICU 73.2 (part of Qt's Linux libraries),
+  libaec 1.1.4 (h5py's Linux wheel bundles it for SZIP), the AppImage runtime's (libfuse under the
+  LGPL 2.1, squashfuse, zstd, zlib, mimalloc 2.1.7 and musl), and the licences of the system
+  libraries taken from the build container (the X11 and Wayland helpers, xkbcommon, D-Bus,
+  zstd), read from their packages at build time into `licenses/linux-system/`; a package that
+  lists no licence file fails the build unless its text is committed as
+  `packaging/licenses/linux-system/<package>/` (then shipped, on Linux only, for that package).
+  The Linux Python runtime also contains Berkeley DB 6.0.19 (Sleepycat licence), named in
+  `PYTHON-RUNTIME.txt` with where its source can be obtained.
+  About's HDF5 row says that h5py bundles zlib on macOS and Windows and libaec on Linux, and its
+  Qt row that the Linux installers include ICU.
+- **The Windows bundle leaves out Qt's software OpenGL renderer** (`opengl32sw.dll`): TinyH5
+  never creates an OpenGL context, and the file had no licence text.
+- **The 16 and 32 pixel images of the macOS icon are stored as ARGB data, not PNG**: macOS 26's
+  icon services (Finder, the Dock) drew the PNG forms as noise. Apple's own `iconutil` writes
+  those sizes the same way.
+- `.gitattributes` keeps the licence texts, the icons and the Linux files byte for byte on a
+  Windows checkout.
+- **The Finder-style launch check runs on the native cocoa platform** (a real window for a few
+  seconds that closes by itself), in CI and locally: only Qt's cocoa plugin turns the system's
+  open-document event into a file-open event; offscreen, the file never arrived.
+- **Desktop integration refreshes a GTK icon cache only when one exists**, and never creates one:
+  a cache TinyH5 created would hide icons other programs later add, and it would outlive
+  `--remove-desktop-integration`. Installing or removing icons renews the icon folder's time, so
+  running programs look again.
+- **The AppImage's top-level desktop entry carries `X-AppImage-Version=<version>`**, which
+  appimagetool adds; the smoke test accepts exactly that one line beyond the committed entry.
+- **The bundle report is written as soon as the bundle passes its check** and rewritten with the
+  installer's size, so a failing installer, signing or notarization step still leaves the report
+  for the upload.
+- **Texts the specification did not give**: `Note: <tool> failed; the file types appear after
+  your next log-in.` when a desktop-database tool fails; `Desktop integration failed: <error>`
+  (exit 1) when a file cannot be written or deleted or the AppImage's folder name is not UTF-8
+  text; the self-test's last line `Self-test failed: report (could not write <path>).` when its
+  report cannot be written.
+- **The release workflow is stricter than specified**: uploads and later smoke steps also run
+  after a failure, checkouts keep no credentials, keychain passwords go to `security` on standard
+  input, and the `version` job also checks that the version in `pyproject.toml` is written in its
+  canonical form.
+- **The performance summary files the memory session's responsiveness rows under the
+  responsiveness target** (PROMPT 7 defines that test as the watchdog during the scripted
+  session), so Milestone 4's session miss is listed there; every peak-memory row meets.
+- **The `plot-dark` screenshot hides the Inspector**, so the plot is wide enough for its
+  nine-digit row-axis labels.
+- `measure_m6.py` also takes `--fixtures DIR` and `--work DIR`, and its `bundle` part fails when
+  the bundle fails its check.
+
+#### Fixed
+
+- `scripts/make_icons.py` (Milestone 2) took `--help` for its output folder and wrote its 30
+  icons into a folder named `--help`; it now has a real command line
+  (`make_icons.py [-h] [outdir]`). The documentation checks, which run every script the docs
+  name with `--help`, run it in an empty temporary folder.
+- `.gitignore` hides the release workflow's output folders (`dist-release/`, `smoke-report/`,
+  `release/`), so a workflow command repeated locally leaves no installer or report for a
+  commit to pick up.
+
+#### Deferred
+
+- Not in Milestone 6: a Windows on ARM, Linux aarch64 or universal2 macOS build (PROMPT names
+  x64, x86_64 and two separate macOS builds).
+- Not planned: Flatpak, Snap, `.deb`, `.rpm`, `.pkg`, MSI, Homebrew, winget or Chocolatey
+  packages; automatic updates; a single-instance mode (Windows and Linux start one process per
+  opened file; macOS sends later opens to the running app); publishing a GitHub Release or
+  uploading anywhere but the workflow's artifacts (a draft release from tag builds would need
+  write access to the repository's contents).
+- After the project, as the user decided: the worker's search throughput (Milestone 5b's first
+  known limitation), the Milestone 3 and 4 reviews, and Milestone 5b's open questions (the
+  10,000-result cap, attribute matching by default, non-standard CF calendars, matching
+  variable-length attribute values, memory messages that name the Settings dialog).
+- Still waiting for the user's decision from earlier milestones: shortening
+  `docs/ARCHITECTURE.md` to two pages, the one-time CJK fallback-font pause, the 100,000-column
+  copy pause, P2's strict miss, the overlapping plot X ticks and Milestone 5a's known limits.
+- Questions for the user before the first release: the bundle identifier `org.tinyh5.TinyH5`
+  uses a domain nobody in the project owns (if one is available, change it before the first
+  signed release: a later change resets macOS privacy permissions, and the Windows installer's
+  `AppId` must stay); the publisher name "TinyH5 project" in the Windows installer; whether the
+  `associate` task stays checked by default; running the release workflow on every push to
+  `main` once the repository is public; the first release number (0.1.0 or 1.0.0; a change needs
+  `uv lock`); Windows signing through a cloud signer, and which; dropping Qt's unused QtNetwork
+  framework; and the CI budget for the first runs (a public repository, a payment method with a
+  spending limit, or a slow bring-up within the included amount).
+- The first CI run (`docs/RELEASING.md`, "First CI run"): after the first green run, the CI
+  targets' sizes and self-tests go into `docs/PERFORMANCE.md` (`measure_m6.py --ci-reports`) and
+  the limitations below that only CI can lift are updated.
+
+#### Known limitations
+
+- **Only `macos-arm64` was built and tested on this Mac.** The macOS x86_64, Windows and Linux
+  installers are verified only once CI runs (the repository has no remote yet), and their size
+  limits are ceilings, not measurements, until the first run reports them. CI also decides
+  what could not be run here: the PowerShell steps, the native self-tests on Windows and on xcb,
+  the Finder-style launch check in CI (allowed to fail without failing the job until it has
+  passed once), whether the AppImage runtime sets `APPIMAGE` when it runs extracted, the Linux
+  system-library licences read with `rpm`, the screenshots' size with Windows and Linux fonts,
+  and the icon check's pixel tolerance with other Qt builds.
+- **Windows**: `--help` and `--version` print nothing (a windowed program). Windows 10 and 11
+  keep the user's own default app over the installer's `associate` task and may ask once "How do
+  you want to open this file?".
+- **The bundled app's worker is ready later than a source run's**: on this Mac (medians of 7,
+  under heavy swap) the worker was ready 409-411 ms after the event loop started, against
+  220 ms from source, and the event loop ran 833-875 ms after launch, against 625 ms. These are
+  runs of the built app; the disk image was measured for its size only.
+- **macOS: a launch of the app's executable from a terminal restarts it once** for the memory
+  policy, as a source run does; Finder, Dock and file-association launches do not
+  (`LSEnvironment`). A Finder launch that misses `LSEnvironment` (a stale LaunchServices
+  registration) runs without the memory policy rather than restart and risk losing the file it
+  was asked to open; the log says so.
+- **Unsigned builds need the user's consent once**: macOS 15 and later ask for "Open Anyway" in
+  System Settings > Privacy & Security (or the quarantine attribute is removed with
+  `xattr -dr com.apple.quarantine /Applications/TinyH5.app`); Windows SmartScreen asks for
+  "More info > Run anyway". **Windows 11's Smart App Control, when turned on, blocks an unsigned
+  TinyH5 outright** and allows no exception for one program: such users need a signed build or
+  must turn Smart App Control off (older Windows 11 versions turn it back on only by a reset).
+- **Only the disk image is notarized and stapled**: an app copied to Applications and first
+  opened offline has no stapled ticket, so Gatekeeper must check it online at that first launch.
+- **Replacing the Qt libraries in a signed macOS app invalidates its signature**;
+  `LGPL-RELINKING.txt` says to re-sign it ad hoc.
+- **The bundle keeps QtNetwork's unused framework** (nothing links it, and dropping a Qt library
+  by name risks a load failure) **and the QtOpenGL bindings** that pyqtgraph imports.
+- **Where TinyH5 is the only application that lists a type** (a Linux desktop without another
+  HDF or NetCDF viewer; a Mac with no other application for an "Open With" type), the desktop may
+  pick it implicitly for HDF4, NetCDF-3 or MAT v5 files, which it then reports as not supported.
+  TinyH5 never declares itself their default.
+- **The AppImage takes glib, fontconfig, freetype, harfbuzz, libpng, graphite and the X11 and
+  OpenGL libraries from the system**, as every desktop with glibc 2.31 provides them; the
+  bundled and pruned libraries are reviewed in the first CI run's bundle report. Where FUSE is
+  missing, it runs with `APPIMAGE_EXTRACT_AND_RUN=1`.
+- **A PySide6 or h5py update that brings another ICU or libaec version fails the Linux build**
+  until the matching licence text is committed and `ship.licenses.LINUX_NATIVES` records the new
+  version (the build checks their versions); a container library whose package holds no licence
+  file fails it too, until its text is committed as
+  `packaging/licenses/linux-system/<package>/<file>`.
+- **The release report (`release-report.md`) leaves out the Ubuntu 24.04 smoke run's
+  self-tests**; they stay in that run's own artifact (`smoke-linux-ubuntu-24.04`).
+- **A self-test ended by its timeout** leaves its `tinyh5-selftest-*` and `pymp-*` folders in
+  the temporary folder (no process keeps running). The ship tools' JSON reports can leave a
+  `.tmp` file beside them when the final rename fails (the run fails anyway, and the file is
+  uploaded with the installer).
+- The Windows installer compiler may echo the signing command line, which holds a custom
+  `WINDOWS_TIMESTAMP_URL`; GitHub masks registered secrets in logs (to be checked on the first
+  signed run).
+- **Viewer issues seen in the screenshots** (not changed in Milestone 6): the plot's row-axis tick
+  labels run into each other when the plot is narrow and the row numbers have nine digits, and
+  the image colour bar's top value label is cut in half at the widget's top edge. The committed
+  screenshots show a `/tmp/tinyh5-screenshots-<random>/…` path in the Inspector's
+  "Copy as code".
+- Every timing is from macOS arm64 (an 8 GB Apple M1 under heavy swap); the Linux `memory-cap`
+  and Windows `memory` CI jobs have still never run (no remote).
+
 ### Milestone 5b: Whole-file search, command palette, Settings and adapters
 
 The second part of Milestone 5 ("Breadth"); Milestone 5a is below.
@@ -251,7 +652,7 @@ The second part of Milestone 5 ("Breadth"); Milestone 5a is below.
 #### Deferred
 
 - Installers, file associations, the PyInstaller spec, signing, the performance report as a release
-  artifact and README screenshots: Milestone 6.
+  artifact and README screenshots: Milestone 6 (delivered in Milestone 6, above).
 - **Non-standard CF calendars** (`noleap`, `all_leap`, `360_day`, `julian`), which Milestone 3
   deferred to "Milestone 5 with the adapters": not in Milestone 5b; such time variables still show
   their numbers. They need dates that `datetime64` cannot hold ("2020-02-30" in `360_day`), so they

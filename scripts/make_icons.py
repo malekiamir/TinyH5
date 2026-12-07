@@ -11,6 +11,7 @@ Usage: ``uv run python scripts/make_icons.py [OUTDIR]`` (default ``tinyh5/resour
 
 from __future__ import annotations
 
+import argparse
 import math
 import sys
 from pathlib import Path
@@ -146,7 +147,17 @@ def render() -> dict[str, str]:
 
 
 def main(argv: list[str]) -> int:
-    out = Path(argv[1]) if len(argv) > 1 else DEFAULT_OUT
+    parser = argparse.ArgumentParser(
+        prog="make_icons.py", description="Write TinyH5's 16 px SVG icons."
+    )
+    parser.add_argument(
+        "outdir",
+        nargs="?",
+        type=Path,
+        default=DEFAULT_OUT,
+        help="output folder (default: tinyh5/resources/icons)",
+    )
+    out: Path = parser.parse_args(argv[1:]).outdir
     out.mkdir(parents=True, exist_ok=True)
     for filename, text in render().items():
         (out / filename).write_text(text, encoding="utf-8", newline="\n")

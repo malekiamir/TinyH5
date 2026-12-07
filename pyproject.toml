@@ -186,4 +186,5 @@ markers = [
   "gui: instantiates Qt widgets (CI sets QT_QPA_PLATFORM=offscreen)",
   "memory: RSS / cgroup session test; run on its own",
   "allow_logged_errors: the test logs ERROR records from tinyh5.* loggers on purpose",
+  "bundle: needs a built bundle in TINYH5_BUNDLE; skipped otherwise",
 ]

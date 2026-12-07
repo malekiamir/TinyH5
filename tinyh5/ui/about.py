@@ -7,19 +7,26 @@ Details" of the error dialog copies (:func:`tinyh5.ui.crash.version_block`); lib
 come from ``tinyh5.core.util.library_versions()`` because only core may import h5py and
 hdf5plugin. PySide6 is LGPLv3: the notice names the licence, links the obligations page and the
 Qt source, and says that the Qt libraries ship as separate, replaceable files. UI thread.
+
+Milestone 6 (contract 4.5.5, 5.1, as gate 1 extended it): the notices also name pyqtgraph and
+colorama (which pyqtgraph imports), the Python runtime, the PyInstaller bootloader and the Linux
+AppImage runtime that the installers carry, NumPy's and h5py's bundled libraries, Qt's own
+third-party components and ICU (Linux); a frozen app's dialog has "Show Licence Files", which
+opens the bundle's licence folder (``licenses_dir``, from ``runtime.licenses_dir()``). Links and
+folders open through ``external.open_url`` (rule 93), unless the window passes its own opener.
 """
 
 from __future__ import annotations
 
 import html
-import importlib.metadata
 import logging
 from collections.abc import Callable, Mapping
+from pathlib import Path
 from typing import Final
 
 import PySide6
 from PySide6.QtCore import Qt, QUrl, qVersion
-from PySide6.QtGui import QDesktopServices, QFont, QGuiApplication, QPalette
+from PySide6.QtGui import QFont, QGuiApplication, QPalette
 from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
@@ -34,15 +41,39 @@ from PySide6.QtWidgets import (
 
 import tinyh5
 from tinyh5.services.paths import AppPaths
+from tinyh5.ui import external
 from tinyh5.ui.theme.tokens import Space, Type
 from tinyh5.ui.widgets.states import scaled_font
 
-__all__ = ["LGPL_OBLIGATIONS_URL", "QT_SOURCE_URL", "AboutDialog", "app_version", "notices_html"]
+__all__ = [
+    "LGPL_OBLIGATIONS_URL",
+    "LICENSES_BUTTON_NAME",
+    "LICENSES_NOTE_TEXT",
+    "QT_ICU_TEXT",
+    "QT_SOURCE_URL",
+    "QT_THIRD_PARTY_URL",
+    "AboutDialog",
+    "app_version",
+    "notices_html",
+]
 
 log = logging.getLogger(__name__)
 
 LGPL_OBLIGATIONS_URL: Final = "https://www.qt.io/licensing/open-source-lgpl-obligations"
 QT_SOURCE_URL: Final = "https://code.qt.io/"
+#: Where Qt lists its own third-party components (Milestone 6, 5.1).
+QT_THIRD_PARTY_URL: Final = "https://doc.qt.io/qt-6/licenses-used-in-qt.html"
+#: The Qt row's sentence about ICU, which only the Linux Qt libraries carry (gate 1 (e)).
+QT_ICU_TEXT: Final = (
+    "On Linux the installers also include ICU, which Qt uses there (Unicode License)."
+)
+#: Object name of "Show Licence Files" (shown in a frozen app only; 4.5.5).
+LICENSES_BUTTON_NAME: Final = "aboutLicencesButton"
+#: The label beside it (5.1).
+LICENSES_NOTE_TEXT: Final = (
+    "The installers include the full licence texts and how to replace the Qt libraries."
+)
+_LINK_STYLE: Final = "text-decoration: underline"
 
 #: Display names of the version keys, in the order shown.
 _LABELS: Final = (
@@ -56,7 +87,9 @@ _LABELS: Final = (
     ("platform", "Platform"),
 )
 
-#: (component, licence, note). The bundled hdf5plugin filters keep their own licences.
+#: (component, licence, note). The bundled hdf5plugin filters keep their own licences; the
+#: last rows name what the installers add (Milestone 6, 5.1, extended by gate 1: colorama and
+#: the AppImage runtime).
 _NOTICES: Final = (
     (
         "Qt for Python (PySide6) and Qt",
@@ -67,27 +100,69 @@ _NOTICES: Final = (
         ),
     ),
     ("h5py", "BSD 3-Clause License", ""),
-    ("HDF5 (bundled with h5py)", "BSD-style HDF5 licence (The HDF Group)", ""),
+    (
+        "HDF5 (bundled with h5py)",
+        "BSD-style HDF5 licence (The HDF Group)",
+        (
+            "h5py also bundles zlib (zlib License) on macOS and Windows, and libaec "
+            "(BSD 2-Clause License) for SZIP on Linux."
+        ),
+    ),
     (
         "hdf5plugin",
         "MIT License",
         (
             "Its bundled compression filters keep their own licences: Blosc, Blosc2, LZ4, "
             "Zstd, Snappy and Bitshuffle (BSD/MIT), BZip2 (bzip2 licence), ZFP and SZ/SZ3 "
-            "(BSD-style), FCIDECOMP and SPERR (BSD-style), HTJ2K/OpenJPH (BSD 2-Clause)."
+            "(BSD-style), FCIDECOMP and SPERR (BSD-style), HTJ2K/OpenJPH (BSD 2-Clause). "
+            "Each compression filter's licence, and those of the libraries it embeds, are "
+            "among the installers' licence files."
         ),
     ),
-    ("NumPy", "BSD 3-Clause License", ""),
+    (
+        "NumPy",
+        "BSD 3-Clause License",
+        (
+            "NumPy bundles OpenBLAS (BSD 3-Clause) and, on some platforms, the GNU Fortran "
+            "runtime (GPL 3.0 with the GCC Runtime Library Exception)."
+        ),
+    ),
     ("platformdirs", "MIT License", ""),
+    ("pyqtgraph", "MIT License", ""),
+    ("colorama", "BSD 3-Clause License", "Used by pyqtgraph."),
+    (
+        "Python",
+        "Python Software Foundation License Version 2",
+        (
+            "The Python interpreter and standard library are part of the installers, with the "
+            "libraries built into them (OpenSSL under the Apache License 2.0, libffi, expat, "
+            "SQLite and others), whose licences are among the installers' licence files."
+        ),
+    ),
+    (
+        "PyInstaller bootloader",
+        "GPL 2.0 or later with the PyInstaller bootloader exception",
+        (
+            "The small program that starts TinyH5 in the installers; the exception allows "
+            "distributing it with any program."
+        ),
+    ),
+    (
+        "AppImage runtime (Linux)",
+        "MIT License",
+        (
+            "The small program that starts the Linux AppImage; it includes libfuse "
+            "(LGPL 2.1), squashfuse, zstd, zlib, mimalloc and musl. The AppImage also carries "
+            "libraries of the system it was built on (X11 and Wayland helpers, xkbcommon, "
+            "D-Bus, zstd); all their licences are among the installers' licence files."
+        ),
+    ),
 )
 
 
 def app_version() -> str:
-    """The installed TinyH5 version (package metadata, else ``tinyh5.__version__``)."""
-    try:
-        return importlib.metadata.version("tinyh5")
-    except importlib.metadata.PackageNotFoundError:
-        return tinyh5.__version__
+    """The TinyH5 version (``tinyh5.__version__``: the installed metadata, M6 4.1)."""
+    return tinyh5.__version__
 
 
 def _all_versions(versions: Mapping[str, str]) -> dict[str, str]:
@@ -110,6 +185,11 @@ def version_text(versions: Mapping[str, str]) -> str:
     return "\n".join(lines)
 
 
+def _link(url: str) -> str:
+    """An underlined link that shows its own URL."""
+    return f'<a href="{url}" style="{_LINK_STYLE}">{url}</a>'
+
+
 def notices_html() -> str:
     """Third-party notices as simple HTML (links underlined, reachable with Tab)."""
     parts = ["<p>TinyH5 is free software under the MIT License. It is built on:</p><ul>"]
@@ -119,10 +199,11 @@ def notices_html() -> str:
             item += f" {html.escape(note)}"
         if component.startswith("Qt for Python"):
             item += (
-                f' Your rights under the LGPLv3: <a href="{LGPL_OBLIGATIONS_URL}" '
-                f'style="text-decoration: underline">{LGPL_OBLIGATIONS_URL}</a>. Qt source code: '
-                f'<a href="{QT_SOURCE_URL}" style="text-decoration: underline">'
-                f"{QT_SOURCE_URL}</a>."
+                " Qt's own third-party components are listed at "
+                f"{_link(QT_THIRD_PARTY_URL)}; the installers include their licence texts. "
+                f"{html.escape(QT_ICU_TEXT)}"
+                f" Your rights under the LGPLv3: {_link(LGPL_OBLIGATIONS_URL)}. Qt source code: "
+                f"{_link(QT_SOURCE_URL)}."
             )
         parts.append(item + "</li>")
     parts.append("</ul>")
@@ -139,6 +220,7 @@ class AboutDialog(QDialog):
         parent: QWidget,
         *,
         open_url: Callable[[QUrl], bool] | None = None,
+        licenses_dir: Path | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("aboutDialog")
@@ -147,7 +229,8 @@ class AboutDialog(QDialog):
         self.setWindowModality(Qt.WindowModality.NonModal)
         self._paths = paths
         self._versions = _all_versions(versions)
-        self._open_url = open_url if open_url is not None else QDesktopServices.openUrl
+        self._open_url = open_url if open_url is not None else external.open_url
+        self._licenses_dir = licenses_dir
 
         self.title = QLabel(f"TinyH5 {app_version()}")
         self.title.setObjectName("aboutTitle")
@@ -194,6 +277,19 @@ class AboutDialog(QDialog):
         self.notices.setHtml(notices_html())
         self.notices.setMinimumHeight(10 * self.notices.fontMetrics().lineSpacing())
 
+        # Milestone 6 (4.5.5, 5.1): a frozen app's licence folder; hidden from source
+        self.licenses_label = QLabel(LICENSES_NOTE_TEXT)
+        self.licenses_label.setObjectName("aboutLicencesNote")
+        self.licenses_label.setWordWrap(True)
+        self.licenses_button = QPushButton("Show Licence Files")
+        self.licenses_button.setObjectName(LICENSES_BUTTON_NAME)
+        self.licenses_button.setAccessibleName("Show licence files")
+        self.licenses_button.setToolTip("Open the folder with the full licence texts")
+        self.licenses_button.clicked.connect(self.show_licence_files)
+        has_licenses = licenses_dir is not None
+        self.licenses_label.setVisible(has_licenses)
+        self.licenses_button.setVisible(has_licenses)
+
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.close)
         close = buttons.button(QDialogButtonBox.StandardButton.Close)
@@ -210,6 +306,11 @@ class AboutDialog(QDialog):
         log_row.setSpacing(Space.S1)
         log_row.addWidget(self.log_label, 1)
         log_row.addWidget(self.log_button)
+        licenses_row = QHBoxLayout()
+        licenses_row.setContentsMargins(0, 0, 0, 0)
+        licenses_row.setSpacing(Space.S1)
+        licenses_row.addWidget(self.licenses_label, 1)
+        licenses_row.addWidget(self.licenses_button)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(Space.S3, Space.S3, Space.S3, Space.S3)
@@ -228,6 +329,7 @@ class AboutDialog(QDialog):
         heading.setFont(bold)
         layout.addWidget(heading)
         layout.addWidget(self.notices, 1)
+        layout.addLayout(licenses_row)
         layout.addWidget(buttons)
         self.resize(560, 620)
 
@@ -252,6 +354,19 @@ class AboutDialog(QDialog):
             self._open_url(QUrl.fromLocalFile(str(self._paths.log_dir)))
         except Exception:
             log.exception("opening the log folder failed")
+
+    def licenses_dir(self) -> Path | None:
+        """The licence folder "Show Licence Files" opens (``None``: the button is hidden)."""
+        return self._licenses_dir
+
+    def show_licence_files(self) -> None:
+        folder = self._licenses_dir
+        if folder is None:
+            return
+        try:
+            self._open_url(QUrl.fromLocalFile(str(folder)))
+        except Exception:
+            log.exception("opening the licence folder failed")
 
     def _on_anchor(self, url: QUrl) -> None:
         try:

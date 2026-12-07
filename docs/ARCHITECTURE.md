@@ -7,7 +7,7 @@ memory budget covers every byte TinyH5 holds; the UI thread never touches HDF5; 
 read-only; features are identical on Windows, macOS and Linux; and no file, however broken,
 takes the app down. Milestones 1 (core), 2 (browse), 3 (data grid) and 4 (plots) are built;
 so are Milestone 5's image view, column statistics and data export (section 6) and its whole-file
-search, command palette, Settings dialog and adapters (section 7).
+search, command palette, Settings dialog and adapters (section 7); the frozen app is section 8.
 
 ## 1. Module map
 
@@ -283,3 +283,22 @@ of 64-bit character masks, then scoring in 8 ms turns. **Tables:** a pandas key 
 never unpickling (R17). **Settings**, validated by QF `preferences`, apply live: the caches and the
 worker (`SET_BUDGET`) follow `MemoryBudget.set_total` through their existing listeners; a new cache
 folder is checked on the I/O thread and the old one cleared, keeping live scans' files.
+
+## 8. The frozen app (Milestone 6)
+
+PyInstaller one-folder bundles (`packaging/tinyh5.spec`, rules in `scripts/ship/`) run the source
+unchanged. **Entry:** `tinyh5/__main__.py` calls `freeze_support()` first, so the spawned worker and
+the resource tracker, both the bundle's own executable, branch off before `app.main()`. **Runtime
+hook:** `packaging/pyinstaller/rthooks.dat` replaces PyInstaller's PySide6 hook, which imported
+QtCore in every process, with `tinyh5_rth_pyside6.py`, which only sets `QT_PLUGIN_PATH`; `app` drops
+it once the `QApplication` has computed its library paths, and programs outside the bundle
+(`ui/external.open_url`, the desktop-integration updaters) get `runtime.external_environ()`, free of
+the bundle's `LD_LIBRARY_PATH`, Qt paths and `_PYI_*` names (Windows resets its DLL directory). Only
+`services/runtime.py` reads `sys.frozen` or `sys._MEIPASS` (R18). **Re-exec:** a macOS terminal
+start re-executes the bundle once with `MallocLargeCache=0` (marked `TINYH5_REEXECED=1`;
+`PYINSTALLER_RESET_ENVIRONMENT=1` makes it a new top-level instance); `LSEnvironment` in
+`Info.plist` sets the variable for Finder, Dock and file starts, and a LaunchServices start without
+it is not re-executed (that could lose its open-file event). **Worker:** still `spawn`; frozen, the
+child runs the bootloader and the Qt-free hook, then `worker_main` with `tinyh5.core` only (h5py,
+hdf5plugin's twelve filters, NumPy), ready 0.41 s after the event loop (0.22 s from source). CI runs
+the ten-phase `--self-test` (`tinyh5/selftest.py`, the real window) from every installer.

@@ -9,6 +9,9 @@ R4 in the two modules that read no values (``core/tables.py``, ``core/linkwalk.p
 and table modules and functions (``core/adapters.py`` stays importable by the UI), R6's six new
 Qt-free services, R14's ``adapters`` (a ``TYPE_CHECKING`` import of ``tinyh5.core.dtypes`` is a
 violation), the new R17 (no pandas, PyTables or unpickling), and the 5b mypy overrides.
+Milestone 6 (contract 2.7, 8.2): R6's two new Qt-free modules (``associations``,
+``desktop_integration``), the new R18 (only ``services/runtime.py`` reads ``sys.frozen`` and
+``sys._MEIPASS``) and ``tinyh5/selftest.py`` checked like ``tinyh5/app.py``.
 """
 
 from __future__ import annotations
@@ -786,6 +789,8 @@ def test_r6_lists_the_documented_modules() -> None:
         "image_types", "image_scan", "image_jobs", "stats_types", "export_types", "export_jobs",
         # Milestone 5b (contract 2.5, R6): search, palette, preferences and table helpers
         "search_types", "search_scan", "fuzzy", "palette_types", "preferences", "tables",
+        # Milestone 6 (contract 2.7, R6): the file-type table and the desktop integration
+        "associations", "desktop_integration",
     }  # fmt: skip
     # tasks.py imports PySide6 (TaskRegistry is a QObject), so it is not Qt-free.
     assert "tinyh5/services/tasks.py" not in QT_FREE_SERVICES
@@ -2439,6 +2444,135 @@ def test_mypy_overrides_of_the_m5b_modules() -> None:
 def test_pure_modules_include_the_adapters() -> None:
     assert ADAPTERS in PURE_RELPATHS
     assert {"tinyh5/core/decimate.py", "tinyh5/core/stats.py", IMAGING} < PURE_RELPATHS
+
+
+# -- Milestone 6 (contract 2.7): R6's two modules, R18, the self-test module -------------------
+
+M6_QT_FREE = ["tinyh5/services/associations.py", "tinyh5/services/desktop_integration.py"]
+SELFTEST = "tinyh5/selftest.py"
+
+
+@pytest.mark.parametrize("relpath", M6_QT_FREE)
+def test_r6_the_m6_services_stay_qt_free(relpath: str) -> None:
+    """Contract 2.7: the file-type table (``ship.meta`` reads it by path, stdlib only) and the
+    AppImage's desktop integration (it runs before Qt) import no Qt."""
+    assert relpath in QT_FREE_SERVICES
+    assert rules(relpath, "from PySide6.QtCore import QObject\n") == ["R6"]
+    assert rules(relpath, "if TYPE_CHECKING:\n    from PySide6.QtCore import Signal\n") == ["R6"]
+    assert sorted(rules(relpath, "import pyqtgraph as pg\n")) == ["R13", "R6"]
+    clean = (
+        "import subprocess\nfrom dataclasses import dataclass\n"
+        "from tinyh5.services import runtime\nenv = runtime.external_environ()\n"
+    )
+    assert rules(relpath, clean) == []
+
+
+R18_SOURCES = [
+    ("import sys\nfrozen = sys.frozen\n", 2),
+    ("import sys\nfrozen = getattr(sys, 'frozen', False)\n", 2),
+    ("import sys\nroot = getattr(sys, '_MEIPASS')\n", 2),
+    ("import sys\nif hasattr(sys, '_MEIPASS'):\n    pass\n", 2),
+    ("import sys\nroot = sys._MEIPASS\n", 2),
+    ("import sys as s\n\ndef f():\n    return s.frozen\n", 4),
+    ("from sys import frozen\n", 1),
+    ("from sys import _MEIPASS as root\n", 1),
+    ("import importlib\nm = importlib.import_module('sys')\nimport sys\nx = sys.frozen\n", 4),
+    ("if TYPE_CHECKING:\n    import sys\n    x = sys.frozen\n", 3),
+]
+
+
+@pytest.mark.parametrize(("source", "line"), R18_SOURCES)
+@pytest.mark.parametrize(
+    "relpath",
+    [UI, SERVICES, TOP, "tinyh5/__init__.py", "tinyh5/app.py", SELFTEST, CORE, M6_QT_FREE[1]],
+)
+def test_r18_frozen_facts_outside_runtime_are_refused(relpath: str, source: str, line: int) -> None:
+    """Rule 77: ``sys.frozen`` and ``sys._MEIPASS`` are read only by ``services/runtime.py``."""
+    (violation,) = found(relpath, source)
+    assert (violation.rule, violation.line) == ("R18", line)
+    assert "runtime.is_frozen()" in violation.message
+    assert "tinyh5/services/runtime.py" in violation.message
+
+
+@pytest.mark.parametrize(("source", "line"), R18_SOURCES)
+def test_r18_runtime_may_read_the_frozen_facts(source: str, line: int) -> None:
+    assert line >= 1
+    assert rules("tinyh5/services/runtime.py", source) == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from tinyh5.services import runtime\nr = runtime.is_frozen() and runtime.bundle_root()\n",
+        "from tinyh5.services.runtime import licenses_dir\nfolder = licenses_dir()\n",
+        "import os\nx = os.frozen\n",  # another module's attribute of that name
+        "x = getattr(options, 'frozen', False)\n",
+        "frozen = True\n_MEIPASS = '/x'\n",  # plain names
+        "from dataclasses import dataclass\n\n@dataclass(frozen=True)\nclass A:\n    x: int\n",
+        "import sys\nfrozen = getattr(sys, name)\n",  # not a constant name
+        "import sys\nx = sys.platform\ny = getattr(sys, 'orig_argv')\n",
+        "import multiprocessing\nmultiprocessing.freeze_support()\n",
+    ],
+)
+def test_r18_other_code_is_left_alone(source: str) -> None:
+    for relpath in (UI, SERVICES, "tinyh5/app.py", SELFTEST):
+        assert "R18" not in rules(relpath, source), (relpath, source)
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("import h5py\n", ["R1"]),
+        ("from hdf5plugin import FILTERS\n", ["R1"]),
+        ("import pyqtgraph as pg\n", ["R13"]),
+        ("from tinyh5.ui.plot.view import PlotView\n", ["R13"]),
+        ("import sys\nfrozen = getattr(sys, 'frozen', False)\n", ["R18"]),
+        ("import pickle\n", ["R17"]),
+        (
+            (
+                "from tinyh5.core import filters\n"
+                "from tinyh5.services import runtime\n"
+                "from tinyh5.ui.plot.runtime import WARM_MODULES\n"
+                "ok = all(filters.filter_available(i) for i in filters.HDF5PLUGIN_IDS)\n"
+                "frozen = runtime.is_frozen()\n"
+            ),
+            [],
+        ),
+    ],
+)
+def test_the_self_test_is_checked_like_the_app(source: str, expected: list[str]) -> None:
+    """Contract 2.7: ``tinyh5/selftest.py`` is a top-level composition module like ``app.py``:
+    it asks ``core.filters`` instead of importing h5py or hdf5plugin, renders through the plot
+    panel instead of importing pyqtgraph, and asks ``runtime`` for the frozen facts."""
+    assert sorted(rules(SELFTEST, source)) == expected
+    assert sorted(rules("tinyh5/app.py", source)) == expected
+
+
+def test_check_tree_finds_r18_through_a_synthetic_package(tmp_path: Path) -> None:
+    _write(tmp_path, "tinyh5/__init__.py", "")
+    _write(tmp_path, "tinyh5/services/__init__.py", "")
+    _write(
+        tmp_path,
+        "tinyh5/services/runtime.py",
+        "import sys\n\ndef is_frozen():\n    return bool(getattr(sys, 'frozen', False))\n",
+    )
+    _write(tmp_path, "tinyh5/selftest.py", "import sys\n\nFROZEN = hasattr(sys, '_MEIPASS')\n")
+    _write(tmp_path, "tinyh5/ui/__init__.py", "")
+    _write(tmp_path, "tinyh5/ui/about.py", "from sys import _MEIPASS\n")
+    summary = [(v.path, v.line, v.rule) for v in check_tree(tmp_path)]
+    assert summary == [
+        ("tinyh5/selftest.py", 3, "R18"),
+        ("tinyh5/ui/about.py", 1, "R18"),
+    ]
+
+
+def test_only_runtime_reads_the_frozen_facts_in_the_real_tree() -> None:
+    """Rule 77 on the real tree: ``services/runtime.py`` does read the frozen facts (so the rule
+    is not vacuous) and the checker finds no other reader under ``tinyh5/``."""
+    runtime_text = (REPO_ROOT / "tinyh5/services/runtime.py").read_text(encoding="utf-8")
+    assert 'getattr(sys, "frozen", False)' in runtime_text
+    assert 'getattr(sys, "_MEIPASS", None)' in runtime_text
+    assert [v for v in check_tree(REPO_ROOT) if v.rule == "R18"] == []
 
 
 # -- run time: importing the Qt-free services modules loads no Qt -------------------------------

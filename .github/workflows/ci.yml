@@ -4,6 +4,17 @@
 #   actions/checkout@v7, actions/cache@v6, actions/upload-artifact@v7 are the current majors and
 #   carry moving major tags. astral-sh/setup-uv publishes immutable releases without a major tag
 #   (no "v10" tag exists), so it is pinned to v10.3.0, the newest release older than two weeks.
+#   release.yml, which handles signing secrets, pins every action by commit SHA instead (rule 85).
+#
+# Runners (Milestone 6): Linux jobs name ubuntu-24.04, because the `ubuntu-latest` label now means
+# 26.04 [GA1] and the apt package names below are 24.04's.
+#
+# Budget (Milestone 6 rule 92, contract 12.0): macOS minutes cost ten times Linux minutes in a
+# private repository. The experimental Intel macOS test leg and the `memory` sessions (macOS and
+# Windows) therefore run on pushes to main and on manual runs, never on pull requests; a
+# pull-request push runs lint, the three test groups on Linux, Windows and macOS arm64, and the
+# capped Linux memory session. The installers are built by release.yml (tags, manual runs and
+# pull requests labelled `release`).
 name: CI
 
 on:
@@ -28,7 +39,7 @@ env:
 jobs:
   lint:
     name: lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Check out
@@ -66,12 +77,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-24.04, windows-latest, macos-latest]
         experimental: [false]
-        include:
-          # Intel macOS matters for later packaging; failures there do not fail the run.
-          - os: macos-15-intel
-            experimental: true
+        # Intel macOS matters for packaging; failures there do not fail the run. The leg is added
+        # on pushes to main and on manual runs only, never on pull requests (rule 92).
+        include: ${{ fromJSON(github.event_name != 'pull_request' && '[{"os":"macos-15-intel","experimental":true}]' || '[]') }}
     env:
       TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
       TINYH5_FIXTURE_PROFILE: ci
@@ -140,7 +150,7 @@ jobs:
       # that the timeout signal cannot interrupt (on Windows the timeout ends the whole run).
       - name: Run tests (core, services, fixtures, system)
         run: >-
-          uv run pytest tests/core tests/services tests/fixturegen tests/system tests/test_*.py
+          uv run pytest tests/core tests/services tests/fixturegen tests/system tests/packaging tests/test_*.py
           -m "not slow and not memory and not large_fixtures"
           --timeout=900
           -o faulthandler_timeout=840
@@ -488,9 +498,11 @@ jobs:
   # The same session without a cap: macOS (each process's peak phys_footprint) and Windows (peak
   # working set; peak pagefile reported). Windows does not fail the workflow until its first
   # numbers are recorded; macOS is the session verified locally (docs/PERFORMANCE.md). Both
-  # require the session's 1 GB CSV export step (M5a 8.7) and print the free disk first.
+  # require the session's 1 GB CSV export step (M5a 8.7) and print the free disk first. They run on
+  # pushes to main and on manual runs, never on pull requests (Milestone 6 rule 92).
   memory:
     name: memory session (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     continue-on-error: ${{ matrix.experimental }}

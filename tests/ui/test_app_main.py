@@ -20,7 +20,25 @@ Milestone 4 (4.5.5, 3.9, 3.11): ``build_services(..., settings=None)`` builds th
 given, else ``Settings(paths.settings_file)``), and its first use removes temporary cache files
 older than an hour; a custom factory has no disk cache; ``app.main`` hands its own settings to
 ``build_services``; ``AppServices.shutdown`` stops the plot service first (a failing stop is
-logged and the others still stop), also while a cache request is in flight."""
+logged and the others still stop), also while a cache request is in flight.
+
+Milestone 6 (3.4, 3.12, 8.2): the frozen re-exec with a monkeypatched ``sys.frozen`` (the
+``execv`` arguments; ``TINYH5_REEXECED=1`` and ``PYINSTALLER_RESET_ENVIRONMENT=1`` in the new
+image's environment, both restored when ``execv`` fails; the second image drops
+``PYINSTALLER_RESET_ENVIRONMENT`` at once), a source re-exec marks the new image too, a
+LaunchServices launch without ``LSEnvironment`` logs why it is not re-executed, and
+``runtime.forget_bundle_qt_environ`` runs right after the ``QApplication`` exists.
+
+Milestone 6 wave 2 (4.3, 4.4, 3.8, 8.2): ``build_app`` gives the application TinyH5's icon (8
+sizes) and the desktop file name ``org.tinyh5.TinyH5`` before the window exists, and ``_run``
+builds through it; ``--install-desktop-integration`` / ``--remove-desktop-integration`` return
+``desktop_integration.run_cli``'s code before logging and Qt (a real process loads no Qt, h5py or
+NumPy); ``--self-test`` sets ``QT_QPA_PLATFORM`` only when it is unset and a temporary
+``TINYH5_APP_DIR`` (named in ``TINYH5_SELFTEST_TMP``) that is removed after logging shut down and
+the fault log closed, not when its name, parent or ``TINYH5_APP_DIR`` do not match, and not one
+the caller set; a failed removal is tried once more; ``shutdown_app`` exits with the code it is
+given; the quit hook with ``TINYH5_TEST_EXPECT_FILES=1`` and no command-line file waits for a
+``fileOpened`` delivered after the worker settled (and quits at once without it)."""
 
 from __future__ import annotations
 
@@ -31,6 +49,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -38,7 +57,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import pytest
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QObject, QTimer, Signal
 from pytestqt.qtbot import QtBot
 
 import tinyh5.app as app_module
@@ -124,6 +143,30 @@ def run(args: list[str], env: dict[str, str]) -> subprocess.CompletedProcess[str
         timeout=RUN_TIMEOUT_S,
         check=False,
     )
+
+
+def save_app_identity() -> tuple[str, str, Any, str]:
+    """What ``build_app`` sets on the (shared) test ``QApplication``: the organization and
+    application names, the window icon and the desktop file name."""
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtGui import QGuiApplication
+
+    return (
+        QCoreApplication.organizationName(),
+        QCoreApplication.applicationName(),
+        QGuiApplication.windowIcon(),
+        QGuiApplication.desktopFileName(),
+    )
+
+
+def restore_app_identity(saved: tuple[str, str, Any, str]) -> None:
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtGui import QGuiApplication
+
+    QCoreApplication.setOrganizationName(saved[0])
+    QCoreApplication.setApplicationName(saved[1])
+    QGuiApplication.setWindowIcon(saved[2])
+    QGuiApplication.setDesktopFileName(saved[3])
 
 
 # ---------------------------------------------------------------------------------------------
@@ -591,12 +634,22 @@ class _Execd(Exception):
     """Stands for a successful ``os.execv`` (which never returns)."""
 
 
+def _unset_until_teardown(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    """Unset ``names`` now and again at teardown, whatever the test sets meanwhile (a recorded
+    ``execv`` leaves the new image's variables in this process's environment)."""
+    for name in names:
+        monkeypatch.setenv(name, "set by the test")  # records the value before the test
+        monkeypatch.delenv(name)
+
+
 @pytest.mark.parametrize("before", [None, "1"])
 def test_reexec_runs_this_interpreter_with_its_own_command_line(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, before: str | None
 ) -> None:
     name = runtime.MALLOC_LARGE_CACHE_ENV
     monkeypatch.delenv(REEXEC_GUARD_ENV, raising=False)
+    _unset_until_teardown(monkeypatch, runtime.REEXEC_MARK_ENV, runtime.PYI_RESET_ENV)
+    monkeypatch.delenv(runtime.XPC_SERVICE_ENV, raising=False)
     if before is None:
         monkeypatch.delenv(name, raising=False)
     else:
@@ -625,6 +678,8 @@ def test_a_failing_execv_is_logged_once_and_the_app_continues(
     runs on without the policy; the environment is what it was."""
     name = runtime.MALLOC_LARGE_CACHE_ENV
     monkeypatch.delenv(REEXEC_GUARD_ENV, raising=False)
+    monkeypatch.delenv(runtime.XPC_SERVICE_ENV, raising=False)
+    _unset_until_teardown(monkeypatch, runtime.REEXEC_MARK_ENV, runtime.PYI_RESET_ENV)
     if before is None:
         monkeypatch.delenv(name, raising=False)
     else:
@@ -638,6 +693,7 @@ def test_a_failing_execv_is_logged_once_and_the_app_continues(
     with caplog.at_level(logging.INFO, logger="tinyh5.app"):
         assert apply_allocator_policy("darwin") is False
     assert os.environ.get(name) == before
+    assert runtime.REEXEC_MARK_ENV not in os.environ  # the mark is restored too (M6)
     warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert [r.getMessage() for r in warnings] == [
         "could not re-execute the app with MallocLargeCache=0; running without the allocator policy"
@@ -665,7 +721,7 @@ def test_no_reexec_when_guarded_set_frozen_or_not_macos(
     monkeypatch.delenv(REEXEC_GUARD_ENV)
     monkeypatch.setenv(name, "0")
     assert apply_allocator_policy("darwin") is True
-    # Windows: nothing at all; a frozen bundle: LSEnvironment's job (M6)
+    # Windows: nothing at all; needs_reexec False (e.g. a LaunchServices launch, M6 3.4)
     monkeypatch.delenv(name)
     assert apply_allocator_policy("win32") is False
     monkeypatch.setattr(runtime, "needs_reexec", lambda **_k: False)
@@ -710,6 +766,254 @@ def test_main_applies_the_allocator_policy_before_the_fault_log(
     monkeypatch.setattr(logging, "shutdown", step("logging.shutdown"))
     assert main([]) == 0
     assert order == ["logging", "policy", "rotate", "fault log", "qt", "logging.shutdown"]
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 6: the frozen re-exec (3.4) and the bundle's Qt folders (3.12)
+# ---------------------------------------------------------------------------------------------
+FROZEN_EXE = "/Volumes/TinyH5/TinyH5.app/Contents/MacOS/TinyH5"
+LS_JOB = f"{runtime.LAUNCHSERVICES_PREFIX}12345.67890"
+
+
+def _reexec_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No allocator policy, no guard, no LaunchServices job; the re-exec's variables unset now
+    and after the test."""
+    monkeypatch.delenv(REEXEC_GUARD_ENV, raising=False)
+    monkeypatch.delenv(runtime.MALLOC_LARGE_CACHE_ENV, raising=False)
+    monkeypatch.delenv(runtime.XPC_SERVICE_ENV, raising=False)
+    _unset_until_teardown(monkeypatch, runtime.REEXEC_MARK_ENV, runtime.PYI_RESET_ENV)
+
+
+def _frozen_app(monkeypatch: pytest.MonkeyPatch, argv: list[str]) -> None:
+    """This process as the bundle's executable (``sys.frozen``; ``orig_argv == argv``) [PI3]."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "executable", FROZEN_EXE)
+    monkeypatch.setattr(sys, "orig_argv", argv)
+
+
+REEXEC_VARIABLES = (
+    runtime.MALLOC_LARGE_CACHE_ENV,
+    runtime.REEXEC_MARK_ENV,
+    runtime.PYI_RESET_ENV,
+)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [[FROZEN_EXE], [FROZEN_EXE, "/Users/Jörg/data dir/zoo.h5", "/dtypes"]],
+    ids=["no-arguments", "file-and-object"],
+)
+def test_the_frozen_app_reexecutes_its_own_executable(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, argv: list[str]
+) -> None:
+    """3.4: a frozen app restarts the bundle's executable with its own arguments (even with
+    none), and the new image sees the policy, the re-exec mark and PyInstaller's reset."""
+    _reexec_env(monkeypatch)
+    _frozen_app(monkeypatch, argv)
+    calls: list[tuple[str, list[str], dict[str, str | None]]] = []
+
+    def fake_execv(path: str, args: list[str]) -> None:
+        calls.append((path, list(args), {k: os.environ.get(k) for k in REEXEC_VARIABLES}))
+        raise _Execd
+
+    monkeypatch.setattr(os, "execv", fake_execv)
+    with caplog.at_level(logging.INFO, logger="tinyh5.app"), pytest.raises(_Execd):
+        apply_allocator_policy("darwin")
+    assert calls == [
+        (
+            FROZEN_EXE,
+            [FROZEN_EXE, *argv[1:]],
+            {
+                runtime.MALLOC_LARGE_CACHE_ENV: "0",
+                runtime.REEXEC_MARK_ENV: "1",
+                runtime.PYI_RESET_ENV: "1",
+            },
+        )
+    ]
+    assert [r.getMessage() for r in caplog.records] == [REEXEC_LINE]
+
+
+def test_a_source_reexec_marks_the_new_image_without_pyinstallers_reset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _reexec_env(monkeypatch)
+    monkeypatch.setattr(sys, "orig_argv", ["/v/bin/python3", "-m", "tinyh5", "zoo.h5"])
+    seen: list[dict[str, str | None]] = []
+
+    def fake_execv(_path: str, _args: list[str]) -> None:
+        seen.append({k: os.environ.get(k) for k in REEXEC_VARIABLES})
+        raise _Execd
+
+    monkeypatch.setattr(os, "execv", fake_execv)
+    with pytest.raises(_Execd):
+        apply_allocator_policy("darwin")
+    assert seen == [
+        {
+            runtime.MALLOC_LARGE_CACHE_ENV: "0",
+            runtime.REEXEC_MARK_ENV: "1",
+            runtime.PYI_RESET_ENV: None,
+        }
+    ]
+
+
+@pytest.mark.parametrize(("mark", "reset"), [(None, None), ("1", "1")])
+def test_a_failing_frozen_execv_restores_both_marks(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    mark: str | None,
+    reset: str | None,
+) -> None:
+    _reexec_env(monkeypatch)
+    if mark is not None:
+        monkeypatch.setenv(runtime.REEXEC_MARK_ENV, mark)
+    if reset is not None:
+        monkeypatch.setenv(runtime.PYI_RESET_ENV, reset)
+    _frozen_app(monkeypatch, [FROZEN_EXE])
+
+    def failing_execv(path: str, _args: list[str]) -> None:
+        raise OSError(1, "Operation not permitted", path)
+
+    monkeypatch.setattr(os, "execv", failing_execv)
+    with caplog.at_level(logging.INFO, logger="tinyh5.app"):
+        assert apply_allocator_policy("darwin") is False
+    assert {k: os.environ.get(k) for k in REEXEC_VARIABLES} == {
+        runtime.MALLOC_LARGE_CACHE_ENV: None,
+        runtime.REEXEC_MARK_ENV: mark,
+        runtime.PYI_RESET_ENV: reset,
+    }
+    assert "could not re-execute the app with MallocLargeCache=0" in caplog.text
+
+
+def test_the_second_image_drops_pyinstallers_reset(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """3.4: ``main`` removes ``PYINSTALLER_RESET_ENVIRONMENT`` before anything else, so the
+    worker and the resource tracker start as ordinary sub-processes; the re-exec mark stays (the
+    self-test reports it)."""
+    _unset_until_teardown(monkeypatch, runtime.REEXEC_MARK_ENV, runtime.PYI_RESET_ENV)
+    monkeypatch.setenv(runtime.PYI_RESET_ENV, "1")
+    monkeypatch.setenv(runtime.REEXEC_MARK_ENV, "1")
+    monkeypatch.setenv(APP_DIR_ENV, str(tmp_path / "app"))
+    seen: list[tuple[str | None, str | None]] = []
+
+    def record_parse(argv: list[str]) -> Any:
+        seen.append(
+            (os.environ.get(runtime.PYI_RESET_ENV), os.environ.get(runtime.REEXEC_MARK_ENV))
+        )
+        return parse_cli(argv)
+
+    monkeypatch.setattr(app_module, "parse_cli", record_parse)
+    monkeypatch.setattr(app_module, "setup_logging", lambda _paths: None)
+    monkeypatch.setattr(app_module, "apply_allocator_policy", lambda: True)
+    monkeypatch.setattr(app_module, "rotate_fault_log", lambda _paths: None)
+    monkeypatch.setattr(app_module, "enable_fault_log", lambda _paths: None)
+    monkeypatch.setattr(app_module, "_run", lambda _args, _paths: 0)
+    monkeypatch.setattr(app_module._ThreadLogger, "install", lambda _self: None)
+    monkeypatch.setattr(logging, "shutdown", lambda: None)
+    assert main([]) == 0
+    assert seen == [(None, "1")]
+    assert runtime.PYI_RESET_ENV not in os.environ
+
+
+LS_SKIP = "; started by LaunchServices without LSEnvironment, not re-executing"
+
+
+@pytest.mark.parametrize(
+    ("value", "frozen", "line"),
+    [
+        (None, True, f"allocator policy: MallocLargeCache=unset{LS_SKIP}"),
+        ("1", True, f"allocator policy: MallocLargeCache=1{LS_SKIP}"),
+        (None, False, f"allocator policy: MallocLargeCache=unset{LS_SKIP}"),
+        ("0", True, "allocator policy: MallocLargeCache=0"),  # LSEnvironment did its job
+    ],
+)
+def test_a_launchservices_launch_is_not_reexecuted(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    value: str | None,
+    frozen: bool,
+    line: str,
+) -> None:
+    """3.4: started by LaunchServices as TinyH5.app without ``LSEnvironment`` (a stale
+    registration), the app runs without the policy rather than risk its pending open-document
+    event, and the log says so."""
+    _reexec_env(monkeypatch)
+    monkeypatch.setenv(runtime.XPC_SERVICE_ENV, LS_JOB)
+    if value is not None:
+        monkeypatch.setenv(runtime.MALLOC_LARGE_CACHE_ENV, value)
+    if frozen:
+        _frozen_app(monkeypatch, [FROZEN_EXE])
+    else:
+        monkeypatch.setattr(sys, "orig_argv", ["/v/bin/python3", "-m", "tinyh5"])
+    execs: list[object] = []
+    monkeypatch.setattr(os, "execv", lambda *a: execs.append(a))
+    with caplog.at_level(logging.INFO, logger="tinyh5.app"):
+        assert apply_allocator_policy("darwin") is (value == "0")
+    assert execs == []
+    assert caplog.messages == [line]
+    assert runtime.REEXEC_MARK_ENV not in os.environ
+
+
+def test_run_forgets_the_bundles_qt_folders_once_the_application_exists(
+    qapp: Any, app_paths: AppPaths, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """3.2, 3.12: ``_run`` calls ``runtime.forget_bundle_qt_environ()`` right after the
+    ``QApplication`` exists (before the menu translator, the services and the window), so no
+    program started later inherits the bundle's ``QT_PLUGIN_PATH``; a frozen process (faked)
+    loses it, a user's own folder stays. The run stops at ``build_services``."""
+    from PySide6.QtWidgets import QApplication
+
+    import tinyh5.services.runtime as runtime_module
+    import tinyh5.ui.actions as actions_module
+    import tinyh5.ui.crash as crash_module
+    import tinyh5.ui.open_flows as open_flows_module
+    import tinyh5.ui.theme.manager as manager_module
+
+    class Stop(Exception):
+        pass
+
+    class Inert:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def install(self, *_args: Any) -> None:
+            pass
+
+    order: list[str] = []
+    root = tmp_path / "Apps Ü" / "TinyH5.app" / "Contents" / "Frameworks"
+    real_forget = runtime_module.forget_bundle_qt_environ
+
+    def spy_forget(*args: Any) -> list[str]:
+        order.append("forget" if isinstance(QApplication.instance(), QApplication) else "early")
+        return real_forget(*args)
+
+    def spy_translator(_app: Any, platform: str = sys.platform) -> None:
+        order.append("menu translator")
+
+    def spy_services(_budget: MemoryBudget, _paths: AppPaths, **_kwargs: Any) -> Any:
+        order.append("services")
+        raise Stop
+
+    monkeypatch.setattr(runtime_module, "is_frozen", lambda: True)
+    monkeypatch.setattr(runtime_module, "bundle_root", lambda: root)
+    monkeypatch.setattr(runtime_module, "forget_bundle_qt_environ", spy_forget)
+    monkeypatch.setenv("QT_PLUGIN_PATH", f"{root}/PySide6/Qt/plugins")
+    monkeypatch.setenv("QML2_IMPORT_PATH", "/Users/u/qml")
+    monkeypatch.setattr(actions_module, "install_mac_menu_translator", spy_translator)
+    monkeypatch.setattr(crash_module, "CrashHandler", Inert)
+    monkeypatch.setattr(open_flows_module, "AppEventFilter", Inert)
+    monkeypatch.setattr(manager_module, "ThemeManager", Inert)
+    monkeypatch.setattr(runtime_module, "configure_runtime", lambda: None)
+    monkeypatch.setattr(app_module, "build_services", spy_services)
+    identity = save_app_identity()
+    try:
+        with pytest.raises(Stop):
+            app_module._run(parse_cli([]), app_paths)
+    finally:
+        restore_app_identity(identity)
+    assert order == ["forget", "menu translator", "services"]
+    assert "QT_PLUGIN_PATH" not in os.environ
+    assert os.environ["QML2_IMPORT_PATH"] == "/Users/u/qml"
 
 
 def test_appservices_stop_the_grid_service_before_the_browse_service(
@@ -927,8 +1231,6 @@ def test_main_hands_its_settings_to_build_services(
     Everything before ``build_services`` that would change this test process (crash hooks, the
     application event filter, the theme, the runtime switches) is replaced; the run stops at
     ``build_services``."""
-    from PySide6.QtCore import QCoreApplication
-
     import tinyh5.services.runtime as runtime_module
     import tinyh5.ui.crash as crash_module
     import tinyh5.ui.open_flows as open_flows_module
@@ -956,13 +1258,12 @@ def test_main_hands_its_settings_to_build_services(
     monkeypatch.setattr(runtime_module, "configure_runtime", lambda: None)
     monkeypatch.setattr(app_module, "build_services", spy)
     translators = record_menu_translators(monkeypatch)
-    names = (QCoreApplication.organizationName(), QCoreApplication.applicationName())
+    identity = save_app_identity()
     try:
         with pytest.raises(Stop):
             app_module._run(parse_cli([]), app_paths)
     finally:
-        QCoreApplication.setOrganizationName(names[0])
-        QCoreApplication.setApplicationName(names[1])
+        restore_app_identity(identity)
         remove_menu_translators(translators)
     given = seen["settings"]
     assert isinstance(given, Settings)
@@ -1044,13 +1345,12 @@ def test_run_installs_the_settings_menu_text_before_the_services(
     monkeypatch.setattr(manager_module, "ThemeManager", Inert)
     monkeypatch.setattr(runtime_module, "configure_runtime", lambda: None)
     monkeypatch.setattr(app_module, "build_services", spy)
-    names = (QCoreApplication.organizationName(), QCoreApplication.applicationName())
+    identity = save_app_identity()
     try:
         with pytest.raises(Stop):
             app_module._run(parse_cli([]), app_paths)
     finally:
-        QCoreApplication.setOrganizationName(names[0])
-        QCoreApplication.setApplicationName(names[1])
+        restore_app_identity(identity)
         remove_menu_translators(installed)
     assert len(installed) == 1
     expected = "Settings…" if sys.platform == "darwin" else "Preferences..."
@@ -1476,3 +1776,497 @@ def test_the_stored_budget_and_cache_folder_are_used_at_start(
     used = os.path.realpath(folder)
     assert f"plot cache: the stored folder {used} is used" in log_text, log_text
     assert Settings(paths.settings_file).cache_dir() == str(folder)
+
+
+# ---------------------------------------------------------------------------------------------
+# Milestone 6 wave 2 (4.3, 4.4, 3.8, 8.2): build_app, the self-test and desktop dispatch, the
+# quit hook's wait for a file from any source
+# ---------------------------------------------------------------------------------------------
+class _Inert:
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    def install(self, *_args: Any) -> None:
+        pass
+
+    def uninstall(self) -> None:
+        pass
+
+
+def _inert_start(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Replace what ``build_app`` would change in this test process (crash hooks, the
+    application event filter, the theme, the runtime switches, the frozen GC); the macOS
+    translator is recorded so the test can remove it."""
+    import tinyh5.services.runtime as runtime_module
+    import tinyh5.ui.crash as crash_module
+    import tinyh5.ui.open_flows as open_flows_module
+    import tinyh5.ui.theme.manager as manager_module
+
+    monkeypatch.setattr(crash_module, "CrashHandler", _Inert)
+    monkeypatch.setattr(open_flows_module, "AppEventFilter", _Inert)
+    monkeypatch.setattr(manager_module, "ThemeManager", _Inert)
+    monkeypatch.setattr(runtime_module, "configure_runtime", lambda: None)
+    monkeypatch.setattr(runtime_module, "freeze_gc", lambda: False)
+    return record_menu_translators(monkeypatch)
+
+
+def test_build_app_sets_the_icon_and_desktop_file_name_before_the_window(
+    qapp: Any, app_paths: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contract 2.1 (wave 2), 8.2: the application has TinyH5's icon (the 8 committed sizes) and
+    the desktop file name ``org.tinyh5.TinyH5`` when the window is built; ``_run`` builds
+    through ``build_app`` (the run stops at the window)."""
+    from PySide6.QtGui import QGuiApplication, QIcon
+
+    import tinyh5.ui.main_window as main_window_module
+    from tinyh5.services.associations import APP_ID
+
+    class Stop(Exception):
+        pass
+
+    seen: dict[str, Any] = {}
+
+    def spy_window(*_args: Any, **_kwargs: Any) -> Any:
+        icon = QGuiApplication.windowIcon()
+        seen["sizes"] = sorted(size.width() for size in icon.availableSizes())
+        seen["desktop"] = QGuiApplication.desktopFileName()
+        raise Stop
+
+    built: list[str] = []
+    real_build = app_module.build_app
+
+    def spy_build(args: Any, paths: AppPaths) -> Any:
+        built.append("build_app")
+        return real_build(args, paths)
+
+    translators = _inert_start(monkeypatch)
+    monkeypatch.setattr(app_module, "build_services", lambda *_a, **_k: object())
+    monkeypatch.setattr(main_window_module, "MainWindow", spy_window)
+    monkeypatch.setattr(app_module, "build_app", spy_build)
+    identity = save_app_identity()
+    QGuiApplication.setWindowIcon(QIcon())
+    QGuiApplication.setDesktopFileName("")
+    try:
+        with pytest.raises(Stop):
+            app_module._run(parse_cli([]), app_paths)
+    finally:
+        restore_app_identity(identity)
+        remove_menu_translators(translators)
+    assert built == ["build_app"]
+    assert seen == {"sizes": [16, 24, 32, 48, 64, 128, 256, 512], "desktop": APP_ID}
+    assert APP_ID == "org.tinyh5.TinyH5"
+
+
+class _FakeParts:
+    """What ``_run`` needs of ``build_app``'s result: records the calls in ``order``."""
+
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+        self.app = _FakeQApp(order)
+        self.window = _FakeRunWindow(order)
+        self.services = object()
+        self.settings = object()
+
+    def finish(self) -> None:
+        self.order.append("finish")
+
+
+class _FakeQApp(QObject):
+    aboutToQuit = Signal()  # noqa: N815
+
+    def __init__(self, order: list[str]) -> None:
+        super().__init__()
+        self.order = order
+
+    def exec(self) -> int:
+        self.order.append("exec")
+        return 3
+
+
+class _FakeRunWindow:
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+
+    def show(self) -> None:
+        self.order.append("show")
+
+    def process_cli(self, args: Any) -> None:
+        self.order.append(f"process_cli {len(args.requests)}")
+
+
+def test_run_shows_opens_runs_and_finishes_the_built_app(
+    qapp: Any, app_paths: AppPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``_run``: ``build_app``, then the window shown, the command line opened, the event loop,
+    and ``AppParts.finish`` (crash hooks off, settings written) after it."""
+    order: list[str] = []
+    parts = _FakeParts(order)
+    monkeypatch.setattr(app_module, "build_app", lambda _args, _paths: parts)
+    monkeypatch.delenv(QUIT_AFTER_ENV, raising=False)
+    assert app_module._run(parse_cli(["a.h5"]), app_paths) == 3
+    assert order == ["show", "process_cli 1", "exec", "finish"]
+
+
+def test_app_parts_finish_uninstalls_the_crash_hooks_and_writes_the_settings() -> None:
+    order: list[str] = []
+
+    class Crash:
+        def uninstall(self) -> None:
+            order.append("crash")
+
+    class Sync:
+        def sync(self) -> None:
+            order.append("settings")
+
+    unused: Any = object()
+    sync: Any = Sync()
+    crash: Any = Crash()
+    parts = app_module.AppParts(unused, unused, unused, sync, crash, unused, unused)
+    parts.finish()
+    assert order == ["crash", "settings"]
+    assert parts.menu_translator is None
+
+
+@pytest.mark.parametrize("flag", ["--install-desktop-integration", "--remove-desktop-integration"])
+def test_desktop_integration_returns_before_logging_and_qt(
+    monkeypatch: pytest.MonkeyPatch, flag: str
+) -> None:
+    """4.3: ``main`` hands the desktop integration its action and returns its exit code before
+    logging, the allocator policy and Qt."""
+    import tinyh5.services.desktop_integration as desktop_module
+
+    calls: list[str] = []
+
+    def fail(*_args: Any) -> Any:
+        raise AssertionError("main went on after the desktop integration")
+
+    def fake_run_cli(action: str) -> int:
+        calls.append(action)
+        return 7
+
+    monkeypatch.setattr(desktop_module, "run_cli", fake_run_cli)
+    monkeypatch.setattr(app_module, "setup_logging", fail)
+    monkeypatch.setattr(app_module, "apply_allocator_policy", fail)
+    monkeypatch.setattr(app_module, "_run", fail)
+    assert main([flag]) == 7
+    assert calls == [flag.removeprefix("--").split("-", 1)[0]]
+
+
+def test_desktop_integration_loads_no_qt_in_a_real_process(tmp_path: Path) -> None:
+    """``--remove-desktop-integration`` in a fresh interpreter imports no PySide6, h5py or
+    NumPy: off Linux it says what registers TinyH5 there (exit 2); on Linux, with an empty
+    ``XDG_DATA_HOME``, that nothing was installed (exit 0)."""
+    probe = (
+        "import runpy, sys\n"
+        "sys.argv = ['tinyh5', '--remove-desktop-integration']\n"
+        "try:\n"
+        "    runpy.run_module('tinyh5', run_name='__main__', alter_sys=True)\n"
+        "except SystemExit as exc:\n"
+        "    code = exc.code\n"
+        "names = ('PySide6', 'h5py', 'numpy', 'hdf5plugin')\n"
+        "heavy = sorted(m for m in names if m in sys.modules)\n"
+        "print('RESULT', code, ','.join(heavy) or '-')\n"
+    )
+    env = app_env(tmp_path, XDG_DATA_HOME=str(tmp_path / "xdg"))
+    done = run([sys.executable, "-c", probe], env)
+    assert done.returncode == 0, done.stderr
+    result = next(line for line in done.stdout.splitlines() if line.startswith("RESULT"))
+    if sys.platform.startswith("linux"):
+        assert result == "RESULT 0 -"
+        assert "TinyH5's desktop integration was not installed." in done.stdout
+    else:
+        assert result == "RESULT 2 -"
+        name = {"darwin": "macOS", "win32": "Windows"}.get(sys.platform, sys.platform)
+        assert done.stderr.strip() == (
+            f"Desktop integration is for Linux; on {name} the installer registers TinyH5."
+        )
+    assert not (tmp_path / "app").exists()  # nothing was written before Qt
+
+
+def _self_test_main(
+    monkeypatch: pytest.MonkeyPatch, temp: Path, seen: dict[str, Any], order: list[str]
+) -> None:
+    """``main --self-test`` with everything around the self-test recorded or replaced; the
+    temporary folder goes to ``temp`` (``tempfile.tempdir``)."""
+    import tinyh5.selftest as selftest_module
+
+    temp.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+
+    def fake_run(args: Any, paths: AppPaths) -> int:
+        seen["platform"] = os.environ.get("QT_QPA_PLATFORM")
+        seen["app_dir"] = os.environ.get(APP_DIR_ENV)
+        seen["tmp"] = os.environ.get(app_module.SELFTEST_TMP_ENV)
+        seen["paths"] = paths
+        seen["self_test"] = args.self_test
+        paths.config_dir.mkdir(parents=True, exist_ok=True)
+        (paths.config_dir / "settings.ini").write_text("[x]\n", encoding="utf-8")
+        order.append("self-test")
+        return 0
+
+    real_remove = app_module._remove_selftest_tmp
+
+    def spy_remove(*args: Any) -> bool:
+        order.append("remove")
+        seen["exists_at_removal"] = Path(str(seen.get("app_dir"))).is_dir()
+        return real_remove(*args)
+
+    monkeypatch.setattr(selftest_module, "run", fake_run)
+    monkeypatch.setattr(app_module, "setup_logging", lambda _paths: order.append("logging"))
+    monkeypatch.setattr(app_module, "apply_allocator_policy", lambda: order.append("policy"))
+    monkeypatch.setattr(app_module, "rotate_fault_log", lambda _paths: None)
+    monkeypatch.setattr(app_module, "enable_fault_log", lambda _paths: None)
+    monkeypatch.setattr(app_module, "_close_fault_log", lambda _h: order.append("fault log"))
+    monkeypatch.setattr(app_module._ThreadLogger, "install", lambda _self: None)
+    monkeypatch.setattr(logging, "shutdown", lambda: order.append("logging.shutdown"))
+    monkeypatch.setattr(app_module, "_remove_selftest_tmp", spy_remove)
+    monkeypatch.setattr(app_module, "_run", lambda *_a: pytest.fail("the app ran, not the test"))
+
+
+@pytest.mark.parametrize("platform", [None, "", "cocoa"])
+def test_self_test_dispatch_uses_a_temporary_app_folder_and_removes_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, platform: str | None
+) -> None:
+    """4.3: ``--self-test`` sets ``QT_QPA_PLATFORM=offscreen`` only when no platform is named
+    (an explicit one wins), creates a ``tinyh5-selftest-*`` folder in the temporary folder as
+    ``TINYH5_APP_DIR`` (also named in ``TINYH5_SELFTEST_TMP``), runs ``selftest.run`` with paths
+    inside it, and removes it after logging shut down and the fault log closed."""
+    for name in (APP_DIR_ENV, app_module.SELFTEST_TMP_ENV, "QT_QPA_PLATFORM"):
+        monkeypatch.delenv(name, raising=False)
+    if platform is not None:
+        monkeypatch.setenv("QT_QPA_PLATFORM", platform)
+    seen: dict[str, Any] = {}
+    order: list[str] = []
+    temp = tmp_path / "temp dir Ü"
+    _self_test_main(monkeypatch, temp, seen, order)
+    assert main(["--self-test"]) == 0
+    assert seen["platform"] == (platform or "offscreen")
+    folder = Path(seen["app_dir"])
+    assert seen["tmp"] == str(folder)
+    assert folder.parent == temp
+    assert folder.name.startswith(app_module.SELFTEST_TMP_PREFIX)
+    assert seen["paths"] == AppPaths(folder / "config", folder / "log", folder / "cache")
+    assert seen["self_test"] is True
+    assert order == [
+        "logging",
+        "policy",
+        "self-test",
+        "fault log",
+        "logging.shutdown",
+        "remove",
+    ]
+    assert seen["exists_at_removal"] is True
+    assert not folder.exists()
+    assert list(temp.iterdir()) == []
+
+
+def test_self_test_keeps_an_app_folder_the_caller_set(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    mine = tmp_path / "my app"
+    monkeypatch.setenv(APP_DIR_ENV, str(mine))
+    monkeypatch.delenv(app_module.SELFTEST_TMP_ENV, raising=False)
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    seen: dict[str, Any] = {}
+    order: list[str] = []
+    temp = tmp_path / "temp"
+    _self_test_main(monkeypatch, temp, seen, order)
+    assert main(["--self-test", "x.h5"]) == 0
+    assert seen["app_dir"] == str(mine)
+    assert seen["tmp"] is None
+    assert (mine / "config" / "settings.ini").is_file()  # the caller's folder stays
+    assert list(temp.iterdir()) == []
+    assert order[-1] == "remove"
+
+
+def _guard_case(tmp_path: Path, case: str) -> tuple[dict[str, str], Path]:
+    temp = tmp_path / "temp"
+    other = tmp_path / "elsewhere"
+    for root in (temp, other):
+        root.mkdir(parents=True, exist_ok=True)
+    folder = temp / f"{app_module.SELFTEST_TMP_PREFIX}abc"
+    if case == "name":
+        folder = temp / "tinyh5-other-abc"
+    elif case == "parent":
+        folder = other / f"{app_module.SELFTEST_TMP_PREFIX}abc"
+    folder.mkdir()
+    (folder / "log").mkdir()
+    (folder / "log" / "tinyh5.log").write_text("x\n", encoding="utf-8")
+    app_dir = tmp_path / "another app dir" if case == "app_dir" else folder
+    environ = {APP_DIR_ENV: str(app_dir), app_module.SELFTEST_TMP_ENV: str(folder)}
+    return environ, folder
+
+
+@pytest.mark.parametrize(
+    ("case", "removed"),
+    [("match", True), ("name", False), ("parent", False), ("app_dir", False)],
+)
+def test_the_temporary_folder_is_removed_only_when_every_guard_matches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, case: str, removed: bool
+) -> None:
+    """4.3 guards: removed only when its name starts with ``tinyh5-selftest-``, its parent is
+    ``tempfile.gettempdir()`` and it equals ``TINYH5_APP_DIR``."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temp"))
+    environ, folder = _guard_case(tmp_path, case)
+    assert app_module._remove_selftest_tmp(environ) is removed
+    assert folder.exists() is not removed
+    assert app_module._remove_selftest_tmp({}) is False  # nothing named: nothing removed
+
+
+def test_a_failed_removal_is_tried_once_more(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """4.3: one retry after 0.5 s (an open file blocks the removal on Windows for a moment);
+    a second failure is left to the system's cleanup."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temp"))
+    environ, folder = _guard_case(tmp_path, "match")
+    real_rmtree = shutil.rmtree
+    attempts: list[str] = []
+    sleeps: list[float] = []
+
+    def flaky(path: Any, *args: Any, **kwargs: Any) -> None:
+        attempts.append(str(path))
+        if len(attempts) == 1:
+            raise PermissionError(13, "in use", str(path))
+        real_rmtree(path, *args, **kwargs)
+
+    assert app_module._remove_selftest_tmp(environ, rmtree=flaky, sleep=sleeps.append) is True
+    assert (len(attempts), sleeps) == (2, [0.5])
+    assert not folder.exists()
+    environ, folder = _guard_case(tmp_path / "again", "match")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "again" / "temp"))
+
+    def broken(path: Any, *args: Any, **kwargs: Any) -> None:
+        raise PermissionError(13, "in use", str(path))
+
+    sleeps.clear()
+    assert app_module._remove_selftest_tmp(environ, rmtree=broken, sleep=sleeps.append) is False
+    assert sleeps == [0.5]
+    assert folder.exists()
+
+
+def test_the_removal_detaches_tinyh5s_log_handlers(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The handlers ``setup_logging`` added are closed and removed first, so none reopens a
+    file in the folder being removed (or holds it open on Windows)."""
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "temp"))
+    environ, folder = _guard_case(tmp_path, "match")
+    logger = logging.getLogger("tinyh5")
+    before = list(logger.handlers)
+    paths = AppPaths(folder / "config", folder / "log", folder / "cache")
+    try:
+        setup_logging(paths)
+        ours = [h for h in logger.handlers if h not in before]
+        assert len(ours) == 2
+        assert app_module._remove_selftest_tmp(environ) is True
+        assert [h for h in logger.handlers if h not in before] == []
+        assert not folder.exists()
+    finally:
+        for handler in list(logger.handlers):
+            if handler not in before:
+                logger.removeHandler(handler)
+                handler.close()
+        logger.setLevel(logging.NOTSET)
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_shutdown_app_exits_with_the_code_it_is_given(
+    monkeypatch: pytest.MonkeyPatch, code: int
+) -> None:
+    """The self-test passes ``exit_code=1``: a run whose I/O thread hangs never exits 0."""
+
+    class Window:
+        def save_layout(self) -> None:
+            pass
+
+        def release(self) -> None:
+            pass
+
+    class Services:
+        def shutdown(self, _timeout: float) -> bool:
+            return False
+
+    class Synced:
+        def sync(self) -> None:
+            pass
+
+    exits: list[int] = []
+    monkeypatch.setattr(os, "_exit", exits.append)
+    monkeypatch.setattr(logging, "shutdown", lambda: None)
+    kwargs = {} if code == 0 else {"exit_code": code}
+    assert shutdown_app(Window(), Services(), Synced(), timeout=0.01, **kwargs) is False  # type: ignore[arg-type]
+    assert exits == [code]
+
+
+class _HookBrowse(QObject):
+    fileOpened = Signal(object)  # noqa: N815
+    fileOpenFailed = Signal(object)  # noqa: N815
+
+
+class _HookWorker(QObject):
+    stateChanged = Signal(object)  # noqa: N815
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.state = "starting"
+
+
+class _HookWindow:
+    def __init__(self, browse: _HookBrowse, worker: _HookWorker) -> None:
+        self.services = type("Services", (), {"browse": browse, "worker": worker})()
+        self.entry: Any = None
+
+    def navigation(self) -> Any:
+        window = self
+
+        class Nav:
+            def location(self) -> Any:
+                return window.entry
+
+        return Nav()
+
+
+class _HookApp:
+    def __init__(self) -> None:
+        self.quits = 0
+
+    def quit(self) -> None:
+        self.quits += 1
+
+
+@pytest.mark.parametrize("expect", [True, False])
+def test_the_quit_hook_waits_for_a_file_from_any_source(
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    expect: bool,
+) -> None:
+    """3.8: with ``TINYH5_TEST_EXPECT_FILES=1`` and no command-line file the hook waits after
+    the worker settled until a ``fileOpened`` arrives (a LaunchServices document), then quits
+    naming the selection; without it, it quits once the worker settled."""
+    from tinyh5.services.navigation import NavEntry
+
+    monkeypatch.setenv(QUIT_AFTER_ENV, "0")
+    if expect:
+        monkeypatch.setenv(app_module.EXPECT_FILES_ENV, "1")
+    else:
+        monkeypatch.delenv(app_module.EXPECT_FILES_ENV, raising=False)
+    browse, worker = _HookBrowse(), _HookWorker()
+    window, app = _HookWindow(browse, worker), _HookApp()
+    with caplog.at_level(logging.INFO, logger="tinyh5.app"):
+        app_module._install_quit_hook(app, window, parse_cli([]))
+        qtbot.wait(50)
+        assert app.quits == 0  # the worker has not answered yet
+        worker.state = "ready"
+        worker.stateChanged.emit("ready")
+        if expect:
+            qtbot.wait(300)
+            assert app.quits == 0  # still waiting for the first file
+            window.entry = NavEntry(1, "/filters/zstd")
+            browse.fileOpened.emit(object())
+        qtbot.waitUntil(lambda: app.quits == 1, timeout=5000)
+    where = "/filters/zstd (file 1)" if expect else "nothing"
+    assert f"{QUIT_AFTER_ENV}: quitting with {where} selected" in caplog.messages
+    qtbot.wait(50)
+    assert app.quits == 1  # once
