@@ -422,7 +422,9 @@ class FlatTreeView(QTableView):
             model = self.flat_model()
             if model is None or not search:
                 return
-            now = time.monotonic()
+            # perf_counter: Python 3.12's monotonic steps by 15.6 ms on Windows, so two quick
+            # keystrokes there could look simultaneous (no interval passed between them)
+            now = time.perf_counter()
             interval = QApplication.keyboardInputInterval() / 1000.0
             if now - self._ta_time > interval:
                 self._ta_text = ""

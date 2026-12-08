@@ -142,7 +142,7 @@ class Rig:
         settings: Settings,
         *,
         budget: MemoryBudget | None = None,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.perf_counter,  # the controller's own default
     ) -> None:
         self.qtbot = qtbot
         self.owner = QObject()
@@ -367,7 +367,9 @@ def test_appends_are_at_least_100_ms_apart(
     times: list[float] = []
     r = Rig(qtbot, settings)
     try:
-        r.model.rowsInserted.connect(lambda *_: times.append(time.monotonic()))
+        # perf_counter: Python 3.12's monotonic steps by 15.6 ms on Windows (a 100 ms gap then
+        # reads 93.75 or 109.4 ms)
+        r.model.rowsInserted.connect(lambda *_: times.append(time.perf_counter()))
         r.controller.search("d")
         t0 = time.perf_counter()
         i = 0

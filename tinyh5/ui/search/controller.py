@@ -12,9 +12,11 @@ it.
 
 **Streaming** (rule 70, 3.3 #5). Parts of the current search are merged and appended at most
 every :data:`~tinyh5.services.search_types.SEARCH_UI_APPEND_MS` (100 ms): the first part at once,
-later ones when 100 ms have passed since the last append (a precise single-shot timer), the hits
-of the final reply too. ``stateChanged`` follows the same rhythm while a search streams (the
-counters of parts that carry no hits included), and comes at once with every change of phase.
+later ones when 100 ms have passed since the last append (a precise single-shot timer, and a
+clock as fine: ``time.perf_counter``; Python 3.12's ``time.monotonic`` steps by 15.6 ms on
+Windows, which let appends come up to that much early), the hits of the final reply too.
+``stateChanged`` follows the same rhythm while a search streams (the counters of parts that
+carry no hits included), and comes at once with every change of phase.
 ``matches`` counts the appended hits and those waiting for their append, so the header never
 says "No names contain" while hits wait. The UI keeps at most 10,000 results and 8 MiB of
 ``hit_bytes`` (the worker stops first; a search that would pass them is cancelled with the
@@ -166,7 +168,7 @@ class SearchController(QObject):
         settings: SettingsLike,
         parent: QObject | None = None,
         *,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         super().__init__(parent)
         self._port = port

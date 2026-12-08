@@ -96,7 +96,8 @@ class Plot:
 def build_plot(*, with_right: bool = False, size: tuple[int, int] = (800, 600)) -> Plot:
     """A host widget holding a ``PlotWidget`` whose view box is a ``TinyViewBox`` (and, with
     ``with_right``, a right-axis ``TinyViewBox`` set up as ``PlotView`` will: in the scene,
-    linked to the right axis, its geometry following the main view box)."""
+    linked to the right axis, its geometry following every geometry change of the main view
+    box, a move without a resize too)."""
     host = QWidget()
     plotdriver.ensure_ready(host)
     vb = TinyViewBox()
@@ -115,7 +116,7 @@ def build_plot(*, with_right: bool = False, size: tuple[int, int] = (800, 600)) 
             if shiboken6.isValid(right):  # a test may delete it
                 right.setGeometry(vb.sceneBoundingRect())
 
-        vb.sigResized.connect(sync)
+        vb.geometryChanged.connect(sync)
         sync()
         vb.link_right(right)
     host.resize(*size)
@@ -417,6 +418,63 @@ def test_right_view_follows_x_and_the_plot_area_wheel(plot2: Plot) -> None:
     assert spans(right)[1] / rsy == pytest.approx(NOTCH, rel=REL)
     assert plot2.data_at(pos, right).y() == pytest.approx(under_right.y(), abs=1e-9 * rsy)
     assert len(plot2.emitted) == 1
+
+
+def test_the_plot_views_right_view_follows_a_move_of_the_main_view(qtbot: Any) -> None:
+    """``PlotView``: when the left axis narrows by what the right axis widens, the main view
+    box moves without a resize, and the right view moves with it, so X stays linked: pyqtgraph
+    lines linked views up by their left edges on screen, and a right view left 12 px behind
+    shifted its X by 12 px (Windows' tick-label widths did that in CI)."""
+    from tinyh5.services.plot_axes import ROW_AXIS, AxisSpec
+    from tinyh5.ui.grid.controller import PaintTrace
+    from tinyh5.ui.plot.model import SeriesStyle
+    from tinyh5.ui.plot.theme import PlotTheme
+    from tinyh5.ui.plot.view import PlotView
+    from tinyh5.ui.theme.tokens import LIGHT
+
+    host = QWidget()
+    plotdriver.ensure_ready(host)
+    view = PlotView(PlotTheme.from_tokens(LIGHT, dark=False), PaintTrace(), host)
+    QVBoxLayout(host).addWidget(view)
+    host.resize(800, 600)
+    qtbot.addWidget(host)  # the host, never the PlotWidget [PL27]
+    view.set_series(
+        [SeriesStyle("left", 0, True, False, "line"), SeriesStyle("right", 1, True, True, "line")]
+    )
+    view.set_axes(ROW_AXIS, AxisSpec("number", ""), AxisSpec("number", ""))
+    host.show()
+    qtbot.waitExposed(host)
+    vb = view.getPlotItem().getViewBox()
+    right = view._right_vb
+    assert right is not None
+    left_axis, right_axis = view.getPlotItem().getAxis("left"), view.getPlotItem().getAxis("right")
+    last: list[Any] = [None]
+
+    def settled() -> bool:
+        view.grab()
+        rect = vb.sceneBoundingRect()
+        same = rect == last[0]
+        last[0] = rect
+        return same and rect.width() > 100
+
+    qtbot.waitUntil(settled, timeout=5_000)
+    before = QRectF(vb.geometry())
+    left_axis.setWidth(left_axis.width() - 12)
+    right_axis.setWidth(right_axis.width() + 12)
+
+    def moved() -> bool:
+        view.grab()
+        return vb.geometry() != before
+
+    qtbot.waitUntil(moved, timeout=5_000)
+    after = vb.geometry()
+    assert (after.x(), after.size()) == (before.x() - 12, before.size())  # moved, not resized
+    assert right.geometry() == vb.sceneBoundingRect()  # where PlotView puts its right view
+    view.set_ranges(X_RANGE, Y_RANGE, RIGHT_Y)
+    assert right.viewRange()[0][0] == vb.viewRange()[0][0] == X_RANGE[0]
+    send_wheel(view, QPointF(plotdriver.viewport_pos(view, 400.0, 2.5).toPoint()), 120)
+    assert spans(vb)[0] == pytest.approx((X_RANGE[1] - X_RANGE[0]) * NOTCH, rel=REL)
+    assert right.viewRange()[0][0] == pytest.approx(vb.viewRange()[0][0], rel=REL)  # linked
 
 
 def test_right_axis_wheel_zooms_the_right_view_only(plot2: Plot) -> None:

@@ -7,11 +7,17 @@ so ``app.main()`` calls it once and passes the result down. ``ui_numeric_font()`
 
 from __future__ import annotations
 
+from typing import Final
+
 from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QFontMetricsF
 
 from .tokens import Type
 
 _TNUM = QFont.Tag("tnum")
+#: A face draws monospaced when these characters have one advance, within this tolerance
+#: (advances are floats): the data grid's own check (``GridMetrics.monospaced``).
+_MONO_PROBE: Final = ("0", "W", "i")
+_MONO_EPS: Final = 0.01
 
 
 def ui_font() -> QFont:
@@ -66,13 +72,33 @@ def data_font(ui: QFont | None = None) -> QFont:
     return f
 
 
+def _draws_monospaced(font: QFont) -> bool:
+    """``font``, as Qt resolves it, draws "0", "W" and "i" with one advance."""
+    fm = QFontMetricsF(font)
+    widths = [fm.horizontalAdvance(c) for c in _MONO_PROBE]
+    return widths[0] > 0 and max(widths) - min(widths) <= _MONO_EPS
+
+
 def fallback_data_font() -> QFont:
     """A cheap monospaced font for widgets built without the startup ``data_font()`` result.
 
     The platform's fixed font with tnum; it skips the x-height search and the ``fixedPitch``
-    checks that make ``data_font()`` slow (offscreen it may resolve to a proportional face).
+    checks that make ``data_font()`` slow. Three advances confirm that it draws monospaced;
+    when it does not (offscreen Qt on Windows names ``monospace``, a family its FreeType font
+    database does not have, and draws a proportional face), the first of
+    ``Type.DATA_FAMILIES`` present that does is taken at the same size, else the platform's
+    font as is (the grid then measures every text).
     """
-    f = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
-    f.setStyleHint(QFont.StyleHint.Monospace)
-    f.setFeature(_TNUM, 1)
-    return f
+    system = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
+    system.setStyleHint(QFont.StyleHint.Monospace)
+    system.setFeature(_TNUM, 1)
+    if _draws_monospaced(system):
+        return system
+    present = set(QFontDatabase.families())
+    for family in Type.DATA_FAMILIES:
+        if family in present:
+            f = QFont(system)
+            f.setFamily(family)
+            if _draws_monospaced(f):
+                return f
+    return system

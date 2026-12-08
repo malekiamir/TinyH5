@@ -62,6 +62,7 @@ from PySide6.QtWidgets import (
 
 from tests.fakes.grid import linear_values, synthetic_info
 from tests.timing import ui_limit
+from tests.ui import plotdriver
 from tinyh5.core.scrollmap import Axis, Wheel
 from tinyh5.services.cells import (
     ERROR,
@@ -690,12 +691,8 @@ def offscreen_dpr2_env(tmp: Path) -> dict[str, str]:
             }
         )
     )
-    try:  # the child runs in the repository; a relative path has no drive colon (Windows)
-        where = os.path.relpath(config, REPO)
-    except ValueError:  # another drive
-        where = str(config)
     env = dict(os.environ)
-    env["QT_QPA_PLATFORM"] = f"offscreen:configfile={where}"
+    env["QT_QPA_PLATFORM"] = plotdriver.offscreen_platform(config)
     env["QT_SCALE_FACTOR"] = "2"
     return env
 
@@ -796,6 +793,49 @@ def test_metrics_of_the_data_font(qapp: Any) -> None:
         assert m.width_for(11) == 96
         assert m.width_for(4) == 45
         assert m.width_for(len(f"{TEN_E10 - 1:,}")) == 110
+
+
+@pytest.mark.gui
+def test_a_proportional_platform_fixed_font_falls_back_to_a_data_family(
+    qapp: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Offscreen Qt on Windows names ``monospace`` as its fixed font, a family its FreeType font
+    database does not have, and draws a proportional face: ``fallback_data_font`` then takes
+    the first data family present that draws monospaced, at the platform font's size."""
+    from PySide6.QtGui import QFontDatabase, QFontInfo
+
+    from tinyh5.ui.theme import fonts
+    from tinyh5.ui.theme.tokens import Type
+
+    # the face the UI font resolves to, by name: a style hint cannot swap a family Qt has
+    general = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont)
+    proportional = QFont(QFontInfo(general).family())
+    proportional.setPointSizeF(9.5)
+    hinted = QFont(proportional)
+    hinted.setStyleHint(QFont.StyleHint.Monospace)
+    hinted.setFeature(QFont.Tag("tnum"), 1)
+    if GridMetrics.build(hinted).monospaced:
+        pytest.skip(f"the UI font resolved to {QFontInfo(general).family()!r}, monospaced")
+    present = set(QFontDatabase.families())
+    if not present.intersection(Type.DATA_FAMILIES):
+        pytest.skip("no data family on this system")
+
+    class PlatformWithAProportionalFixedFont:
+        SystemFont = QFontDatabase.SystemFont
+        families = staticmethod(QFontDatabase.families)
+
+        @staticmethod
+        def systemFont(kind: QFontDatabase.SystemFont) -> QFont:  # noqa: N802
+            assert kind == QFontDatabase.SystemFont.FixedFont
+            return QFont(proportional)
+
+    monkeypatch.setattr(fonts, "QFontDatabase", PlatformWithAProportionalFixedFont)
+    font = fonts.fallback_data_font()
+    assert font.family() in Type.DATA_FAMILIES
+    assert font.family() in present
+    assert font.pointSizeF() == 9.5
+    assert font.featureValue(QFont.Tag("tnum")) == 1
+    assert GridMetrics.build(font).monospaced
 
 
 @pytest.mark.gui

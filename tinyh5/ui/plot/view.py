@@ -547,7 +547,10 @@ class PlotView(pg.PlotWidget):
         self._pick_timer.timeout.connect(self._on_pick_timeout)
 
         vb.rangeChangedByUser.connect(self._on_user_range)
-        vb.sigResized.connect(self._sync_right_geometry)
+        # every geometry change, not only resizes (sigResized): when one axis narrows by what the
+        # other widens, the view box moves without a resize, and a right view left behind would
+        # shift X against the main view (pyqtgraph lines linked views up by screen position)
+        vb.geometryChanged.connect(self._sync_right_geometry)
         scene = self.scene()
         scene.sigMouseMoved.connect(self._on_mouse_moved)
         scene.sigMouseClicked.connect(self._on_mouse_clicked)

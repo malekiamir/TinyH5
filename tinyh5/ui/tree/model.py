@@ -132,6 +132,11 @@ __all__ = [
 
 log = logging.getLogger(__name__)
 
+#: The clock of the model's delays and debounces (seconds). The delays are lower bounds (the
+#: LOADING state after LOADING_DELAY_MS, the slow-open badge after OPEN_SLOW_MS), so it must be
+#: finer than they are: Python 3.12's ``time.monotonic`` steps by 15.6 ms on Windows.
+_now: Final = time.perf_counter
+
 # ------------------------------------------------------------------------------- constants
 #: Links per I/O-thread page (``services.page_cost.PAGE_SIZE``).
 PAGE_SIZE: Final = _SERVICE_PAGE_SIZE
@@ -1317,7 +1322,7 @@ class FlatTreeModel(QAbstractTableModel):
         start = n.base + len(n.names)
         n.pending = True
         n.inflight = (n.gen, start)
-        n.pending_since = time.monotonic()
+        n.pending_since = _now()
         n.loading_visible = False
         if not n.names:
             self._loading.add(n.id)
@@ -1716,7 +1721,7 @@ class FlatTreeModel(QAbstractTableModel):
         row = len(root.names)
         node = self._new_node(root, row, -1, 0, file_id)
         display = path.replace("\\", "/").rsplit("/", 1)[-1] or path
-        rec = _FileRec(file_id, path, display, node, opening_since=time.monotonic())
+        rec = _FileRec(file_id, path, display, node, opening_since=_now())
         showing = self._fsegs is None
         if showing:
             self.beginInsertRows(QModelIndex(), root.vis, root.vis)
@@ -1742,7 +1747,7 @@ class FlatTreeModel(QAbstractTableModel):
         self._cell_changed(self._root, row)
 
     def _schedule_open_timer(self) -> None:
-        now = time.monotonic()
+        now = _now()
         due = [
             rec.opening_since + OPEN_SLOW_MS / 1000.0 - now
             for rec in self._files.values()
@@ -1755,7 +1760,7 @@ class FlatTreeModel(QAbstractTableModel):
 
     def _on_open_timer(self) -> None:
         try:
-            now = time.monotonic()
+            now = _now()
             for rec in self._files.values():
                 if (
                     rec.kind == Kind.FILE_OPENING
@@ -1775,7 +1780,7 @@ class FlatTreeModel(QAbstractTableModel):
             rec = self._add_file_row(ev.file_id, ev.path)
         else:  # opened again after a failure ("Try Again")
             rec.error = None
-            rec.opening_since = time.monotonic()
+            rec.opening_since = _now()
             rec.slow_open = False
             self._set_file_kind(rec, Kind.FILE_OPENING)
             self.rowStateChanged.emit(self._ref(self._root, self._file_row(rec)))
@@ -2299,7 +2304,7 @@ class FlatTreeModel(QAbstractTableModel):
             if last < first:
                 return
             if self._painted is not None and self._painted[0] != first:
-                self._scrolled_at = time.monotonic()
+                self._scrolled_at = _now()
             self._painted = (first, last)
             if not self._paint_timer.isActive():
                 self._paint_timer.start(0)
@@ -2320,7 +2325,7 @@ class FlatTreeModel(QAbstractTableModel):
         first, last = max(0, rng[0]), min(rng[1], count - 1)
         if last < first:
             return
-        now = time.monotonic()
+        now = _now()
         filtering = self._fsegs is not None
         tails: dict[int, FNode] = {}
         painted_groups: set[tuple[int, int]] = set()
@@ -2392,7 +2397,7 @@ class FlatTreeModel(QAbstractTableModel):
             return
         rng = self._painted
         filtering = self._fsegs is not None
-        now = time.monotonic()
+        now = _now()
         for nid, rows in wanted.items():
             n = self._nodes.get(nid)
             if n is None:
@@ -2432,7 +2437,7 @@ class FlatTreeModel(QAbstractTableModel):
     def _send_counts(self) -> None:
         if self._closed or not self._worker_ok:
             return
-        now = time.monotonic()
+        now = _now()
         rows_out = sum(1 for out in self._counts_out.values() if out[0] == "row")
         waiting: list[float] = []
         for key, seen in list(self._count_seen.items()):
@@ -2463,7 +2468,7 @@ class FlatTreeModel(QAbstractTableModel):
 
     def _on_loading_timer(self) -> None:
         try:
-            now = time.monotonic()
+            now = _now()
             remaining: list[float] = []
             for nid in list(self._loading):
                 n = self._nodes.get(nid)
