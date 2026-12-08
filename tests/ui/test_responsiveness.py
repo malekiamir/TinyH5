@@ -1647,6 +1647,13 @@ def test_r10_many_chunks(make_rig: Callable[..., Rig], many_chunks_file: ChunksF
         view = rig.view
         view.scrollToTop()
         rig.wait_visible_badges()
+        # every row painted, a screen at a time: the top and bottom screens alone leave a middle
+        # row unpainted where the tree is a row shorter (the window's own menu bar on Linux and
+        # Windows; macOS's is the screen's), and a row's badge loads when it is painted
+        bar = view.verticalScrollBar()
+        while bar.value() < bar.maximum():
+            bar.setValue(bar.value() + view.viewport().height())
+            rig.wait_visible_badges()
         view.scrollToBottom()
         rig.wait_visible_badges()
         model = rig.model
@@ -3318,7 +3325,9 @@ class PlotDriver:
         return drawn
 
     def histogram_exact(self) -> bool:
-        """A histogram drawn from the scan's exact snapshot (its status counts the values)."""
+        """A histogram drawn from the scan's exact snapshot (its status counts the values; a
+        partial of a scan whose range is known says "Approximate histogram" until the result,
+        CI run 1 on Linux: 196,608 of 262,144 values after one 250 ms snapshot)."""
         c = self.controller
         return (
             c.chart == "histogram"
@@ -4015,9 +4024,19 @@ def painted_since(clock: PaintClock, t_ns: int) -> Pred:
 
 
 def density_exact(p: PlotDriver) -> bool:
+    """The density scan's result is shown: every progressive grid is ``exact`` too (binned on
+    the final ranges, rows still unread), so the scan must also have ended (``approximate``
+    stays true while it runs). CI run 1 on Linux, where the scan outlasted its 500 ms
+    snapshot cadence, exported a progressive grid of 200,540 of the 262,144 rows (P6)."""
     c = p.controller
     snap = c.density()
-    return c.chart == "density" and p.ready() and snap is not None and bool(snap.exact)
+    return (
+        c.chart == "density"
+        and p.ready()
+        and not c.approximate
+        and snap is not None
+        and bool(snap.exact)
+    )
 
 
 def hover_path(p: PlotDriver, i: int) -> QPointF:

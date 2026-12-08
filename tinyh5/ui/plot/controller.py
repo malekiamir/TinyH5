@@ -719,6 +719,10 @@ class PlotController(QObject):
         self._cache_lease: BudgetLease | None = None
         self._chart_lease: BudgetLease | None = None
         self._hist: HistSnapshot | None = None
+        #: ``_hist`` is the histogram scan's result, not a partial: a scan whose range is known
+        #: bins every partial on its final range (``HistSnapshot.exact``) but has not read every
+        #: row yet, so its counts are not the value count the status line reports.
+        self._hist_final = False
         self._hist_obj: FixedHistogram | IntHistogram | None = None
         self._hist_display: tuple[NDArray[np.float64], NDArray[np.int64]] | None = None
         self._density: DensitySnapshot | None = None
@@ -942,6 +946,7 @@ class PlotController(QObject):
         self._scatter.clear()
         self._points_requested.clear()
         self._hist = None
+        self._hist_final = False
         self._hist_obj = None
         self._hist_display = None
         self._density = None
@@ -1369,6 +1374,7 @@ class PlotController(QObject):
     def _apply_result(self, result: ScanResult) -> None:
         if result.hist is not None:
             self._set_hist(result.hist)
+            self._hist_final = True
             self._hist_pass = (2, 2)
             self._scan_rows["hist"] = (result.rows_done, result.rows_done)
             return
@@ -1973,6 +1979,8 @@ class PlotController(QObject):
         if not self._chart_reserve(nbytes):
             return
         self._stats_requested = True
+        self._hist_final = False
+        self._scan_rows.pop("hist", None)
         self._plots.request_hist(self._view, col.ref, HistSpec(lo, hi, integer))
 
     def _density_grid(self) -> tuple[int, int]:
@@ -3378,7 +3386,7 @@ class PlotController(QObject):
         n = opened.n
         if self._chart == "histogram":
             hist = self._hist
-            if hist is None or not hist.exact:
+            if hist is None or not hist.exact or not self._hist_final:
                 d, t = self._scan_rows.get("hist", (0, max(n, 1)))
                 p = min(100, (100 * d) // t) if t else 0
                 return f"Approximate histogram · {p}% scanned"
