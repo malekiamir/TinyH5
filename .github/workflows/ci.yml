@@ -382,7 +382,9 @@ jobs:
   # Linux: the whole pytest process tree (pytest, the session child, its spawned worker) runs in
   # a transient systemd scope with a hard 768 MiB cap and no swap (hosted runners have
   # passwordless sudo; ubuntu-24.04 has systemd 255; `systemd-run --scope -- runuser -u USER`
-  # keeps the runner user, systemd#23190; `--user` scopes are not relied on). The test asserts
+  # keeps the runner user, systemd#23190; `--user` scopes are not relied on). pytest collects the
+  # session's file alone: collecting the whole suite kept about 315 MB in the pytest process, inside
+  # the cap, and a session was OOM-killed (CI run 2). The test asserts
   # from inside that memory.max is the cap and memory.events reports no OOM kill, and its JSON
   # records each process's VmHWM and the scope's memory.peak. The session runs twice, each in
   # its own scope: with runtime.malloc_env("linux") (MALLOC_MMAP_THRESHOLD_/MALLOC_TRIM_THRESHOLD_)
@@ -464,7 +466,8 @@ jobs:
                 "TINYH5_SESSION_JSON_DIR=$TINYH5_SESSION_JSON_DIR" \
                 "TINYH5_REQUIRE_EXPORT_STEP=$TINYH5_REQUIRE_EXPORT_STEP" \
                 "TINYH5_EXPECT_MEMORY_CAP=805306368" "TINYH5_SESSION_MALLOC=1" \
-            uv run --directory "$GITHUB_WORKSPACE" pytest -m memory -p no:cacheprovider -s \
+            uv run --directory "$GITHUB_WORKSPACE" pytest tests/system/test_memory_session.py \
+              -m memory -p no:cacheprovider -s \
               --timeout=900 -o faulthandler_timeout=840 --junitxml=junit-memory-cap-malloc.xml
 
       - name: Memory session under a hard cap, without the glibc variables
@@ -481,7 +484,8 @@ jobs:
                 "TINYH5_SESSION_JSON_DIR=$TINYH5_SESSION_JSON_DIR" \
                 "TINYH5_REQUIRE_EXPORT_STEP=$TINYH5_REQUIRE_EXPORT_STEP" \
                 "TINYH5_EXPECT_MEMORY_CAP=805306368" "TINYH5_SESSION_MALLOC=0" \
-            uv run --directory "$GITHUB_WORKSPACE" pytest -m memory -p no:cacheprovider -s \
+            uv run --directory "$GITHUB_WORKSPACE" pytest tests/system/test_memory_session.py \
+              -m memory -p no:cacheprovider -s \
               --timeout=900 -o faulthandler_timeout=840 --junitxml=junit-memory-cap-nomalloc.xml
 
       - name: Upload the session results
