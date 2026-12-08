@@ -130,11 +130,11 @@ plugin wrapper's licence plus the licence of every library compiled into it, as 
 | `libh5blosc` | `hdf5-blosc/LICENSES/`, `c-blosc/LICENSE.txt`, `c-blosc/LICENSES/`, `lz4-clib/LICENSE`, `lz4-clib/lib/LICENSE`, `snappy/COPYING`, `c-blosc/internal-complibs/zlib-1.3.1/LICENSE`, `zstd/LICENSE` |
 | `libh5blosc2` | `HDF5-Blosc2/LICENSE.txt`, `HDF5-Blosc2/LICENSES/`, `PyTables/LICENSE.txt`, `c-blosc2/LICENSE.txt`, `c-blosc2/LICENSES/`, `c-blosc2-zfp/LICENSE`, `lz4-clib/LICENSE`, `lz4-clib/lib/LICENSE`, `zfp/LICENSE`, `c-blosc/internal-complibs/zlib-1.3.1/LICENSE`, `zstd/LICENSE` |
 | `libh5bzip2` | `PyTables/LICENSE.txt`, `bzip2/LICENSE` |
-| `libh5fcidecomp` | `fcidecomp/LICENSE`, `charls/LICENSE.md` |
+| `libh5fcidecomp` | `fcidecomp/LICENSE`, `charls/LICENSE.md`, `SPERR/LICENSE` |
 | `libh5lz4` | `hdf5_plugins/COPYING`, `hdf5_plugins/LZ4/Additional_Legal/`, `lz4-clib/LICENSE`, `lz4-clib/lib/LICENSE` |
 | `libh5sperr` | `H5Z-SPERR/LICENSE`, `SPERR/LICENSE` |
 | `libh5sz` | `SZ/copyright-and-BSD-license.txt`, `SZ/hdf5-filter/H5Z-SZ/COPYRIGHT.txt`, `c-blosc/internal-complibs/zlib-1.3.1/LICENSE`, `zstd/LICENSE` |
-| `libh5sz3` | `SZ3/copyright-and-BSD-license.txt`, `SZ3/include/SZ3/utils/inih/LICENSE.txt`, `SZ3/include/SZ3/utils/ska_hash/LICENSE.txt`, `zstd/LICENSE` |
+| `libh5sz3` | `SZ3/copyright-and-BSD-license.txt`, `SZ3/include/SZ3/utils/inih/LICENSE.txt`, `SZ3/include/SZ3/utils/ska_hash/LICENSE.txt`, `zstd/LICENSE`, `SPERR/LICENSE` |
 | `libh5zfp` | `H5Z-ZFP/LICENSE`, `zfp/LICENSE` |
 | `libh5zstd` | `hdf5_plugins/COPYING`, `hdf5_plugins/ZSTD/Additional_Legal/`, `zstd/LICENSE` |
 | `libh5htj2k` | `h5z-htj2k/LICENSE`, `h5z-htj2k/vendored/OpenJPH/LICENSE` |
@@ -149,7 +149,9 @@ Group's `hdf5_plugins` repository (`lib/hdf5_plugins/LZ4/src/H5Zlz4.c`,
 row) with `c-blosc2-zfp`. Also added: the root licences of c-blosc and c-blosc2 (their
 `LICENSES/` folders hold only what they embed), `lz4-clib/lib/LICENSE` (the LZ4 library's own
 BSD text; `lz4-clib/LICENSE` only explains which licence covers which folder), the H5Z-SZ
-wrapper's `COPYRIGHT.txt`, and the inih and ska_hash headers compiled into SZ3.
+wrapper's `COPYRIGHT.txt`, the inih and ska_hash headers compiled into SZ3, and `SPERR/LICENSE`
+in the FCIDECOMP and SZ3 rows: their binaries in the 7.1.0 `manylinux_2_28_x86_64` wheel define
+46 functions of SPERR's `sperr` namespace (`nm`), which the macOS arm64 wheel's do not.
 
 To refresh them for another hdf5plugin version: download the sdist named in `uv.lock`, check
 its hash, read `setup.py` for the sources of each `hdf5plugin.plugins.libh5*` extension, and

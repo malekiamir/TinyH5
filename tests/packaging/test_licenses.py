@@ -60,7 +60,7 @@ TABLE_4_6_5 = {
         "zstd/LICENSE",
     },
     "libh5bzip2": {"PyTables/LICENSE.txt", "bzip2/LICENSE"},
-    "libh5fcidecomp": {"fcidecomp/LICENSE", "charls/LICENSE.md"},
+    "libh5fcidecomp": {"fcidecomp/LICENSE", "charls/LICENSE.md", "SPERR/LICENSE"},
     "libh5lz4": {
         "hdf5_plugins/COPYING",
         "hdf5_plugins/LZ4/Additional_Legal/",
@@ -79,6 +79,7 @@ TABLE_4_6_5 = {
         "SZ3/include/SZ3/utils/inih/LICENSE.txt",
         "SZ3/include/SZ3/utils/ska_hash/LICENSE.txt",
         "zstd/LICENSE",
+        "SPERR/LICENSE",
     },
     "libh5zfp": {"H5Z-ZFP/LICENSE", "zfp/LICENSE"},
     "libh5zstd": {"hdf5_plugins/COPYING", "hdf5_plugins/ZSTD/Additional_Legal/", "zstd/LICENSE"},
