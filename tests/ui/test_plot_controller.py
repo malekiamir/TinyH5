@@ -738,6 +738,34 @@ def test_density_of_one_series_and_its_log_flags_and_zoom(rig: Rig, qtbot: QtBot
         assert rig.c.readout(point).startswith("x ")
 
 
+def test_a_resize_before_the_first_density_grid_keeps_every_row(rig: Rig, qtbot: QtBot) -> None:
+    """A resize before the first grid asks again for the whole data, not for the view's
+    ranges: those are a guess from the rows read so far until the first grid sets them, and
+    a grid on them drops the rows outside (CI on Linux, where the window's menu bar resizes
+    the plot just after it opens: 61,604 of big_table's 262,144 pairs dropped)."""
+    n = 20_000
+    values = np.abs(np.cumsum(np.random.default_rng(22).standard_normal(n))) + 0.5
+    rig.plots.add_array(1, "/a", values)
+    rig.plots.paused = True
+    rig.open("/a", spec(ColumnRef("/a"), chart="density"))
+    for _ in range(200):
+        if rig.plots.calls("request_density") or not rig.plots.deliver(1):
+            break
+    assert rig.plots.calls("request_density")
+    assert rig.c.density() is None
+    before = len(rig.plots.calls("request_density"))
+    rig.c.set_plot_size(1000, 700)
+    qtbot.waitUntil(lambda: len(rig.plots.calls("request_density")) > before, timeout=5_000)
+    dspec = rig.plots.calls("request_density")[-1].args["spec"]
+    assert (dspec.x_range, dspec.y_range) == (None, None)
+    assert (dspec.nx, dspec.ny) == (500, 350)
+    rig.plots.resume()
+    qtbot.waitUntil(lambda: not approx_of(rig.c), timeout=5_000)
+    snap = rig.c.density()
+    assert snap is not None
+    assert (snap.n_in, snap.n_dropped) == (n, 0)
+
+
 def test_a_density_is_approximate_until_its_scan_result(rig: Rig) -> None:
     """The progressive density grids hold only the rows read so far: until the scan's result
     the plot says "Approximate · {p}% scanned" (4.6 "Scanning") and shows the chip; the

@@ -2049,7 +2049,10 @@ class PlotController(QObject):
     @guarded
     def _rerequest_density(self) -> None:
         if self._chart == "density" and self._phase in _PHASES_ACTIVE:
-            self._request_density(visible=True)
+            # Until the first grid sets the view's ranges (``_needs_range``) they are a guess
+            # from the rows read so far, and a grid on them would drop the rows outside: a
+            # resize then asks for the whole data again.
+            self._request_density(visible=not self._needs_range)
 
     def _chart_reserve(self, nbytes: int) -> bool:
         if self._chart_lease is None:
