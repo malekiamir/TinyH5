@@ -12,7 +12,7 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import numpy as np
@@ -232,6 +232,31 @@ def test_cache_dir_problem_accepts_absolute_paths(tmp_path: Path) -> None:
         absolute += ["/", "/Volumes/Missing Disk/cache", "/tmp/../tmp/cache"]
     for path in absolute:
         assert cache_dir_problem(path) is None, path
+
+
+@pytest.mark.parametrize(
+    ("text", "windows", "posix"),
+    [
+        ("C:\\cache", True, False),
+        ("C:/cache", True, False),
+        ("\\\\server\\share\\cache", True, False),
+        ("//server/share/cache", True, True),
+        ("\\\\?\\C:\\cache", True, False),
+        ("\\cache", False, False),  # Windows: on the current drive
+        ("/cache", False, True),
+        ("C:cache", False, False),  # Windows: in drive C's current folder
+        ("C:", False, False),
+        ("cache", False, False),
+        ("", False, False),
+    ],
+)
+def test_absolute_paths_name_their_drive_on_windows(text: str, windows: bool, posix: bool) -> None:
+    """A Windows path is absolute with a drive and a root, or as a UNC or device path (as
+    pathlib judges it; Python 3.12's ``ntpath.isabs`` accepts ``\\cache`` too)."""
+    assert preferences.is_absolute_path(text, "win32") is windows
+    assert PureWindowsPath(text).is_absolute() is windows
+    assert preferences.is_absolute_path(text, "linux") is posix
+    assert preferences.is_absolute_path(text, "darwin") is posix
 
 
 def test_cache_dir_problem_touches_no_file_system(monkeypatch: pytest.MonkeyPatch) -> None:

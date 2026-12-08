@@ -1425,13 +1425,17 @@ def test_copy_lets_a_heartbeat_thread_run(
         assert text.rows == 65_536
         text.release()
 
-    swap = subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True, check=False)
+    try:  # the swap in use, for the record (macOS; Windows has no sysctl)
+        sysctl = ["sysctl", "vm.swapusage"]
+        swap = subprocess.run(sysctl, capture_output=True, text=True, check=False).stdout
+    except OSError:
+        swap = ""
     load = os.getloadavg() if hasattr(os, "getloadavg") else (0.0, 0.0, 0.0)
     busy = [_heartbeat_gap(copy) for _ in range(5)]
     idle = [_heartbeat_gap(None) for _ in range(5)]
     record_property("copy_heartbeat_max_gap_ms", busy)
     record_property("idle_heartbeat_max_gap_ms", idle)
-    record_property("swap", swap.stdout.strip())
+    record_property("swap", swap.strip())
     record_property("load", load)
     assert statistics.median(busy) <= statistics.median(idle) + ui_limit(8), (busy, idle, load)
 

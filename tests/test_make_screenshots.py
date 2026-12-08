@@ -18,6 +18,7 @@ dark shots darker on average than the light ones.
 
 from __future__ import annotations
 
+import functools
 import importlib.util
 import json
 import os
@@ -35,7 +36,7 @@ from typing import Any
 
 import pytest
 from PySide6.QtCore import QRect
-from PySide6.QtGui import QColor, QFont, QImage, QLinearGradient, QPainter
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QImage, QLinearGradient, QPainter
 from PySide6.QtWidgets import QApplication
 
 from tests.conftest import CHILD_HOOK_ENV, REEXEC_GUARD_ENV, FixtureStore
@@ -414,8 +415,25 @@ def test_help_offers_exactly_the_contract_flags(capsys: pytest.CaptureFixture[st
 # =============================================================================================
 # the encoder (Qt, no window)
 # =============================================================================================
+@functools.cache
+def _text_family() -> str | None:
+    """A family to draw the test image's text with, ``None``: Qt's default. Offscreen Qt on
+    Windows reads fonts only from ``QT_QPA_FONTDIR`` (else PySide6's ``lib/fonts``, which
+    PySide6 does not ship), so it has none and draws no text at all: a system font is loaded
+    there."""
+    if QFontDatabase.families():
+        return None
+    fonts = Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts"
+    for name in ("segoeui.ttf", "arial.ttf"):
+        loaded = QFontDatabase.addApplicationFont(str(fonts / name))
+        if loaded >= 0 and QFontDatabase.applicationFontFamilies(loaded):
+            return str(QFontDatabase.applicationFontFamilies(loaded)[0])
+    raise AssertionError(f"no font to draw text with: Qt has none and {fonts} gave none")
+
+
 def _ui_like(width: int, height: int) -> QImage:
     """A light panel with text in a few sizes and a colour gradient bar."""
+    family = _text_family()
     image = QImage(width, height, QImage.Format.Format_RGB32)
     image.fill(QColor("#f6f6f6"))
     painter = QPainter(image)
@@ -423,7 +441,7 @@ def _ui_like(width: int, height: int) -> QImage:
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.setPen(QColor("#1e1e1e"))
         for row, size in enumerate((9, 11, 13, 16)):
-            font = QFont()
+            font = QFont() if family is None else QFont(family)
             font.setPixelSize(size)
             # grey anti-aliasing on every OS, as the committed macOS shots have (a platform's
             # subpixel text would add coloured fringes this synthetic image is not about)

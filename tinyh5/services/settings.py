@@ -73,6 +73,7 @@ from tinyh5.services.preferences import (
     PREFETCH_CHOICES,
     budget_bounds,
     cache_dir_problem,
+    is_absolute_path,
     validate_budget,
     validate_prefetch_screens,
 )
@@ -365,7 +366,7 @@ def _export_dir_text(value: object) -> str:
     if not isinstance(value, str):
         raise ValueError(f"invalid export folder {value!r}")
     text = str(value)  # a plain str, also for str subclasses such as numpy.str_
-    if text and ("\0" in text or not os.path.isabs(text)):
+    if text and ("\0" in text or not is_absolute_path(text)):
         raise ValueError(f"invalid export folder {text!r}: not an absolute path")
     return text
 

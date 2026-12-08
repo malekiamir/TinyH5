@@ -64,9 +64,16 @@ BASE: Final = CacheKey(
     dtype="float64",
     shape=(262_144,),
 )
+#: ``BASE.path`` as the key normalises it (``os.path.normpath``: Windows separators there).
+BASE_PATH: Final = "\\data\\run.h5" if sys.platform == "win32" else "/data/run.h5"
 #: ``BASE.name()``, computed independently with ``hashlib`` over strict JSON of the contract's
-#: fields (3.9): a change of the naming scheme orphans every user's cache, so it is pinned.
-BASE_NAME: Final = "342d96720ef07e3c-dfbcc91c68a099bc6bc9b529.pyr"
+#: fields (3.9): a change of the naming scheme orphans every user's cache, so it is pinned. The
+#: path is part of the name, so Windows (``BASE_PATH``) has its own (also seen on its CI runner).
+BASE_NAME: Final = (
+    "dfb85841efac99cf-ffdf1bdc00259010af9598a5.pyr"
+    if sys.platform == "win32"
+    else "342d96720ef07e3c-dfbcc91c68a099bc6bc9b529.pyr"
+)
 PAGE: Final = 64 * KiB
 NOW: Final = time.time()
 
@@ -237,14 +244,14 @@ def test_keys_are_normalised_and_round_trip_through_json_and_pickle() -> None:
     )
     assert key == BASE
     assert hash(key) == hash(BASE)
-    assert key.path == "/data/run.h5"
+    assert key.path == BASE_PATH
     assert key.dtype == "<f8"
     assert type(key.size) is int
     assert type(key.mtime_ns) is int
     assert all(type(s) is int for s in key.shape)
     doc = key.as_json()
     assert doc == {
-        "path": "/data/run.h5",
+        "path": BASE_PATH,
         "size": 123_456,
         "mtime_ns": 1_700_000_000_123_456_789,
         "dataset": "/table",
@@ -657,9 +664,14 @@ def test_files_that_vanish_during_a_listing_are_skipped(
         return contextlib.nullcontext(iter(listed))
 
     monkeypatch.setattr(os, "scandir", scandir)
+    # POSIX stats each entry after the listing: the deleted file is skipped. Windows reads every
+    # entry's size and times with the listing itself (``DirEntry.stat`` makes no system call
+    # there), so the file deleted after it was already measured, as one deleted after its stat.
+    listed = (5 * PAGE, 2) if sys.platform == "win32" else (2 * PAGE, 1)
     with caplog.at_level(logging.WARNING, logger=LOGGER):
-        assert cache.size() == (2 * PAGE, 1)
-        assert cache.clear() == 2 * PAGE
+        assert cache.size() == listed
+        assert not victim.exists()
+        assert cache.clear() == 2 * PAGE  # the vanished file is not counted as freed
     assert not keep.exists()
     assert _warnings(caplog) == []
 
@@ -941,7 +953,13 @@ def test_check_cache_dir_texts_of_5_3(tmp_path: Path) -> None:
     missing = tmp_path / "unmounted" / "volume" / "cache"
     start = _check(missing, create_parents=False)
     assert not start.ok
-    assert start.problem == "TinyH5 cannot write in this folder: No such file or directory."
+    # the operating system's words for the missing parent folder
+    words = (
+        "The system cannot find the path specified"
+        if sys.platform == "win32"
+        else "No such file or directory"
+    )
+    assert start.problem == f"TinyH5 cannot write in this folder: {words}."
     assert not (tmp_path / "unmounted").exists()
     with pytest.raises(ValueError, match="problem"):
         pc.CacheDirCheck("/x", True, "a problem", None, 0)

@@ -43,6 +43,7 @@ from h5py import h5d, h5p, h5s, h5t
 
 from tests import guard
 from tests.conftest import FixtureStore, property_trials
+from tests.core.test_filehandle import CRASHED_SWMR_WRITER
 from tests.timing import limit
 from tinyh5.core import slicer as slicer_module
 from tinyh5.core.budget import READ_SCRATCH, MemoryBudget
@@ -59,16 +60,6 @@ from tinyh5.core.slicer import FillRuns, ReadRequest, Slicer, StorageLayout
 from tinyh5.core.util import MiB, ceil_div
 
 INT64_MAX = 2**63 - 1
-
-#: A writer that turns SWMR writing on and exits without closing: the superblock keeps its
-#: SWMR-write flags, so ``open_file`` opens the file in SWMR read mode (as in test_slicer_m3).
-CRASHED_SWMR_WRITER = """
-import os, sys
-import h5py
-f = h5py.File(sys.argv[1], "a", libver="latest")
-f.swmr_mode = True
-os._exit(0)
-"""
 
 
 # ------------------------------------------------------------------------------- helpers
@@ -975,9 +966,14 @@ def test_changed_deleted_and_closed_files(tmp_path: Path, budget: MemoryBudget) 
                 slicer.fill_runs(handle, "/d", axis=0, index=(0,))
         with open_file(path, budget) as handle:
             assert slicer.fill_runs(handle, "/d", axis=0, index=(0,)) is not None
-            os.remove(path)
-            with pytest.raises(FileGoneError):
-                slicer.fill_runs(handle, "/d", axis=0, index=(0,))
+            if sys.platform == "win32":
+                # Windows refuses to delete a file that is open: it cannot be gone while open
+                with pytest.raises(PermissionError):
+                    os.remove(path)
+            else:
+                os.remove(path)
+                with pytest.raises(FileGoneError):
+                    slicer.fill_runs(handle, "/d", axis=0, index=(0,))
     finally:
         slicer.close()
     with h5py.File(path, "w") as f:

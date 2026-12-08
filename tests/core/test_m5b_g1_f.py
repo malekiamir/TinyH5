@@ -916,7 +916,10 @@ def _p0_canary(path: Path) -> bytes:
     text = str(path)
     assert text.isascii()
     assert "\n" not in text
-    return b"cos\nmakedirs\n(V" + text.encode("raw_unicode_escape") + b"\ntR."
+    # as pickle's protocol 0 writes a V string: a backslash (every separator of a Windows path)
+    # is escaped, else "\U" of "C:\Users" would read as the start of a \UXXXXXXXX escape
+    escaped = text.replace("\\", "\\u005c")
+    return b"cos\nmakedirs\n(V" + escaped.encode("raw_unicode_escape") + b"\ntR."
 
 
 def _canary_file(src: Path, dst: Path, fired: Path, attrs: list[str]) -> list[bytes]:

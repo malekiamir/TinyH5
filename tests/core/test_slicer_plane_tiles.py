@@ -34,8 +34,8 @@ import numpy as np
 import pytest
 
 from tests.conftest import FixtureStore, property_trials
+from tests.core.test_filehandle import CRASHED_SWMR_WRITER
 from tests.core.test_slicer_fill_runs import (
-    CRASHED_SWMR_WRITER,
     guard_unchanged,
     guarded_calls,
     spy_listings,

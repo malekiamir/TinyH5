@@ -30,6 +30,7 @@ from tests.conftest import FixtureStore
 from tests.core import oracles as orc
 from tests.fakes.worker import WORKER_CRASHED, WORKER_RESTARTED, FakeWorker, StepJob
 from tinyh5.core import decimate as d
+from tinyh5.core import pyramidfile
 from tinyh5.core import stats as st
 from tinyh5.core.budget import READ_SCRATCH, MemoryBudget
 from tinyh5.core.errors import FileChangedError
@@ -374,14 +375,17 @@ def test_a_full_disk_aborts_the_writer_and_the_scan_goes_on(
     values = make_sparse(path, "f8", 2.5)
     cache = PlotCache(tmp_path / "pyramids", 64 * MiB, min_free=0)
     ref = ColumnRef("/col")
-    real_pwrite = os.pwrite
+    # the writer's positioned write: os.pwrite, or os.write after an lseek where there is no
+    # os.pwrite (Windows)
+    call = "pwrite" if pyramidfile._HAS_PWRITE else "write"
+    real_write = getattr(os, call)
     calls = {"n": 0}
 
-    def full_disk(fd: int, data: Any, offset: int) -> int:
+    def full_disk(fd: int, data: Any, *offset: int) -> int:
         calls["n"] += 1
         if calls["n"] > 3:
             raise OSError(28, "No space left on device")
-        return real_pwrite(fd, data, offset)
+        return int(real_write(fd, data, *offset))
 
     with open_file(path, slicer.budget) as handle:
         cols = specs_of(handle, slicer, "/col")
@@ -390,7 +394,7 @@ def test_a_full_disk_aborts_the_writer_and_the_scan_goes_on(
         writer = PyramidWriter(
             str(cache.temp_path(key, os.getpid())), SPARSE_N, np.dtype("f8"), (1, 2), key.as_json()
         )
-        monkeypatch.setattr(os, "pwrite", full_disk)
+        monkeypatch.setattr(os, call, full_disk)
         state = ps.plan_scan(slicer, handle, spec, columns=cols, sink=writer)
         failures = 0
         deltas: list[tuple[d.PyramidLevel, ...]] = []

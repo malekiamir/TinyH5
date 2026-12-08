@@ -24,6 +24,7 @@ import pytest
 
 from tests import guard
 from tests.conftest import FixtureStore
+from tests.core.test_filehandle import CRASHED_SWMR_WRITER
 from tests.timing import limit
 from tinyh5.core import slicer as slicer_module
 from tinyh5.core.budget import DECODED_STRINGS, HDF5_CACHES, READ_SCRATCH, MemoryBudget
@@ -380,17 +381,6 @@ def test_fill_rule_needs_an_unallocated_plain_contiguous_dataset(
         assert result.array.tolist() == [3.0] * 5
         assert result.fill_blocks == 0
     swmr_slicer.close()
-
-
-#: A writer that turns SWMR writing on and exits without closing: the superblock keeps its
-#: SWMR-write flags, so ``open_file`` opens the file in SWMR read mode (test_filehandle).
-CRASHED_SWMR_WRITER = """
-import os, sys
-import h5py
-f = h5py.File(sys.argv[1], "a", libver="latest")
-f.swmr_mode = True
-os._exit(0)
-"""
 
 
 def test_fill_rule_skips_a_real_swmr_file(tmp_path: Path, budget: MemoryBudget) -> None:

@@ -228,7 +228,8 @@ class FdSpy:
 
         monkeypatch.setattr(os, "open", spy_open)
         for name in self.NAMES:
-            monkeypatch.setattr(os, name, self._wrap(name, getattr(os, name)))
+            if hasattr(os, name):  # os.pread / os.pwrite do not exist on Windows
+                monkeypatch.setattr(os, name, self._wrap(name, getattr(os, name)))
 
     def _wrap(self, name: str, real: Callable[..., Any]) -> Callable[..., Any]:
         def wrapper(fd: int, *args: Any) -> Any:
@@ -242,7 +243,9 @@ class FdSpy:
 
 
 def _assert_closed(fd: int) -> None:
-    with pytest.raises(OSError, match="Bad file descriptor") as info:
+    # Windows reports a closed descriptor as an invalid handle (WinError 6, errno EBADF)
+    text = "handle is invalid" if sys.platform == "win32" else "Bad file descriptor"
+    with pytest.raises(OSError, match=text) as info:
         os.fstat(fd)
     assert info.value.errno == errno.EBADF
 
@@ -727,8 +730,15 @@ def test_abort_removes_the_temporary_file_and_never_raises(tmp_path: Path) -> No
     writer.touch()  # nothing once aborted
 
     gone = pf.PyramidWriter(str(tmp_path / "b.tmp"), 100, np.dtype(np.float64), [1], KEY)
-    (tmp_path / "b.tmp").unlink()  # removed by someone else
+    if sys.platform == "win32":
+        # Windows refuses to delete a file that is open, so nobody removes it from under the
+        # writer there (after a commit the name is gone too: the "finished" case below)
+        with pytest.raises(PermissionError):
+            (tmp_path / "b.tmp").unlink()
+    else:
+        (tmp_path / "b.tmp").unlink()  # removed by someone else
     gone.abort()
+    assert not (tmp_path / "b.tmp").exists()
 
     finished = pf.PyramidWriter(str(tmp_path / "c.tmp"), 64, np.dtype(np.float64), [1], KEY)
     _build(np.arange(64.0), _rng(2), sinks=[finished])
@@ -763,12 +773,18 @@ def test_reads_and_writes_are_positioned(
     spy = FdSpy(monkeypatch)
     with pf.PyramidReader(str(good_file)) as reader:
         reader.read_level(1, 0, reader.header.levels[0].count)
-    assert spy.calls["pread"] >= 8  # the header, then the 7 arrays
     writer = pf.PyramidWriter(str(tmp_path / "p.tmp"), 640, np.dtype(np.float64), [1], KEY)
     _build(np.arange(640.0), _rng(4), sinks=[writer])
     writer.finish(_stats(np.arange(640.0)), MONOTONIC)
-    assert spy.calls["pwrite"] >= 9  # two headers and the 7 arrays
-    assert spy.calls["read"] == spy.calls["write"] == spy.calls["lseek"] == 0
+    if pf._HAS_PREAD and pf._HAS_PWRITE:
+        assert spy.calls["pread"] >= 8  # the header, then the 7 arrays
+        assert spy.calls["pwrite"] >= 9  # two headers and the 7 arrays
+        assert spy.calls["read"] == spy.calls["write"] == spy.calls["lseek"] == 0
+    else:  # Windows: every read and write is positioned by an lseek just before it
+        assert spy.calls["read"] >= 8
+        assert spy.calls["write"] >= 9
+        assert spy.calls["lseek"] == spy.calls["read"] + spy.calls["write"]
+        assert spy.calls["pread"] == spy.calls["pwrite"] == 0
 
 
 def _control_bytes_column() -> tuple[Array, Array]:
@@ -816,27 +832,32 @@ def test_the_lseek_fallback_gives_the_same_bytes(
     assert spy.calls["pread"] == spy.calls["pwrite"] == 0
 
 
+@pytest.mark.parametrize("fallback", [False, True], ids=["native", "lseek-fallback"])
 def test_enospc_from_a_positioned_write_propagates_and_abort_cleans_up(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback: bool
 ) -> None:
+    if fallback:
+        monkeypatch.setattr(pf, "_HAS_PWRITE", False)
+    # the call that writes: os.pwrite, or os.write after an lseek where there is none (Windows)
+    call = "pwrite" if pf._HAS_PWRITE else "write"
     tmp = tmp_path / "full.tmp"
     writer = pf.PyramidWriter(str(tmp), 100_000, np.dtype(np.float64), [1, 2], KEY)
-    real = os.pwrite
+    real = getattr(os, call)
 
-    def full(fd: int, data: Any, offset: int) -> int:
+    def full(fd: int, data: Any, *offset: int) -> int:
         raise OSError(errno.ENOSPC, "No space left on device")
 
-    monkeypatch.setattr(os, "pwrite", full)
+    monkeypatch.setattr(os, call, full)
     with pytest.raises(OSError, match="No space") as info:
         _build(np.arange(100_000.0), _rng(6), sinks=[writer])
     assert info.value.errno == errno.ENOSPC
     writer.abort()
     assert not tmp.exists()
 
-    monkeypatch.setattr(os, "pwrite", real)
+    monkeypatch.setattr(os, call, real)
     late = pf.PyramidWriter(str(tmp_path / "late.tmp"), 640, np.dtype(np.float64), [1], KEY)
     _build(np.arange(640.0), _rng(7), sinks=[late])
-    monkeypatch.setattr(os, "pwrite", full)
+    monkeypatch.setattr(os, call, full)
     with pytest.raises(OSError, match="No space"):
         late.finish(_stats(np.arange(640.0)), MONOTONIC)
     late.abort()
@@ -934,10 +955,17 @@ def test_touch_marks_the_file_live(tmp_path: Path) -> None:
     os.utime(tmp, (1_000_000, 1_000_000))
     writer.touch()
     assert time.time() - tmp.stat().st_mtime < 60
-    tmp.unlink()
-    with pytest.raises(FileNotFoundError):
+    if sys.platform == "win32":
+        # Windows refuses to delete a file that is open: it cannot vanish from under the writer
+        with pytest.raises(PermissionError):
+            tmp.unlink()
         writer.touch()
+    else:
+        tmp.unlink()
+        with pytest.raises(FileNotFoundError):
+            writer.touch()
     writer.abort()
+    assert not tmp.exists()
 
 
 def test_a_dropped_writer_removes_its_file_and_a_dropped_reader_closes(tmp_path: Path) -> None:

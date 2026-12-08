@@ -5,7 +5,9 @@ M3 worker operations (contract 3.5) and injects their failures."""
 from __future__ import annotations
 
 import dataclasses
+import os
 import pickle
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -1589,13 +1591,25 @@ def test_a_file_changed_or_deleted_on_disk_fails_the_request(
     rec = Recorder(grid)
     opened = _open(grid, rec, 7, "/dtypes/int32")
     request = _request(opened, _viewport(opened))
-    with copy.open("ab") as f:
-        f.write(b"\0" * 16)
+    if sys.platform == "win32":
+        # HDF5's lock is mandatory on Windows: no other program can write the open file, but
+        # one can still set its time
+        with pytest.raises(PermissionError), copy.open("ab") as f:
+            f.write(b"\0" * 16)
+        mtime_ns = copy.stat().st_mtime_ns
+        os.utime(copy, ns=(mtime_ns, mtime_ns + 5_000_000_000))
+    else:
+        with copy.open("ab") as f:
+            f.write(b"\0" * 16)
     rec.clear()
     grid.request_tiles(request, priority=Priority.VISIBLE, key=VIS)
     failed = rec.last("failed")
     assert (failed.op, failed.error.kind) == ("tiles", "FileChangedError")
     assert not rec.of("tilesReady")
-    copy.unlink()
-    grid.request_tiles(request, priority=Priority.VISIBLE, key=VIS)
-    assert rec.last("failed").error.kind == "FileGoneError"
+    if sys.platform == "win32":  # nor can it delete the open file: it cannot be gone
+        with pytest.raises(PermissionError):
+            copy.unlink()
+    else:
+        copy.unlink()
+        grid.request_tiles(request, priority=Priority.VISIBLE, key=VIS)
+        assert rec.last("failed").error.kind == "FileGoneError"

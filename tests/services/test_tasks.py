@@ -54,9 +54,14 @@ def test_quick_task_never_shows(qtbot: QtBot) -> None:
     task_id = registry.add("quick", None, show_after_ms=100)
     registry.finish(task_id)
     assert len(registry) == 0
+    assert changed.n == 0  # it was never listed: no visible change
     other = registry.add("slow", None, show_after_ms=150)
-    qtbot.waitUntil(lambda: bool(registry.tasks()), timeout=10_000)
-    assert changed.n >= 1
+    # Wait for the reveal's signal, not for tasks() to list the task: where time.monotonic ticks
+    # in 15.6 ms steps (Windows, Python 3.12) the clock can pass the task's show time a few ms
+    # before the reveal timer, which found it not yet due, fires again.
+    with qtbot.waitSignal(registry.changed, timeout=10_000):
+        pass
+    assert changed.n == 1  # the slow task's reveal is the only change
     assert [t.task_id for t in registry.tasks()] == [other]
 
 

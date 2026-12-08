@@ -219,6 +219,12 @@ def read_in_subprocess(path: Path) -> dict[str, Any]:
     return result
 
 
+def ini_text(value: str) -> str:
+    """``value`` as QSettings' INI format writes it to the file: a backslash (every separator of
+    a Windows path) is escaped as two; reading gives the plain value back."""
+    return value.replace("\\", "\\\\")
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(tmp_path / "settings.ini")
@@ -994,7 +1000,7 @@ def test_plot_keys_are_stored_as_plain_values(tmp_path: Path) -> None:
         "grid_lines=false",
         "legend=false",
         "data_below=true",
-        f"export_dir={folder}",
+        f"export_dir={ini_text(str(folder))}",
         "cache_cap_bytes=5368709120",
         "series_panel_width=300",
         "series_panel_collapsed=true",
@@ -1445,7 +1451,7 @@ def test_m5a_keys_are_stored_as_plain_values(tmp_path: Path) -> None:
         "stats_pane=true",
         "stats_sizes=700, 200",
         "[export]",
-        f"dir={folder}",
+        f"dir={ini_text(str(folder))}",
         "format=npy",
         "row_numbers=false",
         "header=false",
@@ -1635,8 +1641,8 @@ def test_data_export_dir_is_its_own_existing_folder(tmp_path: Path) -> None:
     got = read_in_subprocess(ini)
     assert (got["data_export_dir"], got["export_dir"]) == (str(data_folder), str(png_folder))
     lines = ini.read_text("utf-8").splitlines()
-    assert f"dir={data_folder}" in lines
-    assert f"export_dir={png_folder}" in lines
+    assert f"dir={ini_text(str(data_folder))}" in lines
+    assert f"export_dir={ini_text(str(png_folder))}" in lines
     data_folder.rmdir()  # gone since it was chosen
     assert (s.data_export_dir(), s.export_dir()) == ("", str(png_folder))
     data_folder.write_text("now a file", encoding="utf-8")
@@ -1814,7 +1820,7 @@ def test_m5b_keys_are_stored_as_plain_values(tmp_path: Path) -> None:
         "[memory]",
         "budget_bytes=536870912",
         "[cache]",
-        f"dir={folder}",
+        f"dir={ini_text(str(folder))}",
         "[grid]",
         "prefetch_screens=4",
         "[search]",

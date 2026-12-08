@@ -49,6 +49,7 @@ from tinyh5.core.filehandle import (
     NO_RDCC,
     NOTICE_NO_LOCKING,
     NOTICE_SWMR,
+    NOTICE_SWMR_NO_LOCKING,
     RDCC_ENTRY_OVERHEAD,
     RDCC_SLOT_BYTES,
     SB_FLAG_SWMR_WRITE,
@@ -208,10 +209,48 @@ def lock_error() -> BlockingIOError:
     return BlockingIOError(errno.EAGAIN, LOCK_MSG)
 
 
-# Child process that holds a file open for writing. Modes: "hold" (plain "a"), "swmr" (libver
-# latest + swmr_mode; "append" adds 10 rows to /data), and "*-crash" (exit without closing).
-WRITER = """
+#: Child-script lines defining ``crash()``: the process ends as a crash ends it, without
+#: closing its HDF5 files (exit code 0). On Windows ``os._exit`` goes through ``ExitProcess``,
+#: which still runs the HDF5 DLL's ``atexit`` handler (``H5_term_library`` closes the file and
+#: clears its superblock flags: the CI's Windows runner read flags 0 after such an exit), so
+#: the process terminates itself there instead.
+CRASH = """
 import os, sys
+
+def crash():
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
+        kernel32.TerminateProcess(kernel32.GetCurrentProcess(), 0)
+    os._exit(0)
+"""
+
+#: A writer that turns SWMR writing on and crashes: the superblock keeps its SWMR-write flags,
+#: so ``open_file`` opens the file in SWMR read mode (test_slicer_m3, test_slicer_fill_runs).
+CRASHED_SWMR_WRITER = (
+    CRASH
+    + """
+import h5py
+f = h5py.File(sys.argv[1], "a", libver="latest")
+f.swmr_mode = True
+crash()
+"""
+)
+
+#: How an SWMR read opens, as ``h5py.File``'s ``(swmr, locking)``: with HDF5's locking, except
+#: on Windows, where a reader's lock is mandatory and would fail the writer's appends
+#: (``filehandle._attempt_plan``).
+SWMR_MODE = (True, not WINDOWS)
+SWMR_NOTICE = NOTICE_SWMR_NO_LOCKING if WINDOWS else NOTICE_SWMR
+
+# Child process that holds a file open for writing. Modes: "hold" (plain "a"), "swmr" (libver
+# latest + swmr_mode; "append" adds 10 rows to /data), and "*-crash" (crash without closing).
+WRITER = (
+    CRASH
+    + """
 import h5py
 import numpy as np
 
@@ -222,7 +261,7 @@ if swmr:
     f.swmr_mode = True
 print("ready", flush=True)
 if mode.endswith("crash"):
-    os._exit(0)
+    crash()
 d = f["data"]
 for line in sys.stdin:
     cmd = line.strip()
@@ -238,6 +277,7 @@ for line in sys.stdin:
 f.close()
 print("closed", flush=True)
 """
+)
 
 
 class Writer:
@@ -699,31 +739,66 @@ def test_lock_error_retries_without_locking(
         assert not handle.is_swmr
 
 
+def plan_on(monkeypatch: pytest.MonkeyPatch, platform: str) -> None:
+    """Open files with the attempt plan of ``platform`` (``"win32"`` or any other)."""
+    real = fh_mod._attempt_plan
+    monkeypatch.setattr(
+        fh_mod, "_attempt_plan", lambda version, flags: real(version, flags, platform)
+    )
+
+
+@pytest.mark.parametrize("platform", ["posix", "win32"])
+def test_attempt_plans(platform: str) -> None:
+    """SWMR attempts lock first, then not; on Windows they never lock (HDF5's lock is
+    mandatory there and would fail the writer's writes)."""
+    swmr_locked = (True, platform != "win32")
+
+    def plan(version: int | None, flags: int) -> list[tuple[bool, bool]]:
+        return [(a.swmr, a.locking) for a in fh_mod._attempt_plan(version, flags, platform)]
+
+    flagged = [swmr_locked, (True, False), (False, True), (False, False)]
+    general = [(False, True), swmr_locked, (False, False), (True, False)]
+    assert plan(3, SB_FLAG_WRITE | SB_FLAG_SWMR_WRITE) == list(dict.fromkeys(flagged))
+    assert plan(3, 0) == plan(3, SB_FLAG_WRITE) == list(dict.fromkeys(general))
+    assert plan(2, SB_FLAG_WRITE | SB_FLAG_SWMR_WRITE) == [(False, True), (False, False)]
+    assert plan(0, 0) == plan(None, 0) == [(False, True), (False, False)]
+
+
+@pytest.mark.parametrize("platform", ["posix", "win32"])
 def test_lock_error_on_superblock_v3_tries_swmr_first(
-    tmp_path: Path, budget: MemoryBudget, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, budget: MemoryBudget, monkeypatch: pytest.MonkeyPatch, platform: str
 ) -> None:
+    plan_on(monkeypatch, platform)
+    locks = platform != "win32"
     path = make_h5(tmp_path / "v3.h5", libver="latest")
     fake = FakeFile([lock_error()])
     monkeypatch.setattr(h5py, "File", fake)
     with open_file(path, budget) as handle:
-        assert fake.modes() == [(False, True), (True, True)]
+        assert fake.modes() == [(False, True), (True, locks)]
         assert fake.calls[1]["swmr"] is True
         assert handle.is_swmr
         assert handle.swmr_capable
-        assert handle.notice == NOTICE_SWMR
+        assert handle.locking is locks
+        assert handle.notice == (NOTICE_SWMR if locks else NOTICE_SWMR_NO_LOCKING)
 
 
+@pytest.mark.parametrize("platform", ["posix", "win32"])
 def test_persistent_lock_gives_file_open_error(
-    tmp_path: Path, budget: MemoryBudget, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, budget: MemoryBudget, monkeypatch: pytest.MonkeyPatch, platform: str
 ) -> None:
+    plan_on(monkeypatch, platform)
     path = make_h5(tmp_path / "v3.h5", libver="latest")
-    errors: list[Exception] = [lock_error(), lock_error()]
-    errors += [OSError(FLAG_MSG), OSError(SWMR_FLAG_MSG)]
+    if platform == "win32":  # the SWMR attempt does not lock: it meets the write flag
+        errors: list[Exception] = [lock_error(), OSError(SWMR_FLAG_MSG), OSError(FLAG_MSG)]
+        modes = [(False, True), (True, False), (False, False)]
+    else:
+        errors = [lock_error(), lock_error(), OSError(FLAG_MSG), OSError(SWMR_FLAG_MSG)]
+        modes = [(False, True), (True, True), (False, False), (True, False)]
     fake = FakeFile(errors)
     monkeypatch.setattr(h5py, "File", fake)
     with pytest.raises(FileOpenError) as info:
         open_file(path, budget)
-    assert fake.modes() == [(False, True), (True, True), (False, False), (True, False)]
+    assert fake.modes() == modes
     err = info.value
     assert err.errno == errno.EAGAIN
     assert "open for writing" in str(err)
@@ -878,10 +953,11 @@ def test_real_swmr_writer_and_refresh(
     monkeypatch.setattr(h5py, "File", spy)
     guard.reset_read_counts()
     with open_file(path, budget) as handle:
-        assert spy.modes() == [(True, True)]  # chosen from the superblock: no failed attempt
+        assert spy.modes() == [SWMR_MODE]  # chosen from the superblock: no failed attempt
         assert handle.is_swmr
         assert handle.swmr_capable
-        assert handle.notice == NOTICE_SWMR
+        assert handle.locking is SWMR_MODE[1]
+        assert handle.notice == SWMR_NOTICE
         assert handle.h5()["data"].shape == (10,)
         assert handle.dataset_for_read("data").shape == (10,)
         refreshed: list[FileKey] = []
@@ -894,11 +970,11 @@ def test_real_swmr_writer_and_refresh(
         assert handle.h5()["data"].shape == (10,)
         assert handle.dataset_for_read("data").shape == (10,)
         handle.refresh()
-        assert spy.modes() == [(True, True), (True, True)]
+        assert spy.modes() == [SWMR_MODE, SWMR_MODE]
         assert handle.generation == 1
         assert refreshed == [old_key]
         assert handle.is_swmr
-        assert handle.notice == NOTICE_SWMR
+        assert handle.notice == SWMR_NOTICE
         assert handle.h5()["data"].shape == (20,)
         dataset = handle.dataset_for_read("data")
         assert dataset.shape == (20,)
@@ -947,9 +1023,9 @@ def test_crashed_swmr_writer_opens_directly_in_swmr_mode(
     spy = FakeFile([])
     monkeypatch.setattr(h5py, "File", spy)
     with open_file(path, budget) as handle:
-        assert spy.modes() == [(True, True)]
+        assert spy.modes() == [SWMR_MODE]
         assert handle.is_swmr
-        assert handle.notice == NOTICE_SWMR
+        assert handle.notice == SWMR_NOTICE
         assert handle.h5()["data"].shape == (10,)
 
 
@@ -966,9 +1042,9 @@ def test_swmr_flags_are_read_after_a_user_block(
     spy = FakeFile([])
     monkeypatch.setattr(h5py, "File", spy)
     with open_file(path, budget) as handle:
-        assert spy.modes() == [(True, True)]
+        assert spy.modes() == [SWMR_MODE]
         assert (handle.userblock, handle.is_swmr, handle.swmr_capable) == (512, True, True)
-        assert handle.notice == NOTICE_SWMR
+        assert handle.notice == SWMR_NOTICE
         assert handle.h5()["data"].shape == (10,)
 
 

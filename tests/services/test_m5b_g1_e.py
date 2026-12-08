@@ -21,6 +21,7 @@ its contents. Positive controls (absolute folders) prove the matrix is not vacuo
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -48,8 +49,13 @@ from tinyh5.services.tasks import TaskRegistry
 #: The exact 5.3 text (rule 39): both checks must give it for the three cases.
 TEXT = "Enter an absolute folder path."
 
+#: Paths that only look absolute: on Windows from the current drive (``\\``, ``/``) or in a
+#: drive's current folder (``C:x``); elsewhere a Windows drive path (``C:\\``).
+LOOKS_ABSOLUTE: tuple[str, ...] = (
+    ("\\cache", "/cache", "C:cache") if sys.platform == "win32" else ("C:\\cache",)
+)
 #: The three cases of gate 1 (e), each in several spellings. A path that only looks absolute
-#: on another platform (``C:\\``) or after shell expansion (``~``) is relative here; a leading
+#: (:data:`LOOKS_ABSOLUTE`) or does after shell expansion (``~``) is relative here; a leading
 #: blank makes a path relative too.
 EMPTY: tuple[str, ...] = ("",)
 RELATIVE: tuple[str, ...] = (
@@ -63,7 +69,7 @@ RELATIVE: tuple[str, ...] = (
     "~/cache",
     " /leading-blank",
     "\t/leading-tab",
-    "C:\\cache",
+    *LOOKS_ABSOLUTE,
     "Grüße/キャッシュ",
     "rel\udcffundecodable",
     "x" * 5_000,

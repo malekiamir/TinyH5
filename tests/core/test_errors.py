@@ -694,8 +694,12 @@ def test_unregistered_filter_with_plugin_settings(
     """HDF5 reads its plugin settings at start-up, so each variant runs in a child process."""
     empty_plugin_dir = tmp_path / "plugins"
     empty_plugin_dir.mkdir()
+    # HDF5's Windows search lists "<folder>\*.dll" (FindFirstFileA), which fails on a folder
+    # without a DLL and reports "can't open directory"; POSIX reads the folder and reports
+    # "can't find plugin". Both are missing-filter texts (errors._MISSING_FILTER_MARKERS).
+    empty_folder = "can't open directory" if sys.platform == "win32" else "can't find plugin"
     variants = {
-        "can't find plugin": {"HDF5_PLUGIN_PATH": str(empty_plugin_dir)},
+        empty_folder: {"HDF5_PLUGIN_PATH": str(empty_plugin_dir)},
         "filter plugins disabled": {"HDF5_PLUGIN_PRELOAD": "::"},
     }
     for observed, extra_env in variants.items():

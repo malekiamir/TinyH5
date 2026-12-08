@@ -44,6 +44,7 @@ I/O thread looks up, decides and clears, the worker commits and evicts.
 
 from __future__ import annotations
 
+import errno
 import functools
 import hashlib
 import json
@@ -660,8 +661,13 @@ def check_cache_dir(
         return answer(real, False, CACHE_FILE_TEXT, None, 0)
     try:
         Path(real).mkdir(parents=create_parents, exist_ok=True)
-    except FileExistsError:  # a file appeared under that name meanwhile
-        return answer(real, False, CACHE_FILE_TEXT, None, 0)
+    except FileExistsError:
+        if os.path.lexists(real):  # a file appeared under that name meanwhile
+            return answer(real, False, CACHE_FILE_TEXT, None, 0)
+        # one of its parents is a file: POSIX's mkdir says ENOTDIR, Windows' fails to make that
+        # parent (it exists), so both give POSIX's words
+        not_a_folder = NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR))
+        return answer(real, False, _write_problem(not_a_folder), None, 0)
     except OSError as exc:
         return answer(real, False, _write_problem(exc), None, 0)
     try:

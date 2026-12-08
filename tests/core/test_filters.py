@@ -235,7 +235,10 @@ def test_hint_leaves_out_folders_that_do_not_exist(
     monkeypatch.setattr(filters, "h5pl", SimpleNamespace(size=lambda: 2, get=folders.__getitem__))
     hint = install_hint(32767, "x")
     assert hint == f"{generic_hint(32767, 'x')} Current plugin search path: {tmp_path}."
-    assert "runner" not in hint
+    # the build machine's folder is left out (the temporary folder itself may contain "runner",
+    # as on a CI runner, so the check names the folder, not a word in it)
+    assert os.fsdecode(ci_folder) not in hint
+    assert "h5py/cache/hdf5" not in hint
     gone: list[bytes | str] = [ci_folder, str(tmp_path / "missing")]
     monkeypatch.setattr(filters, "h5pl", SimpleNamespace(size=lambda: 2, get=gone.__getitem__))
     assert install_hint(32767, "x") == f"{generic_hint(32767, 'x')} {NO_FOLDER}"

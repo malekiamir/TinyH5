@@ -28,7 +28,8 @@ Sizes are shown with :func:`mb_text` (``core.util.fmt_bytes``: binary multiples 
 from __future__ import annotations
 
 import operator
-import os
+import posixpath
+import sys
 from fractions import Fraction
 from typing import Final, SupportsIndex
 
@@ -58,6 +59,7 @@ __all__ = [
     "budget_bounds",
     "budget_warning",
     "cache_dir_problem",
+    "is_absolute_path",
     "mb_text",
     "validate_budget",
     "validate_cache_cap",
@@ -201,15 +203,29 @@ def validate_prefetch_screens(n: int) -> int:
     return value
 
 
+def is_absolute_path(text: str, platform: str = sys.platform) -> bool:
+    r"""Whether ``text`` names its file or folder whatever the working folder is: on Windows
+    (``platform == "win32"``) a path with a drive and a root (``C:\x``, ``C:/x``) or a UNC or
+    device path (``\\server\share\x``, ``\\?\C:\x``); elsewhere a path from ``/``. On
+    Windows ``\x`` (a folder of the current drive) and ``C:x`` (in drive C's current folder) are
+    relative, as ``pathlib`` and Python 3.13's ``ntpath.isabs`` judge them (3.12's accepts
+    ``\x``). Text only: no file-system call."""
+    if platform != "win32":
+        return posixpath.isabs(text)
+    head = text[:3].replace("/", "\\")
+    return head.startswith(":\\", 1) or head.startswith("\\\\")
+
+
 def cache_dir_problem(path: str) -> str | None:
     """Why ``path`` cannot be a cache folder, judged on its text alone (no file-system call, so
-    any thread may ask): 5.3's "Enter an absolute folder path." for an empty or relative path,
-    one holding a NUL character, or a value that is not a string; ``None`` when the text is an
-    absolute path (whether that folder can be created and written is the I/O thread's check,
-    ``plot_cache.check_cache_dir``, which gives the same text for the same three cases)."""
+    any thread may ask): 5.3's "Enter an absolute folder path." for an empty or relative path
+    (:func:`is_absolute_path`), one holding a NUL character, or a value that is not a string;
+    ``None`` when the text is an absolute path (whether that folder can be created and written
+    is the I/O thread's check, ``plot_cache.check_cache_dir``, which gives the same text for the
+    same three cases)."""
     text: object = path  # a caller may hand anything (a stored value, a widget's text)
     if not isinstance(text, str) or not text or "\0" in text:
         return ABSOLUTE_FOLDER_TEXT
-    if not os.path.isabs(text):
+    if not is_absolute_path(text):
         return ABSOLUTE_FOLDER_TEXT
     return None

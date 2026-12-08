@@ -2625,7 +2625,7 @@ def write_section(doc: Path, section: str) -> None:
         head, tail = text[:at].rstrip("\n"), text[at:]
         text = head + "\n\n" + block + "\n" + ("\n" + tail if tail else "")
     doc.parent.mkdir(parents=True, exist_ok=True)
-    doc.write_text(text, encoding="utf-8")
+    doc.write_text(text, encoding="utf-8", newline="\n")  # LF on every platform
 
 
 def main(argv: Sequence[str] | None = None) -> int:

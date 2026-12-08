@@ -25,6 +25,12 @@ Facts measured on HDF5 2.0.0 (h5py 3.16, macOS arm64) that shape this module
   with or without locking. A crashed SWMR writer leaves 0x05 behind and ``swmr=True`` still
   opens the file. The flags are therefore read before opening, and such files open directly in
   SWMR mode.
+* On Windows HDF5 locks with ``LockFileEx`` over the whole file, and Windows byte-range locks
+  are mandatory: while a reader holds its shared lock every write of another process fails
+  (the SWMR writer of ``tests/core/test_filehandle.py`` died at its first append on the CI's
+  Windows runner, and a plain append to an open file raised ``PermissionError``). An SWMR read
+  therefore never uses HDF5's locking on Windows (:func:`_attempt_plan`); it would stop the
+  very writer it is meant to follow.
 * In SWMR-read mode an object whose header is already in the metadata cache (opened before,
   even if closed since) keeps reporting its old extent after the writer appends; only objects
   opened for the first time see the new one. ``DatasetID.refresh()`` updates one dataset but
@@ -1264,20 +1270,29 @@ class _Attempt:
         return None if self.locking else NOTICE_NO_LOCKING
 
 
-def _attempt_plan(version: int | None, flags: int) -> list[_Attempt]:
-    """Open attempts in order; each later one runs only after a lock or write-flag error."""
+def _attempt_plan(version: int | None, flags: int, platform: str = sys.platform) -> list[_Attempt]:
+    """Open attempts in order; each later one runs only after a lock or write-flag error.
+
+    SWMR attempts use HDF5's locking first, then not; on Windows (``platform == "win32"``)
+    they never lock, because a reader's mandatory lock there makes the writer's writes fail
+    (module docstring)."""
     swmr_capable = version is not None and version >= 3
+    swmr_locked = _Attempt(swmr=True, locking=platform != "win32")
+    swmr_unlocked = _Attempt(swmr=True, locking=False)
     plan: list[_Attempt] = []
     if swmr_capable and flags & SB_FLAG_SWMR_WRITE:
-        plan += [_Attempt(swmr=True, locking=True), _Attempt(swmr=True, locking=False)]
+        plan += [swmr_locked, swmr_unlocked]
     general = [_Attempt(swmr=False, locking=True)]
     if swmr_capable:
-        general.append(_Attempt(swmr=True, locking=True))
+        general.append(swmr_locked)
     general.append(_Attempt(swmr=False, locking=False))
     if swmr_capable:
-        general.append(_Attempt(swmr=True, locking=False))
-    plan += [attempt for attempt in general if attempt not in plan]
-    return plan
+        general.append(swmr_unlocked)
+    deduplicated: list[_Attempt] = []
+    for attempt in plan + general:
+        if attempt not in deduplicated:
+            deduplicated.append(attempt)
+    return deduplicated
 
 
 def _is_lock_error(exc: BaseException) -> bool:
@@ -1486,8 +1501,8 @@ class LocalH5File(FileHandle):
     @property
     def locking(self) -> bool:
         """Whether the open used HDF5's file locking: ``False`` when another program's lock
-        made it retry with ``locking=False`` (see :attr:`notice`). ``True`` before the first
-        open."""
+        made it retry with ``locking=False`` (see :attr:`notice`), and for every SWMR read on
+        Windows (:func:`_attempt_plan`). ``True`` before the first open."""
         return self._locking
 
     def metadata_cache_status(self) -> MdcStatus:

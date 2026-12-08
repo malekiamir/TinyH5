@@ -52,6 +52,7 @@ from tests.fakes import worker as fake_worker
 from tests.services.plain import assert_plain
 from tests.timing import limit
 from tinyh5.core import decimate as dm
+from tinyh5.core import pyramidfile
 from tinyh5.core.budget import (
     DECODED_STRINGS,
     HDF5_CACHES,
@@ -1955,16 +1956,19 @@ def test_a_full_disk_finishes_the_scan_without_its_cache_file(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     path, values = column
-    real = os.pwrite
+    # the cache writer's positioned write: os.pwrite, or os.write after an lseek where there is
+    # no os.pwrite (Windows; nothing else in the worker calls os.write)
+    call = "pwrite" if pyramidfile._HAS_PWRITE else "write"
+    real = getattr(os, call)
     calls = {"n": 0}
 
-    def full_disk(fd: int, data: Any, offset: int) -> int:
+    def full_disk(fd: int, data: Any, *offset: int) -> int:
         calls["n"] += 1
         if calls["n"] > 2:
             raise OSError(errno.ENOSPC, "No space left on device")
-        return real(fd, data, offset)
+        return int(real(fd, data, *offset))
 
-    monkeypatch.setattr(os, "pwrite", full_disk)
+    monkeypatch.setattr(os, call, full_disk)
     h = Harness()
     try:
         warnings = _cache_failure_case(h, path, values, tmp_path / "pyramids", caplog)

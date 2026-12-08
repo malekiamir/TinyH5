@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,8 @@ from tinyh5.core.nodeinfo import child_entries, inspect_node
 from tinyh5.core.refs import LOCATE_CANCEL_EVERY, RefCell, locate_addresses, resolve_refs
 from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.core.util import MiB
+
+WINDOWS = sys.platform == "win32"
 
 #: Links under zoo.h5's root (H5Lvisit counts every link once, groups visited once); Milestone
 #: 5b's /netcdf_dsg added 7 (the group and its six datasets); x86_64 Linux adds /dtypes/longdouble.
@@ -282,11 +285,19 @@ def test_gone_changed_and_closed_files_raise(
             addr = int(h5py.h5o.get_info(f.id, b"/groups/empty").addr)
         with open_file(copy, budget) as handle:
             values = read_values(slicer, handle, "/dtypes/obj_refs")
-            _break_header(copy, addr)  # another program writes the file meanwhile
+            if WINDOWS:  # HDF5's lock is mandatory there: no other program writes the open file
+                with pytest.raises(PermissionError):
+                    _break_header(copy, addr)
+            else:
+                _break_header(copy, addr)  # another program writes the file meanwhile
             if case == "gone":
-                os.replace(copy, tmp_path / "elsewhere.h5")
-                with pytest.raises(FileGoneError):
-                    resolve_refs(handle, values)
+                if WINDOWS:  # nor can it rename (or delete) the open file: it cannot be gone
+                    with pytest.raises(PermissionError):
+                        os.replace(copy, tmp_path / "elsewhere.h5")
+                else:
+                    os.replace(copy, tmp_path / "elsewhere.h5")
+                    with pytest.raises(FileGoneError):
+                        resolve_refs(handle, values)
             else:
                 os.utime(copy, ns=(1, 1))
                 with pytest.raises(FileChangedError):

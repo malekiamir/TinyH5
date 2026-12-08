@@ -317,7 +317,9 @@ _FILTER_NAME_RE = re.compile(r"required filter '([^']*)'", re.IGNORECASE)
 _MISSING_FILTER_MARKERS = (
     "required filter",  # "required filter 'x' is not registered" / "required filter 7 ..."
     "filter plugins disabled",  # HDF5_PLUGIN_PRELOAD="::"
-    "can't open directory",  # the plugin folder does not exist (h5py wheels: a CI build path)
+    # the plugin folder does not exist (h5py wheels: a CI build path); on Windows also a folder
+    # that holds no .dll (HDF5 lists "<folder>\*.dll" there)
+    "can't open directory",
     "can't find plugin",  # HDF5_PLUGIN_PATH was searched without finding the filter
     "requested filter is not available",
 )
