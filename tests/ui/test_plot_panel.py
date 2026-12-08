@@ -22,9 +22,7 @@ from __future__ import annotations
 import gc
 import json
 import logging
-import os
 import re
-import signal
 import statistics
 import subprocess
 import sys
@@ -46,7 +44,7 @@ from pytestqt.qtbot import QtBot
 from tests.conftest import FixtureStore
 from tests.timing import ui_limit
 from tests.ui import plotdriver
-from tests.ui.conftest import IconsTheme
+from tests.ui.conftest import IconsTheme, kill_now
 from tinyh5.core.budget import DECODED_STRINGS, PLOT_BUFFERS, READ_SCRATCH, MemoryBudget
 from tinyh5.core.decimate import Selector
 from tinyh5.core.util import GiB, MiB
@@ -441,7 +439,7 @@ def test_a_worker_killed_during_the_series_1e9_scan(
 
     def kill_once(update: Any) -> None:
         if not killed and update.coarse is not None:
-            os.kill(pid, signal.SIGKILL)
+            kill_now(pid)
             killed.append(pid)
 
     rig.plots.updated.connect(kill_once)

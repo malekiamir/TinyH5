@@ -30,7 +30,6 @@ import gc
 import json
 import logging
 import os
-import signal
 import statistics
 import sys
 import time
@@ -53,6 +52,7 @@ from tests.conftest import FixtureStore
 from tests.core import oracles
 from tests.timing import ui_limit
 from tests.ui import plotdriver
+from tests.ui.conftest import kill_now
 from tests.ui.test_plot_controller import check_levels, record, spec
 from tinyh5.core import decimate as dec
 from tinyh5.core.budget import (
@@ -480,7 +480,7 @@ def test_a_worker_killed_mid_scan_gives_the_crash_notice_and_retry_completes(
     r.c.open(fid, "/col", spec(ColumnRef("/col")))
     r.wait(lambda: any(u.partial is not None for u in r.updates))
     assert not r.results()
-    os.kill(pid, signal.SIGKILL)
+    kill_now(pid)
     r.wait(lambda: r.ev.notice(NOTICE_WORKER_CRASHED) is not None)
     assert any(f.op == "scan" for f in r.failures)
     assert r.c.approximate

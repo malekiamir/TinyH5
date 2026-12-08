@@ -71,6 +71,7 @@ from tests.conftest import (
     _set_environ,
 )
 from tests.timing import limit
+from tests.ui.conftest import process_alive
 from tinyh5 import __version__
 from tinyh5.app import (
     LOG_BACKUPS,
@@ -1505,25 +1506,11 @@ def test_build_services_plots_and_shuts_down_while_a_worker_scan_runs(
     with qtbot.waitSignal(tick.timeout, timeout=10_000):  # queued deliveries get their pass
         tick.start(100)
     assert after == []  # nothing emitted after the shutdown
-    qtbot.waitUntil(lambda: not _alive(pid), timeout=10_000)
+    qtbot.waitUntil(lambda: not process_alive(pid), timeout=10_000)
     controller.close()
     assert budget.used(PLOT_BUFFERS) == 0, budget.snapshot()
     assert budget.used(READ_SCRATCH) == 0, budget.snapshot()
     holder.deleteLater()
-
-
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    try:  # a zombie child of this process: reap it
-        done, _status = os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        return False
-    return done == 0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -1677,7 +1664,7 @@ def test_shutdown_while_an_export_and_an_overview_run(  # noqa: PLR0917  (fixtur
         tick.start(100)
     assert after == []
     assert len(services.tasks) == 0
-    qtbot.waitUntil(lambda: not _alive(pid), timeout=10_000)
+    qtbot.waitUntil(lambda: not process_alive(pid), timeout=10_000)
     qtbot.waitUntil(lambda: not os.path.exists(spec.part_path), timeout=10_000)
     assert sorted(p.name for p in out.iterdir()) == []
     assert budget.used(PLOT_BUFFERS) == 0, budget.snapshot()

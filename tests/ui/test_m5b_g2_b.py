@@ -30,9 +30,7 @@ measured numbers are printed and attached to the JUnit report.
 from __future__ import annotations
 
 import itertools
-import os
 import shutil
-import signal
 import statistics
 import sys
 import time
@@ -52,6 +50,7 @@ from pytestqt.qtbot import QtBot
 from tests.fakes.search import run_search
 from tests.services.palette_names import realistic_names
 from tests.timing import ui_limit
+from tests.ui.conftest import kill_now
 from tinyh5.core.budget import (
     DECODED_STRINGS,
     HDF5_CACHES,
@@ -765,7 +764,7 @@ def test_a_worker_crash_during_a_search(rig: Rig, store: Path) -> None:
     rig.qtbot.waitUntil(lambda: rig.state().links > 0 or rig.state().phase != "running")
     assert rig.state().phase == "running"
     assert rig.pid is not None
-    os.kill(rig.pid, signal.SIGKILL)
+    kill_now(rig.pid)
     rig.qtbot.waitUntil(lambda: rig.state().phase != "running", timeout=WAIT_MS)
     state = rig.state()
     assert state.phase == "failed", state

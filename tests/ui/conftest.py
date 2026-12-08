@@ -77,11 +77,23 @@ Added by M5b wave 3 (W3-A):
   ``search`` (the ``SearchController``) / ``results`` (its ``SearchResultsModel``),
   ``table(file_id, group)`` (select a pandas key's group and wait until the Data tab shows its
   table's grid).
+
+Added for the Windows CI:
+
+* ``kill_now(pid)``: kill a process at once, as a crash does (``SIGKILL`` on POSIX,
+  ``TerminateProcess`` on Windows).
+* ``process_alive(pid)``: the process still runs (``os.kill(pid, 0)`` and a zombie's reaping
+  on POSIX, psutil on Windows).
+* Offscreen Qt on Windows gets the system fonts (``QT_QPA_FONTDIR`` set to
+  ``%WINDIR%\\Fonts`` unless already set).
 """
 
 from __future__ import annotations
 
 import contextlib
+import os
+import platform
+import signal
 import sys
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
@@ -106,6 +118,15 @@ from tests.conftest import FixtureStore, _load_fixturegen_common
 from tinyh5.services.paths import APP_DIR_ENV, AppPaths
 from tinyh5.services.runtime import configure_runtime
 from tinyh5.services.settings import Settings
+
+# Offscreen Qt on Windows reads fonts only from QT_QPA_FONTDIR (else PySide6's lib/fonts, which
+# PySide6 does not ship): without it the tests that measure or paint text see no glyphs. It
+# points at the system fonts before pytest-qt's ``qapp`` exists (the conftest modules load at
+# collection); a developer's own setting wins, and child processes inherit it.
+if platform.system() == "Windows" and os.environ.get("QT_QPA_PLATFORM", "").startswith("offscreen"):
+    os.environ.setdefault(
+        "QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts")
+    )
 
 #: (class, attribute, is_static) of every modal entry point the guard replaces.
 _MODAL_ENTRY_POINTS: tuple[tuple[type, str, bool], ...] = (
@@ -244,6 +265,32 @@ def ci_fixture_path(fixtures: FixtureStore) -> Callable[[str], Path]:
 # ---------------------------------------------------------------------------------------------
 #: Budget of the ``services`` fixture: roomy, but far below this Mac's default 2 GiB.
 SERVICES_BUDGET_MIB = 512
+
+
+def kill_now(pid: int) -> None:
+    """Kill a process at once, as a crash does: ``SIGKILL`` on POSIX. Windows has no
+    ``SIGKILL``; ``os.kill`` with any other signal there is ``TerminateProcess``, as abrupt."""
+    os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+
+
+def process_alive(pid: int) -> bool:
+    """The process still runs; a zombie child of this process is reaped and counts as gone.
+    Windows: psutil, as ``os.kill(pid, 0)`` there terminates the process."""
+    if platform.system() == "Windows":
+        import psutil
+
+        return psutil.pid_exists(pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie child of this process: reap it
+        done, _status = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return False
+    return done == 0
 
 
 @pytest.fixture

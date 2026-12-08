@@ -41,7 +41,7 @@ from tests.guard import allow_direct_reads
 from tests.services import child_slow
 from tests.services.test_image_types import GOLDEN
 from tests.services.test_stats_service import assert_stats, series_closed_form, table_oracle
-from tests.ui.conftest import IMAGE_SETTLED
+from tests.ui.conftest import IMAGE_SETTLED, process_alive
 from tests.ui.test_m5a_cross3_ui import _in_process
 from tinyh5.core.budget import PLOT_BUFFERS, READ_SCRATCH
 from tinyh5.core.util import fmt_bytes
@@ -285,20 +285,6 @@ def slow_child(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(child_slow.EXPORT_STEP_MS_ENV, "40")
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    try:  # a zombie child of this process: reap it
-        done, _status = os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        return False
-    return done == 0
-
-
 def test_quitting_during_an_export_and_an_image_build(  # noqa: PLR0917  (fixtures)
     slow_child: None,
     image_window: Any,
@@ -358,7 +344,7 @@ def test_quitting_during_an_export_and_an_image_build(  # noqa: PLR0917  (fixtur
     assert w.export_boxes() == []
     assert w.export_dialog() is None
     assert len(services.tasks) == 0
-    qtbot.waitUntil(lambda: not _alive(pid), timeout=10_000)
+    qtbot.waitUntil(lambda: not process_alive(pid), timeout=10_000)
     qtbot.waitUntil(lambda: not os.path.exists(spec.part_path), timeout=10_000)
     assert sorted(p.name for p in out.iterdir()) == []
     assert services.budget.used(PLOT_BUFFERS) == 0, services.budget.snapshot()

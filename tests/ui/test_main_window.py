@@ -35,12 +35,12 @@ from PySide6.QtWidgets import (
 )
 from pytestqt.qtbot import QtBot
 
+from tests.core.test_filehandle import CRASHED_SWMR_WRITER, SWMR_NOTICE
 from tests.guard import allow_direct_reads
 from tests.timing import ui_limit
 from tests.ui.conftest import GridWindow, PlotWindow
 from tinyh5.core.adapters import TABLE_SEP, table_target
 from tinyh5.core.budget import DECODED_STRINGS, READ_SCRATCH
-from tinyh5.core.filehandle import NOTICE_SWMR
 from tinyh5.core.util import library_versions
 from tinyh5.services import tables as tables_module
 from tinyh5.services.cells import NumberFormat
@@ -675,17 +675,13 @@ def test_changed_banner_refresh_button(
 @pytest.fixture
 def swmr_file(tmp_path: Path) -> Path:
     """A file whose SWMR writer ended without closing it (superblock flags left set): TinyH5
-    opens it in SWMR read mode with the SWMR notice."""
+    opens it in SWMR read mode with the SWMR notice. The writer crashes hard (``os._exit``
+    leaves the flags set on POSIX; on Windows the HDF5 DLL's exit cleanup would clear them, so
+    it calls ``TerminateProcess`` there)."""
     path = tmp_path / "swmr.h5"
     with h5py.File(path, "w", libver="latest") as f:
         f.create_dataset("data", data=np.arange(10), maxshape=(None,), chunks=(10,))
-    child = (
-        "import os, sys, h5py\n"
-        "f = h5py.File(sys.argv[1], 'a', libver='latest')\n"
-        "f.swmr_mode = True\n"
-        "os._exit(0)\n"
-    )
-    subprocess.run([sys.executable, "-c", child, str(path)], check=True, timeout=60)
+    subprocess.run([sys.executable, "-c", CRASHED_SWMR_WRITER, str(path)], check=True, timeout=60)
     return path
 
 
@@ -700,11 +696,11 @@ def test_swmr_notice_banner_follows_the_selection(
     info = w.services.browse.file_info(swmr)
     assert info is not None
     assert info.is_swmr
-    assert info.notice == NOTICE_SWMR
+    assert info.notice == SWMR_NOTICE  # Windows reads SWMR files without HDF5's locking
     qtbot.waitUntil(lambda: len(w.banners()) == 1, timeout=WAIT_MS)
     (banner,) = w.banners()
     assert banner.severity == "info"
-    assert banner.message() == NOTICE_SWMR
+    assert banner.message() == SWMR_NOTICE
     assert [b.text() for b in banner.buttons()] == ["Refresh File"]
     zoo = open_file(qtbot, w, ci_fixture_path("zoo.h5"))
     qtbot.waitUntil(lambda: w.banners() == [], timeout=WAIT_MS)  # another file's object

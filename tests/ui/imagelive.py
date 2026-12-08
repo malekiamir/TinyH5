@@ -14,8 +14,6 @@ Thread: UI (the test's).
 
 from __future__ import annotations
 
-import os
-import signal
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -26,6 +24,7 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from pytestqt.qtbot import QtBot
 
 from tests.services import child_slow
+from tests.ui.conftest import kill_now
 from tinyh5.core.budget import DECODED_STRINGS, PLOT_BUFFERS, READ_SCRATCH, MemoryBudget
 from tinyh5.core.util import MiB
 from tinyh5.services.image_service import ImageService
@@ -120,9 +119,9 @@ class LiveRig:
         return pid
 
     def kill_worker(self) -> int:
-        """SIGKILL the current child; returns its pid."""
+        """Kill the current child at once (``kill_now``); returns its pid."""
         pid = self.worker_pid()
-        os.kill(pid, signal.SIGKILL)
+        kill_now(pid)
         return pid
 
     def respawned(self, old: int) -> int:

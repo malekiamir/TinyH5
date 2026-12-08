@@ -40,9 +40,8 @@ from __future__ import annotations
 
 import gc
 import os
-import resource
+import platform
 import statistics
-import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -134,12 +133,25 @@ def _machine() -> str:
         ).stdout.strip()
     except OSError:
         swap = "?"
-    return f"swap [{swap}], load {os.getloadavg()}"
+    try:
+        load: object = os.getloadavg()
+    except (AttributeError, OSError):  # Windows has no load average
+        load = "n/a"
+    return f"swap [{swap}], load {load}"
 
 
 def _maxrss_mb() -> float:
+    """This process's peak resident set in MB: ``ru_maxrss`` (bytes on macOS, KiB on Linux), or
+    the peak working set on Windows, which has no ``resource`` module."""
+    try:
+        import resource
+    except ImportError:  # Windows
+        import psutil
+
+        info = psutil.Process().memory_info()
+        return float(getattr(info, "peak_wset", info.rss)) / MiB
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    return rss / MiB if sys.platform == "darwin" else rss / 1024
+    return rss / MiB if platform.system() == "Darwin" else rss / 1024
 
 
 # ---------------------------------------------------------------------------------- targets
