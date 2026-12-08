@@ -69,6 +69,7 @@ from tests.conftest import (
     FixtureStore,
     _restore_environ,
     _set_environ,
+    absolute_path,
 )
 from tests.timing import limit
 from tests.ui.conftest import process_alive
@@ -453,9 +454,8 @@ def test_thread_logger_names_every_new_thread(caplog: pytest.LogCaptureFixture) 
 
 def test_build_services_without_the_worker(qtbot: QtBot, app_paths: AppPaths) -> None:
     budget = MemoryBudget(256 * MiB)
-    services = build_services(
-        budget, app_paths, start_worker=False, recent=["/data/a.h5", "/data/a.h5"]
-    )
+    recent = absolute_path("/data/a.h5")  # kept as given: already absolute (os.path.abspath)
+    services = build_services(budget, app_paths, start_worker=False, recent=[recent, recent])
     try:
         assert isinstance(services.io, IoService)
         assert isinstance(services.worker, WorkerClient)
@@ -470,7 +470,7 @@ def test_build_services_without_the_worker(qtbot: QtBot, app_paths: AppPaths) ->
         assert services.cache_check is None  # no stored cache folder: the default one
         assert services.paths == app_paths
         assert services.budget is budget
-        assert services.recent.paths() == ["/data/a.h5"]
+        assert services.recent.paths() == [recent]
         assert Path(services.sample.path()).is_file()
         tick = QTimer()
         tick.setSingleShot(True)

@@ -21,6 +21,7 @@ import platformdirs
 import pytest
 from PySide6.QtCore import QByteArray, QSettings
 
+from tests.conftest import absolute_path
 from tinyh5.core import stats, sysmem
 from tinyh5.core.util import GiB, MiB
 from tinyh5.services import cells, preferences
@@ -1887,10 +1888,12 @@ def test_m5b_bad_values_read_as_defaults(tmp_path: Path, section: str, line: str
 
 def test_m5b_values_written_by_hand(tmp_path: Path) -> None:
     ini = tmp_path / "settings.ini"
+    cache_dir = absolute_path("/Volumes/Data Disk/TinyH5 cache")
+    escaped = cache_dir.replace("\\", "\\\\")  # INI escapes: a backslash is written twice
     write_ini(
         ini,
         "[memory]\nbudget_bytes= 268435456 \n"
-        "[cache]\ndir=/Volumes/Data Disk/TinyH5 cache\n"
+        f"[cache]\ndir={escaped}\n"
         "[grid]\nprefetch_screens= 4 \n"
         "[search]\nattr_names=1\nattr_values=TRUE\n"
         "[sidebar]\nsearch_sizes= 700 , 200\nsearch_shown=0\n"
@@ -1898,8 +1901,7 @@ def test_m5b_values_written_by_hand(tmp_path: Path) -> None:
     )
     s = Settings(ini)
     assert s.budget_bytes() == 256 * MiB
-    expected_dir = "/Volumes/Data Disk/TinyH5 cache"
-    assert s.cache_dir() == (expected_dir if os.path.isabs(expected_dir) else "")
+    assert s.cache_dir() == cache_dir
     assert s.prefetch_screens() == 4
     assert s.search_attr_names() is True
     assert s.search_attr_values() is True

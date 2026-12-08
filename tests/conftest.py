@@ -21,6 +21,13 @@
   missing or stale fails with the ``make_fixtures.py --profile`` command to run first.
 * Tests marked ``large_fixtures`` run only when ``TINYH5_FIXTURE_PROFILE=full``.
 * Qt runs offscreen (``QT_QPA_PLATFORM=offscreen``) unless the variable is already set.
+  Offscreen Qt on Windows gets the system fonts (``QT_QPA_FONTDIR`` set to
+  ``%WINDIR%\\Fonts`` unless already set), for every test and the child processes.
+* Paths of the OS the tests run on: :func:`absolute_path` turns a POSIX example path such as
+  ``/data/cache`` into an absolute path there (``C:\\data\\cache`` on Windows);
+  :func:`vanishing_folder`, :func:`make_gone` and :func:`bring_back` make a file TinyH5 holds
+  open name no file, and then a new one, on every OS (on Windows through a directory junction:
+  an open HDF5 file can be neither deleted nor renamed there).
 * Logged errors fail tests: every UI callback and Qt override catches and logs its exceptions,
   so a test fails at teardown when a ``tinyh5.*`` logger recorded anything at ``ERROR`` or above
   during it, unless the test is marked ``@pytest.mark.allow_logged_errors``.
@@ -46,6 +53,7 @@ import importlib.util
 import json
 import logging
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -62,6 +70,15 @@ from tests import guard
 # Qt tests run offscreen unless the developer asks for a platform plugin explicitly (CI sets the
 # same value); set before anything imports Qt.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+# Offscreen Qt on Windows reads fonts only from QT_QPA_FONTDIR (else PySide6's lib/fonts, which
+# PySide6 does not ship): without it a test that measures or paints text sees no glyphs, and
+# the first font lookup warns "QFontDatabase: Cannot find font directory" (a Qt warning fails
+# the test). It points at the system fonts before any QApplication exists; a developer's own
+# setting wins, and child processes inherit it.
+if platform.system() == "Windows" and os.environ["QT_QPA_PLATFORM"].startswith("offscreen"):
+    os.environ.setdefault(
+        "QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts")
+    )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -478,6 +495,80 @@ def require_free_disk(path: Path | str, nbytes: int, *, what: str, export: bool 
             f"{free / 2**30:.2f} GiB"
         )
     return free
+
+
+# ---------------------------------------------------------------------------------------------
+# paths of the OS the tests run on
+# ---------------------------------------------------------------------------------------------
+def absolute_path(posix: str) -> str:
+    r"""``posix``, an absolute POSIX example path such as ``/data/cache``, as an absolute path
+    of the OS the tests run on: itself on macOS and Linux; on Windows on drive ``C:`` with
+    backslashes (``C:\data\cache``), as ``/data/cache`` names a folder of the current drive there
+    and ``preferences.is_absolute_path`` wants a drive or a UNC share. Text only."""
+    if platform.system() != "Windows":
+        return posix
+    return "C:" + posix.replace("/", "\\")
+
+
+def _junction(link: Path, target: Path) -> None:
+    """A directory junction ``link`` leading to the folder ``target`` (Windows only; unlike a
+    symbolic link it needs no privilege)."""
+    if sys.platform == "win32":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        raise OSError("directory junctions exist on Windows only")
+
+
+def _next_target(folder: Path) -> Path:
+    """A new folder beside ``folder`` for :func:`_junction` to lead to: ``<name> 1``, ``2``…"""
+    number = 1
+    while (target := folder.with_name(f"{folder.name} {number}")).exists():
+        number += 1
+    target.mkdir()
+    return target
+
+
+def vanishing_folder(tmp_path: Path, name: str = "data") -> Path:
+    """A new folder ``tmp_path / name`` for a file a test makes name no file while TinyH5 holds
+    it open (:func:`make_gone`). A plain folder on macOS and Linux. On Windows a directory
+    junction to a folder beside it: HDF5 opens a file there without ``FILE_SHARE_DELETE``, so an
+    open file can be neither deleted nor renamed (WinError 32), but the junction on its path can
+    be removed, and then the path names no file, as after a deletion (``FileHandle.alive``: the
+    path no longer leads to the file that was opened)."""
+    folder = tmp_path / name
+    if sys.platform == "win32":
+        _junction(folder, _next_target(folder))
+    else:
+        folder.mkdir()
+    return folder
+
+
+def make_gone(path: Path) -> None:
+    """Make ``path``, a file TinyH5 holds open in a :func:`vanishing_folder`, name no file:
+    deleted on macOS and Linux. On Windows deleting it fails while it is open (asserted), so the
+    folder's junction is removed instead: the file stays, still open, in the junction's
+    target."""
+    if sys.platform == "win32":
+        with pytest.raises(PermissionError):  # WinError 32: no delete access is shared
+            path.unlink()
+        os.rmdir(path.parent)  # the junction only
+    else:
+        path.unlink()
+
+
+def bring_back(path: Path, source: Path) -> None:
+    """After :func:`make_gone`, a new file at ``path`` again: a copy of ``source``, another file
+    than the one TinyH5 opened (as a user's copying the file back makes). Copied in place on
+    macOS and Linux; on Windows into a new folder that a new junction in the old one's place
+    leads to."""
+    if sys.platform == "win32":
+        target = _next_target(path.parent)
+        shutil.copyfile(source, target / path.name)
+        _junction(path.parent, target)
+    else:
+        shutil.copyfile(source, path)
 
 
 # ---------------------------------------------------------------------------------------------

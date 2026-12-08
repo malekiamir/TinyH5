@@ -110,6 +110,16 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --all-groups
 
+      # Windows: temporary files on the checkout's drive (D:, the runner's work disk). The DPR-2
+      # child processes name their offscreen screen config relative to the repository, because
+      # QT_QPA_PLATFORM's arguments are split at colons and a drive letter has one; from the
+      # default C:\Users\...\Temp no relative path reaches D:\a.
+      - name: Keep temporary files on the checkout's drive (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       # The PySide6 wheels ship no fonts; offscreen Qt on a bare runner needs at least one.
       - name: Install Qt runtime libraries (Linux)
         if: runner.os == 'Linux'

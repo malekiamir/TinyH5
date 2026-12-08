@@ -47,6 +47,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QWidget
 from pytestqt.qtbot import QtBot
 
+from tests.conftest import make_gone, vanishing_folder
 from tests.fakes.search import run_search
 from tests.services.palette_names import realistic_names
 from tests.timing import ui_limit
@@ -782,15 +783,16 @@ def test_a_worker_crash_during_a_search(rig: Rig, store: Path) -> None:
 
 
 def test_the_file_deleted_during_a_search(rig: Rig, store: Path, tmp_path: Path) -> None:
-    """The searched file deleted on disk (the liveness check reports it gone): the search
-    stops with 5.1's "changed on disk" banner and its results so far stay (3.3 #7)."""
-    copy = tmp_path / "gone.h5"
+    """The searched file deleted on disk (the liveness check reports it gone; on Windows, which
+    refuses to delete an open file, the folder link on its path removed): the search stops with
+    5.1's "changed on disk" banner and its results so far stay (3.3 #7)."""
+    copy = vanishing_folder(tmp_path) / "gone.h5"
     shutil.copyfile(store, copy)
     rig.open(copy)
     rig.pane.start("*77")
     rig.qtbot.waitUntil(lambda: rig.state().links > 0 or rig.state().phase != "running")
     assert rig.state().phase == "running"
-    copy.unlink()
+    make_gone(copy)
     rig.browse.check_files()
     rig.qtbot.waitUntil(lambda: rig.state().phase != "running", timeout=WAIT_MS)
     state = rig.state()

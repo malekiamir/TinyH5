@@ -35,10 +35,12 @@ from typing import Any
 
 import h5py
 import numpy as np
+import psutil
 import pytest
 import shiboken6
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QVBoxLayout, QWidget
+from pytestqt.exceptions import TimeoutError as QtTimeoutError
 from pytestqt.qtbot import QtBot
 
 from tests.conftest import FixtureStore
@@ -121,8 +123,20 @@ class Rig:
     def c(self) -> Any:
         return self.panel.controller
 
-    def wait(self, cond: Callable[[], bool], timeout: int = WAIT_MS) -> None:
-        self.qtbot.waitUntil(cond, timeout=timeout)
+    def wait(
+        self,
+        cond: Callable[[], bool],
+        timeout: int = WAIT_MS,
+        *,
+        explain: Callable[[], str] | None = None,
+    ) -> None:
+        """Wait until ``cond()``; a timeout's message ends with ``explain()``, if given."""
+        try:
+            self.qtbot.waitUntil(cond, timeout=timeout)
+        except QtTimeoutError as exc:
+            if explain is None:
+                raise
+            raise QtTimeoutError(f"{exc}; {explain()}") from None
 
     def file(self, path: Path | str) -> int:
         key = str(path)
@@ -436,15 +450,32 @@ def test_a_worker_killed_during_the_series_1e9_scan(
     fid = rig.file(huge_sparse)
     pid = rig.worker_pid()
     killed: list[int] = []
+    seen: list[str] = []  # what the service delivered, for a timeout's message
 
     def kill_once(update: Any) -> None:
+        part = "coarse" if update.coarse is not None else "partial" if update.partial else ""
+        seen.append(f"{update.phase}:{part or ('result' if update.result else '-')}")
         if not killed and update.coarse is not None:
             kill_now(pid)
             killed.append(pid)
 
+    def failed(failure: Any) -> None:
+        seen.append(f"failed {failure.op}: {failure.error.kind}")
+
+    def explain() -> str:
+        worker = rig.services.worker
+        info = worker.worker_info or {}
+        return (
+            f"killed {killed}, pid {pid} exists {psutil.pid_exists(pid)}, worker {worker.state} "
+            f"pid {worker.pid} (its own: {info.get('pid')}), controller {rig.c.phase} "
+            f"approximate {rig.c.approximate}, "
+            f"banners {rig.panel.banner_texts()}, deliveries {seen[:12]} ... {seen[-12:]}"
+        )
+
     rig.plots.updated.connect(kill_once)
+    rig.plots.failed.connect(failed)
     rig.panel.show_dataset(fid, "/series_1e9")
-    rig.wait(lambda: rig.panel.late_banner(NOTICE_WORKER_CRASHED) is not None)
+    rig.wait(lambda: rig.panel.late_banner(NOTICE_WORKER_CRASHED) is not None, explain=explain)
     banner = rig.panel.late_banner(NOTICE_WORKER_CRASHED)
     assert banner is not None
     assert banner.message() == (
@@ -460,6 +491,7 @@ def test_a_worker_killed_during_the_series_1e9_scan(
     assert clipboard is not None
     assert "worker" in clipboard.text().lower()
     rig.plots.updated.disconnect(kill_once)
+    rig.plots.failed.disconnect(failed)
     new_pid = rig.worker_pid()
     assert new_pid != pid
     banner.buttons()[0].click()  # Retry: a new scan on the new process

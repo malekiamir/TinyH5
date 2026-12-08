@@ -162,6 +162,7 @@ from PySide6.QtCore import QEvent, QObject, QPoint, QPointF, Qt, QTimer
 from PySide6.QtGui import QCursor, QGuiApplication, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
+from pytestqt.exceptions import TimeoutError as QtTimeoutError
 from pytestqt.qtbot import QtBot
 
 from tests import timing
@@ -517,8 +518,20 @@ class Rig:
     def check(self, m: Measurement, **limits: float) -> None:
         self.watch.check(m, **limits)
 
-    def wait(self, pred: Callable[[], bool], timeout: int = WAIT_MS) -> None:
-        self.qtbot.waitUntil(pred, timeout=timeout)
+    def wait(
+        self,
+        pred: Callable[[], bool],
+        timeout: int = WAIT_MS,
+        *,
+        explain: Callable[[], str] | None = None,
+    ) -> None:
+        """Wait until ``pred()``; a timeout's message ends with ``explain()``, if given."""
+        try:
+            self.qtbot.waitUntil(pred, timeout=timeout)
+        except QtTimeoutError as exc:
+            if explain is None:
+                raise
+            raise QtTimeoutError(f"{exc}; {explain()}") from None
 
     def grid(self) -> GridDriver:
         """The Data tab's driver (M3 scenarios)."""
@@ -3644,6 +3657,40 @@ def exact_painted(
     )
 
 
+def exact_state(
+    p: PlotDriver, since_ns: int, x: tuple[float, float], log: PlotLog, clock: PaintClock
+) -> Callable[[], str]:
+    """For a timeout's message: why no exact view of ``x`` was painted after ``since_ns`` (the
+    plot's state, the views that arrived since, the frames and the worker)."""
+
+    def explain() -> str:
+        c = p.controller
+        visible = [i for i, st in enumerate(c.styles) if st.visible]
+        views = [
+            f"{'x' if v.x == x else v.x} served {v.served} exact {v.exact} applied {v.applied} "
+            f"worker {v.worker} level {v.level} decode {v.decode_bytes} at "
+            f"{(v.t_ns - since_ns) / 1e6:+.1f} ms"
+            for v in log.views
+            if v.t_ns >= since_ns
+        ]
+        frames = [round((s - since_ns) / 1e6, 1) for s, _e in clock.frames() if s >= since_ns]
+        # arrays recomputed for another range or pixel grid since: a layout that keeps moving
+        moved = sum(1 for pr in log.points if pr.t_ns >= since_ns and pr.moved)
+        area = p.view.getPlotItem().getViewBox().sceneBoundingRect()
+        worker = log.services.worker
+        return (
+            f"phase {c.phase} approximate {c.approximate} chart {c.chart} sync pending "
+            f"{p.panel.sync_pending()} exact {[c.drawn_exact(i) for i in visible]} level "
+            f"{[c.drawn_level(i) for i in visible]}; range {c.ranges[0]} wanted {x}; plot "
+            f"area {area.x():.2f} {area.width():.2f}; {moved} moved redraws since; "
+            f"{len(views)} views since: {views[:4]} ... {views[-6:]}; {len(frames)} frames "
+            f"since (ms): {frames[:3]} ... {frames[-3:]}; M4_RANGE {log.m4_ranges}; failures "
+            f"{log.failures}; worker {worker.state} pid {worker.pid}"
+        )
+
+    return explain
+
+
 def settled_after(
     t_last: int, x: tuple[float, float], views: Sequence[ViewRec], clock: PaintClock
 ) -> tuple[float, ViewRec | None]:
@@ -3730,7 +3777,8 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
                     p.exact()
                     and c.ranges[0] == x_last
                     and exact_painted(t_last, x_last, log.views, clock)
-                )
+                ),
+                explain=exact_state(p, t_last, x_last, log, clock),
             )
             wheel_settled, wheel_view = settled_after(t_last, x_last, log.views, clock)
             wheel_lat = served_latencies(wheel.events, log.views, clock)
@@ -3766,7 +3814,8 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
                     p.exact()
                     and c.ranges[0] == x_drag
                     and exact_painted(t_drag, x_drag, log.views, clock)
-                )
+                ),
+                explain=exact_state(p, t_drag, x_drag, log, clock),
             )
             drag_settled, drag_view = settled_after(t_drag, x_drag, log.views, clock)
             drag_lat = served_latencies(drag_log.events, log.views, clock)
@@ -3781,7 +3830,8 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
                     p.exact()
                     and c.ranges[0] == full
                     and exact_painted(t_reset, full, log.views, clock)
-                )
+                ),
+                explain=exact_state(p, t_reset, full, log, clock),
             )
             reset_served, _v = settled_after(t_reset, full, log.views, clock)
             worker_views = [v for v in log.views if v.applied and v.worker and v.x == full]

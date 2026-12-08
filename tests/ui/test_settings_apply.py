@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from pytestqt.qtbot import QtBot
 
+from tests.conftest import absolute_path
 from tinyh5.core.budget import MemoryBudget, default_total
 from tinyh5.core.sysmem import memory_ceiling_bytes
 from tinyh5.core.util import GiB, MiB
@@ -69,13 +70,16 @@ from tinyh5.ui.settings.apply import (
 )
 
 pytestmark = pytest.mark.gui
+#: The fakes' default cache folder (``AppPaths.cache_dir``). The folders of these tests are
+#: absolute paths of the OS the tests run on (``tests.conftest.absolute_path``); none is touched.
+DEFAULT_DIR = absolute_path("/tmp/tinyh5-default-cache")
 
 
 class FakeTargets:
     """A ``SettingsTargets`` that records every call; the budget is real, the ceiling this
     computer's (as ``Settings`` validates with it)."""
 
-    def __init__(self, default_dir: str = "/tmp/tinyh5-default-cache") -> None:
+    def __init__(self, default_dir: str = DEFAULT_DIR) -> None:
         self.calls: list[tuple[str, object]] = []
         self.ceiling = memory_ceiling_bytes()
         self.budget = MemoryBudget(512 * MiB)
@@ -264,7 +268,7 @@ def test_invalid_values_return_the_53_messages_and_change_nothing(rig: Rig) -> N
         (KEY_DENSITY, 999, DENSITY_THRESHOLD_TEXT),
         (KEY_DENSITY, 10_000_001, DENSITY_THRESHOLD_TEXT),
         (KEY_CACHE_DIR, "relative", ABSOLUTE_FOLDER_TEXT),
-        (KEY_CACHE_DIR, "/a\0b", ABSOLUTE_FOLDER_TEXT),
+        (KEY_CACHE_DIR, absolute_path("/a\0b"), ABSOLUTE_FOLDER_TEXT),
         (KEY_CACHE_DIR, None, ABSOLUTE_FOLDER_TEXT),
     ]
     for key, value, text in cases:
@@ -314,21 +318,22 @@ def test_budget_bounds_are_inclusive(rig: Rig) -> None:
 
 # ---------------------------------------------------------------------------- the cache folder
 def test_a_cache_folder_is_checked_then_stored_and_moved(rig: Rig) -> None:
-    assert rig.applier.apply(KEY_CACHE_DIR, "/data/cache") is None
-    assert rig.targets.calls == [("check_cache_dir", "/data/cache")]
+    typed, real = absolute_path("/data/cache"), absolute_path("/real/data/cache")
+    assert rig.applier.apply(KEY_CACHE_DIR, typed) is None
+    assert rig.targets.calls == [("check_cache_dir", typed)]
     assert rig.applier.checking_cache_dir()
     assert rig.settings.cache_dir() == ""  # nothing stored before the answer
     assert rig.changed == []
-    rig.applier.cache_dir_checked(ok("/real/data/cache"))
+    rig.applier.cache_dir_checked(ok(real))
     assert not rig.applier.checking_cache_dir()
-    assert rig.settings.cache_dir() == "/data/cache"  # stored as typed
-    assert rig.targets.calls[-1] == ("set_cache_dir", "/real/data/cache")
-    assert [c.path for c in rig.checked] == ["/real/data/cache"]
+    assert rig.settings.cache_dir() == typed  # stored as typed
+    assert rig.targets.calls[-1] == ("set_cache_dir", real)
+    assert [c.path for c in rig.checked] == [real]
     assert rig.changed == [KEY_CACHE_DIR]
 
 
 def test_the_default_folder(rig: Rig) -> None:
-    rig.settings.set_cache_dir("/somewhere")
+    rig.settings.set_cache_dir(absolute_path("/somewhere"))
     assert rig.applier.apply(KEY_CACHE_DIR, "") is None
     assert rig.targets.calls == [("check_cache_dir", rig.targets.default_dir)]
     rig.applier.cache_dir_checked(ok(rig.targets.default_dir))
@@ -337,16 +342,18 @@ def test_the_default_folder(rig: Rig) -> None:
 
 
 def test_the_current_folder_moves_nothing(rig: Rig) -> None:
-    rig.applier.apply(KEY_CACHE_DIR, "/same")
-    rig.applier.cache_dir_checked(ok("/same", same=True))
+    same = absolute_path("/same")
+    rig.applier.apply(KEY_CACHE_DIR, same)
+    rig.applier.cache_dir_checked(ok(same, same=True))
     assert "set_cache_dir" not in rig.targets.names()
-    assert rig.settings.cache_dir() == "/same"
+    assert rig.settings.cache_dir() == same
     assert rig.checked[-1].same
 
 
 def test_a_refused_folder_changes_nothing(rig: Rig) -> None:
-    rig.applier.apply(KEY_CACHE_DIR, "/etc/hosts")
-    rig.applier.cache_dir_checked(refused("/etc/hosts", "This is a file, not a folder."))
+    a_file = absolute_path("/etc/hosts")
+    rig.applier.apply(KEY_CACHE_DIR, a_file)
+    rig.applier.cache_dir_checked(refused(a_file, "This is a file, not a folder."))
     assert rig.settings.cache_dir() == ""
     assert "set_cache_dir" not in rig.targets.names()
     assert rig.checked[-1].problem == "This is a file, not a folder."
@@ -354,22 +361,23 @@ def test_a_refused_folder_changes_nothing(rig: Rig) -> None:
 
 
 def test_one_check_at_a_time_and_superseded_answers_dropped(rig: Rig) -> None:
-    rig.applier.apply(KEY_CACHE_DIR, "/first")
-    rig.applier.apply(KEY_CACHE_DIR, "/second")
-    rig.applier.apply(KEY_CACHE_DIR, "/third")  # replaces /second in the queue
-    assert rig.targets.args("check_cache_dir") == ["/first"]
-    rig.applier.cache_dir_checked(ok("/first"))  # superseded: dropped, /third is checked
-    assert rig.targets.args("check_cache_dir") == ["/first", "/third"]
+    first, second, third = (absolute_path(f"/{n}") for n in ("first", "second", "third"))
+    rig.applier.apply(KEY_CACHE_DIR, first)
+    rig.applier.apply(KEY_CACHE_DIR, second)
+    rig.applier.apply(KEY_CACHE_DIR, third)  # replaces the second in the queue
+    assert rig.targets.args("check_cache_dir") == [first]
+    rig.applier.cache_dir_checked(ok(first))  # superseded: dropped, the third is checked
+    assert rig.targets.args("check_cache_dir") == [first, third]
     assert rig.checked == []
     assert rig.settings.cache_dir() == ""
-    rig.applier.cache_dir_checked(ok("/third"))
-    assert rig.settings.cache_dir() == "/third"
-    assert rig.targets.args("set_cache_dir") == ["/third"]
+    rig.applier.cache_dir_checked(ok(third))
+    assert rig.settings.cache_dir() == third
+    assert rig.targets.args("set_cache_dir") == [third]
 
 
 def test_an_answer_nobody_asked_for_is_ignored(rig: Rig) -> None:
     """The window's start-time check answers through the same signal (3.5.3)."""
-    rig.applier.cache_dir_checked(ok("/start"))
+    rig.applier.cache_dir_checked(ok(absolute_path("/start")))
     rig.applier.cache_dir_checked("not a check")
     assert rig.checked == []
     assert rig.targets.calls == []
@@ -380,17 +388,19 @@ def test_another_callers_answer_is_never_taken_for_its_own(rig: Rig) -> None:
     through the same ``PlotService.cacheDirChecked``. When its answer arrives while the
     applier waits for the user's folder, ``CacheDirCheck.requested`` tells them apart: the
     start-time answer is neither stored nor moved to, and the user's own answer still is."""
-    rig.applier.apply(KEY_CACHE_DIR, "/data/cache")
-    rig.applier.cache_dir_checked(ok("/stored", requested="/stored"))  # the window's answer
+    typed, real = absolute_path("/data/cache"), absolute_path("/real/data/cache")
+    stored = absolute_path("/stored")
+    rig.applier.apply(KEY_CACHE_DIR, typed)
+    rig.applier.cache_dir_checked(ok(stored, requested=stored))  # the window's answer
     assert rig.applier.checking_cache_dir()
     assert rig.checked == []
     assert rig.settings.cache_dir() == ""
     assert "set_cache_dir" not in rig.targets.names()
-    rig.applier.cache_dir_checked(ok("/real/data/cache", requested="/data/cache"))
+    rig.applier.cache_dir_checked(ok(real, requested=typed))
     assert not rig.applier.checking_cache_dir()
-    assert rig.settings.cache_dir() == "/data/cache"
-    assert rig.targets.args("set_cache_dir") == ["/real/data/cache"]
-    assert [c.path for c in rig.checked] == ["/real/data/cache"]
+    assert rig.settings.cache_dir() == typed
+    assert rig.targets.args("set_cache_dir") == [real]
+    assert [c.path for c in rig.checked] == [real]
 
 
 def test_a_start_time_answer_of_the_same_text_is_never_the_users(rig: Rig, tmp_path: Path) -> None:
@@ -482,8 +492,9 @@ def change_everything(rig: Rig, tmp_path: Path) -> None:
     rig.applier.apply(KEY_FLOAT_FORMAT, "fixed")
     rig.applier.apply(KEY_SEPARATOR, "space")
     rig.applier.apply(KEY_EXPORT_DIR, str(tmp_path))
-    rig.applier.apply(KEY_CACHE_DIR, "/custom")
-    rig.applier.cache_dir_checked(ok("/custom"))
+    custom = absolute_path("/custom")
+    rig.applier.apply(KEY_CACHE_DIR, custom)
+    rig.applier.cache_dir_checked(ok(custom))
 
 
 @pytest.mark.parametrize("page", PAGES)

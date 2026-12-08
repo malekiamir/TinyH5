@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 )
 from pytestqt.qtbot import QtBot
 
+from tests.conftest import absolute_path
 from tests.ui.test_settings_apply import FakeTargets, ok, refused
 from tinyh5.core.budget import BLOCK_CACHE, default_total
 from tinyh5.core.util import GiB, MiB
@@ -578,12 +579,13 @@ def test_cache_folder_checking_then_moved(rig: DialogRig, settings: Settings) ->
     field = rig.w(QLineEdit, "cacheFolder")
     assert field.text() == rig.targets.default_dir
     message = rig.label("cacheFolderMessage")
-    rig.type_into(field, "/data/new cache")
-    assert rig.calls("check_cache_dir") == ["/data/new cache"]  # once: Return and focus out
+    folder = absolute_path("/data/new cache")
+    rig.type_into(field, folder)
+    assert rig.calls("check_cache_dir") == [folder]  # once: Return and focus out
     assert message.text() == "Checking the folder…"
-    rig.applier.cache_dir_checked(ok("/data/new cache"))
-    assert settings.cache_dir() == "/data/new cache"
-    assert rig.calls("set_cache_dir") == ["/data/new cache"]
+    rig.applier.cache_dir_checked(ok(folder))
+    assert settings.cache_dir() == folder
+    assert rig.calls("set_cache_dir") == [folder]
     rig.applier.cache_info_received(CacheInfo(0, 0, 0, op="set_root"))
     assert message.text() == "Moved. The old folder's cache files were deleted (0 B)."
     rig.applier.cache_info_received(CacheInfo(0, 0, 5 * MiB, op="clear_root"))
@@ -608,8 +610,9 @@ def test_cache_folder_checking_then_moved(rig: DialogRig, settings: Settings) ->
 )
 def test_cache_folder_errors(rig: DialogRig, settings: Settings, problem: str) -> None:
     rig.page("cache")
-    rig.type_into(rig.w(QLineEdit, "cacheFolder"), "/some/where")
-    rig.applier.cache_dir_checked(refused("/some/where", problem))
+    folder = absolute_path("/some/where")
+    rig.type_into(rig.w(QLineEdit, "cacheFolder"), folder)
+    rig.applier.cache_dir_checked(refused(folder, problem))
     message = rig.label("cacheFolderMessage")
     assert message.text() == problem
     assert color_of(message) == QColor(LIGHT.error).name()
@@ -630,16 +633,17 @@ def test_cache_folder_typed_wrong_and_the_low_space_warning(
     QTest.keyClick(field, Qt.Key.Key_Return)
     assert message.text() == "Enter an absolute folder path."
     assert rig.calls("check_cache_dir") == []
-    rig.type_into(field, "/small/volume")
+    folder = absolute_path("/small/volume")
+    rig.type_into(field, folder)
     warning = CACHE_LOW_SPACE_TEXT.format(free=mb_text(GiB))
-    rig.applier.cache_dir_checked(ok("/small/volume", warning=warning))
+    rig.applier.cache_dir_checked(ok(folder, warning=warning))
     shown = rig.label("cacheFolderWarning")
     assert shown.text() == (
         f"Only {mb_text(GiB)} free on this volume; the cache writes nothing while less than "
         "2.0 GB is free."
     )
     assert color_of(shown) == QColor(LIGHT.warning).name()
-    assert settings.cache_dir() == "/small/volume"
+    assert settings.cache_dir() == folder
 
 
 def test_choose_and_use_default(rig: DialogRig, settings: Settings) -> None:
@@ -649,17 +653,18 @@ def test_choose_and_use_default(rig: DialogRig, settings: Settings) -> None:
     assert chooser is not None
     assert chooser.isVisible()  # open(), never exec()
     assert chooser.fileMode() == QFileDialog.FileMode.Directory
-    chooser.fileSelected.emit("/picked/folder")
+    picked = absolute_path("/picked/folder")
+    chooser.fileSelected.emit(picked)
     chooser.close()
-    assert rig.calls("check_cache_dir") == ["/picked/folder"]
-    rig.applier.cache_dir_checked(ok("/picked/folder"))
-    assert settings.cache_dir() == "/picked/folder"
+    assert rig.calls("check_cache_dir") == [picked]
+    rig.applier.cache_dir_checked(ok(picked))
+    assert settings.cache_dir() == picked
     rig.w(QPushButton, "cacheDefault").click()
     assert rig.w(QLineEdit, "cacheFolder").text() == rig.targets.default_dir
     assert rig.calls("check_cache_dir")[-1] == rig.targets.default_dir
     rig.applier.cache_dir_checked(ok(rig.targets.default_dir))
     assert settings.cache_dir() == ""
-    assert rig.calls("set_cache_dir") == ["/picked/folder", None]
+    assert rig.calls("set_cache_dir") == [picked, None]
 
 
 def test_clear_cache_asks_first(rig: DialogRig) -> None:

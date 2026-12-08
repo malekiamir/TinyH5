@@ -300,8 +300,17 @@ def test_gone_changed_and_closed_files_raise(
                         resolve_refs(handle, values)
             else:
                 os.utime(copy, ns=(1, 1))
-                with pytest.raises(FileChangedError):
-                    resolve_refs(handle, values)
+                if WINDOWS:
+                    # The write above was refused: only the time changed. The change is seen,
+                    # and every reference still resolves (resolve_refs asks whether the file
+                    # changed only when a reference cannot be followed).
+                    assert handle.modified()
+                    cells = resolve_refs(handle, values)
+                    assert [cell.kind for cell in cells] == ["object", "object", "object", "null"]
+                    assert cells[1].addr == addr  # /groups/empty, the header the write missed
+                else:
+                    with pytest.raises(FileChangedError):
+                        resolve_refs(handle, values)
     with open_file(zoo_path, budget) as handle:
         values = read_values(slicer, handle, "/dtypes/obj_refs")
     with pytest.raises(TinyH5Error, match="closed"):

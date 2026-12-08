@@ -486,11 +486,23 @@ def offscreen_env(
             }
         )
     )
-    try:  # the child runs in the repository; a relative path has no drive colon (Windows)
-        where = os.path.relpath(config, REPO)
-    except ValueError:  # another drive
-        where = str(config)
     env = dict(os.environ if base is None else base)
-    env["QT_QPA_PLATFORM"] = f"offscreen:configfile={where}"
+    env["QT_QPA_PLATFORM"] = offscreen_platform(config)
     env["QT_SCALE_FACTOR"] = str(scale)
     return env
+
+
+def offscreen_platform(config: Path) -> str:
+    """``QT_QPA_PLATFORM`` for an offscreen screen config, for a child run with ``cwd=REPO``.
+    Qt splits the platform's arguments at colons, so the config is named relative to the
+    repository: a Windows drive letter would end the path at its colon (the child then died
+    at start with 0xC0000409 and no output). Hence pytest's temporary files on the
+    checkout's drive (ci.yml sets TEMP on Windows)."""
+    try:
+        where = os.path.relpath(config, REPO)
+    except ValueError:
+        raise RuntimeError(
+            f"the screen config {config} is not on the drive of {REPO}: put pytest's "
+            "temporary files there (TEMP, or --basetemp)"
+        ) from None
+    return f"offscreen:configfile={where}"

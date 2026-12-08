@@ -84,8 +84,8 @@ Added for the Windows CI:
   ``TerminateProcess`` on Windows).
 * ``process_alive(pid)``: the process still runs (``os.kill(pid, 0)`` and a zombie's reaping
   on POSIX, psutil on Windows).
-* Offscreen Qt on Windows gets the system fonts (``QT_QPA_FONTDIR`` set to
-  ``%WINDIR%\\Fonts`` unless already set).
+* Offscreen Qt on Windows gets the system fonts: ``tests/conftest.py`` sets ``QT_QPA_FONTDIR``
+  for every test (the tests outside ``tests/ui`` paint text too).
 """
 
 from __future__ import annotations
@@ -118,15 +118,6 @@ from tests.conftest import FixtureStore, _load_fixturegen_common
 from tinyh5.services.paths import APP_DIR_ENV, AppPaths
 from tinyh5.services.runtime import configure_runtime
 from tinyh5.services.settings import Settings
-
-# Offscreen Qt on Windows reads fonts only from QT_QPA_FONTDIR (else PySide6's lib/fonts, which
-# PySide6 does not ship): without it the tests that measure or paint text see no glyphs. It
-# points at the system fonts before pytest-qt's ``qapp`` exists (the conftest modules load at
-# collection); a developer's own setting wins, and child processes inherit it.
-if platform.system() == "Windows" and os.environ.get("QT_QPA_PLATFORM", "").startswith("offscreen"):
-    os.environ.setdefault(
-        "QT_QPA_FONTDIR", str(Path(os.environ.get("WINDIR", "C:\\Windows")) / "Fonts")
-    )
 
 #: (class, attribute, is_static) of every modal entry point the guard replaces.
 _MODAL_ENTRY_POINTS: tuple[tuple[type, str, bool], ...] = (

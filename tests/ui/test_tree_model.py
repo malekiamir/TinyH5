@@ -379,7 +379,15 @@ def test_tester_is_live(broken: bool) -> None:
     """The Fatal-mode tester attached in these tests really checks the model: a deliberately
     broken insert (one row more announced than inserted) aborts the process, the real model
     survives the same steps."""
-    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen", "TREE_BROKEN": "1" if broken else "0"}
+    env = {
+        **os.environ,
+        "QT_QPA_PLATFORM": "offscreen",
+        "TREE_BROKEN": "1" if broken else "0",
+        # Qt's messages (the tester's qFatal) to stderr even without a console: on Windows Qt
+        # otherwise sends them to OutputDebugString when stderr is a pipe and no console is
+        # attached (the CI's case), and the process dies with nothing on stderr
+        "QT_FORCE_STDERR_LOGGING": "1",
+    }
     proc = subprocess.run(
         [sys.executable, "-c", _BROKEN_MODEL_SCRIPT],
         cwd=REPO_ROOT,

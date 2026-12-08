@@ -34,7 +34,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget
 from pytestqt.qtbot import QtBot
 
-from tests.conftest import X87_NUMPY, FixtureStore
+from tests.conftest import X87_NUMPY, FixtureStore, make_gone, vanishing_folder
 from tests.fakes.browse import FakeBrowse
 from tests.fakes.grid import FakeGrid
 from tests.fakes.worker import FakeWorker
@@ -1198,14 +1198,16 @@ def test_focus_select_all_and_reference_relay(
 def test_a_file_deleted_on_disk_shows_the_presenters_state(
     make_rig: Callable[..., Rig], tmp_path: Path
 ) -> None:
-    path = tmp_path / "gone.h5"
+    """The open file's path names no file any more (deleted; on Windows, which refuses to delete
+    an open file, the folder link on its path removed): the grid shows the gone state."""
+    path = vanishing_folder(tmp_path) / "gone.h5"
     with allow_direct_reads(), h5py.File(path, "w") as f:
         f.create_dataset("x", data=np.arange(100.0))
     rig = make_rig()
     fid = rig.file(path)
     panel = rig.show(fid, "/x")
     assert rig.texts(0, 0, 2) == ["0.0", "1.0"]
-    path.unlink()
+    make_gone(path)
     rig.browse.check_files()
     rig.qtbot.waitUntil(lambda: rig.c.phase == "error", timeout=WAIT_MS)
     es = panel.state.error_state

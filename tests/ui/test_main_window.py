@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 from pytestqt.qtbot import QtBot
 
+from tests.conftest import bring_back, make_gone, vanishing_folder
 from tests.core.test_filehandle import CRASHED_SWMR_WRITER, SWMR_NOTICE
 from tests.guard import allow_direct_reads
 from tests.timing import ui_limit
@@ -337,9 +338,12 @@ def test_first_start_fits_the_screen(tmp_path: Path) -> None:
             }
         )
     )
-    env = {**os.environ, "QT_QPA_PLATFORM": f"offscreen:configfile={config}"}
+    from tests.ui import plotdriver
+
+    env = {**os.environ, "QT_QPA_PLATFORM": plotdriver.offscreen_platform(config)}
     done = subprocess.run(
         [sys.executable, "-c", _FIRST_START_CHILD, str(tmp_path)],
+        cwd=plotdriver.REPO,
         env=env,
         capture_output=True,
         text=True,
@@ -618,13 +622,15 @@ def test_gone_banner_offers_reopen_only_when_the_path_is_back(
 ) -> None:
     """A deleted file's banner offers Close File only; once the path exists again (checked by
     the stat probe when one of its objects is selected) it also offers Reopen, which opens the
-    file anew at the object last selected (7.5)."""
+    file anew at the object last selected (7.5). On Windows, which refuses to delete an open
+    file, the folder link on its path is removed, then made again to a new copy."""
     w = main_window
-    copy = tmp_path / "copy.h5"
-    shutil.copyfile(ci_fixture_path("zoo.h5"), copy)
+    zoo = ci_fixture_path("zoo.h5")
+    copy = vanishing_folder(tmp_path) / "copy.h5"
+    shutil.copyfile(zoo, copy)
     gone = open_file(qtbot, w, copy)
     go(qtbot, w, gone, "/dtypes")
-    copy.unlink()
+    make_gone(copy)
     w.services.browse.check_files()
     qtbot.waitUntil(lambda: banner_buttons(w) == ["Close File"], timeout=WAIT_MS)
 
@@ -645,7 +651,7 @@ def test_gone_banner_offers_reopen_only_when_the_path_is_back(
     qtbot.waitUntil(lambda: summary.state.state() == "error", timeout=WAIT_MS)
     assert "Reopen" not in [b.text() for b in summary.state.error_state.action_buttons()]
     window_probe_answered()  # the probe of this selection, before the file comes back
-    shutil.copyfile(ci_fixture_path("zoo.h5"), copy)
+    bring_back(copy, zoo)
     go(qtbot, w, gone, "/links")
     qtbot.waitUntil(lambda: banner_buttons(w) == ["Reopen", "Close File"], timeout=WAIT_MS)
     w.banners()[0].buttons()[0].click()
@@ -807,7 +813,17 @@ def test_copy_actions(
     trigger(w, "edit.copy")
     assert clipboard_text() == "selected"
     field.clear()
-    qtbot.waitUntil(lambda: w.inspector().snippet() is not None, timeout=WAIT_MS)
+
+    def code_settled() -> None:
+        """The Data tab shows the dataset, and the Inspector's code reads its grid selection:
+        its snippet follows the grid's on a 0 ms timer, after the grid has opened (which may
+        come after the Inspector's own snippet, as on the Windows CI)."""
+        grid = w.grid_panel().copy_code()
+        assert grid is not None, "the Data tab's grid has not opened"
+        shown = w.inspector().snippet()
+        assert shown == grid, (shown, grid, w.inspector().isVisible())
+
+    qtbot.waitUntil(code_settled, timeout=WAIT_MS)
     trigger(w, "edit.copy_code")
     assert clipboard_text() == w.inspector().snippet()
     assert "h5py.File" in clipboard_text()
@@ -981,12 +997,33 @@ def test_close_all_of_200_files_stays_responsive(
         ),
         timeout=60_000,
     )
-    removals: list[int] = []
-    model.rowsRemoved.connect(lambda *_args: removals.append(1))
+    removals: list[float] = []
+    model.rowsRemoved.connect(lambda *_args: removals.append(time.perf_counter()))
+    closed: list[float] = []  # each file's fileClosed, after the window's own slots ran
+    w.services.browse.fileClosed.connect(lambda _event: closed.append(time.perf_counter()))
+    cpu0 = time.thread_time()
     t0 = time.perf_counter()
     w._close_all()
-    elapsed_ms = (time.perf_counter() - t0) * 1e3
-    assert elapsed_ms <= ui_limit(50), f"Close All took {elapsed_ms:.1f} ms"
+    t1 = time.perf_counter()
+    elapsed_ms = (t1 - t0) * 1e3
+    cpu_ms = (time.thread_time() - cpu0) * 1e3
+
+    def phases() -> str:
+        """Where the time went (the slow Windows run's evidence): UI-thread CPU far below the
+        wall time means it waited (for the GIL, say), not worked."""
+        if not closed or not removals:
+            return f"{len(closed)} fileClosed, {len(removals)} removals"
+        steps = [
+            ("to the first fileClosed", t0, closed[0]),
+            (f"{len(closed)} fileClosed", closed[0], closed[-1]),
+            ("display names and rows removed", closed[-1], removals[0]),
+            ("the rest (actions)", removals[0], t1),
+        ]
+        return "; ".join(f"{name} {(b - a) * 1e3:.1f}" for name, a, b in steps)
+
+    assert elapsed_ms <= ui_limit(50), (
+        f"Close All took {elapsed_ms:.1f} ms, {cpu_ms:.0f} ms of it UI-thread CPU (ms: {phases()})"
+    )
     assert model.files() == []
     assert len(removals) == 1  # one run of 200 adjacent file rows
     qtbot.waitUntil(lambda: w.center().page() == "welcome", timeout=WAIT_MS)

@@ -230,6 +230,12 @@ def test_about_through_the_real_licenses_dir_of_a_fake_bundle(
     close_about(qtbot, dialog)
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="no frozen Linux app runs on Windows: the fake bundle must be a real folder (the About "
+    "dialog finds its licences on disk), and a Windows folder's drive colon splits the "
+    "':'-separated Linux search paths this test cleans (test_external covers the cleaning there)",
+)
 def test_licence_button_on_frozen_linux_starts_xdg_open_with_a_clean_environment(
     qtbot: QtBot,
     main_window: Any,
@@ -455,9 +461,13 @@ def test_apply_allocator_policy_skips_the_reexec_of_a_launchservices_launch(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     calls: list[tuple[str, list[str], dict[str, str]]] = []
+    marks = (runtime.MALLOC_LARGE_CACHE_ENV, runtime.REEXEC_MARK_ENV, runtime.PYI_RESET_ENV)
 
     def fake_execv(path: str, argv: list[str]) -> None:
-        calls.append((path, list(argv), dict(os.environ)))
+        # os.environ, not a dict copy of it: on Windows its names ignore case and a copy has
+        # them upper-cased ("MALLOCLARGECACHE")
+        env = {name: os.environ[name] for name in marks if name in os.environ}
+        calls.append((path, list(argv), env))
         raise OSError("execv replaced by the test")
 
     monkeypatch.setattr(os, "execv", fake_execv)
@@ -494,7 +504,7 @@ def test_apply_allocator_policy_skips_the_reexec_of_a_launchservices_launch(
     assert env[runtime.MALLOC_LARGE_CACHE_ENV] == "0"
     assert env[runtime.REEXEC_MARK_ENV] == "1"
     assert env[runtime.PYI_RESET_ENV] == "1"
-    for name in (runtime.MALLOC_LARGE_CACHE_ENV, runtime.REEXEC_MARK_ENV, runtime.PYI_RESET_ENV):
+    for name in marks:
         assert name not in os.environ, f"{name} not restored after the failed execv"
 
 

@@ -199,7 +199,14 @@ def test_drop_on_tree_viewport_and_on_filter_field_opens_files(
     accepted = drag_and_drop(h.view.viewport(), _mime([zoo]))
     assert accepted == (True, True)
     assert active == [True, False]
-    h.qtbot.waitUntil(lambda: dropped == [[zoo]], timeout=WAIT_MS)  # emitted on the next pass
+    # emitted on the next pass, as the drop's URL gives it (QUrl.toLocalFile: on Windows with
+    # forward slashes; the service makes every path absolute and native)
+    as_dropped = QUrl.fromLocalFile(zoo).toLocalFile()
+
+    def dropped_once() -> None:
+        assert dropped == [[as_dropped]], dropped  # the last value shows on a timeout
+
+    h.qtbot.waitUntil(dropped_once, timeout=WAIT_MS)
     wait_ready(h, zoo)
 
     field = h.panel.filter_edit

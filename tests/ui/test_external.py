@@ -16,7 +16,7 @@ import contextlib
 import shutil
 import sys
 from collections.abc import Iterator
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import Any, ClassVar
 
 import pytest
@@ -88,7 +88,9 @@ def frozen_linux(monkeypatch: pytest.MonkeyPatch, *, which: str | None = XDG_OPE
     """A frozen AppImage's process: the bootloader's library path, the runtime hook's plugin
     path and the bootloader's own variables."""
     monkeypatch.setattr(runtime, "is_frozen", lambda: True)
-    monkeypatch.setattr(runtime, "bundle_root", lambda: Path(BUNDLE))
+    # A frozen Linux process's bundle root is a POSIX path; a PurePosixPath keeps it one on a
+    # Windows host too (a pathlib.Path there would turn BUNDLE into a backslash path).
+    monkeypatch.setattr(runtime, "bundle_root", lambda: PurePosixPath(BUNDLE))
     monkeypatch.setenv("LD_LIBRARY_PATH", f"{BUNDLE}:/opt/site/lib")
     monkeypatch.setenv("LD_LIBRARY_PATH_ORIG", "/opt/site/lib")
     monkeypatch.setenv("QT_PLUGIN_PATH", f"{BUNDLE}/PySide6/Qt/plugins")
