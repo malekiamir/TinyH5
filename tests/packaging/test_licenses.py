@@ -529,7 +529,9 @@ class FakeRpm:
                 "--queryformat",
                 "%{NAME}\\t%{VERSION}-%{RELEASE}\\t%{LICENSE}\\t%{URL}\\n",
             ]
-            line = self.owners.get(args[4])
+            # the owners are keyed by POSIX paths; a Windows host spells Path("/usr/...") with
+            # backslashes, so compare in POSIX form
+            line = self.owners.get(Path(args[4]).as_posix())
             if line is None:
                 return subprocess.CompletedProcess(
                     args, 1, "", f"file {args[4]} is not owned by any package\n"

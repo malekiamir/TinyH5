@@ -280,6 +280,32 @@ def test_selftest_environ_drops_the_policy_and_the_test_hooks() -> None:
     assert "MallocLargeCache" in environ  # the caller's mapping is not changed
 
 
+def test_selftest_environ_ignores_the_case_of_names_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Windows ignores the case of variable names and its ``os.environ`` lists them in upper
+    case: ``MALLOCLARGECACHE`` is the allocator policy too and must go; elsewhere only the exact
+    names go."""
+    environ = {
+        "PATH": "C:\\Windows",
+        "MALLOCLARGECACHE": "0",
+        "PythonPath": "C:\\lib",
+        "TINYH5_APP_DIR": "C:\\app",
+    }
+    monkeypatch.setattr(os, "name", "nt")
+    on_windows = smoke.selftest_environ(environ, "windows")
+    monkeypatch.setattr(os, "name", "posix")
+    elsewhere = smoke.selftest_environ(environ, "offscreen")
+    monkeypatch.undo()
+    assert on_windows == {"PATH": "C:\\Windows", "QT_QPA_PLATFORM": "windows"}
+    assert elsewhere == {
+        "PATH": "C:\\Windows",
+        "MALLOCLARGECACHE": "0",
+        "PythonPath": "C:\\lib",
+        "QT_QPA_PLATFORM": "offscreen",
+    }
+
+
 def test_report_labels_follow_the_platforms() -> None:
     platforms = ("offscreen", "cocoa")
     labels = [smoke.report_label(i, platforms) for i in range(4)]

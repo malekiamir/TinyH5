@@ -335,7 +335,9 @@ def test_a_moved_appimage_rewrites_only_its_entry(
     di.install(tmp_path / "old" / "TinyH5.AppImage", run=Recorder())
     di.install(tmp_path / "new place" / "TinyH5.AppImage", run=Recorder())
     text = (home / "applications" / di.DESKTOP_FILE).read_text(encoding="utf-8")
-    assert f"TryExec={tmp_path / 'new place' / 'TinyH5.AppImage'}" in text
+    # a Desktop Entry string value doubles each backslash (a Windows host's temporary path)
+    moved = str(tmp_path / "new place" / "TinyH5.AppImage").replace("\\", "\\\\")
+    assert f"TryExec={moved}\n" in text
     assert _all_files(home) == sorted(EXPECTED_FILES)
 
 
@@ -457,7 +459,11 @@ def test_an_appimage_path_that_is_not_utf8_fails_cleanly(
     """Gate 2 (d): a folder name in another encoding reaches Python with surrogate escapes; a
     desktop entry is UTF-8, so the option fails with its error line (exit 1), not a traceback,
     and writes nothing."""
-    bad = os.fsdecode(os.fsencode(str(tmp_path)) + b"/Pr\xfcfung/TinyH5.AppImage")
+    # what os.fsdecode gives on Linux for the byte 0xFC (UTF-8 with surrogate escapes); spelt
+    # out because a Windows host decodes file names strictly (they are UTF-16 there)
+    bad = (
+        str(tmp_path) + "/Pr" + b"\xfc".decode("utf-8", "surrogateescape") + "fung/TinyH5.AppImage"
+    )
     monkeypatch.setenv(di.APPIMAGE_ENV, bad)
     real_isfile = os.path.isfile
     monkeypatch.setattr(os.path, "isfile", lambda p: p == bad or real_isfile(p))

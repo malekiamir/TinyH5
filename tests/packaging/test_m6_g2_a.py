@@ -32,6 +32,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -576,10 +577,15 @@ def test_a_users_own_app_folder_named_like_a_self_test_folder_is_kept(
 def test_relative_paths_from_another_working_folder(tmp_path: Path, fixtures: FixtureStore) -> None:
     """FILE, the report and the screenshot given relative to a working folder with a space and
     Ü (a user's terminal run): the report names the file's absolute path and lands where asked."""
-    zoo = fixtures.path("zoo", "zoo.h5")
+    # a copy beside the working folder: a relative path cannot cross drives (Windows CI keeps
+    # the checkout, and so the fixtures, on D: and the temporary folders on C:)
+    zoo = tmp_path / "data" / "zoo.h5"
+    zoo.parent.mkdir()
+    shutil.copyfile(fixtures.path("zoo", "zoo.h5"), zoo)
     cwd = tmp_path / "cwd Ü"
     cwd.mkdir()
     relative = os.path.relpath(zoo, cwd)
+    assert not os.path.isabs(relative)
     report_rel = Path("rep Ü") / "r.json"
     shot_rel = Path("rep Ü") / "s.png"
     done, report, _wall = _self_test(
@@ -661,7 +667,7 @@ def test_every_filtered_zoo_dataset_passes_the_self_test(
     walls: list[float] = []
     for name in names:
         obj = f"/filters/{name}"
-        args, report_path, _shot = _zoo_args(zoo, tmp_path / name)
+        args, report_path, _shot = _zoo_args(zoo, tmp_path / name, obj=obj)
         done, report, wall_ms = _self_test(tmp_path / "temp", args, report_path)
         walls.append(wall_ms)
         problems = _strict_problems(report)

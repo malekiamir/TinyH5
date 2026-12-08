@@ -1269,7 +1269,8 @@ def test_leftover_temporaries_need_the_prefix_and_the_age(tmp_path: Path) -> Non
         folder.mkdir()
         os.utime(folder, (now - age, now - age))
     found = leftover_temporaries([tmp_path, tmp_path / "missing"], now)
-    assert [line.split(":", 1)[0] for line in found] == [
+    # the path ends before ": untouched" (a Windows path has a ":" after its drive letter)
+    assert [line.split(": untouched for ", 1)[0] for line in found] == [
         str(tmp_path / ".tinyh5-write-test-old"),
         str(tmp_path / "tinyh5-selftest-old"),
     ]

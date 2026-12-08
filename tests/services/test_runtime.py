@@ -571,9 +571,11 @@ def test_external_environ_frozen_windows() -> None:
 def test_external_environ_frozen_macos_uses_the_bundle_root_by_default(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    root = "/Volumes/TinyH5/TinyH5.app/Contents/Frameworks"
-    _frozen(monkeypatch, root)
-    environ = _bundle_env(root)
+    meipass = "/Volumes/TinyH5/TinyH5.app/Contents/Frameworks"
+    _frozen(monkeypatch, meipass)
+    # the variables name the root as bundle_root() spells it on this host (a Windows host's
+    # pathlib writes this POSIX path with backslashes; on macOS it is _MEIPASS unchanged)
+    environ = _bundle_env(str(Path(meipass)))
     out = external_environ(environ, platform="darwin")
     assert set(out) == {
         "HOME", "PATH", "LANG", MALLOC_LARGE_CACHE_ENV, REEXEC_MARK_ENV, "LD_LIBRARY_PATH"
@@ -608,7 +610,7 @@ def test_forget_bundle_qt_environ_when_frozen(monkeypatch: pytest.MonkeyPatch) -
     assert forget_bundle_qt_environ(environ) == ["QT_PLUGIN_PATH"]
     assert environ == {"QML2_IMPORT_PATH": "/Users/u/qml", "HOME": "/Users/u"}
     assert forget_bundle_qt_environ(environ) == []  # idempotent
-    environ["QML2_IMPORT_PATH"] = f"/Users/u/qml:{root}/PySide6/Qt/qml"
+    environ["QML2_IMPORT_PATH"] = os.pathsep.join(["/Users/u/qml", f"{root}/PySide6/Qt/qml"])
     assert forget_bundle_qt_environ(environ) == ["QML2_IMPORT_PATH"]
     assert environ["QML2_IMPORT_PATH"] == "/Users/u/qml"
     # the default is this process's own environment (what children inherit)
@@ -630,6 +632,7 @@ def test_dll_directory_reset_does_nothing_off_windows_or_from_source(
     with dll_directory_reset():
         pass
     _frozen(monkeypatch, r"C:\TinyH5\_internal")
+    monkeypatch.setattr(sys, "platform", "linux")  # also on a Windows host
     with dll_directory_reset():  # frozen, but not Windows
         pass
     monkeypatch.setattr(sys, "platform", "win32")

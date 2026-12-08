@@ -91,10 +91,11 @@ COVERED_BY: Final[dict[str, tuple[str, ...]]] = {
     "PySide6-Essentials": _QT_TEXTS,
     "shiboken6": _QT_TEXTS,
 }
-#: Licence files of a :data:`COVERED_BY` distribution that are not the terms TinyH5 uses it
-#: under, so they are not shipped: the Windows PySide6-Essentials and shiboken6 wheels carry only
-#: ``licenses/LicenseRef-Qt-Commercial.txt``, the terms of a commercial Qt licence (TinyH5 uses
-#: Qt under the LGPL; the macOS and Linux wheels carry no licence file at all).
+#: Licence files that are not the terms TinyH5 uses a distribution under, so they are never
+#: shipped and never count as its licence: the Windows PySide6-Essentials and shiboken6 wheels
+#: carry only ``licenses/LicenseRef-Qt-Commercial.txt``, the terms of a commercial Qt licence
+#: (TinyH5 uses Qt under the LGPL; the macOS and Linux wheels carry no licence file at all), so
+#: without :data:`COVERED_BY` such a wheel ships no licence file on any platform.
 NOT_SHIPPED: Final = frozenset({"LicenseRef-Qt-Commercial.txt"})
 #: The committed texts of ``packaging/licenses/`` (contract 2.2), each required by :func:`collect`.
 COMMITTED: Final = (
@@ -591,8 +592,9 @@ def linux_system_licenses(
     components: list[Component] = []
     for name in sorted(packages):
         libs = packages[name][3]
-        listed = _rpm(run, ["rpm", "-qL", name]).splitlines()
-        texts = sorted({Path(line.strip()) for line in listed if line.strip().startswith("/")})
+        listed = [line.strip() for line in _rpm(run, ["rpm", "-qL", name]).splitlines()]
+        # the files are absolute paths; "(contains no files)" is not one
+        texts = sorted({Path(line) for line in listed if Path(line).is_absolute()})
         texts = [path for path in texts if path.is_file()]
         if not texts:
             committed = dest / SYSTEM_FOLDER / name
@@ -684,8 +686,8 @@ def collect(
         for rel, path in _license_files(dist):
             if name == "tinyh5" and rel == "LICENSE":
                 continue  # the repository's LICENSE is that file
-            if texts is not None and PurePosixPath(rel).name in NOT_SHIPPED:
-                continue  # Qt's commercial terms (Windows wheels): not what TinyH5 uses
+            if PurePosixPath(rel).name in NOT_SHIPPED:
+                continue  # Qt's commercial terms (Windows wheels): never what TinyH5 uses
             files.append(writer.copy(path, f"{folder}/{rel}"))
         if texts is not None:
             note = _notice_note(name, version, licence, texts)

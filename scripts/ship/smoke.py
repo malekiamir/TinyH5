@@ -26,7 +26,6 @@ from __future__ import annotations
 import argparse
 import importlib
 import inspect
-import io
 import json
 import os
 import re
@@ -202,8 +201,14 @@ def check_report(
 # ---------------------------------------------------------------------------------------------
 def selftest_environ(environ: Mapping[str, str], qt_platform: str) -> dict[str, str]:
     """The environment of an installed app's self-test: ``environ`` without
-    :data:`SELFTEST_ENV_DROPS`, with ``QT_QPA_PLATFORM=<qt_platform>``."""
-    env = {key: value for key, value in environ.items() if key not in SELFTEST_ENV_DROPS}
+    :data:`SELFTEST_ENV_DROPS`, with ``QT_QPA_PLATFORM=<qt_platform>``. On Windows names are
+    compared without case: the system ignores it, and ``os.environ`` lists every name in upper
+    case (``MALLOCLARGECACHE``), so an exact match would keep ``MallocLargeCache``."""
+    if os.name == "nt":
+        drops = {name.upper() for name in SELFTEST_ENV_DROPS}
+        env = {key: value for key, value in environ.items() if key.upper() not in drops}
+    else:
+        env = {key: value for key, value in environ.items() if key not in SELFTEST_ENV_DROPS}
     env["QT_QPA_PLATFORM"] = qt_platform
     return env
 
@@ -562,9 +567,7 @@ def _launchservices(args: argparse.Namespace, module: ModuleType) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """``smoke_release.py`` (contract 4.7); 0 passed, 1 a problem, 2 usage."""
-    for stream in (sys.stdout, sys.stderr):  # a path the console cannot encode never crashes
-        if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(errors="backslashreplace")
+    meta.utf8_output()  # printed paths read back exactly, whatever the code page
     parser = _parser()
     args = parser.parse_args(argv)
     _check_usage(parser, args)

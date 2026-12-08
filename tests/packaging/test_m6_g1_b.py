@@ -15,7 +15,8 @@ checks them against each other and against W1-A's ``runtime`` and PyInstaller it
   ``runtime.external_environ`` for a frozen win32 process drops it (case ignored) while keeping a
   user's own plugin folder.
 * What the hook sets is what ``runtime.forget_bundle_qt_environ`` and
-  ``runtime.external_environ`` remove again (contract 3.2, 3.12), on this host's path rules.
+  ``runtime.external_environ`` remove again (contract 3.2, 3.12): on this host's path rules, and
+  on the POSIX rules of a macOS or Linux bundle whatever the host.
 * The folder the hook names is the folder ``ship.rules.keep`` trims and ``ship.rules.REQUIRED``
   expects the platform plugins in (rule 87).
 * PyInstaller 6.22.3's own registry merge, with the hook folders in the order PyInstaller uses
@@ -33,6 +34,7 @@ import importlib.metadata
 import json
 import ntpath
 import os
+import posixpath
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -66,6 +68,8 @@ TLS = {"macos": "libqsecuretransportbackend.dylib", "linux": "libqopensslbackend
 WORKER_ARGV = ("--multiprocessing-fork", "tracker_fd=5", "pipe_handle=7")
 TRACKER_ARGV = ("-B", "-s", "-c", "from multiprocessing.resource_tracker import main;main(5)")
 WINDOWS_ROOT = "C:\\Program Files\\TinyH5 Pr\u00fcfung\\_internal"
+#: A macOS bundle's top folder (it need not exist: only strings are joined and compared).
+POSIX_ROOT = "/Volumes/Apps \u00dc/TinyH5 Pr\u00fcfung.app/Contents/Frameworks"
 SUBPROCESS_TIMEOUT_S = 60
 
 #: Runs runtime hooks as PyInstaller's bootloader does: each file compiled and executed in the
@@ -86,6 +90,10 @@ def main():
         import ntpath
 
         os.path = ntpath
+    elif args["posixpath"]:
+        import posixpath
+
+        os.path = posixpath
     for name, value in args["preset"].items():
         os.environ[name] = value
     sys.frozen = True
@@ -139,17 +147,22 @@ def run_hooks(
     platform: str,
     argv: Sequence[str] = WORKER_ARGV,
     use_ntpath: bool = False,
+    use_posixpath: bool = False,
     preset: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run ``hooks`` in a fresh ``python -I`` as the bootloader would; returns the child's
-    report (``plugin_path``, ``changed``, ``new_modules``, ``forbidden``, ``new_names``)."""
+    report (``plugin_path``, ``changed``, ``new_modules``, ``forbidden``, ``new_names``).
+    ``use_ntpath``/``use_posixpath`` give the child's ``os.path`` Windows or POSIX rules
+    (default: this host's)."""
+    rules_module = ntpath if use_ntpath else posixpath if use_posixpath else os.path
     args = {
         "hooks": [str(hook) for hook in hooks],
         "root": root,
         "platform": platform,
-        "executable": (ntpath if use_ntpath else os.path).join(root, "TinyH5"),
+        "executable": rules_module.join(root, "TinyH5"),
         "argv": list(argv),
         "ntpath": use_ntpath,
+        "posixpath": use_posixpath,
         "preset": dict(preset or {}),
     }
     done = subprocess.run(
@@ -275,18 +288,24 @@ def test_runtime_forgets_what_the_hook_set(fake_root: str, monkeypatch: pytest.M
 
 
 @pytest.mark.parametrize("platform", ["darwin", "linux"])
-def test_external_environ_drops_what_the_hook_set(fake_root: str, platform: str) -> None:
-    value = run_hooks([HOOK], root=fake_root, platform=platform)["plugin_path"]
+def test_external_environ_drops_what_the_hook_set(platform: str) -> None:
+    # A macOS or Linux bundle: the hook joins with POSIX rules and the lists are ":"-separated on
+    # every host. The root is the string the Path that runtime receives gives on this host: the
+    # POSIX path itself, or on a Windows host the same path with backslashes (a temporary folder
+    # there would bring a drive's ":" into a ":" list).
+    root = Path(POSIX_ROOT)
+    target = "macos-arm64" if platform == "darwin" else "linux-x86_64"
+    report = run_hooks([HOOK], root=str(root), platform=platform, use_posixpath=True)
+    value = report["plugin_path"]
+    assert value == posixpath.join(str(root), *rules.qt_plugin_prefix(target).split("/"))
     frozen_env = {
         "QT_PLUGIN_PATH": value,
         "PATH": "/usr/bin:/bin",
-        "_PYI_ARCHIVE_FILE": os.path.join(fake_root, "TinyH5"),
-        "LD_LIBRARY_PATH": os.pathsep.join([fake_root, "/usr/lib/x86_64-linux-gnu"]),
+        "_PYI_ARCHIVE_FILE": posixpath.join(str(root), "TinyH5"),
+        "LD_LIBRARY_PATH": ":".join([str(root), "/usr/lib/x86_64-linux-gnu"]),
         "LD_LIBRARY_PATH_ORIG": "/usr/lib/x86_64-linux-gnu",
     }
-    clean = runtime.external_environ(
-        frozen_env, platform=platform, frozen=True, root=Path(fake_root)
-    )
+    clean = runtime.external_environ(frozen_env, platform=platform, frozen=True, root=root)
     assert "QT_PLUGIN_PATH" not in clean
     assert not [name for name in clean if name.startswith("_PYI_")]
     assert clean["PATH"] == "/usr/bin:/bin"

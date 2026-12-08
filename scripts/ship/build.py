@@ -36,7 +36,6 @@ import argparse
 import importlib
 import importlib.metadata
 import importlib.util
-import io
 import json
 import os
 import platform
@@ -582,9 +581,7 @@ def _context(parser: argparse.ArgumentParser, args: argparse.Namespace) -> meta.
 
 def main(argv: Sequence[str] | None = None) -> int:
     """``build_release.py`` (contract 4.7): 0 success, 1 a check or tool failed, 2 usage."""
-    for stream in (sys.stdout, sys.stderr):  # a path the console cannot encode never crashes
-        if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(errors="backslashreplace")
+    meta.utf8_output()  # printed paths read back exactly, whatever the code page
     parser = _parser()
     args = parser.parse_args(argv)
     try:

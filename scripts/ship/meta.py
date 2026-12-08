@@ -13,6 +13,7 @@ or its frozen dataclass fails in ``dataclasses._is_type``), so ``tinyh5`` itself
 from __future__ import annotations
 
 import importlib.util
+import io
 import re
 import sys
 import tomllib
@@ -48,6 +49,7 @@ __all__ = [
     "report_name",
     "target_arch",
     "target_os",
+    "utf8_output",
     "windows_version_tuple",
 ]
 
@@ -98,6 +100,17 @@ _WINDOWS_PART_MAX: Final = 65535
 
 class ShipError(Exception):
     """A release step cannot continue; the message says why (the tools print it and exit 1)."""
+
+
+def utf8_output() -> None:
+    """Write ``sys.stdout`` and ``sys.stderr`` as UTF-8 whatever the console's or pipe's code
+    page, so every printed path reads back exactly: a Windows pipe otherwise gets the ANSI code
+    page (cp1252: ``Ü`` becomes one byte that is not UTF-8, a CJK name a ``\\u`` escape), and
+    ``python -I`` ignores ``PYTHONUTF8``/``PYTHONIOENCODING``. A name that is not valid Unicode
+    (undecodable POSIX bytes) is shown backslash-escaped and never crashes the tool."""
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="backslashreplace")
 
 
 def check_target(target: str) -> str:

@@ -58,6 +58,7 @@ import logging
 import os
 import pkgutil
 import platform
+import posixpath
 import sys
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
@@ -274,7 +275,7 @@ def _inside(entry: str, root: Path) -> bool:
     """Whether the search-path entry ``entry`` lies inside ``root`` (string work only)."""
     if not entry:
         return False
-    base = os.path.normcase(os.path.normpath(str(root)))
+    base = os.path.normcase(os.path.normpath(os.path.abspath(str(root))))
     path = os.path.normcase(os.path.normpath(os.path.abspath(entry)))
     return path == base or path.startswith(base.rstrip(os.sep) + os.sep)
 
@@ -306,8 +307,9 @@ def _external_env_problems() -> list[str]:
 
 def plugins_in_maps(maps_text: str, folders: Sequence[str]) -> list[str]:
     """The sorted, distinct file names of the mappings in ``maps_text`` (``/proc/self/maps``)
-    that lie inside one of ``folders`` (Qt's plugin folder, as Qt names it and resolved)."""
-    prefixes = tuple(os.path.join(folder, "") for folder in folders if folder)
+    that lie inside one of ``folders`` (Qt's plugin folder, as Qt names it and resolved). Linux
+    paths, so POSIX rules on every host."""
+    prefixes = tuple(posixpath.join(folder, "") for folder in folders if folder)
     names: set[str] = set()
     for line in maps_text.splitlines():
         fields = line.split(maxsplit=5)  # address perms offset dev inode pathname
@@ -315,7 +317,7 @@ def plugins_in_maps(maps_text: str, folders: Sequence[str]) -> list[str]:
             continue
         path = fields[5].removesuffix(" (deleted)")
         if prefixes and path.startswith(prefixes):
-            names.add(os.path.basename(path))
+            names.add(posixpath.basename(path))
     return sorted(names)
 
 

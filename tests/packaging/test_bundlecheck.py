@@ -334,6 +334,7 @@ def _run_cli(*args: str | Path) -> subprocess.CompletedProcess[str]:
         [sys.executable, "-I", str(CHECK_BUNDLE), *map(str, args)],
         capture_output=True,
         text=True,
+        encoding="utf-8",  # check_bundle.py writes UTF-8 whatever the code page (meta.utf8_output)
         timeout=120,
         check=False,
     )

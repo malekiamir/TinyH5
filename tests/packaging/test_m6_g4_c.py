@@ -763,6 +763,7 @@ def _collected(paths: tuple[str, ...]) -> dict[str, int]:
         env=_env(),
         capture_output=True,
         text=True,
+        encoding="utf-8",  # _env() puts the child in UTF-8 mode, whatever this host's code page
         timeout=TIMEOUT_S,
         check=False,
     )

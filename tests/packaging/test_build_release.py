@@ -711,8 +711,11 @@ def test_hdiutil_gives_up_after_three_tries_and_at_once_on_other_errors(tmp_path
 def test_mount_retries_attach_and_detaches_on_exit() -> None:
     recorder = Recorder(busy_twice("attach"))
     sleeps: list[float] = []
-    with macos.mount(Path("/tmp/TinyH5.dmg"), run=recorder, sleep=sleeps.append) as point:
-        assert point == Path("/Volumes/TinyH5")
+    # the arguments are str(path) of this host's paths (macOS: "/tmp/TinyH5.dmg"; a Windows
+    # host running this test spells the same Path with backslashes)
+    dmg, volume = Path("/tmp/TinyH5.dmg"), Path("/Volumes/TinyH5")
+    with macos.mount(dmg, run=recorder, sleep=sleeps.append) as point:
+        assert point == volume
         assert recorder.calls[-1][:2] == ["hdiutil", "attach"]
     attaches = [call for call in recorder.calls if call[:2] == ["hdiutil", "attach"]]
     assert len(attaches) == 3
@@ -723,9 +726,9 @@ def test_mount_retries_attach_and_detaches_on_exit() -> None:
         "-readonly",
         "-noautoopen",
         "-plist",
-        "/tmp/TinyH5.dmg",
+        str(dmg),
     ]
-    assert recorder.calls[-1] == ["hdiutil", "detach", "/Volumes/TinyH5"]
+    assert recorder.calls[-1] == ["hdiutil", "detach", str(volume)]
     assert sleeps == [macos.HDIUTIL_RETRY_S] * 2
 
 

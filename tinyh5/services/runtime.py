@@ -45,9 +45,11 @@ import sys
 import threading
 from collections.abc import Iterator, Mapping, MutableMapping
 from pathlib import Path
-from typing import IO, Any, Final
+from typing import IO, TYPE_CHECKING, Any, Final
 
-from tinyh5.services.paths import AppPaths
+if TYPE_CHECKING:
+    # annotations only: ``paths`` imports platformdirs, which imports ctypes on Windows
+    from tinyh5.services.paths import AppPaths
 
 __all__ = [
     "BUNDLE_QT_ENV",

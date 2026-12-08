@@ -16,7 +16,6 @@ Standard library only (rule 80); it also runs under ``python3 -I`` (it puts its 
 from __future__ import annotations
 
 import argparse
-import io
 import json
 import os
 import sys
@@ -52,9 +51,7 @@ def _write_json(path: Path, data: dict[str, object]) -> None:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    for stream in (sys.stdout, sys.stderr):  # a path the console cannot encode never crashes
-        if isinstance(stream, io.TextIOWrapper):
-            stream.reconfigure(errors="backslashreplace")
+    meta.utf8_output()  # printed paths read back exactly, whatever the code page
     args = _parser().parse_args(argv)
     try:
         version = meta.project_version()
