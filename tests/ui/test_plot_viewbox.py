@@ -610,8 +610,12 @@ def test_scene_to_view_inverts_the_views_mapping(
         y = y_range[0] + fy * sy
         scene = plot.vb.mapViewToScene(QPointF(x, y))
         gx, gy = scene_to_view(plot.vb, scene)
-        assert gx == pytest.approx(x, abs=1e-9 * sx)
-        assert gy == pytest.approx(y, abs=1e-9 * sy)
+        # 1e-9 of the span, but at least two float steps of the value: around 1.0 + 1e-13 and
+        # 5e9 + 64 that fraction of the span is finer than the floats there, and the forward
+        # mapping itself (QTransform's multiply-add, fused or not by the platform's compiler)
+        # rounds by one step (Linux CI: 0.9999999999999999 for 1.0, exact on arm64 macOS).
+        assert gx == pytest.approx(x, abs=max(1e-9 * sx, 2 * math.ulp(x)))
+        assert gy == pytest.approx(y, abs=max(1e-9 * sy, 2 * math.ulp(y)))
     plot.vb.invertX(False)
     plot.vb.invertY(False)
 

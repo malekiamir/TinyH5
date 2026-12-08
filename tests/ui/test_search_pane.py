@@ -16,7 +16,7 @@ from typing import Any
 import pytest
 import shiboken6
 from PySide6.QtCore import QPoint, QRect, Qt
-from PySide6.QtGui import QColor, QGuiApplication, QImage, QPixmap
+from PySide6.QtGui import QColor, QFont, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import QApplication, QHeaderView, QStyleOptionViewItem, QWidget
 from pytestqt.qtbot import QtBot
 
@@ -676,8 +676,11 @@ def test_release_releases_the_lease(qtbot: QtBot, icons_theme: Any, settings: Se
 
 
 # ---------------------------------------------------------------------------------- painting
-def _accent_pixels(image: QImage, color: QColor, rows: tuple[int, int]) -> int:
-    count = 0
+def _accent_pixels(
+    image: QImage, color: QColor, rows: tuple[int, int]
+) -> list[tuple[int, int, str]]:
+    """``(x, y, colour)`` of each pixel of the image rows near ``color``."""
+    found: list[tuple[int, int, str]] = []
     for y in range(rows[0], rows[1]):
         for x in range(image.width()):
             c = image.pixelColor(x, y)
@@ -686,8 +689,8 @@ def _accent_pixels(image: QImage, color: QColor, rows: tuple[int, int]) -> int:
                 and abs(c.green() - color.green()) < 24
                 and abs(c.blue() - color.blue()) < 24
             ):
-                count += 1
-    return count
+                found.append((x, y, c.name()))
+    return found
 
 
 @pytest.mark.parametrize("theme_name", ["light", "dark"])
@@ -706,6 +709,12 @@ def test_rows_paint_the_match_in_the_accent_colour(
         )
     )
     prig.settle()
+    # Grey anti-aliasing, as macOS draws text: a platform's subpixel text (FreeType's on Linux)
+    # gives every glyph coloured fringes, and a fringe of dark text on white can come within
+    # the light accent's tolerance (8 such pixels in the attribute hit's row on Linux CI).
+    font = QFont(ui_font())
+    font.setStyleStrategy(QFont.StyleStrategy.NoSubpixelAntialias)
+    prig.pane.delegate.set_font(font)
     view = prig.pane.list
     viewport = view.viewport()
     pixmap = QPixmap(viewport.size() * dpr)
@@ -717,9 +726,9 @@ def test_rows_paint_the_match_in_the_accent_colour(
     row = view.visualRect(prig.model.index(0))
     row1 = view.visualRect(prig.model.index(1))
     scale = int(dpr)
-    assert _accent_pixels(image, accent, (row.top() * scale, (row.bottom() + 1) * scale)) > 0
+    assert _accent_pixels(image, accent, (row.top() * scale, (row.bottom() + 1) * scale))
     # an attribute hit has no span in its name: no accent pixels in its row
-    assert _accent_pixels(image, accent, (row1.top() * scale, (row1.bottom() + 1) * scale)) == 0
+    assert _accent_pixels(image, accent, (row1.top() * scale, (row1.bottom() + 1) * scale)) == []
     # selected (focused and not) rows paint too
     view.selectAll()
     viewport.render(pixmap)

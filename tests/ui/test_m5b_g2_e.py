@@ -27,6 +27,7 @@ and every object row the palette lists must name the row it points to in its liv
 
 from __future__ import annotations
 
+import gc
 import statistics
 import sys
 import time
@@ -322,12 +323,24 @@ class Rig:
 
 @pytest.fixture
 def rig(qtbot: QtBot, icons_theme: Any, app_paths: AppPaths, app_runtime: None) -> Iterator[Rig]:
+    """The rig, with the objects earlier tests left in this pytest process collected and the
+    rest frozen first, as ``app.main`` freezes its start-up objects (``freeze_gc``) and the
+    responsiveness scenarios freeze theirs: a full collection during a measured turn then
+    walks what this test allocates, not the heap of the hundreds of tests before it (about
+    100 ms over 1.5 million tracked objects here, the size of CI run 1's one slow turn on
+    Linux, 110.8 ms against a turn median of 8.07 ms, in the refresh test that frees and
+    rebuilds the tree's nodes)."""
     del app_runtime
-    r = Rig(qtbot, icons_theme.icons, app_paths)
+    gc.collect()
+    gc.freeze()
     try:
-        yield r
+        r = Rig(qtbot, icons_theme.icons, app_paths)
+        try:
+            yield r
+        finally:
+            r.close()
     finally:
-        r.close()
+        gc.unfreeze()
 
 
 def report(record: Callable[[str, object], None], label: str, **numbers: float) -> None:

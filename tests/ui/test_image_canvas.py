@@ -447,7 +447,14 @@ def test_square_pixels_are_locked_after_construction_and_kept_by_axis_wheels_and
         sx, sy = rig.scales()
         assert sx == pytest.approx(sy, rel=1e-6), name
     rig.canvas.fit()
-    send_drag(rig.canvas, rig.pos(300, 300), rig.pos(500, 900), modifiers=_SHIFT)
+    # QGraphicsView gives the scene whole viewport pixels (``position().toPoint()``): the drag
+    # runs from the whole pixel at or before one centre to the one at or after the other, so
+    # the box spans both centres whatever fractions the layout gives them (Linux CI: the
+    # second centre's x rounded 0.1 px short).
+    first, second = rig.pos(300, 300), rig.pos(500, 900)
+    start = QPointF(math.floor(first.x()), math.floor(first.y()))
+    end = QPointF(math.ceil(second.x()), math.ceil(second.y()))
+    send_drag(rig.canvas, start, end, modifiers=_SHIFT)
     sx, sy = rig.scales()
     assert sx == pytest.approx(sy, rel=1e-6)
     (x0, x1), (y0, y1) = rig.ranges()  # the box ran between the two pixels' centres

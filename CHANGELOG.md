@@ -183,8 +183,8 @@ no tag has been cut and CI has not run yet (the repository has no remote).
   app's disk image measured 41,032,407, 41,033,362 and 41,057,663 bytes in the three builds).
   The start-up and self-test medians above are those of 2026-11-29, measured on an app of the
   same size; `docs/PERFORMANCE.md` dates each part's run.
-- Tests: **1,168 tests in Milestone 6's new test files**, 653 for its code (the workflows 111;
-  the ship tools, packaging files, runtime hook and icon script 370; the desktop integration 37;
+- Tests: **1,169 tests in Milestone 6's new test files**, 654 for its code (the workflows 111;
+  the ship tools, packaging files, runtime hook and icon script 371; the desktop integration 37;
   the measurement and screenshot scripts 50; the self-test 11; the version, About,
   outside-program opener and app icon 44; the documentation checks 27; and 3 that run against a
   built bundle named in `TINYH5_BUNDLE`) and 515 in the cross-test files of the four integration
@@ -196,8 +196,8 @@ no tag has been cut and CI has not run yet (the repository has no remote).
   this entry written before that run (the suite size, the per-check test counts and one word of
   the AppImage text); all are fixed, and every Milestone 6 test file, cross-test files included,
   then passed again with the tests of the modules the fixes touched (1,231 passed, 9 skipped for
-  a missing bundle, Windows or Linux tool). pytest now collects 14,274 tests (14,270 without the
-  memory and full-profile tests, as CI runs them). New: the self-test from source on every
+  a missing bundle, Windows or Linux tool). pytest now collects 14,295 tests (14,291 without the
+  memory and full-profile tests, as CI runs them), after the first CI run's fixes. New: the self-test from source on every
   filtered dataset of `zoo.h5`; the replacement runtime hook run as the bootloader runs it, with
   no Qt module imported; the floor readers on synthetic and real Mach-O, ELF and PE files; the
   licence inventory against the real environment for macOS and Linux; the Windows registry
