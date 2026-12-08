@@ -56,7 +56,15 @@ import pytest
 import shiboken6
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QAction, QKeyEvent, QKeySequence
-from PySide6.QtWidgets import QApplication, QMainWindow, QMenu, QMenuBar, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMenuBar,
+    QVBoxLayout,
+    QWidget,
+)
 from pytestqt.qtbot import QtBot
 
 from tests.fakes.grid import FakeGrid
@@ -856,6 +864,70 @@ def test_recent_item_text_escapes_ampersands(
     (action,) = registry.recent_actions()
     assert "a&&b.h5" in action.text()
     assert action.data() == "/data/R&D/a&b.h5"
+
+
+@pytest.mark.parametrize("platform", ["linux", "win32"])
+def test_the_recent_menu_survives_a_focus_chain_walk_past_a_deleted_widget(
+    registry_for: Callable[[str], ActionRegistry], host: QMainWindow, qtbot: QtBot, platform: str
+) -> None:
+    """CI run 1 on Linux: the window's Tab-order walk (``nextInFocusChain``) made shiboken's
+    return-value heuristic put the window's menu bar under a banner in shiboken's parent
+    tracking; when the banner was deleted, the wrappers of the Qt-made menu bar and menus were
+    invalidated, and the next opened file's ``set_recent`` raised "Internal C++ object (QMenu)
+    already deleted" while the menu was still shown. macOS has no menu bar in the window."""
+    registry = registry_for(platform)
+    central = QWidget(host)
+    layout = QVBoxLayout(central)
+    host.setCentralWidget(central)
+    registry.build_menu_bar(host)
+    registry.set_recent(["/data/a.h5"])
+    host.show()
+    qtbot.waitExposed(host)
+    banner = QLineEdit(central)  # made after the window, deleted later (as a banner is)
+    layout.addWidget(banner)
+    chain: list[QWidget] = []
+    widget = banner.nextInFocusChain()
+    while widget is not None and widget is not banner and len(chain) < 100:
+        chain.append(widget)
+        widget = widget.nextInFocusChain()
+    assert any(isinstance(w, QMenuBar) for w in chain)  # the menu bar is in the window's chain
+    banner.deleteLater()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(banner), timeout=5_000)
+    registry.set_recent(["/data/b.h5", "/data/a.h5"])
+    menu = registry.recent_menu()
+    assert menu is not None
+    assert shiboken6.isValid(menu)
+    assert host.findChild(QMenu, "menuRecent") is menu
+    assert [a.data() for a in menu.actions()] == ["/data/b.h5", "/data/a.h5"]
+    bar = registry.menu_bar()
+    assert bar is not None
+    assert shiboken6.isValid(bar)
+    assert host.menuBar() is bar
+    assert [a.text().replace("&", "") for a in bar.actions()] == [
+        "File",
+        "Edit",
+        "Go",
+        "View",
+        "Data",
+        "Plot",
+        "Image",
+        "Help",
+    ]
+
+
+def test_set_recent_after_the_window_and_its_menu_bar_are_deleted(icons_theme: Any) -> None:
+    """Windows/Linux: the window owns the menu bar, so the "Open Recent" menu and its entries
+    go with the window; a later ``set_recent`` (the registry's Python object outlives them)
+    shows nothing and raises nothing."""
+    window = QMainWindow()
+    registry = ActionRegistry(icons_theme.icons, window, platform="linux")
+    registry.build_menu_bar(window)
+    registry.set_recent(["/data/a.h5"])
+    assert len(registry.recent_actions()) == 1
+    shiboken6.delete(window)
+    registry.set_recent(["/data/b.h5", "/data/a.h5"])
+    assert registry.recent_menu() is None
+    assert registry.recent_actions() == []
 
 
 # ---------------------------------------------------------------------------------------------

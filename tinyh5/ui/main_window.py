@@ -1482,6 +1482,10 @@ class MainWindow(QMainWindow):
             self._stats_timer.stop()
             self._close_export_windows()
             self._open.close()
+            # A recent list saved from now on (a welcome-page Remove) no longer reaches the
+            # window's menu and welcome rows, which go with the window.
+            with contextlib.suppress(RuntimeError, TypeError):
+                self._open.recentChanged.disconnect(self._on_recent_changed)
             self._nav.close()
             if self._own_events:
                 self._events.uninstall()
@@ -3094,6 +3098,8 @@ class MainWindow(QMainWindow):
 
     @guarded
     def _on_recent_changed(self, _paths: object) -> None:
+        if self._released:
+            return
         self._refresh_recent()
 
     # ================================================================== action handlers

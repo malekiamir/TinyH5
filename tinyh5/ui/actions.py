@@ -30,7 +30,14 @@ handlers: the main window connects each action's ``triggered`` signal.
   "Settings…", the action's text (5b 11.3 #5).
 * **Menu bar**: File, Edit, Go, View, Data, Plot, Image, Help. On macOS one parentless
   ``QMenuBar(None)``, which cocoa makes the native menu bar and which survives while no window is
-  open [H13]; elsewhere ``window.menuBar()``.
+  open [H13]; elsewhere a ``QMenuBar(window)`` set with ``window.setMenuBar``. The bar and every
+  menu are made here, never by Qt (``window.menuBar()``, ``addMenu(title)``): shiboken's
+  return-value heuristic makes the wrapper a getter returns (``nextInFocusChain()`` and the
+  like) a child of the getter's object, and invalidates the wrappers of Qt-made objects under
+  one that is deleted. On Windows and Linux the menu bar is in the window's focus chain, so the
+  window's Tab-order walk tied it to banners deleted later and the "Open Recent" menu the
+  registry keeps became "already deleted" while it was still shown; a wrapper of an object
+  made from Python stays valid until that object is destroyed.
 * Every entry of every menu and of the context menus (tree, data grid, plot, image) is a
   registry action (the "Open Recent" items are the one generated family, exempt from shortcuts
   like the :data:`SHORTCUT_EXEMPT` ids: M2's five, the Number Format radios,
@@ -87,6 +94,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import Final, Literal
 
+import shiboken6
 from PySide6.QtCore import QCoreApplication, QObject, Qt, QTranslator, Signal
 from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import QMainWindow, QMenu, QMenuBar, QWidget
@@ -840,6 +848,14 @@ def _recent_text(index: int, path: str) -> str:
     return prefix + _escape(shown)
 
 
+def _add_menu(parent: QMenu | QMenuBar, title: str) -> QMenu:
+    """``parent.addMenu(title)`` with the submenu made from Python (see the module notes on
+    the menu bar: the wrapper of a Qt-made menu can be invalidated while the menu lives)."""
+    menu = QMenu(title, parent)
+    parent.addMenu(menu)
+    return menu
+
+
 class ActionRegistry(QObject):
     """The actions, menus and enablement of the main window (UI thread).
 
@@ -948,19 +964,24 @@ class ActionRegistry(QObject):
     def build_menu_bar(self, window: QMainWindow) -> QMenuBar:
         """File, Edit, Go, View (Theme submenu), Data (Number Format submenu), Plot (Chart Type
         and Complex Part submenus), Image (Colormap and Contrast submenus) and Help. macOS: a
-        parentless ``QMenuBar`` (native, survives without a window) [H13]; elsewhere
-        ``window.menuBar()``."""
+        parentless ``QMenuBar`` (native, survives without a window) [H13]; elsewhere the
+        window's menu bar (``window.menuBar()`` returns it after this call). The bar and its
+        menus are made from Python (module notes)."""
         if self._menubar is not None:
             return self._menubar
-        bar = QMenuBar(None) if _is_mac(self._platform) else window.menuBar()
+        if _is_mac(self._platform):
+            bar = QMenuBar(None)
+        else:
+            bar = QMenuBar(window)
+            window.setMenuBar(bar)
         bar.setObjectName("menuBar")
         bar.setAccessibleName("Menu bar")
         a = self._actions
 
-        file_menu = bar.addMenu("&File")
+        file_menu = _add_menu(bar, "&File")
         file_menu.setObjectName("menuFile")
         file_menu.addAction(a["file.open"])
-        recent = file_menu.addMenu("Open &Recent")
+        recent = _add_menu(file_menu, "Open &Recent")
         recent.setObjectName("menuRecent")
         self._recent_menu = recent
         file_menu.addAction(a["file.open_sample"])
@@ -974,7 +995,7 @@ class ActionRegistry(QObject):
         file_menu.addSeparator()
         file_menu.addAction(a["file.quit"])
 
-        edit_menu = bar.addMenu("&Edit")
+        edit_menu = _add_menu(bar, "&Edit")
         edit_menu.setObjectName("menuEdit")
         for action_id in (
             "edit.copy",
@@ -993,14 +1014,14 @@ class ActionRegistry(QObject):
         edit_menu.addSeparator()
         edit_menu.addAction(a["edit.settings"])  # 5b 6.2: last (macOS: the TinyH5 menu)
 
-        go_menu = bar.addMenu("&Go")
+        go_menu = _add_menu(bar, "&Go")
         go_menu.setObjectName("menuGo")
         for action_id in ("go.back", "go.forward", "go.up", "go.target"):
             go_menu.addAction(a[action_id])
         go_menu.addSeparator()
         go_menu.addAction(a["data.goto_row"])
 
-        view_menu = bar.addMenu("&View")
+        view_menu = _add_menu(bar, "&View")
         view_menu.setObjectName("menuView")
         view_menu.addAction(a["view.command_palette"])  # 5b 6.2: first
         view_menu.addSeparator()
@@ -1029,7 +1050,7 @@ class ActionRegistry(QObject):
         view_menu.addSeparator()
         view_menu.addAction(a["view.collapse_all"])
         view_menu.addSeparator()
-        theme_menu = view_menu.addMenu("&Theme")
+        theme_menu = _add_menu(view_menu, "&Theme")
         theme_menu.setObjectName("menuTheme")
         theme_menu.addAction(a["view.theme_cycle"])
         theme_menu.addSeparator()
@@ -1041,11 +1062,11 @@ class ActionRegistry(QObject):
             view_menu.addAction(a[action_id])
         view_menu.addAction(a["view.restart_worker"])
 
-        self._build_data_menu(bar.addMenu("&Data"))
-        self._build_plot_menu(bar.addMenu("&Plot"))
-        self._build_image_menu(bar.addMenu("&Image"))
+        self._build_data_menu(_add_menu(bar, "&Data"))
+        self._build_plot_menu(_add_menu(bar, "&Plot"))
+        self._build_image_menu(_add_menu(bar, "&Image"))
 
-        help_menu = bar.addMenu("&Help")
+        help_menu = _add_menu(bar, "&Help")
         help_menu.setObjectName("menuHelp")
         help_menu.addAction(a["help.about"])
 
@@ -1073,7 +1094,7 @@ class ActionRegistry(QObject):
         data_menu.addSeparator()
         data_menu.addAction(a["data.cycle_float"])
         data_menu.addAction(a["data.cycle_int"])
-        number_menu = data_menu.addMenu("&Number Format")
+        number_menu = _add_menu(data_menu, "&Number Format")
         number_menu.setObjectName("menuNumberFormat")
         for title, name, group in (
             ("&Float", "menuFloatFormat", _FLOAT_RADIOS),
@@ -1081,7 +1102,7 @@ class ActionRegistry(QObject):
             ("&Integers", "menuIntFormat", _INT_RADIOS),
             ("Thousands &Separator", "menuThousandsSeparator", _SEPARATOR_RADIOS),
         ):
-            sub = number_menu.addMenu(title)
+            sub = _add_menu(number_menu, title)
             sub.setObjectName(name)
             for radio_id, _value, _text in group:
                 sub.addAction(a[radio_id])
@@ -1103,12 +1124,12 @@ class ActionRegistry(QObject):
                 plot_menu.addAction(a[action_id])
             plot_menu.addSeparator()
         plot_menu.addAction(a["plot.cycle_type"])
-        chart_menu = plot_menu.addMenu("Chart &Type")
+        chart_menu = _add_menu(plot_menu, "Chart &Type")
         chart_menu.setObjectName("menuChartType")
         for action_id in PLOT_TYPE_IDS:
             chart_menu.addAction(a[action_id])
         plot_menu.addAction(a["plot.cycle_complex"])
-        part_menu = plot_menu.addMenu("&Complex Part")
+        part_menu = _add_menu(plot_menu, "&Complex Part")
         part_menu.setObjectName("menuComplexPart")
         for action_id in PLOT_COMPLEX_IDS:
             part_menu.addAction(a[action_id])
@@ -1159,7 +1180,7 @@ class ActionRegistry(QObject):
     def _radio_menu(self, menu: QMenu, title: str, name: str, action_ids: Iterable[str]) -> QMenu:
         """A submenu of ``menu`` holding the radio actions ``action_ids`` (shared with every
         other menu that holds them; their group stays exclusive)."""
-        sub = menu.addMenu(title)
+        sub = _add_menu(menu, title)
         sub.setObjectName(name)
         for action_id in action_ids:
             sub.addAction(self._actions[action_id])
@@ -1547,7 +1568,13 @@ class ActionRegistry(QObject):
 
     def _rebuild_recent(self) -> None:
         menu = self._recent_menu
+        if menu is not None and not shiboken6.isValid(menu):
+            # Destroyed with its window (Windows/Linux: the window owns the menu bar), its
+            # entries with it: nothing is left to show the list in.
+            menu = self._recent_menu = None
         for action in self._recent_actions:
+            if not shiboken6.isValid(action):
+                continue
             if menu is not None:
                 menu.removeAction(action)
             action.deleteLater()
