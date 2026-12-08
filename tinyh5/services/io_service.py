@@ -3,8 +3,11 @@
 One plain ``threading.Thread`` (``tinyh5-io``, daemon) runs jobs from a heap ordered by
 ``(priority, seq)`` under a ``threading.Condition``; results reach the UI thread through ONE
 ``Signal(object)`` of a ``_Bridge`` QObject created on the UI thread and connected with a
-queued connection [Q1][Q8][Q10][Q16]. Every h5py object lives and dies on the I/O thread: jobs
-receive the thread's ``IoContext`` and return plain values (checked when
+queued connection [Q1][Q8][Q10][Q16]: results wait in an outbox, a run of them posts one
+wakeup, and the UI thread delivers them in batches of at most ``DRAIN_BUDGET_NS`` so input,
+timers and painting run between batches (a burst of 3,000 cached jobs otherwise held the UI
+thread for half a second on CI's Linux runner). Every h5py object lives and dies on the I/O
+thread: jobs receive the thread's ``IoContext`` and return plain values (checked when
 ``check_payloads=True``), and exceptions are converted to :class:`ErrorInfo` there [G3][G4].
 
 Requests are coalesced by key, dropped when their view's generation moved on (when popped, at
@@ -57,6 +60,7 @@ if TYPE_CHECKING:
     from tinyh5.services.io_context import IoContext
 
 __all__ = [
+    "DRAIN_BUDGET_NS",
     "IO_GC_MIN_INTERVAL_S",
     "IO_IDLE_GC_S",
     "IoService",
@@ -71,6 +75,8 @@ log = logging.getLogger(__name__)
 IO_IDLE_GC_S: Final = 2.0
 #: At most one idle collection per this many seconds.
 IO_GC_MIN_INTERVAL_S: Final = 30.0
+#: The UI thread delivers waiting results for at most this long per event (half a 60 Hz frame).
+DRAIN_BUDGET_NS: Final = 8_000_000
 #: ``check_plain`` limits (contract 4.2).
 PAYLOAD_MAX_DEPTH: Final = 6
 PAYLOAD_MAX_ITEMS: Final = 10_000
@@ -234,6 +240,10 @@ class _Shared:
     cond: threading.Condition = field(default_factory=threading.Condition)
     emit_lock: threading.Lock = field(default_factory=threading.Lock)
     trace_lock: threading.Lock = field(default_factory=threading.Lock)
+    #: results on their way to the UI thread, oldest first (under ``emit_lock``)
+    outbox: collections.deque[Any] = field(default_factory=collections.deque)
+    #: a wakeup is posted to the bridge and has not started yet (under ``emit_lock``)
+    wake_posted: bool = False
     heap: list[tuple[int, int, _Request]] = field(default_factory=list)
     keys: dict[Hashable, _Request] = field(default_factory=dict)
     tokens: dict[int, CancelToken] = field(default_factory=dict)
@@ -472,15 +482,19 @@ def _next_blocking(shared: _Shared) -> _Request | None:
 
 
 def _emit(shared: _Shared, bridge_ref: weakref.ref[_Bridge], item: Any) -> None:
-    """I/O thread: hand ``item`` to the UI thread unless the service was closed. The bridge
-    is dereferenced only under ``emit_lock``, which ``close()`` takes to set ``closed``, so
-    after close returns this thread never holds a reference to it."""
+    """I/O thread: hand ``item`` to the UI thread unless the service was closed: into the
+    outbox, posting a wakeup unless one is waiting already. The bridge is dereferenced only
+    under ``emit_lock``, which ``close()`` takes to set ``closed``, so after close returns
+    this thread never holds a reference to it."""
     with shared.emit_lock:
         if not shared.closed:
             bridge = bridge_ref()
             if bridge is not None:
                 try:
-                    bridge.outcome.emit(item)
+                    if not shared.wake_posted:
+                        bridge.wake.emit()
+                        shared.wake_posted = True
+                    shared.outbox.append(item)
                     return
                 except RuntimeError:  # the bridge was deleted (application exit) [Q11]
                     pass
@@ -522,14 +536,41 @@ def _io_loop(shared: _Shared, bridge_ref: weakref.ref[_Bridge]) -> None:
 
 # ---------------------------------------------------------------------------------- UI side
 class _Bridge(QObject):
-    """Lives on the UI thread; the I/O thread emits ``outcome`` on it (queued)."""
+    """Lives on the UI thread; the I/O thread emits ``wake`` on it (queued) when results wait
+    in the outbox (``Outcome | _Dropped``, never through Qt: Python objects keep ints
+    >= 2**31 [Q6])."""
 
-    outcome = Signal(object)  # Outcome | _Dropped; Signal(object) keeps ints >= 2**31 [Q6]
+    wake = Signal()
 
-    def __init__(self, service: IoService) -> None:
+    def __init__(self, service: IoService, shared: _Shared) -> None:
         super().__init__()
         self._service_ref = weakref.ref(service)
-        self.outcome.connect(self._dispatch, Qt.ConnectionType.QueuedConnection)
+        self._shared = shared
+        self.wake.connect(self._drain, Qt.ConnectionType.QueuedConnection)
+
+    def _drain(self) -> None:
+        """Deliver waiting results, oldest first, for at most ``DRAIN_BUDGET_NS``. A wakeup for
+        the rest is queued before the first of them is delivered: other events run before it,
+        and a nested event loop that a callback starts goes on delivering."""
+        try:
+            shared = self._shared
+            deadline = time.perf_counter_ns() + DRAIN_BUDGET_NS
+            with shared.emit_lock:
+                shared.wake_posted = False  # this wakeup started: new results post another
+            while True:
+                with shared.emit_lock:
+                    if not shared.outbox:
+                        return
+                    item = shared.outbox.popleft()
+                    if shared.outbox and not shared.wake_posted:
+                        self.wake.emit()
+                        shared.wake_posted = True
+                self._dispatch(item)
+                del item
+                if time.perf_counter_ns() >= deadline:
+                    return  # the rest has a wakeup queued (above, or by the I/O thread)
+        except Exception:  # a Qt slot must not raise (contract 3.7)
+            log.exception("I/O delivery failed")
 
     def _dispatch(self, item: object) -> None:
         try:
@@ -539,14 +580,21 @@ class _Bridge(QObject):
                     _release(item.value)
                 return
             service._deliver(item)
-        except Exception:  # a Qt slot must not raise (contract 3.7)
+        except Exception:  # a UI bug must not stop later deliveries
             log.exception("I/O delivery failed")
 
 
 def _shutdown_shared(shared: _Shared) -> None:
-    """Finalizer of an IoService dropped without ``close()``: stop the thread."""
+    """Finalizer of an IoService dropped without ``close()``: stop the thread, and release
+    the results never delivered."""
     with shared.emit_lock:
         shared.closed = True
+        waiting = list(shared.outbox)
+        shared.outbox.clear()
+    for item in waiting:
+        if isinstance(item, Outcome):
+            _release(item.value)
+    del waiting
     with shared.cond:
         shared.stop = True
         for _, _, req in shared.heap:
@@ -593,7 +641,7 @@ class IoService:
         self._finalizer = weakref.finalize(self, _shutdown_shared, self._shared)
         self._finalizer.atexit = False
         if mode == "thread":
-            self._bridge = _Bridge(self)
+            self._bridge = _Bridge(self, self._shared)
             self._thread = threading.Thread(
                 target=_io_loop,
                 args=(self._shared, weakref.ref(self._bridge)),

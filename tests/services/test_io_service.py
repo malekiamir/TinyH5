@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QObject, QTimer
+from PySide6.QtCore import QEventLoop, QObject, QTimer
 from pytestqt.qtbot import QtBot
 
 from tests.conftest import FixtureStore
@@ -617,6 +617,95 @@ def test_signal_values_above_2_31_arrive_intact(qtbot: QtBot) -> None:
     qtbot.waitUntil(lambda: len(col.outcomes) == 5, timeout=10_000)
     assert col.values == [2**31, 10**10 - 1, 2**63 - 1, 2**64 + 5, -(2**63)]
     assert svc.close()
+
+
+def _results_waiting(svc: IoService, n: int) -> None:
+    """Block the UI thread (no events) until ``n`` results wait in the outbox."""
+    deadline = time.monotonic() + 10
+    while len(svc._shared.outbox) < n:
+        assert time.monotonic() < deadline, len(svc._shared.outbox)
+        time.sleep(0.001)
+
+
+@gui
+def test_waiting_results_arrive_in_order_in_batches_with_timers_between(qtbot: QtBot) -> None:
+    """Results that wait together reach the UI thread in order, in batches of at most
+    ``DRAIN_BUDGET_NS``: a timer fires between batches. One posted event per result was
+    delivered in a single pass of the event loop, which held the UI thread for half a second
+    in a burst of 3,000 cached jobs on CI's Linux runner (R5)."""
+    svc = IoService(stand_in(Ctx), check_payloads=True)
+    col = Collector()
+
+    def slow(out: Outcome) -> None:  # 1 ms per delivery: about 8 per batch
+        col(out)
+        until = time.perf_counter() + 0.001
+        while time.perf_counter() < until:
+            pass
+
+    for i in range(100):
+        submit_value(svc, i, slow)
+    _results_waiting(svc, 100)
+    seen: list[int] = []
+    timer = QTimer()
+    timer.setInterval(0)
+    timer.timeout.connect(lambda: seen.append(len(col.outcomes)))
+    timer.start()
+    qtbot.waitUntil(lambda: len(col.outcomes) == 100, timeout=10_000)
+    timer.stop()
+    assert col.values == list(range(100))
+    between = sorted({k for k in seen if 0 < k < 100})
+    assert len(between) >= 5, seen
+    budget = io_mod.DRAIN_BUDGET_NS / 1e6
+    assert all(b - a <= budget + 2 for a, b in itertools.pairwise([0, *between, 100])), between
+    assert svc.close()
+
+
+@gui
+def test_a_callback_running_an_event_loop_still_gets_later_results(qtbot: QtBot) -> None:
+    """A wakeup for the rest is queued before a result is delivered, so a callback that runs
+    a nested event loop (a modal dialog) goes on receiving the results behind it."""
+    svc = IoService(stand_in(Ctx), check_payloads=True)
+    col = Collector()
+    inside: list[int] = []
+
+    def first(out: Outcome) -> None:
+        col(out)
+        loop = QEventLoop()
+        poll = QTimer()
+
+        def check() -> None:
+            if len(col.outcomes) == 3:
+                loop.quit()
+
+        poll.timeout.connect(check)
+        poll.start(1)
+        QTimer.singleShot(5_000, loop.quit)
+        loop.exec()
+        poll.stop()
+        inside.append(len(col.outcomes))
+
+    submit_value(svc, 0, first)
+    submit_value(svc, 1, col)
+    submit_value(svc, 2, col)
+    _results_waiting(svc, 3)
+    qtbot.waitUntil(lambda: bool(inside), timeout=10_000)
+    assert inside == [3]
+    assert col.values == [0, 1, 2]
+    assert svc.close()
+
+
+@gui
+def test_close_releases_the_results_still_waiting(qtbot: QtBot) -> None:
+    svc = IoService(stand_in(Ctx), check_payloads=False)
+    col = Collector()
+    leases = [Lease() for _ in range(5)]
+    for lease in leases:
+        submit_value(svc, lease, col)
+    _results_waiting(svc, 5)
+    assert svc.close()
+    assert [lease.released for lease in leases] == [1] * 5
+    qtbot.wait(50)  # the posted wakeup finds nothing to deliver
+    assert col.outcomes == []
 
 
 @gui

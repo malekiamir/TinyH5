@@ -512,6 +512,12 @@ class Walker(QObject):
             return True
         return False
 
+    def _actions_pending(self) -> bool:
+        """The window updates its actions' states on a 0 ms timer after a change: a user's
+        command comes after that pass, so the walk reads an action's state once it has run (it
+        read it a pass early when I/O results came in batches)."""
+        return bool(self.rig.window._actions_timer.isActive())
+
     def _tick(self) -> None:
         try:
             if self.phase == "expand":
@@ -730,6 +736,8 @@ class Walker(QObject):
         c = panel.controller
         target = self._table
         if self._grid_stage is None:
+            if window.center().page() != "data" and self._actions_pending():
+                return False
             self._grid_stage = "table"
             self._has_grid = False
             if window.center().page() != "data":
@@ -771,6 +779,8 @@ class Walker(QObject):
         Data tab again. True when done."""
         window = self.rig.window
         if self._plot_stage is None:
+            if self._actions_pending():
+                return False
             action = window.registry.action("view.center_plot")
             if not action.isEnabled():
                 self._fail(f"{path}: View > Show Plot is disabled")
@@ -787,6 +797,8 @@ class Walker(QObject):
             if outcome is None:
                 self._what = f"the plot of {path} ({_plot_state(window)})"
                 self._overdue()
+                return False
+            if self._actions_pending():  # View > Show Data below
                 return False
             kinds = set(self._plot_kinds)
             c = panel.controller
@@ -853,6 +865,8 @@ class Walker(QObject):
             self._image_stage = "offer"
             self._wait_for(f"View > Show Image of {path} enabled == {self._image_expected}")
         if self._image_stage == "offer":
+            if self._actions_pending():
+                return False
             if action.isEnabled() != self._image_expected:
                 self._overdue()
                 return False
@@ -876,6 +890,8 @@ class Walker(QObject):
                     f"{panel.current()} phase {c.phase} status {c.status_text()!r})"
                 )
                 self._overdue()
+                return False
+            if self._actions_pending():  # View > Show Data below
                 return False
             c = panel.controller
             kinds = set(self._image_kinds)
