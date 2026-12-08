@@ -30,7 +30,7 @@ from typing import Any
 import numpy as np
 import pytest
 import shiboken6
-from PySide6.QtCore import QStandardPaths, Qt, QTimer
+from PySide6.QtCore import QDir, QStandardPaths, Qt, QTimer
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QFileDialog, QVBoxLayout, QWidget
 
@@ -40,6 +40,7 @@ from tests.ui.plotdriver import plot_events, send_hover
 from tinyh5.core.decimate import aggregate, even_edges, line_points
 from tinyh5.services.plot_axes import ROW_AXIS, AxisSpec
 from tinyh5.services.plot_types import DensitySnapshot
+from tinyh5.ui import folders
 from tinyh5.ui.grid.controller import PaintTrace
 from tinyh5.ui.plot import export
 from tinyh5.ui.plot.export import (
@@ -455,14 +456,41 @@ def test_export_dialog_texts_and_choice(
     qtbot.waitUntil(lambda: not shiboken6.isValid(dialog), timeout=5_000)
 
 
+def documents_or_home() -> Path:
+    """The folder an export dialog starts in with no folder remembered: Documents, or the home
+    folder where Qt names a Documents folder that does not exist (a Linux CI runner)."""
+    documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    return Path(documents if os.path.isdir(documents) else QDir.homePath()).resolve()
+
+
 def test_export_dialog_defaults_to_the_documents_folder(view: PlotView, qtbot: Any) -> None:
     dialog = export_dialog(view, "png", "", "plot.png", lambda _p: None)
-    documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
-    assert Path(dialog.directory().absolutePath()).resolve() == Path(documents).resolve()
+    assert Path(dialog.directory().absolutePath()).resolve() == documents_or_home()
     dialog.reject()
     qtbot.waitUntil(lambda: not shiboken6.isValid(dialog), timeout=5_000)
     with pytest.raises(ValueError, match="unknown export kind"):
         export_dialog(view, "pdf", "", "plot.pdf", lambda _p: None)  # type: ignore[arg-type]
+
+
+def test_export_dialog_without_a_documents_folder_starts_in_the_home_folder(
+    view: PlotView, qtbot: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Qt names ``~/Documents`` on Linux whether or not it exists; a dialog asked to open a
+    missing folder would stay in the last folder any file dialog showed (CI run 1: another
+    test's temporary folder)."""
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    first = export_dialog(view, "png", str(elsewhere), "plot.png", lambda _p: None)
+    first.reject()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(first), timeout=5_000)
+    monkeypatch.setattr(folders, "_documents_location", lambda: str(tmp_path / "Documents"))
+    assert folders.default_save_folder() == QDir.homePath()
+    dialog = export_dialog(view, "svg", "", "plot.svg", lambda _p: None)
+    assert Path(dialog.directory().absolutePath()).resolve() == Path(QDir.homePath()).resolve()
+    dialog.reject()
+    qtbot.waitUntil(lambda: not shiboken6.isValid(dialog), timeout=5_000)
+    monkeypatch.setattr(folders, "_documents_location", lambda: str(elsewhere))
+    assert folders.default_save_folder() == str(elsewhere)
 
 
 @pytest.mark.parametrize(

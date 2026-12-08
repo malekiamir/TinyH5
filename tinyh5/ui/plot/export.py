@@ -63,7 +63,6 @@ from PySide6.QtCore import (
     QPoint,
     QRect,
     QSize,
-    QStandardPaths,
     Qt,
     Signal,
 )
@@ -73,6 +72,7 @@ from PySide6.QtWidgets import QFileDialog, QWidget
 
 from tinyh5.services.plot_types import DensitySnapshot
 from tinyh5.ui.errors import guarded
+from tinyh5.ui.folders import default_save_folder
 
 if TYPE_CHECKING:
     from tinyh5.ui.plot.view import PlotView
@@ -386,14 +386,13 @@ def export_dialog(
     on_chosen: Callable[[str], None],
 ) -> QFileDialog:
     """UI: a non-modal save dialog for ``kind`` (title, filter and suffix of 4.6), opened in
-    ``directory`` (the ``plot/export_dir`` setting; empty: the Documents folder) with ``name``
-    proposed. ``on_chosen(path)`` runs when a file is chosen; the dialog deletes itself when
-    it closes. It is shown with ``open()`` [M2:S8]; the native overwrite prompt stays on."""
+    ``directory`` (the ``plot/export_dir`` setting; empty: the Documents folder, or the home
+    folder when there is none) with ``name`` proposed. ``on_chosen(path)`` runs when a file is
+    chosen; the dialog deletes itself when it closes. It is shown with ``open()`` [M2:S8]; the
+    native overwrite prompt stays on."""
     if kind not in DIALOG_TITLES:
         raise ValueError(f"unknown export kind {kind!r}")
-    folder = directory or QStandardPaths.writableLocation(
-        QStandardPaths.StandardLocation.DocumentsLocation
-    )
+    folder = directory or default_save_folder()
     dialog = QFileDialog(parent, DIALOG_TITLES[kind])
     dialog.setObjectName(f"plotExport{kind.upper()}")
     dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)

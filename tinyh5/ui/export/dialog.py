@@ -29,7 +29,8 @@ The dialog (objectName "exportDialog", shown with ``open()``, deleted when it cl
 
 [Export…] opens the save dialog: a ``QFileDialog`` shown with ``open()`` ("Export Data as CSV" /
 "Export Data as NPY", "CSV file (*.csv)" / "NumPy array (*.npy)", ``{dataset}.csv`` with M4's
-name sanitising, the ``export/dir`` folder else Documents, the native overwrite prompt on). The
+name sanitising, the ``export/dir`` folder else Documents, or home when there is no Documents
+folder, the native overwrite prompt on). The
 chosen file (:meth:`ExportDialog.export_to`) is refused under the buttons, the dialog staying
 open, when it is an open HDF5 file ("'{file}' is the open HDF5 file; choose another name.",
 ``normcase(abspath)`` strings; the worker re-checks with ``samefile``) or the target of a
@@ -64,7 +65,7 @@ from dataclasses import dataclass
 from typing import Final, Literal, NamedTuple, get_args
 
 import shiboken6
-from PySide6.QtCore import QEvent, QLocale, QStandardPaths, Qt, Signal
+from PySide6.QtCore import QEvent, QLocale, Qt, Signal
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QApplication,
@@ -94,6 +95,7 @@ from tinyh5.services.goto import GotoError, GotoTarget, parse_index, preview
 from tinyh5.services.gridgeom import SliceSpec
 from tinyh5.services.settings import Settings
 from tinyh5.ui.errors import guarded
+from tinyh5.ui.folders import default_save_folder
 from tinyh5.ui.grid.controller import ExportSelection
 from tinyh5.ui.grid.gobar import GOTO_PLACEHOLDER
 from tinyh5.ui.theme.fonts import ui_numeric_font
@@ -740,9 +742,7 @@ class ExportDialog(QDialog):
             current.activateWindow()
             return current
         fmt = self.fmt()
-        folder = self._settings.data_export_dir() or QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.DocumentsLocation
-        )
+        folder = self._settings.data_export_dir() or default_save_folder()
         dialog = QFileDialog(self, SAVE_TITLES[fmt])
         dialog.setObjectName("exportSaveDialog")
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)

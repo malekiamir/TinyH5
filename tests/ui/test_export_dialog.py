@@ -36,7 +36,7 @@ import h5py
 import numpy as np
 import pytest
 import shiboken6
-from PySide6.QtCore import QObject, QStandardPaths, Qt, Signal
+from PySide6.QtCore import QDir, QObject, QStandardPaths, Qt, Signal
 from PySide6.QtGui import QPalette
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QWidget
@@ -916,8 +916,11 @@ def test_save_dialog_and_the_spec_of_every_scope(
         open_paths=(str(zoo), other),
     )
     documents = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DocumentsLocation)
+    if not os.path.isdir(documents):  # Qt names ~/Documents on Linux even when there is none
+        documents = QDir.homePath()
 
-    # 1. The selection to CSV: the save dialog in Documents (nothing remembered yet).
+    # 1. The selection to CSV: the save dialog in Documents (nothing remembered yet; the home
+    # folder when there is no Documents folder).
     h = make_dialog(context)
     d = h.dialog
     d.export_button.click()

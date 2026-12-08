@@ -64,7 +64,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Final, cast
 
 import shiboken6
-from PySide6.QtCore import QEvent, QObject, QStandardPaths, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QPalette
 from PySide6.QtWidgets import (
     QApplication,
@@ -86,6 +86,7 @@ from tinyh5.services.gridgeom import SliceSpec
 from tinyh5.services.image_types import ImageShape, image_shape
 from tinyh5.ui import errors
 from tinyh5.ui.errors import ErrorPresenter, Presentation, budget_raise, guarded
+from tinyh5.ui.folders import default_save_folder
 from tinyh5.ui.grid.controller import PaintTrace
 from tinyh5.ui.image.colormaps import lut
 from tinyh5.ui.image.controller import (
@@ -544,9 +545,7 @@ class ImagePanel(QWidget):
         old = self._export_dialog
         if old is not None and shiboken6.isValid(old):
             old.close()
-        directory = self._settings.export_dir() or QStandardPaths.writableLocation(
-            QStandardPaths.StandardLocation.DocumentsLocation
-        )
+        directory = self._settings.export_dir() or default_save_folder()
         dialog = QFileDialog(self, DIALOG_TITLE)
         dialog.setObjectName("imageExportPNG")
         dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
