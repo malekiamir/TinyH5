@@ -212,7 +212,7 @@ def _numpy_wheel_tags(site: Path) -> list[str]:
 
 @pytest.fixture(scope="module")
 def venv_scan() -> tuple[Path, binfloor.FloorReport]:
-    if sys.platform != "darwin":
+    if platform.system() != "Darwin":
         pytest.skip("macOS only")
     site = _site_packages()
     return site, binfloor.scan(site, _host_target())
@@ -220,7 +220,7 @@ def venv_scan() -> tuple[Path, binfloor.FloorReport]:
 
 @pytest.fixture(scope="module")
 def venv_inventory() -> Inventory:
-    if sys.platform != "darwin":
+    if platform.system() != "Darwin":
         pytest.skip("macOS only")
     return _inventory(_site_packages())
 

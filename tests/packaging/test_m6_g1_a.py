@@ -18,6 +18,7 @@ repository.
 from __future__ import annotations
 
 import dataclasses
+import platform
 import plistlib
 import re
 import shutil
@@ -246,7 +247,7 @@ def test_info_plist_is_a_valid_property_list(tmp_path: Path) -> None:
     assert plistlib.loads(data) == plist
     assert plist["CFBundleVersion"] == plist["CFBundleShortVersionString"] == "1.2.3"
     assert plist["LSEnvironment"] == {"MallocLargeCache": "0"}
-    if sys.platform != "darwin" or shutil.which("plutil") is None:
+    if platform.system() != "Darwin" or shutil.which("plutil") is None:
         return  # plutil is macOS only; the data checks above ran everywhere
     path = tmp_path / "Info.plist"
     path.write_bytes(data)

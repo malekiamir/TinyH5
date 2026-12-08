@@ -42,6 +42,7 @@ import hashlib
 import json
 import math
 import os
+import platform as host_platform
 import re
 import shlex
 import shutil
@@ -1967,7 +1968,7 @@ def test_the_keychain_quoting_round_trips_through_security(
 ) -> None:
     """``quote`` escapes ``\\`` and ``"`` so ``security -i`` reads the exact text (darwin only;
     ``show-keychain-info`` on a missing keychain only reports the path it parsed)."""
-    if sys.platform != "darwin" or shutil.which("security") is None:
+    if host_platform.system() != "Darwin" or shutil.which("security") is None:
         pytest.skip("the security tool exists on macOS only")
     body = step(release, "macos", "Import the signing certificate")["run"]
     definitions = [line.strip() for line in body.splitlines() if line.strip().startswith("quote()")]

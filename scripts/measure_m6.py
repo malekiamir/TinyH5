@@ -397,7 +397,7 @@ def executable(root: Path, target: str) -> Path:
 
 def _unregister(app: Path) -> None:
     """Forget ``app`` in LaunchServices (a launched app may register itself; 13 L-1)."""
-    if sys.platform != "darwin" or app.suffix != ".app":
+    if platform.system() != "Darwin" or app.suffix != ".app":
         return
     from ship import macos
 
