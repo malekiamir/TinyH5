@@ -36,7 +36,7 @@ import numpy as np
 import pytest
 from pytestqt.qtbot import QtBot
 
-from tests.conftest import FixtureStore
+from tests.conftest import ZOO_LONGDOUBLE, FixtureStore
 from tests.guard import allow_direct_reads
 from tests.services import child_slow
 from tests.services.test_image_types import GOLDEN
@@ -133,7 +133,9 @@ def test_the_image_tab_follows_image_shape_over_every_ci_dataset(image_window: A
             assert settings.dataset_tab() == ("image" if remembered else "data"), dataset
     assert seen_golden == set(GOLDEN), set(GOLDEN) - seen_golden
     assert images == len(GOLDEN) == 28
-    assert walked == 367  # 289 before Milestone 5b's /netcdf_dsg (6) and /variants (72)
+    # 289 before Milestone 5b's /netcdf_dsg (6) and /variants (72); x86_64 Linux's zoo.h5 also
+    # has /dtypes/longdouble
+    assert walked == 367 + ZOO_LONGDOUBLE
 
 
 # ------------------------------------------------------------- (a) the stats pane

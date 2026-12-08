@@ -215,6 +215,12 @@ _PEAK_RSS_CHILD = textwrap.dedent(
         print(psutil.Process().memory_info().peak_wset)
     else:
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        if sys.platform.startswith("linux"):
+            # Linux keeps in ru_maxrss the peak of the address space execve replaced: in a
+            # child of fork or vfork, its parent's (pytest's) memory. VmHWM is this process's
+            # own peak (KiB, like ru_maxrss there).
+            with open("/proc/self/status", encoding="ascii") as status:
+                peak = next(int(line.split()[1]) for line in status if line.startswith("VmHWM:"))
         print(peak if sys.platform == "darwin" else peak * 1024)
     """
 )
@@ -222,7 +228,8 @@ _PEAK_RSS_CHILD = textwrap.dedent(
 
 def test_peak_rss_stays_below_200_mb_with_full_blocks(tmp_path: Path) -> None:
     """One full 1,048,576-row block plus a 1-row block (and a 1-row last chunk), in a fresh
-    process so ru_maxrss measures the generator alone. Measured: 152 MiB at 16.7M rows."""
+    process so its peak (``ru_maxrss``; on Linux ``VmHWM``, as there ``ru_maxrss`` includes the
+    parent's peak) measures the generator alone. Measured: 152 MiB at 16.7M rows."""
     rows = big_table.BLOCK_ROWS + 1
     proc = subprocess.run(
         [sys.executable, "-c", _PEAK_RSS_CHILD, str(SCRIPTS_DIR), str(tmp_path), str(rows)],

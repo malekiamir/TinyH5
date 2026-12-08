@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 from h5py import h5a, h5f, h5g
 
-from tests.conftest import FixtureStore, property_trials
+from tests.conftest import ZOO_LONGDOUBLE, FixtureStore, property_trials
 from tests.core import walk_oracle as wo
 from tinyh5.core import linkwalk as lw
 from tinyh5.core.budget import MemoryBudget
@@ -235,7 +235,7 @@ def test_zoo_counts_cycles_and_links_never_followed(zoo: LocalH5File) -> None:
     state, rec, _ = _walk(zoo, recorder=rec)
     assert max(seen_files) == files_before == h5f.get_obj_count(h5f.OBJ_ALL, h5f.OBJ_FILE)
     by_path = dict(zip(rec.paths, rec.links, strict=True))
-    assert state.links == 5_156
+    assert state.links == 5_156 + ZOO_LONGDOUBLE  # x86_64 Linux: /dtypes/longdouble too
     assert state.errors == 0  # the external link to a missing file is named, never opened
     assert by_path["/links/external_missing"].kind == ENTRY_EXTERNAL
     assert by_path["/links/external_self"].kind == ENTRY_EXTERNAL

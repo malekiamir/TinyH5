@@ -910,7 +910,10 @@ def test_linux_long_double_keeps_full_precision(fixtures: FixtureStore) -> None:
         (spec,) = column_specs(info, {}, {})
         with slicer.read(handle, ReadRequest("/dtypes/float80_raw")) as result:
             texts, _ = format_column(result.array, spec, AUTO)
-    assert texts[2].startswith("3.14159265358979323")
+    # Shortest texts that tell the values apart at 64 significant bits: float64's pi (stored
+    # as is) takes 19 digits, not float64's 16, and 1 + 2**-63 (no float64) is not "1.0".
+    assert texts[2] == "3.141592653589793116"
+    assert texts[5] == "1.0000000000000000001"
 
 
 def test_long_double_fixed_and_scientific_texts_follow_python() -> None:
@@ -1028,6 +1031,15 @@ def fake_paths(n: int) -> dict[int, str]:
     return paths
 
 
+def float_back(text: str, dtype: np.dtype[Any]) -> np.ndarray[Any, Any]:
+    """A float cell or copy text read back as ``dtype``: through Python's float, except for a
+    float wider than float64 (long double on Linux x86-64), whose shortest texts carry more
+    digits than a float64 holds; NumPy parses those at the type's own precision."""
+    if dtype.kind == "f" and dtype.itemsize > 8:
+        return np.array(dtype.type(text))
+    return np.array(float(text)).astype(dtype)
+
+
 def check_column(values: np.ndarray[Any, Any], spec: ColumnSpec, where: str) -> int:
     """Block vs scalar paths, safe texts, float round trips, F_NUM, tooltips, copy texts."""
     refs: list[Ref] | None = None
@@ -1063,7 +1075,7 @@ def check_column(values: np.ndarray[Any, Any], spec: ColumnSpec, where: str) -> 
                 else:
                     assert not style & F_NUM, (where, text)
                 if kind == "float" and fmt.float_mode == "auto" and not style & SPECIAL:
-                    back = np.array(float(text)).astype(values.dtype)
+                    back = float_back(text, values.dtype)
                     assert back == values[i] or (back == 0 and values[i] == 0), (where, text)
                 checked += 1
     n = values.shape[0]
@@ -1085,7 +1097,7 @@ def check_column(values: np.ndarray[Any, Any], spec: ColumnSpec, where: str) -> 
     assert len(copied) == n, where
     if spec.kind == "float":
         for text, value in zip(copied, values, strict=True):
-            back = np.array(float(text)).astype(values.dtype)
+            back = float_back(text, values.dtype)
             assert back == value or (np.isnan(back) and np.isnan(value)), (where, text)
     return checked
 

@@ -31,6 +31,7 @@ import pytest
 from h5py import h5d, h5p, h5s, h5t
 
 from tests import guard
+from tests.conftest import X87_NUMPY
 from tinyh5.core import slicer as slicer_module
 from tinyh5.core.blockcache import BlockCache
 from tinyh5.core.budget import (
@@ -614,9 +615,13 @@ def test_references(dtype_file: Path, budget: MemoryBudget, slicer: Slicer) -> N
 def test_long_double_and_time_raw(dtype_file: Path, budget: MemoryBudget, slicer: Slicer) -> None:
     with opened(dtype_file, budget) as handle:
         with slicer.read(handle, ReadRequest("/x87")) as result:
-            assert result.array.dtype == np.float64
+            if X87_NUMPY is None:  # NumPy has no 80-bit float here: HDF5 converts to float64
+                assert result.array.dtype == np.float64
+                assert result.warnings == ("80-bit long double shown as float64",)
+            else:  # Linux x86_64: h5py maps it to np.longdouble, read as it is, with no note
+                assert result.array.dtype == X87_NUMPY
+                assert result.warnings == ()
             assert result.array.tolist() == list(X87_VALUES)
-            assert result.warnings == ("80-bit long double shown as float64",)
         with slicer.read(handle, ReadRequest("/time")) as result:
             assert result.array.dtype == np.dtype("V8")
             assert result.array.view("<i8").tolist() == [0, 10, 1_700_000_000]
@@ -638,9 +643,14 @@ def test_unsupported_vlen_of_long_double(
         dsid.close()
     with opened(path, budget) as handle:
         before = reads()
-        with pytest.raises(UnsupportedDtypeError):
-            slicer.read(handle, ReadRequest("/v"))
-        assert reads() == before
+        if X87_NUMPY is None:  # h5py cannot read sequences of a type it cannot map
+            with pytest.raises(UnsupportedDtypeError):
+                slicer.read(handle, ReadRequest("/v"))
+            assert reads() == before
+        else:  # Linux x86_64: h5py maps the elements to np.longdouble; never written: empty
+            with slicer.read(handle, ReadRequest("/v")) as result:
+                assert result.array.shape == (2,)
+                assert [len(seq) for seq in result.array] == [0, 0]
 
 
 # ----------------------------------------------------------------------- shapes and empties
@@ -2201,6 +2211,11 @@ base = psutil.Process().memory_info().rss
 result = slicer.read(handle, ReadRequest("/x"))
 peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 peak *= 1 if sys.platform == "darwin" else 1024
+if sys.platform.startswith("linux"):
+    # Linux keeps in ru_maxrss the peak of the address space execve replaced: in a child of
+    # fork or vfork, its parent's (pytest's) memory. VmHWM is this process's own peak.
+    with open("/proc/self/status", encoding="ascii") as status:
+        peak = next(int(line.split()[1]) * 1024 for line in status if line.startswith("VmHWM:"))
 index = np.arange(0, result.array.size, 997)
 ok = bool((result.array.reshape(-1)[index] == (index % 977) * 0.5).all())
 print(result.array.nbytes, base, peak, int(ok))
@@ -2243,7 +2258,8 @@ def test_budget_change_between_pool_calls_keeps_the_read_working(
 @pytest.mark.skipif(sys.platform == "win32", reason="uses resource.getrusage")
 def test_rss_stays_within_the_budget(tmp_path: Path) -> None:
     """A 64 MiB read of compressed chunks at a 128 MiB budget, in a fresh process (so the peak
-    is this read's): RSS grows by at most the budget + 15 % (measured: 99 MiB on macOS arm64)."""
+    is this read's: ``ru_maxrss``, on Linux ``VmHWM``): RSS grows by at most the budget + 15 %
+    (measured: 99 MiB on macOS arm64)."""
     path = tmp_path / "mem.h5"
     with h5py.File(path, "w") as f:
         d = f.create_dataset(

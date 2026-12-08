@@ -25,7 +25,7 @@ import h5py
 import numpy as np
 import pytest
 
-from tests.conftest import FixtureStore
+from tests.conftest import ZOO_LONGDOUBLE, FixtureStore
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.decimate import NAT, Selector
 from tinyh5.core.dtypes import DtypeInfo
@@ -470,6 +470,8 @@ GOLDEN: Mapping[str, Mapping[str, str]] = {
         "/plain": "xy",
     },
 }
+if ZOO_LONGDOUBLE:  # x86_64 Linux's zoo.h5 also holds /dtypes/longdouble: a plain float column
+    GOLDEN = {**GOLDEN, "zoo.h5": {**GOLDEN["zoo.h5"], "/dtypes/longdouble": "xy"}}
 
 
 #: The reason of each code (contract 4.6's {kind}).
@@ -712,7 +714,8 @@ def test_dataset_states_of_the_ci_fixtures(
     /netcdf_dsg, pandas_store.h5's /variants: 78 datasets, 38 plottable, 16 zero-size, 24
     without a plottable column): of 306 datasets 157 are plottable and 149 need an empty state
     (77 zero-size, 15 scalar, 1 null, 56 without a plottable column). (UX2's text says 62
-    zero-size; its own breakdown sums to 61.)"""
+    zero-size; its own breakdown sums to 61.) x86_64 Linux's zoo.h5 has one more plottable
+    dataset, /dtypes/longdouble."""
     states: dict[str, list[str]] = {}
     for filename in UX2_FILES:
         path = fixtures.path(FIXTURE_OF[filename], filename)
@@ -732,14 +735,14 @@ def test_dataset_states_of_the_ci_fixtures(
                 states.setdefault(state, []).append(f"{filename}:{dataset}")
     counts = {state: len(paths) for state, paths in states.items()}
     assert counts == {
-        "plottable": 157,
+        "plottable": 157 + ZOO_LONGDOUBLE,
         "zero-size": 77,
         "scalar": 15,
         "null": 1,
         "no numeric": 56,
     }
     assert "huge_sparse.h5:/series_1e9" in states["plottable"]
-    assert sum(counts.values()) == 306
+    assert sum(counts.values()) == 306 + ZOO_LONGDOUBLE
 
 
 def test_kind_table_of_5_1(fixtures: FixtureStore, slicer: Slicer, budget: MemoryBudget) -> None:
@@ -1456,6 +1459,16 @@ def test_tick_texts_never_raise() -> None:
 
 
 # ---------------------------------------------------------------------------- readouts
+def as_aggregated(value: Any) -> Any:
+    """A stored value as its aggregation value holds it: unchanged, except a float wider than
+    float64 (long double on x86_64 Linux), which aggregates as float64 (``agg_dtype_for``):
+    its float64 rounding, in the stored type (the readout of an aggregation value is the
+    grid's text of that value)."""
+    if isinstance(value, np.floating) and value.dtype.itemsize > 8:
+        return value.dtype.type(np.float64(value))
+    return value
+
+
 def expected_readout(value: Any, spec: ColumnSpec, axis: pa.AxisSpec, fmt: NumberFormat) -> str:
     """The grid's cell text, with contract 5.1's two additions (enum value, complex part)."""
     text = format_cell(value, spec, fmt)[0]
@@ -1508,6 +1521,7 @@ def test_value_text_and_time_texts_equal_the_grid(
                         if spec.kind == "complex":
                             assert want.startswith(pa.value_text(agg[i], axis, fmt))
                         else:
+                            want = expected_readout(as_aggregated(stored[i]), spec, axis, fmt)
                             assert pa.value_text(agg[i], axis, fmt) == want, (info.path, spec.name)
                 if axis.kind in ("time", "duration"):
                     grid = format_column(stored, spec, NumberFormat())[0]

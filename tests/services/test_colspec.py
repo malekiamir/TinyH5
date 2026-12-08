@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from h5py import h5t
 
-from tests.conftest import FixtureStore
+from tests.conftest import X87_NUMPY, ZOO_LONGDOUBLE, FixtureStore
 from tests.timing import ui_limit
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.dtypes import DtypeInfo, describe_dtype, describe_type
@@ -353,7 +353,10 @@ def test_zoo_kinds_golden(zoo: LocalH5File, slicer: Slicer, fixtures: FixtureSto
         for p in dataset_paths(str(fixtures.path("zoo", "zoo.h5")))
         if p.startswith((*prefixes, "/types", "/filters"))
     ]
-    check_golden(zoo, slicer, ZOO_GOLDEN, paths)
+    golden = dict(ZOO_GOLDEN)
+    if ZOO_LONGDOUBLE:  # x86_64 Linux: float, at the auto width of floats wider than float32
+        golden["/dtypes/longdouble"] = ("float", "24")
+    check_golden(zoo, slicer, golden, paths)
 
 
 def test_pandas_store_kinds_golden(
@@ -691,7 +694,10 @@ def test_header_texts_and_tooltips(zoo: LocalH5File, slicer: Slicer) -> None:
     (noleap,) = specs_of(zoo, slicer, "/dtypes/time_cf_days_noleap")
     assert "Shown as numbers: calendar 'noleap' is not supported." in noleap.tooltip
     (float80,) = specs_of(zoo, slicer, "/dtypes/float80_raw")
-    assert "80-bit long double shown as float64" in float80.tooltip.split("\n")
+    if X87_NUMPY is None:
+        assert "80-bit long double shown as float64" in float80.tooltip.split("\n")
+    else:  # Linux x86_64: read as np.longdouble, as it is: no conversion line
+        assert float80.tooltip == "long double (16 bytes): 80-bit x87 extended precision"
     (delta,) = specs_of(zoo, slicer, "/dtypes/timedelta64_opaque")
     assert delta.type_text == "timedelta (s)"
     (enum,) = specs_of(zoo, slicer, "/dtypes/enum_u16")

@@ -40,6 +40,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QMenu, QSpinBox, QWidget
 from pytestqt.qtbot import QtBot
 
+from tests.conftest import ZOO_LONGDOUBLE
 from tests.core.walk_oracle import oracle_walk
 from tests.guard import allow_direct_reads
 from tests.timing import ui_limit
@@ -175,7 +176,8 @@ def test_claim_2_temp_on_zoo_matches_the_oracle(
     assert state.query == "temp"
     assert sorted(hit.path for hit in sw.results.hits()) == expected
     assert (state.matches, state.links, state.groups) == (len(expected), links, groups)
-    assert (state.matches, state.links) == (2, 5_156), "the report's numbers"
+    # the report's numbers (macOS); x86_64 Linux's zoo.h5 has /dtypes/longdouble too
+    assert (state.matches, state.links) == (2, 5_156 + ZOO_LONGDOUBLE), "the report's numbers"
     assert state.errors == 0
 
 

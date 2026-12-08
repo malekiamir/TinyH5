@@ -421,7 +421,10 @@ def test_remove_deletes_them_all_and_nothing_else(tmp_path: Path) -> None:
     assert files_below(home) == set(users)
     for rel, data in users.items():
         assert (home / rel).read_bytes() == data, rel
-    assert len(run.calls) == 0 or len(run.calls) % 3 == 0
+    # The install and the removal each ran the updaters this host has on PATH, in order (none
+    # on macOS; a Linux host may lack any of them); the icon cache is here, so its tool too.
+    found = [tool for tool in TOOLS if shutil.which(tool) is not None]
+    assert [Path(argv[0]).name for argv, _ in run.calls] == found + found
     calls = len(run.calls)
     assert di.remove(home=home, run=run) == []  # nothing left to remove: no updater runs
     assert len(run.calls) == calls

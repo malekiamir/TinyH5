@@ -32,7 +32,7 @@ import h5py
 import numpy as np
 import pytest
 
-from tests.conftest import FixtureStore
+from tests.conftest import X87_NUMPY, FixtureStore
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.dtypes import DtypeInfo, describe_dtype
 from tinyh5.core.filehandle import LocalH5File
@@ -78,6 +78,8 @@ SPECIAL_FORMS = {
     "/dtypes/time_unix_d64": "mtype=dset.id.get_type()",
     "/layouts/external_raw": 'dapl.set_efile_prefix(b"${ORIGIN}")',
 }
+if X87_NUMPY is not None:  # x86_64 Linux: h5py maps x87 to np.longdouble; slicing reads it
+    del SPECIAL_FORMS["/dtypes/float80_raw"]
 
 
 # ---------------------------------------------------------------------------- helpers
@@ -136,6 +138,23 @@ def _compiles(snippet: str) -> None:
     ast.parse(snippet)
 
 
+def _unmappable_x87(info: NodeInfo) -> NodeInfo:
+    """``/dtypes/float80_raw`` as described where NumPy cannot hold the x87 type (macOS arm64,
+    Windows; there ``info`` itself): no NumPy type, read through float64 with a note. On x86_64
+    Linux h5py maps the type to np.longdouble and the snippet slices it, so the forms for types
+    NumPy cannot hold are checked on this description (``snippet_for`` only reads ``info``)."""
+    dtype = info.dtype_info
+    if X87_NUMPY is None or dtype is None:
+        return info
+    unmapped = replace(
+        dtype,
+        numpy=None,
+        read_dtype=np.dtype(np.float64),
+        conversion_note="80-bit long double shown as float64",
+    )
+    return replace(info, dtype_info=unmapped)
+
+
 # ---------------------------------------------------------------------------- golden snippets
 def test_golden_slicing(zoo: dict[str, NodeInfo]) -> None:
     assert snippet_for(FILE, zoo["/dtypes/int32"]) == textwrap.dedent(
@@ -182,7 +201,11 @@ def test_golden_raw_file_type(zoo: dict[str, NodeInfo]) -> None:
 
 
 def test_golden_py_create(zoo: dict[str, NodeInfo]) -> None:
-    snippet = snippet_for(FILE, zoo["/dtypes/float80_raw"])
+    if X87_NUMPY is not None:  # x86_64 Linux: np.longdouble, read by plain slicing
+        snippet = snippet_for(FILE, zoo["/dtypes/float80_raw"])
+        assert _imports(snippet) == ["import h5py"]
+        assert _body(snippet)[1:] == ["data = dset[0:6]"]
+    snippet = snippet_for(FILE, _unmappable_x87(zoo["/dtypes/float80_raw"]))
     assert _imports(snippet) == ["import h5py", "import numpy"]
     assert _body(snippet) == [
         'dset = f["/dtypes/float80_raw"]  # long double (16 bytes) · 6',
@@ -212,7 +235,7 @@ def test_golden_metadata_only(zoo: dict[str, NodeInfo]) -> None:
     assert _body(snippet_for(FILE, bad))[-1] == (
         "print(dset.shape)  # values cannot be read: HDF5 cannot convert it."
     )
-    big = replace(zoo["/dtypes/float80_raw"], shape=(2 * MiB,))
+    big = replace(_unmappable_x87(zoo["/dtypes/float80_raw"]), shape=(2 * MiB,))
     assert big.logical_bytes > LOW_LEVEL_MAX_BYTES
     snippet = snippet_for(FILE, big)
     assert _body(snippet)[-1] == (
@@ -407,7 +430,8 @@ def test_hdf5plugin_import_exactly_for_non_builtin_filters(zoo: dict[str, NodeIn
 def test_named_regression_forms(zoo: dict[str, NodeInfo]) -> None:
     for path, form in SPECIAL_FORMS.items():
         assert form in snippet_for(FILE, zoo[path]), path
-    assert "dset[" not in "\n".join(_body(snippet_for(FILE, zoo["/dtypes/float80_raw"])))
+    float80 = "\n".join(_body(snippet_for(FILE, zoo["/dtypes/float80_raw"])))
+    assert ("dset[" in float80) == (X87_NUMPY is not None)  # sliced on x86_64 Linux only
 
 
 def test_every_zoo_snippet_parses(zoo: dict[str, NodeInfo]) -> None:
@@ -738,8 +762,9 @@ def _big_endian_vlen_file(path: Path) -> None:
 
 
 def _x87_compound_file(path: Path) -> None:
-    """``/c``: a (4, 3) compound {a: int32, x: x87 80-bit float}, a type NumPy cannot hold,
-    so only the low-level form reads it (whole records; the snippet then takes ``x`` out)."""
+    """``/c``: a (4, 3) compound {a: int32, x: x87 80-bit float}, a type NumPy cannot hold
+    (but on x86_64 Linux), so only the low-level form reads it (whole records; the snippet then
+    takes ``x`` out)."""
     x87 = h5py.h5t.IEEE_F64LE.copy()
     x87.set_size(16)
     x87.set_precision(80)
@@ -799,7 +824,8 @@ def _selection_cases(fixtures: FixtureStore, tmp_path: Path) -> list[SelectionCa
                       fields=wide),
         SelectionCase("nested leaves", zoo, "/dtypes/compound_nested", (0, 4),
                       fields=("id", "pos"), leaves=("id", "pos.x", "pos.err.sx")),
-        # the three low-level hyperslab forms of UX8, and one N-D transposed with a slider
+        # the three low-level hyperslab forms of UX8, and one N-D transposed with a slider (on
+        # x86_64 Linux h5py maps x87 to np.longdouble: the x87 cases slice there)
         SelectionCase("float80 hyperslab", zoo, "/dtypes/float80_raw", (1, 3)),
         SelectionCase("opaque hyperslab", zoo, "/dtypes/opaque_tagged", (1, 3)),
         SelectionCase("time hyperslab", zoo, "/dtypes/time_unix_d64", (1, 3)),
@@ -860,7 +886,9 @@ def test_selection_snippets_read_what_the_grid_shows(
         elif "scalar" in case.name:
             assert var == "value", case.name
         else:
-            assert var == ("buf" if "hyperslab" in case.name else "data"), case.name
+            sliced = X87_NUMPY is not None and case.name.startswith(("float80", "x87"))
+            low_level = "hyperslab" in case.name and not sliced
+            assert var == ("buf" if low_level else "data"), case.name
         problem = _same(got, expected[case.name])
         assert problem is None, f"{case.name}: {problem}\n{dict(snippets)[case.name]}"
 
@@ -1040,9 +1068,10 @@ def test_reordered_comment(zoo: dict[str, NodeInfo]) -> None:
 
 
 def test_low_level_selection_forms(zoo: dict[str, NodeInfo]) -> None:
+    x87 = _unmappable_x87(zoo["/dtypes/float80_raw"])
     snippet = snippet_for(
         FILE,
-        zoo["/dtypes/float80_raw"],
+        x87,
         selection=GridSelection(SliceSpec((6,), 0, None, (0,)), (1, 3), None, None, (), False),
     )
     assert _imports(snippet) == ["import h5py", "import numpy"]
@@ -1067,7 +1096,7 @@ def test_low_level_selection_forms(zoo: dict[str, NodeInfo]) -> None:
         "data = buf.T  # rows: axis 2, columns: axis 0",
     ]
     # the whole-dataset limit applies without a selection only
-    big = replace(zoo["/dtypes/float80_raw"], shape=(2 * MiB,))
+    big = replace(x87, shape=(2 * MiB,))
     assert _body(snippet_for(FILE, big))[-1].startswith("print(dset.shape)")
     body = _selection_body(big, (5, 10))
     assert body[1:3] == ["fspace = dset.id.get_space()", "fspace.select_hyperslab((5,), (5,))"]

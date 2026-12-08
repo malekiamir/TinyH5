@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from tests import guard
-from tests.conftest import FixtureStore
+from tests.conftest import ZOO_LONGDOUBLE, FixtureStore
 from tinyh5.core import refs as refs_module
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.errors import FileChangedError, FileGoneError, TinyH5Error
@@ -25,8 +25,8 @@ from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.core.util import MiB
 
 #: Links under zoo.h5's root (H5Lvisit counts every link once, groups visited once); Milestone
-#: 5b's /netcdf_dsg added 7 (the group and its six datasets).
-ZOO_LINKS = 5156
+#: 5b's /netcdf_dsg added 7 (the group and its six datasets); x86_64 Linux adds /dtypes/longdouble.
+ZOO_LINKS = 5156 + ZOO_LONGDOUBLE
 ZOO_OBJ_TARGETS = ("/dtypes/int32", "/groups/empty", "/types/compound_t")
 
 

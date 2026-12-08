@@ -53,7 +53,9 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
+from h5py import h5t
 
 from tests import guard
 
@@ -81,6 +83,34 @@ CHILD_HOOK = "tests.guard:install"
 #: at 100 trials, 27-31 s at 300 [TS1].
 PROPERTY_TRIALS_ENV = "TINYH5_PROPERTY_TRIALS"
 PROPERTY_TRIALS_DEFAULT = 100
+
+#: Whether ``np.longdouble`` is wider than float64: x87 80-bit extended precision in 16 bytes on
+#: x86_64 Linux, float64 on macOS arm64 and Windows. ``scripts/fixturegen/zoo.py`` writes
+#: ``/dtypes/longdouble`` only then, so zoo.h5 (generated on the machine that tests it) has one
+#: more link, object and dataset there than on macOS.
+ZOO_LONGDOUBLE: bool = np.dtype(np.longdouble).itemsize > 8
+
+
+def _x87_numpy() -> np.dtype[Any] | None:
+    """h5py's NumPy type for HDF5's x87 80-bit float padded to 16 bytes (zoo.h5's
+    ``/dtypes/float80_raw``), or ``None`` where NumPy cannot hold it."""
+    tid = h5t.IEEE_F64LE.copy()
+    tid.set_size(16)
+    tid.set_precision(80)
+    tid.set_fields(79, 64, 15, 0, 64)
+    tid.set_ebias(16383)
+    tid.set_norm(h5t.NORM_NONE)
+    try:
+        dtype: np.dtype[Any] = np.dtype(tid.dtype)
+    except (TypeError, ValueError):  # h5py: "Insufficient precision in available types ..."
+        return None
+    return dtype
+
+
+#: np.longdouble on x86_64 Linux, where the x87 type is then read as it is (no conversion note);
+#: ``None`` on macOS arm64 and Windows, where HDF5 converts it to float64 ("80-bit long double
+#: shown as float64").
+X87_NUMPY: np.dtype[Any] | None = _x87_numpy()
 
 
 def property_trials() -> int:

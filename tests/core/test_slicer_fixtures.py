@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 
 from tests import guard
-from tests.conftest import FixtureStore
+from tests.conftest import X87_NUMPY, FixtureStore
 from tinyh5.core.budget import READ_SCRATCH, MemoryBudget
 from tinyh5.core.cost import required_raise
 from tinyh5.core.errors import (
@@ -265,7 +265,11 @@ def test_zoo_virtual_datasets(zoo: LocalH5File, slicer: Slicer) -> None:
 
 def test_zoo_snippet_and_conversion_notes(zoo: LocalH5File, slicer: Slicer) -> None:
     with slicer.read(zoo, ReadRequest("/dtypes/float80_raw")) as result:
-        assert result.warnings == ("80-bit long double shown as float64",)
+        if X87_NUMPY is None:
+            assert result.warnings == ("80-bit long double shown as float64",)
+        else:  # Linux x86_64: read as np.longdouble, as it is
+            assert result.array.dtype == X87_NUMPY
+            assert result.warnings == ()
     assert slicer.snippet(ReadRequest("/shapes/scalar_f8"), handle=zoo) == (
         'f["/shapes/scalar_f8"][()]'
     )

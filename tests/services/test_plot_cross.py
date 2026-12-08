@@ -36,13 +36,14 @@ import numpy as np
 import pytest
 from numpy.typing import NDArray
 
-from tests.conftest import FixtureStore
+from tests.conftest import ZOO_LONGDOUBLE, FixtureStore
 from tests.core import oracles as orc
 from tests.services.plain import assert_plain
 from tests.services.test_plot_axes import (
     FIXTURE_OF,
     GOLDEN,
     UX2_FILES,
+    as_aggregated,
     dataset_paths,
     golden_key,
     specs_of,
@@ -89,9 +90,10 @@ FORMATS = (
 )
 COMPLEX_PARTS = tuple(Selector)
 #: Plottable datasets with values per UX2 file: 157 in all (``test_plot_axes`` dataset states;
-#: 119 before Milestone 5b's fixture objects added 6 to zoo.h5 and 32 to pandas_store.h5).
+#: 119 before Milestone 5b's fixture objects added 6 to zoo.h5 and 32 to pandas_store.h5), and
+#: x86_64 Linux's /dtypes/longdouble.
 FLOWING = {
-    "zoo.h5": 82,
+    "zoo.h5": 82 + ZOO_LONGDOUBLE,
     "big_table.h5": 1,
     "huge_sparse.h5": 5,
     "huge_contig.h5": 3,
@@ -176,7 +178,8 @@ def check_readouts(
     agg: NDArray[Any], stored: Any, level: PyramidLevel, axis: pa.AxisSpec, spec: ColumnSpec
 ) -> int:
     """``value_text`` of the aggregation values ``line_points`` carries equals that of the
-    stored values of their rows (a complex readout writes the part, then the stored value)."""
+    stored values of their rows (a complex readout writes the part, then the stored value; a
+    long double on x86_64 Linux aggregates as its float64 rounding, ``as_aggregated``)."""
     points = line_points(all_records(level))
     rows = points.rows
     good = np.flatnonzero(~is_bad(points.values))
@@ -186,7 +189,7 @@ def check_readouts(
         row = int(rows[i])
         for fmt in FORMATS:
             from_agg = pa.value_text(points.values[i], axis, fmt)
-            from_stored = pa.value_text(stored[row], axis, fmt)
+            from_stored = pa.value_text(as_aggregated(stored[row]), axis, fmt)
             if spec.kind == "complex":
                 assert from_stored.startswith(from_agg + " ("), (from_agg, from_stored)
             else:
@@ -459,7 +462,7 @@ def test_the_flowing_datasets_are_the_157_plottable_ones() -> None:
     """The per-file counts above add up to the 157 plottable datasets of
     ``test_plot_axes.test_dataset_states_of_the_ci_fixtures``."""
     assert set(FLOWING) == set(UX2_FILES)
-    assert sum(FLOWING.values()) == 157
+    assert sum(FLOWING.values()) == 157 + ZOO_LONGDOUBLE
 
 
 def test_a_series_label_as_the_axis_title_names_the_part_once(

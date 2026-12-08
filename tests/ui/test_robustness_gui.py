@@ -101,7 +101,12 @@ from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtTest import QTest
 from pytestqt.qtbot import QtBot
 
-from tests.conftest import FixtureStore, _load_fixturegen_common, require_free_disk
+from tests.conftest import (
+    ZOO_LONGDOUBLE,
+    FixtureStore,
+    _load_fixturegen_common,
+    require_free_disk,
+)
 from tests.ui.test_responsiveness import (
     CI_FILES,
     WAIT_MS,
@@ -1313,8 +1318,9 @@ EXPECTED_SEARCH: Final[dict[tuple[str, bool], tuple[str, int, int, int, int, str
     ("vds_src_1.h5", False): ("done", 1, 1, 1, 0, None),
     ("vds_src_2.h5", False): ("done", 1, 1, 1, 0, None),
     ("vds_src_3.h5", False): ("done", 1, 1, 1, 0, None),
-    ("zoo.h5", False): ("done", 55, 5_156, 5_022, 0, None),
-    ("zoo.h5", True): ("done", 448, 5_156, 5_022, 0, None),
+    # x86_64 Linux's zoo.h5 has /dtypes/longdouble too: one more link, no match of "a"
+    ("zoo.h5", False): ("done", 55, 5_156 + ZOO_LONGDOUBLE, 5_022, 0, None),
+    ("zoo.h5", True): ("done", 448, 5_156 + ZOO_LONGDOUBLE, 5_022, 0, None),
     ("zoo_external.h5", False): ("done", 1, 1, 1, 0, None),
     ("zoo_external.raw", False): _NO_FILE,
 }

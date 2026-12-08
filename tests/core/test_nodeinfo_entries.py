@@ -15,7 +15,7 @@ import pytest
 from h5py import h5g
 
 from tests import guard
-from tests.conftest import FixtureStore
+from tests.conftest import ZOO_LONGDOUBLE, FixtureStore
 from tinyh5.core import nodeinfo as ni
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.errors import (
@@ -167,9 +167,9 @@ def test_zoo_walk_matches_child_links_and_kinds(zoo: LocalH5File) -> None:
                 break
     # Besides the root: 5,142 objects, 5,021 groups, 119 datasets, 2 others (M2 fact C9: 5,118
     # objects with 96 datasets; Milestone 3 added 13 /dtypes and 4 /shapes datasets, Milestone
-    # 5b the group /netcdf_dsg and its 6 datasets).
+    # 5b the group /netcdf_dsg and its 6 datasets); on x86_64 Linux also /dtypes/longdouble.
     assert groups == 1 + 5_021
-    assert objects == 5_142
+    assert objects == 5_142 + ZOO_LONGDOUBLE
     assert guard.read_counts() == {}  # metadata only: no dataset value was read
 
 

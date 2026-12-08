@@ -863,8 +863,12 @@ def test_arrays_and_vlen(zoo: TypeZoo) -> None:
 def test_vlen_of_unmappable_base() -> None:
     long_double = describe_type(h5t.vlen_create(x87_type()))
     assert long_double.short == "vlen long double (16 bytes)[]"
-    assert h5py.check_vlen_dtype(long_double.read_dtype) == np.dtype(np.float64)
-    assert long_double.conversion_note == "80-bit long double shown as float64"
+    if X87_NUMPY is None:  # this machine: the elements are converted like the base type
+        assert h5py.check_vlen_dtype(long_double.read_dtype) == np.dtype(np.float64)
+        assert long_double.conversion_note == "80-bit long double shown as float64"
+    else:  # Linux x86_64: the base maps to np.longdouble, and so do the elements
+        assert h5py.check_vlen_dtype(long_double.read_dtype) == X87_NUMPY
+        assert long_double.conversion_note is None
     times = describe_type(h5t.vlen_create(h5t.UNIX_D64LE))
     assert times.read_dtype is None
     assert times.unsupported_reason == "Variable-length sequences of time (8 bytes) cannot be read."

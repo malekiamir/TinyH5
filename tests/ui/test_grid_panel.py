@@ -34,7 +34,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QWidget
 from pytestqt.qtbot import QtBot
 
-from tests.conftest import FixtureStore
+from tests.conftest import X87_NUMPY, FixtureStore
 from tests.fakes.browse import FakeBrowse
 from tests.fakes.grid import FakeGrid
 from tests.fakes.worker import FakeWorker
@@ -604,12 +604,16 @@ def test_vds_banner_with_show_sources_and_no_layout_jump(
 @pytest.mark.parametrize(
     ("path", "note"),
     [
-        ("/dtypes/float80_raw", "80-bit long double shown as float64"),
+        # x86_64 Linux reads the x87 type as np.longdouble, as it is: no note, no banner
+        (
+            "/dtypes/float80_raw",
+            "80-bit long double shown as float64" if X87_NUMPY is None else None,
+        ),
         ("/dtypes/time_unix_d64", "time values shown as raw bytes"),
     ],
 )
 def test_conversion_notes_are_open_time_banners(
-    make_rig: Callable[..., Rig], zoo: Path, path: str, note: str
+    make_rig: Callable[..., Rig], zoo: Path, path: str, note: str | None
 ) -> None:
     rig = make_rig()
     panel = rig.panel
@@ -620,9 +624,12 @@ def test_conversion_notes_are_open_time_banners(
         )
     )
     rig.show(rig.file(zoo), path)
-    assert panel.open_banner_texts() == [note]
+    assert panel.open_banner_texts() == ([] if note is None else [note])
     assert panel.late_kinds() == []  # the read's own conversion warning is not repeated
-    assert note in rig.c.header_tooltip(0)
+    if note is None:
+        assert "shown as" not in rig.c.header_tooltip(0)
+    else:
+        assert note in rig.c.header_tooltip(0)
     assert visible_rects(panel) == before["rects"]
     assert panel.grid.cells.geometry() == before["geometry"]
 
