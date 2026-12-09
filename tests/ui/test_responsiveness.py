@@ -4880,9 +4880,11 @@ class ImageDriver:
 @dataclass
 class DetailOutcome:
     """What the view after an input's last event got (I1): ``"detail"`` (the detail of the
-    last region request drawn), ``"overview"`` (no request: the overview or a drawn detail
-    serves the view), ``"no room"`` or ``"failed"``; ``latency_ms`` from the last event to the
-    end of the first frame that drew it."""
+    last region request drawn), ``"overview"`` (the final view needs no region, or no request:
+    the overview or a drawn detail serves the view), ``"no room"``, ``"failed"`` or ``"not
+    drawn"``; ``latency_ms`` from the last event to the end of the first frame that drew it.
+    ``need``: the factors the final view needs a region at (None: it needs none); ``box``: the
+    last request's ``(r0, r1, c0, c1)``."""
 
     outcome: str
     latency_ms: float
@@ -4890,24 +4892,70 @@ class DetailOutcome:
     route: str | None = None
     decode_bytes: int | None = None
     factors: tuple[int, int] | None = None
+    need: tuple[int, int] | None = None
+    box: tuple[int, int, int, int] | None = None
 
     def note(self) -> str:
         where = "" if self.route is None else f", {self.route} {self.decode_bytes or 0:,} B"
         kk = "" if self.factors is None else f" at {self.factors[0]} x {self.factors[1]}"
+        need = (
+            "the final view needs no region"
+            if self.need is None
+            else f"the final view needs {self.need[0]} x {self.need[1]}"
+        )
+        asked = ""
+        if self.box is not None:
+            r0, r1, c0, c1 = self.box
+            asked = f"; the last request asked rows [{r0:,}, {r1:,}) x columns [{c0:,}, {c1:,})"
         return (
             f"{self.outcome}{kk} painted {self.latency_ms:.1f} ms after the last event "
-            f"({self.requests} requests{where})"
+            f"({self.requests} requests{where}; {need}{asked})"
         )
 
 
+def view_need(im: ImageDriver) -> tuple[int, int] | None:
+    """The factors the canvas' final view needs a detail region at, as
+    ``ImageController._want`` works them out at stride 1 (3.4 #2-#3: the view clipped to the
+    image, reduced to the device target), or None when it needs none: none of the image is
+    visible, or the overview is at least as fine on both axes. (A budget too small for stride 1
+    is the controller's ``no_room``.)"""
+    from tinyh5.core import imaging
+
+    c, canvas = im.controller, im.canvas
+    opened = c.opened
+    assert opened is not None, "an open image"
+    assert canvas is not None, "the image's canvas"
+    rect = canvas.view_rect()
+    th, tw = canvas.device_target()
+    rows, cols = int(opened.rows), int(opened.cols)
+    r0, r1 = max(0, math.floor(rect.r0)), min(rows, math.ceil(rect.r1))
+    c0, c1 = max(0, math.floor(rect.c0)), min(cols, math.ceil(rect.c1))
+    if th <= 0 or tw <= 0 or r1 <= r0 or c1 <= c0:
+        return None
+    kr, kc = imaging.reduce_factors(r1 - r0, c1 - c0, th, tw, square=c.square)
+    fr, fc = opened.factors
+    if c.overview is not None and kr >= fr and kc >= fc:
+        return None
+    return int(kr), int(kc)
+
+
 def detail_outcome(im: ImageDriver, clock: PaintClock, t_last: int, since: int) -> DetailOutcome:
-    """The outcome of the view left at ``t_last`` (``measure_m5a._detail_outcome``): the last
-    region request from ``since`` on, its answer and the first frame that drew its detail."""
+    """The outcome of the view left at ``t_last`` (``measure_m5a._detail_outcome``). A final
+    view that needs no region (:func:`view_need`) is served by the overview: its first frame
+    after ``t_last``, whatever became of requests for the views the input passed through (one
+    that no longer overlaps the view is dropped, 3.4 #5). Otherwise the last region request
+    from ``since`` on, its answer and the first frame that drew its detail."""
     log = im.log
     c = im.controller
     requests = [r for t, r in log.requests if t >= since]
-    if not requests:
-        return DetailOutcome("overview", _ms(clock.first_after(t_last), t_last), 0)
+    need = view_need(im)
+    box = None
+    if requests:
+        last = requests[-1]
+        box = (int(last.r0), int(last.r1), int(last.c0), int(last.c1))
+    if need is None or not requests:
+        painted_ms = _ms(clock.first_after(t_last), t_last)
+        return DetailOutcome("overview", painted_ms, len(requests), need=need, box=box)
     req = requests[-1]
     answers = [(route, nbytes) for t, seq, route, nbytes in log.ready if seq == req.seq]
     route, nbytes = answers[-1] if answers else (None, None)
@@ -4916,9 +4964,13 @@ def detail_outcome(im: ImageDriver, clock: PaintClock, t_last: int, since: int) 
     factors = (int(req.kr), int(req.kc))
     if installed is None:
         outcome = "no room" if c.no_room else "failed" if log.failures else "not drawn"
-        return DetailOutcome(outcome, math.inf, len(requests), route, nbytes, factors)
+        return DetailOutcome(
+            outcome, math.inf, len(requests), route, nbytes, factors, need=need, box=box
+        )
     painted = clock.first_after(max(installed, t_last))
-    return DetailOutcome("detail", _ms(painted, t_last), len(requests), route, nbytes, factors)
+    return DetailOutcome(
+        "detail", _ms(painted, t_last), len(requests), route, nbytes, factors, need=need, box=box
+    )
 
 
 class MapTurns:
@@ -5004,7 +5056,8 @@ def _drag(im: ImageDriver, qtbot: QtBot) -> tuple[int, int]:
 def _after_input(im: ImageDriver, clock: PaintClock, first: int, last: int) -> DetailOutcome:
     """Wait until the image settled after an input that ran from ``first`` to ``last``, then
     its outcome. The final view's region is asked for at or after the last event (single
-    flight); when the last event changed nothing, the last request since the first counts."""
+    flight); when the last event changed nothing, the last request since the first counts. A
+    final view that needs no region gets the overview's frame (:func:`detail_outcome`)."""
     im.wait(lambda: clock.first_after(last) is not None, WAIT_MS)
     im.wait(im.settled, WAIT_MS)
     since = last if any(t >= last for t, _r in im.log.requests) else first
