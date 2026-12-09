@@ -94,6 +94,9 @@ COLORS: Final = ("red", "green", "blue")
 COMPLIB: Final = "blosc2:zstd"
 COMPLEVEL: Final = 5
 BLOSC2_FILTER_ID: Final = int(hdf5plugin.Blosc2.filter_id)  # 32026
+#: The largest chunk of ``/table/table``: PyTables without CPU facts writes 1 MiB up to 10**5
+#: rows, 2 MiB at 10**6 and 4 MiB at 10**7 (``write_store``).
+TABLE_CHUNK_MAX_BYTES: Final = 4 * 1024 * 1024
 CARRAY_SHAPE: Final = (256, 256)
 VLARRAY_ROWS: Final = 100
 VLUNICODE: Final = ("alpha", "Grüße", "日本語", "", "emoji 🚀")
@@ -386,6 +389,12 @@ def write_store(path: str, spec: Mapping[str, Any]) -> dict[str, Any]:
     CHILD PROCESS ONLY (see the module docstring): calling it in the parent would import
     pandas and tables there. The pandas part is written, read back and freed before the
     PyTables part is built, which keeps the peak memory down (measured at 10**6 rows).
+
+    PyTables sizes a blosc2 table's chunks by the CPU's L3 cache when py-cpuinfo reports one
+    (``tables.leaf.Leaf._calc_chunkshape``): a CI runner that reported about 480 MiB wrote
+    ``/table/table`` as one 480 MiB chunk, bigger than the readers' whole budget, where other
+    hosts wrote 1 MiB. Without CPU facts every host writes the same chunks (16 times
+    ``calc_chunksize``: 1 to 4 MiB up to :data:`MAX_ROWS`; :func:`_verify_table` checks).
     """
     import sys
     import warnings
@@ -393,6 +402,9 @@ def write_store(path: str, spec: Mapping[str, Any]) -> dict[str, Any]:
     import numpy as np
     import pandas as pd
     import tables
+    import tables.leaf
+
+    tables.leaf.get_cpu_info = dict  # no CPU facts: the same chunk shapes on every host
 
     rows = int(spec["rows"])
     values = frame_values(spec)
@@ -933,6 +945,9 @@ def _verify_table(f: h5py.File, values: Mapping[str, Any], rows: int) -> dict[st
         f"/table/table filters {filters}",
     )
     _check(int(dset.attrs["NROWS"]) == rows, "/table/table NROWS")
+    # chunks of the size PyTables picks without CPU facts (write_store): never the CPU's L3
+    chunk_bytes = (dset.chunks or (0,))[0] * dset.dtype.itemsize
+    _check(0 < chunk_bytes <= TABLE_CHUNK_MAX_BYTES, f"/table/table chunks {dset.chunks}")
     data = dset[...]
     for column, want in (
         ("index", values["id"]),

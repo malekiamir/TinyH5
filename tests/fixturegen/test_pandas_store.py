@@ -377,6 +377,30 @@ def test_a_single_row(tmp_path: Path) -> None:
     assert info["variants"]["/variants/series_table"]["rows"] == VARIANT_ROWS
 
 
+def test_table_chunks_do_not_follow_the_cpu_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PyTables sizes a blosc2 table's chunks by the L3 cache that py-cpuinfo reports (read
+    from its cache file in the home folder first); a CI runner reporting about 480 MiB wrote
+    /table/table as one 480 MiB chunk. The child ignores CPU facts: 1 MiB chunks here, as on
+    a host that reports none."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".pytables-cpuinfo.json").write_text(
+        json.dumps({"l3_cache_size": 480 * 1024 * 1024, "l2_cache_size": 2 * 1024 * 1024})
+    )
+    monkeypatch.setenv("HOME", str(home))  # Path.home() in the child (USERPROFILE on Windows)
+    monkeypatch.setenv("USERPROFILE", str(home))
+    out = tmp_path / "out"
+    out.mkdir()
+    profile = dataclasses.replace(PROFILES["ci"], pandas_rows=1)
+    with allow_direct_reads():
+        pandas_store.generate(FixtureContext(out, profile, verbose=False))
+    with h5py.File(out / "pandas_store.h5", "r") as f:
+        dset = f["/table/table"]
+        assert dset.chunks == ((1024 * 1024) // dset.dtype.itemsize,)  # 25,575 rows of 41 bytes
+
+
 def test_content_is_deterministic(tmp_path: Path, store: Generated) -> None:
     _, info = store
     _, again = _generate(tmp_path)
