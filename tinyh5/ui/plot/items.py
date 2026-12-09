@@ -249,6 +249,23 @@ class SeriesCurve(pg.PlotCurveItem):
             self._dashed = dashed
             self._apply_pens()
 
+    # -- Qt overrides ---------------------------------------------------------------------------
+    def boundingRect(self) -> QRectF:  # noqa: N802
+        # pyqtgraph bounds a series without one finite Y (a never-written gap) by NaN (NumPy's
+        # nanmin of nothing). Qt turns an item's rect into device pixels with a float-to-int
+        # conversion that is undefined for NaN: 0 on arm64 (a 1 px strip of the plot is
+        # repainted on every update), INT_MIN on x86-64 (nothing is). Such a series draws
+        # nothing, so its rect is empty on every platform; the line it replaces is still
+        # erased (``prepareGeometryChange`` repaints the rect painted before).
+        try:
+            rect = super().boundingRect()
+            if any(math.isnan(v) for v in (rect.x(), rect.y(), rect.width(), rect.height())):
+                return QRectF()
+            return QRectF(rect)
+        except Exception:
+            log_override_error(self, "boundingRect")
+            return QRectF()
+
     def _join_pen(self) -> QPen:
         return item_pen(self._color, Qt.PenStyle.DotLine)
 

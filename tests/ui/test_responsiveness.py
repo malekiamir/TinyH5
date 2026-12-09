@@ -2962,18 +2962,27 @@ SERVED_PAINTED_MS: Final = 100.0
 #: repaint timer is a coarse ``QTimer``, which Qt may fire up to 5 % early, so two progressive
 #: repaints are at least 95 ms apart.
 REPAINT_MIN_GAP_MS: Final = 95.0
-#: P2: a wheel event every 10 ms at the plot's centre, in blocks of 20 notches in and 20 out
-#: (0.743^20 = 1/385 [TS9]: 2.6 million rows, below ``RAW_M4_MAX_POINTS``), 11 blocks (2.2 s)
-#: so the storm ends zoomed in at the centre of ``/series_1e9``, whose written chunks there
-#: decode at most 16 MiB (raw M4 on the I/O thread, at most ``RAW_VIEW_IO_MAX_BYTES``); between
-#: the ends the views are served from the cache file's level 2 or from memory. Then 25 drag
-#: moves 12 ms apart (8.4: at least 11 ms) of 8 px each, there and back.
+#: P2: a wheel event every 10 ms over :data:`P2_ANCHOR_ROW`, in blocks of 20 notches in and 20
+#: out (0.743^20 = 1/385 [TS9]: 2.6 million rows, below ``RAW_M4_MAX_POINTS``), 11 blocks
+#: (2.2 s) so the storm ends zoomed in at the centre of ``/series_1e9``, whose written chunks
+#: there decode at most 16 MiB (raw M4 on the I/O thread, at most ``RAW_VIEW_IO_MAX_BYTES``);
+#: between the ends the views are served from the cache file's level 2 or from memory. Then 25
+#: drag moves 12 ms apart (8.4: at least 11 ms) of 8 px each, there and back.
 P2_WHEEL_MS: Final = 10
 P2_BLOCK: Final = 20
 P2_WHEEL_EVENTS: Final = 11 * P2_BLOCK
 P2_DRAG_MS: Final = 12
 P2_DRAG_MOVES: Final = 25
 P2_DRAG_PX: Final = 8
+#: The row every P2 notch zooms about: the middle of ``/series_1e9``'s written chunks 953-956
+#: (2^19 rows each: rows 499,646,464 to 501,743,615; ``SERIES_WRITTEN`` of
+#: scripts/fixturegen/huge.py). Not the plot area's centre: Qt places a wheel event on a whole
+#: pixel (3.5 million rows at the full range) and that centre's row depends on the axes' text
+#: widths, so the storm ended in a never-written gap on every platform (485, 494 and 505
+#: million on Linux, Windows and macOS), decoding nothing and drawing an all-NaN line, whose
+#: exact view changes no pixel and so is painted by no frame (CI run 3; on arm64 a NaN bounding
+#: rect repainted a 1 px strip, see ``SeriesCurve.boundingRect``).
+P2_ANCHOR_ROW: Final = 955 * (1 << 19)
 #: P4, P5: hover at 100 Hz for 5 s.
 HOVER_MS: Final = 10
 HOVER_S: Final = 5.0
@@ -3650,11 +3659,25 @@ def exact_painted(
 ) -> bool:
     """A frame has ended after an exact view of range ``x`` applied at or after ``since_ns``:
     the frames :func:`served_latencies` and :func:`settled_after` look for exist (the frame
-    follows the controller's ``pointsChanged`` one event-loop pass later)."""
+    follows the controller's ``pointsChanged`` one event-loop pass later). The view must draw
+    something: an all-NaN line replacing an all-NaN line changes no pixel and is painted by no
+    frame (:func:`drawn_finite`)."""
     return any(
         v.applied and v.exact and v.x == x and v.t_ns >= since_ns and clock.first_after(v.t_ns)
         for v in views
     )
+
+
+def drawn_finite(p: PlotDriver) -> list[bool]:
+    """Per visible line series: whether its drawn arrays hold a finite point (False: nothing
+    on screen, a never-written gap of the column)."""
+    c = p.controller
+    out = []
+    for i, st in enumerate(c.styles):
+        if st.visible:
+            d = c.drawn(i)
+            out.append(d is not None and bool(np.isfinite(d.y).any()))
+    return out
 
 
 def exact_state(
@@ -3681,7 +3704,8 @@ def exact_state(
         return (
             f"phase {c.phase} approximate {c.approximate} chart {c.chart} sync pending "
             f"{p.panel.sync_pending()} exact {[c.drawn_exact(i) for i in visible]} level "
-            f"{[c.drawn_level(i) for i in visible]}; range {c.ranges[0]} wanted {x}; plot "
+            f"{[c.drawn_level(i) for i in visible]} finite {drawn_finite(p)}; range "
+            f"{c.ranges[0]} wanted {x}; plot "
             f"area {area.x():.2f} {area.width():.2f}; {moved} moved redraws since; "
             f"{len(views)} views since: {views[:4]} ... {views[-6:]}; {len(frames)} frames "
             f"since (ms): {frames[:3]} ... {frames[-3:]}; M4_RANGE {log.m4_ranges}; failures "
@@ -3718,12 +3742,13 @@ def _regimes(views: Sequence[ViewRec]) -> dict[str, int]:
 
 def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
     """``/series_1e9`` scanned with ``min_cache_s=0`` (a cache file), left and selected again
-    (flow A, levels from the file); then a wheel event every 10 ms (210 events) and a drag of
-    25 moves 12 ms apart: every input event is followed within 100 ms by the frame of a served
-    view (file levels or exact) of its range or a later one; the storm and the drag end on a
-    range of at most ``RAW_VIEW_IO_MAX_BYTES``, which is drawn exactly within 100 ms of the
-    last event; a reset to the full range is served from the file at once and refined by the
-    worker's exact ``M4_RANGE`` (reported separately)."""
+    (flow A, levels from the file); then a wheel event every 10 ms (220 events) over
+    :data:`P2_ANCHOR_ROW` and a drag of 25 moves 12 ms apart: every input event is followed
+    within 100 ms by the frame of a served view (file levels or exact) of its range or a later
+    one; the storm and the drag end on stored values in a range of at most
+    ``RAW_VIEW_IO_MAX_BYTES``, which is drawn exactly within 100 ms of the last event; a reset
+    to the full range is served from the file at once and refined by the worker's exact
+    ``M4_RANGE`` (reported separately)."""
     from tests.ui import plotdriver
     from tinyh5.services.plot_jobs import RAW_VIEW_IO_MAX_BYTES
 
@@ -3761,7 +3786,9 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
 
             def notch(i: int) -> None:
                 delta = 120 if (i // P2_BLOCK) % 2 == 0 else -120
-                at = p.centre()  # the axes may have moved the plot area
+                # over the anchor row, mid-height (the axes may have moved the plot area)
+                x = plotdriver.viewport_pos(view, float(P2_ANCHOR_ROW), 0.0).x()
+                at = QPointF(x, p.centre().y())
                 wheel.send(lambda: plotdriver.send_wheel(view, at, delta))
 
             ticker = Ticker(P2_WHEEL_MS, P2_WHEEL_EVENTS, notch)
@@ -3780,6 +3807,7 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
                 ),
                 explain=exact_state(p, t_last, x_last, log, clock),
             )
+            assert all(drawn_finite(p)), (x_last, P2_ANCHOR_ROW)  # stored values, not a gap
             wheel_settled, wheel_view = settled_after(t_last, x_last, log.views, clock)
             wheel_lat = served_latencies(wheel.events, log.views, clock)
             wheel_regimes = _regimes(log.views)
@@ -3817,6 +3845,7 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
                 ),
                 explain=exact_state(p, t_drag, x_drag, log, clock),
             )
+            assert all(drawn_finite(p)), x_drag
             drag_settled, drag_view = settled_after(t_drag, x_drag, log.views, clock)
             drag_lat = served_latencies(drag_log.events, log.views, clock)
             drag_regimes = _regimes(log.views)

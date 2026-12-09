@@ -578,6 +578,47 @@ def test_nan_points_and_gaps_are_never_hit(rig: Rig) -> None:
     assert hit.row == 44
 
 
+def gap_line(n: int = 100, *, row0: int = 0) -> LinePoints:
+    """Rows ``row0 ..`` of a never-written gap: every Y NaN."""
+    pts = line(n, row0=row0)
+    nan = np.full(n, np.nan)
+    return LinePoints(pts.x, nan, pts.rows, nan.copy(), pts.x_exact)
+
+
+def test_a_line_without_a_finite_y_has_an_empty_bounding_rect(rig: Rig, qtbot: Any) -> None:
+    """A line of a never-written gap draws nothing and its bounding rect is empty: pyqtgraph's
+    is NaN, which Qt maps to device pixels with a float-to-int conversion that is undefined
+    for NaN (0 on arm64: a strip of the plot repainted on every update; INT_MIN on x86-64:
+    nothing), so the same update painted a frame on macOS only (P2, CI run 3). The line it
+    replaces is still erased, and a gap following a gap paints nothing on every platform."""
+    one_line(rig, line(100, row0=1_000))
+    rig.view.set_ranges((1_000.0, 1_099.0), (0.0, 99.0))  # the data origin off-screen
+    curve = rig.view.curve(0)
+    drawn = curve.boundingRect()
+    assert drawn.width() > 0
+    assert drawn.height() > 0
+    next_frame(rig, time.perf_counter_ns() - 1)
+    qtbot.wait(100)
+    started = time.perf_counter_ns()
+    rig.view.set_line_points(0, gap_line(row0=1_000), columns=1_000)
+    rect = curve.boundingRect()
+    assert all(math.isfinite(v) for v in (rect.x(), rect.y(), rect.width(), rect.height())), rect
+    assert rect.isEmpty(), rect
+    next_frame(rig, started)  # the line drawn before is erased
+    qtbot.wait(100)
+    started = time.perf_counter_ns()
+    rig.view.set_line_points(0, gap_line(row0=1_000), columns=1_000)
+    assert curve.boundingRect().isEmpty()
+    qtbot.wait(200)
+    painted = [s for part, s, _ms in rig.trace.entries() if part == TRACE_PART and s > started]
+    assert painted == []  # nothing on screen changed
+    rig.view.set_line_points(0, line(100, row0=1_000), columns=1_000)
+    again = curve.boundingRect()
+    assert again.width() > 0
+    assert again.height() > 0
+    next_frame(rig, started)  # the line is drawn again
+
+
 def test_interpolated_x_is_marked_on_the_hovered_point(rig: Rig) -> None:
     pts = line()
     exact = np.ones(100, dtype=np.bool_)
