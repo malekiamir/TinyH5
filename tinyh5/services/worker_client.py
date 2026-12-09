@@ -72,6 +72,7 @@ import functools
 import itertools
 import logging
 import multiprocessing
+import multiprocessing.connection
 import os
 import queue
 import threading
@@ -264,11 +265,23 @@ def _emit(shared: _Shared, bridge_ref: weakref.ref[_Bridge], item: object) -> No
 
 
 def _reader_loop(
-    conn: Connection, bridge_ref: weakref.ref[_Bridge], shared: _Shared, epoch: int
+    conn: Connection,
+    sentinel: int,
+    bridge_ref: weakref.ref[_Bridge],
+    shared: _Shared,
+    epoch: int,
 ) -> None:
-    """Thread target of ``tinyh5-worker-reader``: forward every reply of one process."""
+    """Thread target of ``tinyh5-worker-reader``: forward every reply of one process until its
+    pipe ends or the process has ended (``sentinel``) leaving nothing unread. The process's end
+    matters on Windows: a spawned child takes its end of the pipe over from a copy the parent
+    made when it pickled the arguments, so a child killed before it unpickled them leaves that
+    copy open here and the pipe never reports EOF (a worker killed while starting stayed
+    "starting")."""
     try:
         while True:
+            ready = multiprocessing.connection.wait([conn, sentinel])
+            if conn not in ready and not conn.poll():
+                return  # the process ended and left nothing unread
             try:
                 msg = conn.recv()
             except (EOFError, OSError):
@@ -420,7 +433,7 @@ def _respawn(shared: _Shared, bridge_ref: weakref.ref[_Bridge], epoch: int) -> N
             shared.backlog.update(carry)
             reader = threading.Thread(
                 target=_reader_loop,
-                args=(parent_conn, bridge_ref, shared, new_epoch),
+                args=(parent_conn, process.sentinel, bridge_ref, shared, new_epoch),
                 name="tinyh5-worker-reader",
                 daemon=True,
             )

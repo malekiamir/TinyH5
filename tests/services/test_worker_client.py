@@ -693,6 +693,38 @@ def test_orphaned_bridge_20_times(
     assert any(isinstance(item, wc._Eof) for item in late)  # readers ended after close
 
 
+def test_the_reader_ends_when_its_process_dies_with_the_pipe_still_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows a spawned child takes its end of the pipe over from a copy the parent made
+    when it pickled the arguments: a child killed before it unpickled them leaves that copy
+    open in the parent, and the pipe never reports EOF (CI: a worker killed while starting
+    stayed "starting" and no crash was seen). Here the parent keeps the child's end open
+    itself, on every OS: the reader still ends, with an EOF, once the process is gone."""
+    items: list[object] = []
+    monkeypatch.setattr(wc, "_emit", lambda _shared, _bridge, item: items.append(item))
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=True)  # child_conn stays open: the leaked copy
+    process = ctx.Process(target=time.sleep, args=(60,), daemon=True)
+    process.start()
+    bridge_ref: Any = lambda: None  # noqa: E731 (never dereferenced: _emit is replaced)
+    reader = threading.Thread(
+        target=wc._reader_loop,
+        args=(parent_conn, process.sentinel, bridge_ref, wc._Shared(MemoryBudget(64 * MiB)), 7),
+        daemon=True,
+    )
+    try:
+        reader.start()
+        process.kill()
+        reader.join(10.0)
+        assert not reader.is_alive(), "the reader still waits on a pipe no process will write"
+        assert items == [wc._Eof(7)]
+    finally:
+        process.join(10.0)
+        child_conn.close()
+        parent_conn.close()
+
+
 # ------------------------------------------------------------------ M3 request fields (4.2.11)
 def test_submit_passes_the_m3_fields_through_as_plain_values(
     make_client: Callable[..., WorkerClient],
