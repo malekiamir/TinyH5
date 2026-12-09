@@ -399,26 +399,59 @@ jobs:
       # Inno Setup 6.7.1 is preinstalled on windows-2025 [GA2]; the installer script needs 6.3 or
       # later (rule 85). The version goes into the bundle report through INNO_VERSION. The
       # compiler itself is checked, never a launcher: Chocolatey puts a shim of ISCC.exe on PATH
-      # (C:\ProgramData\Chocolatey\bin) whose file version is 0.0.0. Its folder then goes first
-      # on PATH, so the build (which looks ISCC.exe up on PATH) runs the compiler checked here.
+      # (C:\ProgramData\Chocolatey\bin) whose file version is 0.0.0 (release run 1), and the
+      # compiler was in neither Program Files folder (release run 2: 6.7.1 asks for all users or
+      # the current user only). So the step tries, in order: PATH and each shim's target (its
+      # --shimgen-help names it), the uninstall entries of either install mode, the default
+      # folders of both, and lists what it found. Its folder then goes first on PATH, so the
+      # build (which looks ISCC.exe up on PATH) runs the compiler checked here.
       - name: Check Inno Setup
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $default = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           function Find-Compiler {
-            $paths = @(Get-Command ISCC.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) + $default
-            foreach ($path in $paths) {
-              if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).VersionInfo.FileMajorPart -gt 0) {
-                return $path
+            $candidates = [System.Collections.Generic.List[string]]::new()
+            foreach ($command in @(Get-Command ISCC.exe -All -ErrorAction SilentlyContinue)) {
+              $candidates.Add($command.Source)
+              if ((Get-Item -LiteralPath $command.Source).VersionInfo.FileMajorPart -gt 0) { continue }
+              try {
+                $help = (& $command.Source --shimgen-help 2>&1 | Out-String)
+                foreach ($match in [regex]::Matches($help, '[A-Za-z]:\\[^''"\r\n]*?ISCC\.exe')) {
+                  $candidates.Add($match.Value)
+                }
+              } catch {
+                Write-Host "  $($command.Source) --shimgen-help failed: $_"
               }
+            }
+            $uninstall = @(
+              'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+              'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+              'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+            )
+            foreach ($root in $uninstall) {
+              $entries = @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue |
+                Get-ItemProperty -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -like 'Inno Setup*' -and $_.InstallLocation })
+              foreach ($entry in $entries) { $candidates.Add((Join-Path $entry.InstallLocation 'ISCC.exe')) }
+            }
+            $candidates.Add($default)
+            if ($env:ProgramFiles) { $candidates.Add((Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')) }
+            if ($env:LOCALAPPDATA) { $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')) }
+            foreach ($found in @(Get-ChildItem -Path 'C:\Users\*\AppData\Local\Programs\Inno Setup 6\ISCC.exe' -ErrorAction SilentlyContinue)) {
+              $candidates.Add($found.FullName)
+            }
+            foreach ($path in $candidates) {
+              if (-not (Test-Path -LiteralPath $path)) { Write-Host "  missing: $path"; continue }
+              if ((Get-Item -LiteralPath $path).VersionInfo.FileMajorPart -gt 0) { Write-Host "  compiler: $path"; return $path }
+              Write-Host "  no file version (a launcher): $path"
             }
             return $null
           }
           $iscc = Find-Compiler
           if (-not $iscc) {
-            Write-Output 'ISCC.exe is missing: installing Inno Setup 6.7.1 with Chocolatey.'
-            choco install innosetup --version 6.7.1 -y --no-progress
+            Write-Output 'No ISCC.exe with a file version: installing Inno Setup 6.7.1 with Chocolatey.'
+            choco install innosetup --version 6.7.1 -y --no-progress --force
             if ($LASTEXITCODE -ne 0) {
               Write-Output "::error::choco install innosetup failed with exit code $LASTEXITCODE."
               exit 1
@@ -426,7 +459,7 @@ jobs:
             $iscc = Find-Compiler
           }
           if (-not $iscc) {
-            Write-Output "::error::Inno Setup's ISCC.exe (with a file version) was found neither on PATH nor at $default."
+            Write-Output "::error::Inno Setup's ISCC.exe (with a file version) was found in none of the places listed above."
             exit 1
           }
           Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $iscc) -Encoding utf8

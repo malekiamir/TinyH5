@@ -1677,11 +1677,24 @@ def test_inno_setup_check(release: dict[str, Any]) -> None:
     check = step(release, "windows", "Check Inno Setup")
     assert check["shell"] == "pwsh"
     body = check["run"]
-    assert "choco install innosetup --version 6.7.1 -y --no-progress" in body
+    # --force: "already installed" installs nothing (release run 2)
+    assert "choco install innosetup --version 6.7.1 -y --no-progress --force" in body
     assert "C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe" in body
     assert "Get-Command ISCC.exe -All" in body
     # the compiler, never Chocolatey's shim on PATH (file version 0.0.0; release run 1)
     assert "VersionInfo.FileMajorPart -gt 0" in body
+    # release run 2 found it in neither Program Files folder: a shim's target, the uninstall
+    # entries of both install modes and the per-user folder count too
+    assert "--shimgen-help" in body
+    for root in (
+        "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+        "HKCU:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    ):
+        assert f"'{root}'" in body
+    assert "$_.DisplayName -like 'Inno Setup*' -and $_.InstallLocation" in body
+    assert "'Programs\\Inno Setup 6\\ISCC.exe'" in body
+    assert "C:\\Users\\*\\AppData\\Local\\Programs\\Inno Setup 6\\ISCC.exe" in body
     # the build looks ISCC.exe up on PATH: the compiler checked comes first
     assert "Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $iscc)" in body
     assert "[version]'6.3.0'" in body
