@@ -6,9 +6,11 @@ One plain ``threading.Thread`` (``tinyh5-io``, daemon) runs jobs from a heap ord
 queued connection [Q1][Q8][Q10][Q16]: results wait in an outbox, a run of them posts one
 wakeup, and the UI thread delivers them in batches of at most ``DRAIN_BUDGET_NS`` so input,
 timers and painting run between batches (a burst of 3,000 cached jobs otherwise held the UI
-thread for half a second on CI's Linux runner). Every h5py object lives and dies on the I/O
-thread: jobs receive the thread's ``IoContext`` and return plain values (checked when
-``check_payloads=True``), and exceptions are converted to :class:`ErrorInfo` there [G3][G4].
+thread for half a second on CI's Linux runner); the last :data:`DELIVERY_TRACE_CAPACITY`
+deliveries are kept for the event-loop watchdog (:meth:`IoService.delivery_trace`). Every h5py
+object lives and dies on the I/O thread: jobs receive the thread's ``IoContext`` and return
+plain values (checked when ``check_payloads=True``), and exceptions are converted to
+:class:`ErrorInfo` there [G3][G4].
 
 Requests are coalesced by key, dropped when their view's generation moved on (when popped, at
 ``token.check()`` inside jobs, before emitting and at delivery), and may be sliced with
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
     from tinyh5.services.io_context import IoContext
 
 __all__ = [
+    "DELIVERY_TRACE_CAPACITY",
     "DRAIN_BUDGET_NS",
     "IO_GC_MIN_INTERVAL_S",
     "IO_IDLE_GC_S",
@@ -77,6 +80,11 @@ IO_IDLE_GC_S: Final = 2.0
 IO_GC_MIN_INTERVAL_S: Final = 30.0
 #: The UI thread delivers waiting results for at most this long per event (half a 60 Hz frame).
 DRAIN_BUDGET_NS: Final = 8_000_000
+#: Deliveries (wakeups of the outbox drain) kept for :meth:`IoService.delivery_trace`.
+DELIVERY_TRACE_CAPACITY: Final = 256
+#: The part name of a delivery in :meth:`IoService.delivery_trace` (stalls read "UI I/O
+#: results … ms").
+DELIVERY_PART: Final = "I/O results"
 #: ``check_plain`` limits (contract 4.2).
 PAYLOAD_MAX_DEPTH: Final = 6
 PAYLOAD_MAX_ITEMS: Final = 10_000
@@ -244,6 +252,10 @@ class _Shared:
     outbox: collections.deque[Any] = field(default_factory=collections.deque)
     #: a wakeup is posted to the bridge and has not started yet (under ``emit_lock``)
     wake_posted: bool = False
+    #: ``(started_ns, ended_ns)`` of the last deliveries (UI thread only)
+    deliveries: collections.deque[tuple[int, int]] = field(
+        default_factory=lambda: collections.deque(maxlen=DELIVERY_TRACE_CAPACITY)
+    )
     heap: list[tuple[int, int, _Request]] = field(default_factory=list)
     keys: dict[Hashable, _Request] = field(default_factory=dict)
     tokens: dict[int, CancelToken] = field(default_factory=dict)
@@ -551,10 +563,12 @@ class _Bridge(QObject):
     def _drain(self) -> None:
         """Deliver waiting results, oldest first, for at most ``DRAIN_BUDGET_NS``. A wakeup for
         the rest is queued before the first of them is delivered: other events run before it,
-        and a nested event loop that a callback starts goes on delivering."""
+        and a nested event loop that a callback starts goes on delivering. Each delivery's
+        span is kept in ``deliveries``."""
+        shared = self._shared
+        started = time.perf_counter_ns()
         try:
-            shared = self._shared
-            deadline = time.perf_counter_ns() + DRAIN_BUDGET_NS
+            deadline = started + DRAIN_BUDGET_NS
             with shared.emit_lock:
                 shared.wake_posted = False  # this wakeup started: new results post another
             while True:
@@ -571,6 +585,8 @@ class _Bridge(QObject):
                     return  # the rest has a wakeup queued (above, or by the I/O thread)
         except Exception:  # a Qt slot must not raise (contract 3.7)
             log.exception("I/O delivery failed")
+        finally:
+            shared.deliveries.append((started, time.perf_counter_ns()))
 
     def _dispatch(self, item: object) -> None:
         try:
@@ -735,6 +751,18 @@ class IoService:
         """Snapshot of the last ``trace_capacity`` completed jobs, oldest first. Thread: any."""
         with self._shared.trace_lock:
             return list(self._shared.trace)
+
+    def delivery_trace(self) -> list[tuple[str, int, float]]:
+        """The UI thread's last :data:`DELIVERY_TRACE_CAPACITY` deliveries of waiting results
+        (one per wakeup, at most about ``DRAIN_BUDGET_NS`` each), oldest first, as
+        ``(DELIVERY_PART, started_ns, duration_ms)`` on the ``time.perf_counter_ns()`` clock:
+        a ``UiTraceSource`` of the event-loop watchdog, whose stalls then read "UI I/O
+        results 3× 21.0 ms". Synchronous deliveries (``mode="manual"``) are not listed.
+        Thread: UI."""
+        return [
+            (DELIVERY_PART, started, (ended - started) / 1e6)
+            for started, ended in self._shared.deliveries
+        ]
 
     @property
     def stats(self) -> IoStats:

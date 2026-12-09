@@ -19,9 +19,19 @@ raw gap since the previous tick; its *lateness* is ``gap - interval``.
   panel's ``PaintTrace``: canvas frames as ``"image"``, PNG export renders as ``"image export"``,
   M5a 4.5 #6-#7) contributes one label per part, ``"UI cells 31.2 ms"``, ``"UI plot 44.0 ms"``,
   ``"UI image 12.5 ms"`` or ``"UI cells 3× 31.2 ms"`` (the summed durations of that part's
-  overlapping entries). GIL-held stalls cannot be
-  attributed by stack sampling [S5][G1]; the I/O and paint traces can (the grid probe's stalls
-  had UI-side causes only).
+  overlapping entries; ``IoService.delivery_trace`` as a source gives the UI thread's
+  deliveries of I/O results, ``"UI I/O results 3× 21.0 ms"``). At most
+  :data:`MAX_STALL_TASKS` I/O labels and as many UI labels are kept, so a burst of short jobs
+  never hides the UI work. GIL-held stalls cannot be attributed by stack sampling [S5][G1]; the
+  I/O and paint traces can (the grid probe's stalls had UI-side causes only).
+* **Diagnostics** (``diagnostics=True``, the responsiveness tests): a stall's tasks start with
+  what held the whole interpreter. Python's garbage-collector passes that overlap it, read
+  from ``gc.callbacks`` while the watchdog runs (a pass holds the GIL, so every Python thread
+  waits), one label per generation and thread, ``"GC gen2 120.3 ms (412 collected)"`` or
+  ``"GC gen0 14× 6.1 ms (0 collected; tinyh5-io)"`` for a thread other than the UI thread;
+  then the I/O thread's share of the stall, ``"I/O busy 140.2 ms (812 jobs; longest 0.9 ms;
+  one running)"`` (the jobs' time inside the stall, the longest job's whole duration, and
+  whether a job was still running at its end) or ``"I/O idle"``.
 
 App: 10 ms interval, started only while the debug overlay is shown or ``TINYH5_WATCHDOG=1``
 (0.11-0.14 % CPU but 100 wakeups per second [S1]). Tests: 5 ms (error at most 5 ms [S2]).
@@ -29,9 +39,12 @@ App: 10 ms interval, started only while the debug overlay is shown or ``TINYH5_W
 
 from __future__ import annotations
 
+import gc
 import logging
 import os
+import threading
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -45,6 +58,7 @@ from tinyh5.ui.theme import log_override_error
 
 __all__ = [
     "APP_INTERVAL_MS",
+    "GC_TRACE_CAPACITY",
     "MAX_STALLS",
     "MAX_STALL_TASKS",
     "TEST_INTERVAL_MS",
@@ -67,8 +81,10 @@ TEST_INTERVAL_MS: Final = 5
 WATCHDOG_ENV: Final = "TINYH5_WATCHDOG"
 #: Most recent stalls kept for the report (older ones are only counted).
 MAX_STALLS: Final = 1_000
-#: Distinct task labels kept per stall.
+#: Distinct I/O task labels kept per stall, and as many UI labels.
 MAX_STALL_TASKS: Final = 8
+#: Garbage-collector passes kept for attribution (a busy burst runs hundreds per second).
+GC_TRACE_CAPACITY: Final = 2_048
 #: At most one log line per this many seconds (a stall storm must not flood the log).
 _LOG_INTERVAL_S: Final = 1.0
 
@@ -96,7 +112,9 @@ class Stall:
     """One tick-to-tick gap of at least ``stall_ms``.
 
     ``at_ns`` is the ``time.perf_counter_ns()`` of the late tick (the clock ``TaskTrace`` uses);
-    ``duration_ms`` the raw gap; ``tasks`` the labels of overlapping I/O traces, in order."""
+    ``duration_ms`` the raw gap; ``tasks`` the labels of what overlapped it, in order: with
+    diagnostics the garbage collector's passes and the I/O thread's share, then the I/O
+    traces, then the UI traces (see the module docstring)."""
 
     at_ns: int
     duration_ms: float
@@ -115,27 +133,109 @@ class WatchdogReport:
     stalls: tuple[Stall, ...]
 
 
-def _overlapping_labels(source: TraceSource, start_ns: int, end_ns: int) -> tuple[str, ...]:
-    """Labels of traces overlapping ``[start_ns, end_ns]``, oldest first, deduplicated."""
+def _overlapping_traces(
+    source: TraceSource, start_ns: int, end_ns: int
+) -> tuple[list[TaskTrace], TaskTrace | None]:
+    """The completed traces overlapping ``[start_ns, end_ns]``, oldest first, and the running
+    job when it started before ``end_ns``."""
     busy = source.busy()
     # Completed traces are appended when they end, so their t_end_ns never decreases: walk back
     # from the newest and stop at the first one that ended before the window.
-    found: list[str] = []
+    found: list[TaskTrace] = []
     for trace in reversed(source.trace()):
         if trace.t_end_ns and trace.t_end_ns < start_ns:
             break
         if trace.t_start_ns <= end_ns:
-            found.append(trace.label or "(unlabelled job)")
+            found.append(trace)
     found.reverse()
-    if busy is not None and busy.t_start_ns <= end_ns:
-        found.append(busy.label or "(unlabelled job)")
+    return found, busy if busy is not None and busy.t_start_ns <= end_ns else None
+
+
+def _overlapping_labels(traces: Sequence[TaskTrace], running: TaskTrace | None) -> list[str]:
+    """Labels of ``traces`` and then of the ``running`` job, deduplicated, at most
+    :data:`MAX_STALL_TASKS`."""
     labels: list[str] = []
-    for label in found:
+    for trace in [*traces, *([running] if running is not None else [])]:
+        label = trace.label or "(unlabelled job)"
         if label not in labels:
             labels.append(label)
             if len(labels) >= MAX_STALL_TASKS:
                 break
-    return tuple(labels)
+    return labels
+
+
+def _io_summary(
+    traces: Sequence[TaskTrace], running: TaskTrace | None, start_ns: int, end_ns: int
+) -> str:
+    """The I/O thread's share of ``[start_ns, end_ns]`` (diagnostics): the time its jobs ran
+    inside it, how many, the longest one's whole duration and whether one was running at its
+    end; ``"I/O idle"`` when none overlapped."""
+    spans = [(t.t_start_ns, t.t_end_ns) for t in traces]
+    if running is not None:
+        spans.append((running.t_start_ns, end_ns))
+    if not spans:
+        return "I/O idle"
+    inside_ns = sum(max(0, min(end, end_ns) - max(begin, start_ns)) for begin, end in spans)
+    longest_ms = max(end - begin for begin, end in spans) / 1e6
+    jobs = f"{len(spans):,} job{'s' if len(spans) != 1 else ''}"
+    tail = "; one running" if running is not None else ""
+    return f"I/O busy {inside_ns / 1e6:.1f} ms ({jobs}; longest {longest_ms:.1f} ms{tail})"
+
+
+#: A garbage-collector pass: ``(generation, started_ns, ended_ns, collected, thread)``, the
+#: thread's name or ``""`` for the UI thread.
+type _GcPass = tuple[int, int, int, int, str]
+
+
+class _GcTrace:
+    """Python's garbage-collector passes, appended by a ``gc.callbacks`` entry. Callbacks run on
+    the thread that collects, holding the GIL; passes never overlap (the collector is not
+    re-entered), so one start time is enough. A plain object: ``gc.callbacks`` never holds the
+    watchdog. The thread is named when the pass ends (a short-lived thread is gone by the time
+    the stall is recorded)."""
+
+    def __init__(self, ui_thread: int) -> None:
+        self.passes: deque[_GcPass] = deque(maxlen=GC_TRACE_CAPACITY)
+        self._ui_thread = ui_thread
+        self._started_ns = 0
+
+    def __call__(self, phase: str, info: dict[str, int]) -> None:
+        now = time.perf_counter_ns()
+        if phase == "start":
+            self._started_ns = now
+            return
+        started, self._started_ns = self._started_ns, 0
+        if started:
+            ui = threading.get_ident() == self._ui_thread
+            thread = "" if ui else threading.current_thread().name
+            self.passes.append((info["generation"], started, now, info["collected"], thread))
+
+    def install(self) -> None:
+        if self not in gc.callbacks:
+            gc.callbacks.append(self)
+
+    def uninstall(self) -> None:
+        while self in gc.callbacks:
+            gc.callbacks.remove(self)
+
+
+def _gc_labels(passes: Sequence[_GcPass], start_ns: int, end_ns: int) -> list[str]:
+    """One label per generation and thread of the passes overlapping ``[start_ns, end_ns]``,
+    the longest total first: ``"GC gen2 120.3 ms (412 collected)"``, with ``"{n}× "`` before
+    the summed duration of several and the thread's name when it is not the UI thread."""
+    groups: dict[tuple[int, str], list[tuple[int, int]]] = {}
+    for generation, started, ended, collected, thread in passes:
+        if started <= end_ns and ended >= start_ns:
+            groups.setdefault((generation, thread), []).append((ended - started, collected))
+    labels: list[tuple[int, str]] = []
+    for (generation, thread), found in groups.items():
+        total_ns = sum(ns for ns, _ in found)
+        count = f"{len(found)}× " if len(found) > 1 else ""
+        where = f"; {thread}" if thread else ""
+        detail = f"{sum(n for _, n in found):,} collected{where}"
+        text = f"GC gen{generation} {count}{total_ns / 1e6:.1f} ms ({detail})"
+        labels.append((-total_ns, text))
+    return [text for _, text in sorted(labels)]
 
 
 def _overlapping_ui(
@@ -160,7 +260,9 @@ class EventLoopWatchdog(QObject):
     """Heartbeat on the UI thread. ``updated`` is emitted at most every ``publish_ms``.
 
     Thread: UI (construction, every method, the signal). ``io`` is read on the UI thread only
-    when a stall is recorded (``trace()`` copies the ring under its lock)."""
+    when a stall is recorded (``trace()`` copies the ring under its lock). With
+    ``diagnostics`` a ``gc.callbacks`` entry records the collector's passes while the watchdog
+    runs (:meth:`start` to :meth:`stop`; removed when the watchdog is collected)."""
 
     updated = Signal()
 
@@ -171,6 +273,8 @@ class EventLoopWatchdog(QObject):
         publish_ms: int = 250,
         io: TraceSource | None = None,
         parent: QObject | None = None,
+        *,
+        diagnostics: bool = False,
     ) -> None:
         super().__init__(parent)
         if int(interval_ms) < 1:
@@ -179,6 +283,10 @@ class EventLoopWatchdog(QObject):
         self._stall_ms = float(stall_ms)
         self._publish_ns = max(0, int(publish_ms)) * 1_000_000
         self._io = io
+        self._gc: _GcTrace | None = None
+        if diagnostics:
+            self._gc = _GcTrace(threading.get_ident())
+            weakref.finalize(self, self._gc.uninstall)
         self._ui_traces: list[UiTraceSource] = []
         self._raw = LatencyStats()
         self._corrected = LatencyStats()
@@ -198,11 +306,15 @@ class EventLoopWatchdog(QObject):
     def start(self) -> None:
         """Start a fresh measurement window (clears the statistics, like :meth:`reset`)."""
         self.reset()
+        if self._gc is not None:
+            self._gc.install()
         self._timer.start()
 
     def stop(self) -> None:
         """Stop ticking; the statistics stay readable."""
         self._timer.stop()
+        if self._gc is not None:
+            self._gc.uninstall()
 
     def reset(self) -> None:
         """Clear every statistic; the next tick measures from now."""
@@ -240,6 +352,11 @@ class EventLoopWatchdog(QObject):
     @property
     def stall_ms(self) -> float:
         return self._stall_ms
+
+    @property
+    def diagnostics(self) -> bool:
+        """Whether stalls name the garbage collector's passes and the I/O thread's share."""
+        return self._gc is not None
 
     @property
     def stall_count(self) -> int:
@@ -282,12 +399,19 @@ class EventLoopWatchdog(QObject):
             log_override_error(self, "_tick")
 
     def _record_stall(self, start_ns: int, end_ns: int, gap_ms: float) -> None:
-        tasks: tuple[str, ...] = ()
+        labels: list[str] = []
+        if self._gc is not None:
+            passes = list(self._gc.passes)
+            labels += _gc_labels(passes, start_ns, end_ns)
         if self._io is not None:
             try:
-                tasks = _overlapping_labels(self._io, start_ns, end_ns)
+                traces, running = _overlapping_traces(self._io, start_ns, end_ns)
+                if self._gc is not None:
+                    labels.append(_io_summary(traces, running, start_ns, end_ns))
+                labels += _overlapping_labels(traces, running)
             except Exception:
                 log_override_error(self, "_record_stall")
+        tasks = tuple(labels)
         if self._ui_traces:
             tasks = self._with_ui_labels(tasks, start_ns, end_ns)
         stall = Stall(at_ns=end_ns, duration_ms=gap_ms, tasks=tasks)
@@ -305,8 +429,10 @@ class EventLoopWatchdog(QObject):
     def _with_ui_labels(
         self, tasks: tuple[str, ...], start_ns: int, end_ns: int
     ) -> tuple[str, ...]:
-        """``tasks`` followed by the labels of the UI traces overlapping the stall."""
+        """``tasks`` followed by the labels of the UI traces overlapping the stall, at most
+        :data:`MAX_STALL_TASKS` of them."""
         labels = list(tasks)
+        added = 0
         for source in list(self._ui_traces):
             try:
                 entries = source()
@@ -315,8 +441,9 @@ class EventLoopWatchdog(QObject):
                 self.remove_ui_trace(source)
                 continue
             for label in _overlapping_ui(entries, start_ns, end_ns):
-                if len(labels) >= MAX_STALL_TASKS:
+                if added >= MAX_STALL_TASKS:
                     return tuple(labels)
                 if label not in labels:
                     labels.append(label)
+                    added += 1
         return tuple(labels)

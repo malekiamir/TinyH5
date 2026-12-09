@@ -661,6 +661,45 @@ def test_waiting_results_arrive_in_order_in_batches_with_timers_between(qtbot: Q
 
 
 @gui
+def test_the_delivery_trace_spans_each_delivery_on_the_ui_thread(qtbot: QtBot) -> None:
+    """``delivery_trace`` (the event-loop watchdog's UI trace source: stalls read "UI I/O
+    results … ms") lists one ``(DELIVERY_PART, started_ns, ms)`` entry per delivery, oldest
+    first, covering the callbacks it ran, and keeps the last ``DELIVERY_TRACE_CAPACITY``; a
+    manual service delivers synchronously and lists none."""
+    svc = IoService(stand_in(Ctx), check_payloads=True)
+    col = Collector()
+
+    def slow(out: Outcome) -> None:  # 1 ms per delivery: about 8 per batch
+        col(out)
+        until = time.perf_counter() + 0.001
+        while time.perf_counter() < until:
+            pass
+
+    assert svc.delivery_trace() == []
+    started = time.perf_counter_ns()
+    for i in range(30):
+        submit_value(svc, i, slow)
+    _results_waiting(svc, 30)
+    qtbot.waitUntil(lambda: len(col.outcomes) == 30, timeout=10_000)
+    entries = svc.delivery_trace()
+    assert len(entries) >= 3, entries  # 30 ms of callbacks in batches of DRAIN_BUDGET_NS
+    assert {part for part, _, _ in entries} == {io_mod.DELIVERY_PART}
+    starts = [at for _, at, _ in entries]
+    assert starts == sorted(starts)
+    assert starts[0] >= started
+    assert all(ms >= 0.0 for _, _, ms in entries)
+    assert sum(ms for _, _, ms in entries) >= 30 * 1.0  # every callback ran inside one
+    assert svc._shared.deliveries.maxlen == io_mod.DELIVERY_TRACE_CAPACITY == 256
+    assert svc.close()
+
+    manual = IoService(stand_in(Ctx), mode="manual")
+    submit_value(manual, 1, col)
+    assert manual.run_pending() == 1
+    assert manual.delivery_trace() == []
+    assert manual.close()
+
+
+@gui
 def test_a_callback_running_an_event_loop_still_gets_later_results(qtbot: QtBot) -> None:
     """A wakeup for the rest is queued before a result is delivered, so a callback that runs
     a nested event loop (a modal dialog) goes on receiving the results behind it."""

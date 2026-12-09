@@ -14,9 +14,11 @@ only as the watchdog's measuring window (8 General). Limits come from ``tests/ti
 
 from __future__ import annotations
 
+import gc
 import itertools
 import logging
 import re
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -70,6 +72,10 @@ def _busy(ms: float) -> None:
 
 def _busy_job(_ctx: object, _token: CancelToken) -> None:
     _busy(BUSY_MS)
+
+
+def _quick_job(_ctx: object, _token: CancelToken) -> int:
+    return 1
 
 
 class FakeTraceSource:
@@ -321,6 +327,160 @@ def test_ui_trace_labels_are_capped_and_a_failing_source_is_dropped(
     assert [r.getMessage() for r in caplog.records] == ["a UI trace failed; it is no longer read"]
     _measure_busy_slot(qtbot, wd, lambda: _busy(BUSY_MS))
     assert calls == [1]  # dropped after its failure
+
+
+# ---------------------------------------------------------------------------------------------
+# diagnostics: the garbage collector, the I/O thread's share, deliveries of I/O results
+# ---------------------------------------------------------------------------------------------
+GC_LABEL = re.compile(r"GC gen(\d) (?:(\d+)× )?(\d+\.\d) ms \(([\d,]+) collected(?:; (.+))?\)")
+IO_SHARE = re.compile(
+    r"I/O idle|I/O busy (\d+\.\d) ms \(([\d,]+) jobs?; longest (\d+\.\d) ms(; one running)?\)"
+)
+
+
+def _cycles(n: int) -> None:
+    """Leave ``n`` reference cycles for the garbage collector."""
+    for _ in range(n):
+        cycle: list[object] = []
+        cycle.append(cycle)
+
+
+def _gc_passes(tasks: tuple[str, ...]) -> dict[tuple[int, str], tuple[float, int]]:
+    """The GC labels at the head of ``tasks`` by (generation, thread; "" for the UI thread):
+    (summed ms, collected). Every GC label precedes every other label."""
+    found: dict[tuple[int, str], tuple[float, int]] = {}
+    for task in tasks:
+        match = GC_LABEL.fullmatch(task)
+        if match is None:
+            break
+        found[int(match[1]), match[5] or ""] = (float(match[3]), int(match[4].replace(",", "")))
+    assert not any(GC_LABEL.fullmatch(t) for t in tasks[len(found) :]), tasks
+    return found
+
+
+def test_diagnostics_lead_a_stall_with_the_garbage_collectors_passes(qtbot: QtBot) -> None:
+    """With ``diagnostics`` the collector's passes inside a stall lead its tasks, one label per
+    generation and thread: "GC gen2 … ms (… collected)" on the UI thread, the thread's name
+    otherwise. The ``gc.callbacks`` entry exists only while the watchdog runs; a watchdog
+    without diagnostics adds none (its tasks never name the collector)."""
+    before = list(gc.callbacks)
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS, stall_ms=50.0, diagnostics=True)
+    plain = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS, stall_ms=50.0)
+    assert (wd.diagnostics, plain.diagnostics) == (True, False)
+    added: list[int] = []
+
+    def other_thread() -> None:
+        _cycles(7)
+        gc.collect(1)
+
+    def slot() -> None:
+        added.append(len([cb for cb in gc.callbacks if cb not in before]))
+        _cycles(50)
+        gc.collect()
+        worker = threading.Thread(target=other_thread, name="gc-probe")
+        worker.start()
+        worker.join()
+        _busy(BUSY_MS)
+
+    plain.start()
+    report = _measure_busy_slot(qtbot, wd, slot)
+    plain.stop()
+    assert added == [1]  # the diagnostic watchdog's, not the plain one's
+    assert gc.callbacks == before
+    attributed = [s for s in report.stalls if s.tasks]
+    assert len(attributed) == 1, _describe(report)
+    passes = _gc_passes(attributed[0].tasks)
+    assert len(passes) == len(attributed[0].tasks)  # no I/O source, no UI trace
+    full_ms, full_collected = passes[2, ""]
+    assert full_collected >= 50
+    assert 0.0 < full_ms < BUSY_MS
+    assert passes[1, "gc-probe"][1] >= 7
+    assert all(not GC_LABEL.fullmatch(t) for s in plain.report().stalls for t in s.tasks)
+
+
+def test_diagnostics_give_the_io_threads_share_and_ui_labels_survive_a_burst(
+    qtbot: QtBot,
+) -> None:
+    """After the GC labels comes the I/O thread's share of the stall: the time its jobs ran
+    inside it, how many, the longest job's whole duration and whether one was still running.
+    A burst of short jobs keeps MAX_STALL_TASKS I/O labels and still the UI labels after them
+    (R5 on CI listed 8 job labels and nothing else)."""
+    source = FakeTraceSource()
+    trace = PaintTrace()
+    wd = EventLoopWatchdog(interval_ms=TEST_INTERVAL_MS, stall_ms=50.0, io=source, diagnostics=True)
+    wd.add_ui_trace(trace.entries)
+    burst = MAX_STALL_TASKS + 4
+    view = ("burst", 0)
+
+    def slot() -> None:
+        t0 = time.perf_counter_ns()
+        source.traces.append(  # ended long before the stall: not attributed
+            TaskTrace("old job", view, Priority.PREFETCH, t0 - 10**10, t0 - 9 * 10**9)
+        )
+        for i in range(burst):
+            start = t0 + i * 1_000_000
+            source.traces.append(
+                TaskTrace(f"burst {i}", view, Priority.PREFETCH, start, start + 1_000_000)
+            )
+        source.running = TaskTrace("long job", view, Priority.METADATA, t0 - 30_000_000, 0)
+        trace.record("cells", t0, 60.0)
+        _busy(BUSY_MS)
+
+    report = _measure_busy_slot(qtbot, wd, slot)
+    attributed = [s for s in report.stalls if "UI cells 60.0 ms" in s.tasks]
+    assert len(attributed) == 1, _describe(report)
+    tasks = attributed[0].tasks[len(_gc_passes(attributed[0].tasks)) :]
+    share = IO_SHARE.fullmatch(tasks[0])
+    assert share is not None, tasks
+    assert int(share[2]) == burst + 1
+    assert float(share[1]) >= burst + BUSY_MS - 1  # the burst plus the running job's part
+    assert float(share[3]) >= 30 + BUSY_MS - 1  # the running job, from its start
+    assert share[4] == "; one running"
+    assert tasks[1:] == (*(f"burst {i}" for i in range(MAX_STALL_TASKS)), "UI cells 60.0 ms")
+
+    idle = EventLoopWatchdog(
+        interval_ms=TEST_INTERVAL_MS, stall_ms=50.0, io=FakeTraceSource(), diagnostics=True
+    )
+    report = _measure_busy_slot(qtbot, idle, lambda: _busy(BUSY_MS))
+    assert len(report.stalls) == 1, _describe(report)
+    tasks = report.stalls[0].tasks
+    assert tasks[len(_gc_passes(tasks)) :] == ("I/O idle",)
+
+
+def test_a_stall_while_delivering_io_results_reads_ui_io_results(qtbot: QtBot) -> None:
+    """``IoService.delivery_trace`` as a UI trace source (as the responsiveness rig adds it): a
+    result callback that holds the UI thread for 120 ms is a stall of "UI I/O results … ms",
+    after the I/O thread's share."""
+    svc = IoService(object)  # type: ignore[arg-type]  # the job ignores the context
+    try:
+        wd = EventLoopWatchdog(
+            interval_ms=TEST_INTERVAL_MS, stall_ms=50.0, io=svc, diagnostics=True
+        )
+        wd.add_ui_trace(svc.delivery_trace)
+        done: list[int] = []
+
+        def slow(_out: object) -> None:
+            _busy(BUSY_MS)
+            done.append(1)
+
+        wd.start()
+        qtbot.wait(100)  # warm-up inside the measuring window
+        wd.reset()
+        svc.submit(Priority.VISIBLE, ("test", 0), _quick_job, slow, label="quick job")
+        qtbot.waitUntil(lambda: bool(done), timeout=5_000)
+        qtbot.wait(50)
+        wd.stop()
+        report = wd.report()
+    finally:
+        assert svc.close()
+    delivering = re.compile(r"UI I/O results (?:\d+× )?(\d+\.\d) ms")
+    attributed = [s for s in report.stalls if any(delivering.fullmatch(t) for t in s.tasks)]
+    assert len(attributed) == 1, _describe(report)
+    tasks = attributed[0].tasks[len(_gc_passes(attributed[0].tasks)) :]
+    assert IO_SHARE.fullmatch(tasks[0]), tasks
+    label = next(m for t in tasks if (m := delivering.fullmatch(t)))
+    assert float(label[1]) >= BUSY_MS - 1
+    assert tasks.index(label[0]) > 0
 
 
 def test_reset_clears_everything(qtbot: QtBot) -> None:

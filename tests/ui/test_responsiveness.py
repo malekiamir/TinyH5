@@ -351,7 +351,10 @@ def describe(m: Measurement, gap_limit: float, p99_limit: float) -> str:
 
 
 class Watch:
-    """A 5 ms watchdog with the scenario window rules (warm-up done by the caller)."""
+    """A 5 ms watchdog with the scenario window rules (warm-up done by the caller). Its stalls
+    name what held the interpreter (``diagnostics``: garbage-collector passes, the I/O
+    thread's share) and the UI thread's deliveries of I/O results
+    (``IoService.delivery_trace``), so a failure in CI says where the time went."""
 
     def __init__(
         self,
@@ -360,7 +363,10 @@ class Watch:
         record: Callable[[str, object], None],
     ) -> None:
         self.qtbot = qtbot
-        self.dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, io=io)
+        self.dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, io=io, diagnostics=True)
+        deliveries = getattr(io, "delivery_trace", None)
+        if callable(deliveries):
+            self.dog.add_ui_trace(deliveries)
         self.record = record
 
     @contextlib.contextmanager

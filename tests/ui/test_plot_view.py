@@ -34,6 +34,7 @@ The DPR-2 parts run as ``python -m tests.ui.test_plot_view --child CASE``.
 from __future__ import annotations
 
 import argparse
+import collections
 import contextlib
 import functools
 import gc
@@ -55,8 +56,9 @@ import pytest
 import shiboken6
 from numpy.typing import NDArray
 from PySide6.QtCore import QEvent, QEventLoop, QObject, QPointF, Qt, QTimer
-from PySide6.QtGui import QAction, QColor, QGuiApplication, QKeyEvent, QKeySequence
+from PySide6.QtGui import QAction, QColor, QFontInfo, QGuiApplication, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
+from pytestqt.exceptions import TimeoutError as QtTimeoutError
 
 from tests.timing import ui_limit
 from tests.ui import plotdriver
@@ -150,18 +152,70 @@ def build_rig(
     return Rig(host, view, trace, wait)
 
 
+#: A settle timeout names the layouts of this many last checks (the message must fit the 4,000
+#: characters of a child's stderr that ``run_child`` reports).
+SETTLE_STATES = 4
+
+
 def settle(rig: Rig) -> None:
-    """Shown and laid out: the view box no longer moves (axes size to their tick texts)."""
+    """Shown and laid out: the view box no longer moves (axes size to their tick texts). A
+    timeout says why: the frames painted, the fonts, the last checks' layouts (a view box that
+    keeps moving, and the axes that move it) and the tick texts now (:func:`layout_state`)."""
     last: list[Any] = [None]
+    states: collections.deque[str] = collections.deque(maxlen=SETTLE_STATES)
+    checks = [0]
+    started = time.perf_counter_ns()
 
     def settled() -> bool:
         rig.view.grab()
         rect = rig.vb.sceneBoundingRect()
         same = rect == last[0]
         last[0] = rect
+        checks[0] += 1
+        states.append(layout_state(rig))
         return same and rect.width() > 100
 
-    rig.wait(settled)
+    try:
+        rig.wait(settled)
+    except (TimeoutError, QtTimeoutError) as exc:
+        frames = sum(1 for e in rig.trace.entries() if e[0] == TRACE_PART and e[1] >= started)
+        raise type(exc)(
+            f"{exc}; the view box did not settle: {checks[0]} checks, {frames} frames, DPR "
+            f"{rig.dpr}, {font_text(rig)}; the last checks: {' | '.join(states)}; now: "
+            f"{layout_state(rig, texts=True)}"
+        ) from None
+
+
+def font_text(rig: Rig) -> str:
+    """The plot's font as resolved, and the application's."""
+    out = []
+    for name, font in (("view font", rig.view.font()), ("app font", QApplication.font())):
+        info = QFontInfo(font)
+        out.append(f"{name} {info.family()} {info.pointSizeF():g} pt {info.pixelSize()} px")
+    return ", ".join(out)
+
+
+def layout_state(rig: Rig, *, texts: bool = False) -> str:
+    """The view box's scene rect, and each shown axis' size, text space (pyqtgraph's
+    ``textWidth``/``textHeight``, which its tick texts set when it paints) and, with ``texts``,
+    the tick texts of its first two levels."""
+    plot_item = rig.view.getPlotItem()
+    r = rig.vb.sceneBoundingRect()
+    parts = [f"box {r.x():.4f} {r.y():.4f} {r.width():.4f} {r.height():.4f}"]
+    for name in ("left", "bottom", "right"):
+        axis = plot_item.getAxis(name)
+        if not axis.isVisible():
+            continue
+        g = axis.geometry()
+        text = f"{name} {g.width():.4f}x{g.height():.4f} text {float(axis.textWidth):.4f}/"
+        text += f"{float(axis.textHeight):.4f}"
+        if texts:
+            lo, hi = (float(v) for v in axis.range)
+            length = g.width() if name == "bottom" else g.height()
+            levels = axis.tickValues(lo, hi, length)[:2]
+            text += f" ticks {[axis.tickStrings(list(v), 1.0, sp)[:8] for sp, v in levels]}"
+        parts.append(text)
+    return ", ".join(parts)
 
 
 @pytest.fixture
