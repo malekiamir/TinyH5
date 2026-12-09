@@ -55,7 +55,7 @@ import pyqtgraph as pg
 import pytest
 import shiboken6
 from numpy.typing import NDArray
-from PySide6.QtCore import QEvent, QEventLoop, QObject, QPointF, Qt, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QObject, QPointF, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QFontInfo, QGuiApplication, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import QApplication, QPushButton, QVBoxLayout, QWidget
 from pytestqt.exceptions import TimeoutError as QtTimeoutError
@@ -155,25 +155,34 @@ def build_rig(
 #: A settle timeout names the layouts of this many last checks (the message must fit the 4,000
 #: characters of a child's stderr that ``run_child`` reports).
 SETTLE_STATES = 4
+#: Settled: this many checks in a row read the same view box.
+SETTLE_SAME_READS = 3
 
 
 def settle(rig: Rig) -> None:
-    """Shown and laid out: the view box no longer moves (axes size to their tick texts). A
-    timeout says why: the frames painted, the fonts, the last checks' layouts (a view box that
-    keeps moving, and the axes that move it) and the tick texts now (:func:`layout_state`)."""
+    """Shown and laid out: the view box no longer moves (axes size to their tick texts). Each
+    check paints the view, then delivers the posted events (the layout request a paint posts
+    when an axis sizes to its tick texts) before it reads the box, and :data:`SETTLE_SAME_READS`
+    checks in a row must agree: on Windows a check one event-loop pass after the first read the
+    box of before that paint's layout request, and the box moved after two equal reads (CI run
+    4). A timeout says why: the frames painted, the fonts, the last checks' layouts (a view box
+    that keeps moving, and the axes that move it) and the tick texts now
+    (:func:`layout_state`)."""
     last: list[Any] = [None]
+    same_reads = [0]
     states: collections.deque[str] = collections.deque(maxlen=SETTLE_STATES)
     checks = [0]
     started = time.perf_counter_ns()
 
     def settled() -> bool:
         rig.view.grab()
+        QCoreApplication.sendPostedEvents()
         rect = rig.vb.sceneBoundingRect()
-        same = rect == last[0]
+        same_reads[0] = same_reads[0] + 1 if rect == last[0] else 1
         last[0] = rect
         checks[0] += 1
         states.append(layout_state(rig))
-        return same and rect.width() > 100
+        return same_reads[0] >= SETTLE_SAME_READS and rect.width() > 100
 
     try:
         rig.wait(settled)
@@ -1713,30 +1722,35 @@ class gc_frozen:  # noqa: N801  (a context manager used like a function)
 # child processes (DPR 2, rule 18)
 # =============================================================================================
 def loop_wait(owner: QObject, condition: Callable[[], bool], timeout_ms: int = 20_000) -> None:
-    """Run the event loop until ``condition()`` (a child process has no qtbot)."""
+    """Run the event loop until ``condition()`` (a child process has no qtbot). The condition
+    is not called again once it held: conditions keep state (:func:`settle` compares each read
+    with the one before), and asking once more after the loop raised a timeout at once when
+    the view box moved after two equal reads (Windows, CI run 4)."""
     loop = QEventLoop()
     timer = QTimer(owner)
     timer.setInterval(1)
     stop = QTimer(owner)
     stop.setSingleShot(True)
     stop.setInterval(timeout_ms)
+    met = [condition()]
 
     def check() -> None:
-        if condition():
+        if not met[0] and condition():
+            met[0] = True
             loop.quit()
 
     timer.timeout.connect(check)
     stop.timeout.connect(loop.quit)
     timer.start()
     stop.start()
-    if not condition():
+    if not met[0]:
         loop.exec()
     timer.stop()
     stop.stop()
     timer.deleteLater()
     stop.deleteLater()
-    if not condition():
-        raise TimeoutError("the plot did not paint in time")
+    if not met[0]:
+        raise TimeoutError(f"the plot did not paint in time ({timeout_ms:,} ms)")
 
 
 def child_rig() -> Rig:

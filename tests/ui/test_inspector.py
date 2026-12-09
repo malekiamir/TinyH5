@@ -505,8 +505,14 @@ def test_wrapped_overview_values_get_their_whole_height(narrow: Env, ci_fixture_
     for name, path in (("wide_group.h5", deep), ("bad_filter.h5", "/gz")):
         env.show(env.open(ci_fixture_path(name)), path)
         assert not eventually(env.qtbot, lambda: _clipped(env.panel.overview)), (name, path)
-    hint = next(lab for lab in _wrapped_labels(env.panel.overview) if "plugin" in lab.text())
-    assert hint.text().endswith("this computer yet.")
+    labels = _wrapped_labels(env.panel.overview)
+    hints = [lab for lab in labels if "plugin" in lab.text()]
+    info = env.panel.info()
+    assert hints, (  # CI run 4 (macOS) found none once: say what the Overview showed
+        [lab.text()[:80] for lab in labels],
+        None if info is None else (info.path, getattr(info, "filters", None)),
+    )
+    assert hints[0].text().endswith("this computer yet.")
 
 
 def _overflow(env: Env) -> list[str]:

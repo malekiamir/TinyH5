@@ -393,7 +393,9 @@ def test_diagnostics_lead_a_stall_with_the_garbage_collectors_passes(qtbot: QtBo
     assert len(passes) == len(attributed[0].tasks)  # no I/O source, no UI trace
     full_ms, full_collected = passes[2, ""]
     assert full_collected >= 50
-    assert 0.0 < full_ms < BUSY_MS
+    # inside the stall it is attributed to (a full pass over a whole test session's heap took
+    # 191 ms on CI's macOS runner, longer than BUSY_MS)
+    assert 0.0 < full_ms <= attributed[0].duration_ms, _describe(report)
     assert passes[1, "gc-probe"][1] >= 7
     assert all(not GC_LABEL.fullmatch(t) for s in plain.report().stalls for t in s.tasks)
 
