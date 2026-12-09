@@ -642,8 +642,40 @@ def test_linux_system_licenses_fails_closed(tmp_path: Path) -> None:
     ) as info:
         licenses.linux_system_licenses(dest, [Path("/usr/lib64/libzstd.so.1")], run=rpm)
     assert "packaging/licenses/linux-system/libzstd/" in str(info.value)
+    assert "packaging/licenses/SOURCES.md" in str(info.value)
     with pytest.raises(meta.ShipError, match=r"holds no THIRD_PARTY_NOTICES\.txt"):
         licenses.append_notices(tmp_path / "elsewhere", [])
     missing = licenses.Component("x", "1", "MIT", ("linux-system/x/COPYING",), "none")
     with pytest.raises(meta.ShipError, match="not in"):
         licenses.append_notices(dest, [missing])
+
+
+def test_every_package_without_a_licence_is_named_at_once(tmp_path: Path) -> None:
+    """Two packages list no licence file and have no committed text: one error names both (a
+    build in the container shows every text to commit, not one per run), and a package with
+    its own licence file between them is no problem."""
+    system = tmp_path / "usr" / "share" / "licenses"
+    _write(system / "libxcb" / "COPYING", "X11 licence of libxcb\n")
+    dest = tmp_path / "licenses"
+    _write(dest / licenses.NOTICES_NAME, "notices\n")
+    rpm = FakeRpm(
+        owners={
+            "/usr/lib64/libXau.so.6": "libXau\t1.0.9-3.el8\tMIT\t(none)",
+            "/usr/lib64/libxcb-cursor.so.0": "xcb-util-cursor\t0.1.3-9.el8\tMIT\t(none)",
+            "/usr/lib64/libzstd.so.1": "libzstd\t1.4.4-1.el8\tBSD\t(none)",
+        },
+        texts={
+            "libXau": ["(contains no files)"],
+            "xcb-util-cursor": [str(system / "libxcb" / "COPYING")],
+            "libzstd": ["(contains no files)"],
+        },
+    )
+    with pytest.raises(meta.ShipError) as info:
+        licenses.linux_system_licenses(dest, [Path(p) for p in rpm.owners], run=rpm)
+    text = str(info.value)
+    assert "the package libXau of libXau.so.6 lists no licence file" in text
+    assert "the package libzstd of libzstd.so.1 lists no licence file" in text
+    assert "packaging/licenses/linux-system/libXau/<file>" in text
+    assert "packaging/licenses/linux-system/libzstd/<file>" in text
+    assert "xcb-util-cursor" not in text
+    assert sum(call[:2] == ["rpm", "-qL"] for call in rpm.calls) == 3  # every package checked

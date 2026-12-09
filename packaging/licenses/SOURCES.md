@@ -1,13 +1,14 @@
 # Sources of the committed licence texts
 
 `scripts/ship/licenses.py` copies every file of this folder into the `licenses/` folder of each
-installer (`APPIMAGE-RUNTIME.txt`, `LGPL-2.1.txt`, `ICU-LICENSE.txt` and `LIBAEC-LICENSE.txt`
-only into the Linux AppImage) and adds the
-licence files of the bundled Python distributions, Python's `LICENSE.txt`, PyInstaller's
-`COPYING.txt` and `THIRD_PARTY_NOTICES.txt`. This folder holds what those do not carry: the GNU
+installer (`APPIMAGE-RUNTIME.txt`, `LGPL-2.1.txt`, `ICU-LICENSE.txt`, `LIBAEC-LICENSE.txt` and
+`linux-system/` only into the Linux AppImage) and adds the licence files of the bundled Python
+distributions, Python's `LICENSE.txt`, PyInstaller's `COPYING.txt` and
+`THIRD_PARTY_NOTICES.txt`. This folder holds what those do not carry: the GNU
 licences of Qt and PySide6, the Qt notices, the licences of hdf5plugin's filters and of the
 libraries they embed, Qt's third-party components, the libraries built into the Python runtime,
-the AppImage runtime, and ICU and libaec, which only the Linux wheels carry (section 8).
+the AppImage runtime, ICU and libaec, which only the Linux wheels carry (section 8), and the
+build container's libraries whose packages list no licence file (section 9).
 
 Third-party texts are copied verbatim, with their copyright notices; the three generated files
 quote their inputs verbatim and add only headings and lists. Everything was downloaded on
@@ -45,6 +46,7 @@ afterwards. Only the members needed were read from the archives (the licence fil
 | https://git.musl-libc.org/cgit/musl/plain/COPYRIGHT?h=v1.2.5 | `f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af` | tag v1.2.5 |
 | https://raw.githubusercontent.com/unicode-org/icu/release-73-2/icu4c/LICENSE | `f3005e195ff74d8812cc1f182a1c446fab678d70a10e3dada497585befee5416` | tag release-73-2 (the ICU of the PySide6-Essentials 6.9.3 manylinux wheel, section 8) |
 | https://raw.githubusercontent.com/Deutsches-Klimarechenzentrum/libaec/v1.1.4/LICENSE.txt | `66924e663d6e156dc45fe5aba993f5dcb131a8a5400b5580d956877c2c77c717` | tag v1.1.4 (the libaec of the h5py 3.16.0 manylinux wheel, section 8) |
+| https://gitlab.freedesktop.org/xorg/lib/libxau/-/raw/libXau-1.0.9/COPYING | `56abe29bb1d9806a9e04fa9f80fed2c0f18027594df3f098148d814aef6bddfa` | tag libXau-1.0.9 (the libXau of AlmaLinux 8, the manylinux_2_28 build container; section 9) |
 
 ## 2. Files
 
@@ -111,6 +113,7 @@ text needs its row here.
 | `hdf5plugin/snappy/COPYING` | `55172044f7e241207117448a4d9d6ba1d0925c8ad66b5d4c08c70adfa9cc3de6` | hdf5plugin 7.1.0 sdist, `lib/snappy/COPYING` (unchanged), https://files.pythonhosted.org/packages/79/80/abb8ca79a3fde2991703d8832f47954363333ee948cbdf32d3337c36edb4/hdf5plugin-7.1.0.tar.gz |
 | `hdf5plugin/zfp/LICENSE` | `3a5eb0afef5c157575ec0cf4207fa8f1007d88aeb79fc59127c38cfbf1a30e2c` | hdf5plugin 7.1.0 sdist, `lib/zfp/LICENSE` (unchanged), https://files.pythonhosted.org/packages/79/80/abb8ca79a3fde2991703d8832f47954363333ee948cbdf32d3337c36edb4/hdf5plugin-7.1.0.tar.gz |
 | `hdf5plugin/zstd/LICENSE` | `7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8` | hdf5plugin 7.1.0 sdist, `lib/zstd/LICENSE` (unchanged), https://files.pythonhosted.org/packages/79/80/abb8ca79a3fde2991703d8832f47954363333ee948cbdf32d3337c36edb4/hdf5plugin-7.1.0.tar.gz |
+| `linux-system/libXau/COPYING` | `56abe29bb1d9806a9e04fa9f80fed2c0f18027594df3f098148d814aef6bddfa` | https://gitlab.freedesktop.org/xorg/lib/libxau/-/raw/libXau-1.0.9/COPYING (unchanged; section 9) |
 
 ## 3. The GNU licences and the hdf5plugin filter licences
 
@@ -407,3 +410,16 @@ Added by the wave-1 integration check (2026-11-29) after reading the Linux wheel
 The macOS and Windows wheels carry neither library. `ship.licenses.LINUX_NATIVES` records both;
 `collect()` fails for `linux-x86_64` when an installed wheel holds another version (then fetch
 the matching tag's text, update its rows here, `LINUX_NATIVES` and the About dialog).
+
+## 9. linux-system/ (Linux only)
+
+The Linux build takes a few libraries from its container (contract 3.10: the xcb helpers,
+libxkbcommon, libdbus-1 ...); `ship.licenses.linux_system_licenses` finds each one's RPM package
+and copies the licence files `rpm -qL` lists into the AppImage's `licenses/linux-system/<package>/`.
+A package that marks its licence as documentation lists none in the container (its images
+install no documentation), so its text is committed here as `linux-system/<package>/<file>` and
+copied into the AppImage only; the build fails, naming every such package, when one has neither.
+
+* `libXau/COPYING`: libXau (`libXau.so.6`, which libxcb needs) lists no licence file in
+  AlmaLinux 8 (release run 1, 2026-12-09). The text is `COPYING` of the upstream tag
+  `libXau-1.0.9`, AlmaLinux 8's version: the X11 licence of The Open Group.

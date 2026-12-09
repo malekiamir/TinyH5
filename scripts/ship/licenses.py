@@ -579,8 +579,9 @@ def linux_system_licenses(
     are listed with ``rpm -qL``. A package whose ``rpm -qL`` lists no existing file is covered by
     the texts committed as ``packaging/licenses/linux-system/<package>/*``, which :func:`collect`
     has already put into ``dest/linux-system/<package>/`` (Linux builds only).
-    :class:`ship.meta.ShipError` when a library belongs to no package (``rpm`` fails) or a
-    package lists no licence file that exists and has no committed text either."""
+    :class:`ship.meta.ShipError` when a library belongs to no package (``rpm`` fails) or
+    packages list no licence file that exists and have no committed text either (one error
+    naming every such package, so one build shows all the texts to commit)."""
     packages: dict[str, tuple[str, str, str, list[str]]] = {}
     for library in libraries:
         out = _rpm(run, ["rpm", "-qf", "--queryformat", _RPM_QUERY, str(library)])
@@ -590,6 +591,7 @@ def linux_system_licenses(
         name, version, licence, url = fields
         packages.setdefault(name, (version, licence, url, []))[3].append(library.name)
     components: list[Component] = []
+    unlicensed: list[str] = []
     for name in sorted(packages):
         libs = packages[name][3]
         listed = [line.strip() for line in _rpm(run, ["rpm", "-qL", name]).splitlines()]
@@ -604,12 +606,12 @@ def linux_system_licenses(
                 if path.is_file() and path.name not in _SKIP_NAMES
             )
             if not files:
-                raise meta.ShipError(
-                    f"the package {name} of {', '.join(sorted(libs))} lists no licence file; "
-                    f"commit its licence text as packaging/licenses/{SYSTEM_FOLDER}/{name}/"
-                    "<file> (with its source in packaging/licenses/SOURCES.md) or stop "
-                    "bundling the library"
+                unlicensed.append(
+                    f"the package {name} of {', '.join(sorted(libs))} lists no licence file "
+                    f"(commit its licence text as packaging/licenses/{SYSTEM_FOLDER}/{name}/"
+                    "<file>)"
                 )
+                continue
             components.append(_system_component(name, packages[name], files))
             continue
         files = []
@@ -622,6 +624,11 @@ def linux_system_licenses(
             shutil.copyfile(text, target)
             files.append(rel)
         components.append(_system_component(name, packages[name], files))
+    if unlicensed:
+        raise meta.ShipError(
+            "; ".join(unlicensed) + ": with each text's source in packaging/licenses/SOURCES.md, "
+            "or stop bundling those libraries"
+        )
     return components
 
 
