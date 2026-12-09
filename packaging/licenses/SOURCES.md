@@ -47,6 +47,12 @@ afterwards. Only the members needed were read from the archives (the licence fil
 | https://raw.githubusercontent.com/unicode-org/icu/release-73-2/icu4c/LICENSE | `f3005e195ff74d8812cc1f182a1c446fab678d70a10e3dada497585befee5416` | tag release-73-2 (the ICU of the PySide6-Essentials 6.9.3 manylinux wheel, section 8) |
 | https://raw.githubusercontent.com/Deutsches-Klimarechenzentrum/libaec/v1.1.4/LICENSE.txt | `66924e663d6e156dc45fe5aba993f5dcb131a8a5400b5580d956877c2c77c717` | tag v1.1.4 (the libaec of the h5py 3.16.0 manylinux wheel, section 8) |
 | https://gitlab.freedesktop.org/xorg/lib/libxau/-/raw/libXau-1.0.9/COPYING | `56abe29bb1d9806a9e04fa9f80fed2c0f18027594df3f098148d814aef6bddfa` | tag libXau-1.0.9 (the libXau of AlmaLinux 8, the manylinux_2_28 build container; section 9) |
+| https://raw.githubusercontent.com/util-linux/util-linux/v2.32.1/libblkid/COPYING | `a2dc3d3adff705e225aee932ec4c2ac29ee45221cf7566e7b837a6d0d1442966` | tag v2.32.1 (the util-linux of AlmaLinux 8's libblkid; section 9) |
+| https://raw.githubusercontent.com/util-linux/util-linux/v2.32.1/Documentation/licenses/COPYING.LGPLv2.1 | `dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551` | tag v2.32.1 (the text libblkid's `COPYING` names; section 9) |
+| https://gitlab.freedesktop.org/xorg/lib/libxcb/-/raw/1.13.1/COPYING | `c5ffbfeaa501071ceeb97b7de2c0d703fdaa35de01c0fb6cbac1c28453a3e9fd` | tag 1.13.1 (the libxcb of AlmaLinux 8; section 9) |
+| https://raw.githubusercontent.com/xkbcommon/libxkbcommon/xkbcommon-0.9.1/LICENSE | `086caee279449369d41c1157911ec7696e707b93feba7280de757d3c470b2dfb` | tag xkbcommon-0.9.1 (the libxkbcommon-x11 of AlmaLinux 8; section 9) |
+| https://raw.githubusercontent.com/lz4/lz4/v1.8.3/lib/LICENSE | `d15d99c8dc6b0ec22174c0e563a95bc40f9363ca7f9d9d793bb5c5a8e8d0af71` | tag v1.8.3 (the lz4-libs of AlmaLinux 8; section 9) |
+| https://gitlab.freedesktop.org/xorg/lib/libxcb-keysyms/-/raw/0.4.0/keysyms/keysyms.c | `669bf7579f844223d492f35008905ff1fd7b3fbb71a96ad3b1f5556e7fc1632f` | tag 0.4.0 (the xcb-util-keysyms of AlmaLinux 8; section 9) |
 
 ## 2. Files
 
@@ -114,6 +120,12 @@ text needs its row here.
 | `hdf5plugin/zfp/LICENSE` | `3a5eb0afef5c157575ec0cf4207fa8f1007d88aeb79fc59127c38cfbf1a30e2c` | hdf5plugin 7.1.0 sdist, `lib/zfp/LICENSE` (unchanged), https://files.pythonhosted.org/packages/79/80/abb8ca79a3fde2991703d8832f47954363333ee948cbdf32d3337c36edb4/hdf5plugin-7.1.0.tar.gz |
 | `hdf5plugin/zstd/LICENSE` | `7055266497633c9025b777c78eb7235af13922117480ed5c674677adc381c9d8` | hdf5plugin 7.1.0 sdist, `lib/zstd/LICENSE` (unchanged), https://files.pythonhosted.org/packages/79/80/abb8ca79a3fde2991703d8832f47954363333ee948cbdf32d3337c36edb4/hdf5plugin-7.1.0.tar.gz |
 | `linux-system/libXau/COPYING` | `56abe29bb1d9806a9e04fa9f80fed2c0f18027594df3f098148d814aef6bddfa` | https://gitlab.freedesktop.org/xorg/lib/libxau/-/raw/libXau-1.0.9/COPYING (unchanged; section 9) |
+| `linux-system/libblkid/COPYING` | `a2dc3d3adff705e225aee932ec4c2ac29ee45221cf7566e7b837a6d0d1442966` | https://raw.githubusercontent.com/util-linux/util-linux/v2.32.1/libblkid/COPYING (unchanged; section 9) |
+| `linux-system/libblkid/COPYING.LGPLv2.1` | `dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551` | https://raw.githubusercontent.com/util-linux/util-linux/v2.32.1/Documentation/licenses/COPYING.LGPLv2.1 (unchanged; section 9) |
+| `linux-system/libxcb/COPYING` | `c5ffbfeaa501071ceeb97b7de2c0d703fdaa35de01c0fb6cbac1c28453a3e9fd` | https://gitlab.freedesktop.org/xorg/lib/libxcb/-/raw/1.13.1/COPYING (unchanged; section 9) |
+| `linux-system/libxkbcommon-x11/LICENSE` | `086caee279449369d41c1157911ec7696e707b93feba7280de757d3c470b2dfb` | https://raw.githubusercontent.com/xkbcommon/libxkbcommon/xkbcommon-0.9.1/LICENSE (unchanged; section 9) |
+| `linux-system/lz4-libs/LICENSE` | `d15d99c8dc6b0ec22174c0e563a95bc40f9363ca7f9d9d793bb5c5a8e8d0af71` | https://raw.githubusercontent.com/lz4/lz4/v1.8.3/lib/LICENSE (unchanged; section 9) |
+| `linux-system/xcb-util-keysyms/keysyms.c-notice.txt` | `6727dde206d99ac8241ff47cd65b2f7e6ffa57cf2c7bb9bcb46d8f2b5fc31c18` | https://gitlab.freedesktop.org/xorg/lib/libxcb-keysyms/-/raw/0.4.0/keysyms/keysyms.c, lines 1-29: its licence comment (those lines unchanged; section 9) |
 
 ## 3. The GNU licences and the hdf5plugin filter licences
 
@@ -423,3 +435,11 @@ copied into the AppImage only; the build fails, naming every such package, when 
 * `libXau/COPYING`: libXau (`libXau.so.6`, which libxcb needs) lists no licence file in
   AlmaLinux 8 (release run 1, 2026-12-09). The text is `COPYING` of the upstream tag
   `libXau-1.0.9`, AlmaLinux 8's version: the X11 licence of The Open Group.
+* The other five came to light in release run 2 (2026-12-09), at AlmaLinux 8's versions:
+  `libblkid/` (`libblkid.so.1`): util-linux tag `v2.32.1`, `libblkid/COPYING` (LGPL 2.1 or
+  later) and the text it names, `Documentation/licenses/COPYING.LGPLv2.1`; `libxcb/COPYING`
+  (the eight `libxcb-*.so` extensions): tag `1.13.1`; `libxkbcommon-x11/LICENSE`
+  (`libxkbcommon-x11.so.0`): libxkbcommon's `LICENSE` at tag `xkbcommon-0.9.1`;
+  `lz4-libs/LICENSE` (`liblz4.so.1`): lz4's library licence `lib/LICENSE` (BSD 2-clause) at
+  tag `v1.8.3`; `xcb-util-keysyms/keysyms.c-notice.txt` (`libxcb-keysyms.so.1`): tag `0.4.0`
+  has no licence file, so this is the licence comment at the top of `keysyms/keysyms.c`.
