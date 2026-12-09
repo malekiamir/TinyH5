@@ -2815,10 +2815,12 @@ the thread that just released it). Linux was not measured locally.
 ## The fix
 
 * **GIL pacing** (`tinyh5/core/gilpace.py`, installed on the I/O thread by `IoService`): once the
-  thread has worked 5 ms since it was last idle or paused, it sleeps 0.25 ms at its next safe
+  thread has worked 20 ms since it was last idle or paused, it sleeps 0.25 ms at its next safe
   point, and again while it finds the GIL taken on waking (the sleep took more than the shortest
-  sleep seen plus 0.5 ms: the UI thread is in the middle of a pass), for at most 20 ms. Safe
-  points: before each job, every `token.check()`, every 1,024 chunks of a chunk-index walk.
+  sleep seen plus 0.5 ms: the UI thread is in the middle of a pass), for at most one slice.
+  Safe points: before each job, every `token.check()`, every 1,024 chunks of a chunk-index walk.
+  First 5 ms and at most 20 ms (the measurements below); changed after CI run 5 (*20 ms slices*,
+  after them).
 * **Close All holds the I/O thread** (`IoService.hold()`): no job starts until its batch has sent
   every `fileClosed` and removed the rows, so the 200 closes no longer compete with it.
 
@@ -2832,7 +2834,7 @@ Measured and not taken:
 * One pause per slice, not repeated: R10 reached 78.5 / 26.4 ms in one run.
 * A 10 ms slice: 1.6 % throughput cost, R5 11.4-16.5 / 4.0-5.5 ms, R10 36.8-65.7 ms.
 
-## Before and after (local)
+## Before and after (local; 5 ms slices, at most 20 ms of pauses)
 
 | | Before | After |
 | --- | --- | --- |
@@ -2848,10 +2850,38 @@ In strict mode R5 passed 3 of 3 runs (9.1 / 1.5, 17.5 / 1.8, 18.9 / 3.6 ms) and 
 80-90 ms instead of 52-61 ms: its 17-22 sleeps (22-37 ms) are the UI thread's share. The R5 and
 R10 reports now note the I/O thread's pauses.
 
+## 20 ms slices, at most one slice of pauses (after CI run 5)
+
+CI run 5, the first with pacing: R5 and R10 passed on every runner (Linux: R5 p99\* 3.0 ms, max
+gap 22.1 ms; R10 32.0 / 86.7 ms; run 4: 189.0 / 248.9 and 100.5 / 155.5 ms), Close All passed
+on macOS, but P2 failed on macOS and Windows: wheel event to served frame 727.6 and 2,714.4 ms at
+most (limit 500), the first events' latencies falling by their spacing (one frame served them
+all). A timeline of the storm shows why: the plot asks for one view at a time and applies an
+answer only if its range is still the current one. Once an answer takes longer than the 10 ms
+between wheel events, every answer is stale, and nothing is drawn until the storm pauses. The
+5 ms slice paused each 10-30 ms view job, again and again while the storm kept the UI thread
+busy: locally 136-149 pauses in the storm, and in one run 57 views applied (about 150 without
+pacing) with a wheel latency of up to 451.6 ms.
+
+Now the slice is the jobs' own (20 ms, `IMAGE_SLICE_MS`), so a job that answers an input runs
+unpaced while bursts, continuations and chunk walks are paced; and the pauses of one poll stop
+after one slice, so beside a busy UI thread the I/O thread keeps at least half of the time.
+
+| | 5 ms, at most 20 ms | 20 ms, at most 20 ms | no pacing |
+| --- | --- | --- | --- |
+| P2 storm, 2 runs: pauses; views applied; wheel max | 149 and 136 (107, 75 ms); 57, 145; 451.6, 115.4 ms | 6 and 5 (2 ms); 128, 147; 164.3, 112.1 ms | 0; 150, 150; 120.3, 119.8 ms |
+| R5 clamped, 2 runs: max gap / p99\* | 43.2 / 5.4, 16.1 / 5.8 ms | 60.1 / 33.7, 38.9 / 17.9 ms | 127.2 / 92.2, 127.5 / 77.6 ms |
+| R10 clamped, 2 runs: max gap / p99\* | 82.0 / 57.6, 154.9 / 117.3 ms | 107.8 / 72.8, 136.0 / 99.6 ms | 320.0 / 255.0, 328.0 / 268.1 ms |
+| Strict, 2 runs: max gap / p99\* | | R5 24.6 / 7.2, 21.9 / 6.2; R10 37.8 / 9.8, 73.2 / 38.6 ms | |
+
+Clamped: `taskpolicy -c background`, the efficiency cores at about a third of the speed, where P2
+fails with or without pacing (its answers are all stale), so P2 was compared at full speed.
+Linux was not measured locally.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
-  wait up to the slice (5 ms) there, not about 1 ms as here. The pacer repeats its sleep only
+  wait up to the slice (20 ms) there, not about 1 ms as here. The pacer repeats its sleep only
   when it finds the GIL taken on waking, not when the UI thread is in a C++ call at that moment,
   so a long paint beside R10's walk may still take several slices. CI will show it.
 * R10's remaining stall here is the UI's 1 ms per entry beside the walk (24 in the 51.7 ms one).

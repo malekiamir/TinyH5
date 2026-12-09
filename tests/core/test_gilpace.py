@@ -111,16 +111,17 @@ def test_a_platform_that_sleeps_longer_than_asked_does_not_look_busy() -> None:
 
 def test_repeated_pauses_end_after_hold_ns() -> None:
     """Another thread that keeps the GIL for long (a 100 ms batch) does not stop this one for
-    more than ``hold_ns`` (four slices by default) per poll."""
+    more than ``hold_ns`` (one slice by default: it keeps at least half of the time) per
+    poll."""
     fake = FakeTime(sleeps=[250_000] + [2 * MS] * 100)
     p = pacer(fake)
-    assert p.hold_ns == 20 * MS
+    assert p.hold_ns == 5 * MS
     fake.now = 5 * MS
     assert p.poll() is True
     fake.now += 5 * MS
     assert p.poll() is True
-    assert p.pauses == 1 + 10
-    assert p.paused_ns == 250_000 + 20 * MS
+    assert p.pauses == 1 + 3  # 2, 4, then 6 ms >= the hold
+    assert p.paused_ns == 250_000 + 6 * MS
 
 
 def test_invalid_arguments() -> None:

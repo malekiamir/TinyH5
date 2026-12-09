@@ -94,8 +94,12 @@ IO_GC_MIN_INTERVAL_S: Final = 30.0
 DRAIN_BUDGET_NS: Final = 8_000_000
 #: The I/O thread pauses at its next safe point once it has worked this long since it was last
 #: idle or paused (:class:`~tinyh5.core.gilpace.GilPacer`): the longest the UI thread waits for
-#: the GIL behind a busy I/O thread, give or take one safe point's distance.
-GIL_SLICE_NS: Final = 5_000_000
+#: the GIL behind a busy I/O thread, give or take one safe point's distance. The jobs' own
+#: slice (``IMAGE_SLICE_MS``, the plot's and grid's continuations): one job that answers an
+#: input runs without a pause, sustained work (bursts, continuations, chunk walks) is paced.
+#: 5 ms paused each 10-30 ms view job of a zoom storm, which made each answer arrive after
+#: the next wheel event, so none was drawn (P2 on CI run 5; docs/PERFORMANCE.md).
+GIL_SLICE_NS: Final = 20_000_000
 #: The pause: long enough for a UI thread woken when the GIL is released to be scheduled and
 #: take it (it then keeps it through its pass: the I/O thread waits behind it).
 GIL_PAUSE_S: Final = 0.00025

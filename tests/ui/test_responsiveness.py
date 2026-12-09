@@ -1253,7 +1253,7 @@ def test_r5_cached_burst(make_rig: Callable[..., Rig], fixtures: FixtureStore) -
 @contextlib.contextmanager
 def pacer_note(io: Any, m: Measurement) -> Iterator[None]:
     """Note what the I/O thread's GIL pacer gave away during the block (``tinyh5.core.gilpace``:
-    pauses after every 5 ms of work, repeated while the UI thread held the GIL on waking)."""
+    pauses after every 20 ms of work, repeated while the UI thread held the GIL on waking)."""
     pacer = io.pacer
     polls, pauses, paused_ns = pacer.polls, pacer.pauses, pacer.paused_ns
     yield
@@ -3801,7 +3801,7 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
     drag: RangeLog | None = None
     try:
         log.clear()
-        with rig.measure("P2 zoom and pan storm /series_1e9") as m:
+        with rig.measure("P2 zoom and pan storm /series_1e9") as m, pacer_note(rig.io, m):
 
             def notch(i: int) -> None:
                 delta = 120 if (i // P2_BLOCK) % 2 == 0 else -120

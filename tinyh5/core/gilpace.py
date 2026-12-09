@@ -72,13 +72,14 @@ class GilPacer:
         clock: Callable[[], int] = time.perf_counter_ns,
         sleep: Callable[[float], object] = time.sleep,
     ) -> None:
-        """``busy_ns`` defaults to twice the pause, ``hold_ns`` to four slices."""
+        """``busy_ns`` defaults to twice the pause, ``hold_ns`` to one slice: beside another
+        thread that keeps the GIL busy, this one still has at least half of the time."""
         if slice_ns <= 0 or pause_s <= 0:
             raise ValueError(f"need slice_ns > 0 and pause_s > 0, got {slice_ns!r}, {pause_s!r}")
         self.slice_ns = int(slice_ns)
         self.pause_s = float(pause_s)
         self.busy_ns = int(2 * pause_s * 1e9) if busy_ns is None else int(busy_ns)
-        self.hold_ns = 4 * self.slice_ns if hold_ns is None else int(hold_ns)
+        self.hold_ns = self.slice_ns if hold_ns is None else int(hold_ns)
         self._clock = clock
         self._sleep = sleep
         self._since = clock()
