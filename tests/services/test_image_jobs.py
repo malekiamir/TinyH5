@@ -375,35 +375,73 @@ def test_virtual_image_with_a_missing_source(tmp_path: Path, ctx: IoContext) -> 
 
 
 # ------------------------------------------------------------------------------ overview
+def _from_deadline(
+    events: list[tuple[str, float, float]],
+) -> list[tuple[float, float, float | None]]:
+    """One slice of ``job_image_overview``, from its deadline (its last clock read before its
+    first step, plus IMAGE_SLICE_MS): each step's start and end and the job's check after it
+    (the read that follows the step; None when none does: the overview's last step)."""
+    first = next((i for i, e in enumerate(events) if e[0] == "step"), None)
+    if first is None:
+        return []
+    reads = [t for kind, t, _ in events[:first] if kind == "read"]
+    assert reads, "the job read its clock before its first step"
+    deadline = reads[-1] + ij.IMAGE_SLICE_MS / 1e3
+    out: list[tuple[float, float, float | None]] = []
+    for i in range(first, len(events)):
+        kind, a, b = events[i]
+        if kind != "step":
+            continue
+        after = events[i + 1] if i + 1 < len(events) else None
+        check = after[1] - deadline if after is not None and after[0] == "read" else None
+        out.append((a - deadline, b - deadline, check))
+    return out
+
+
 def test_overview_continues_after_the_step_that_ends_each_slice(
     huge_sparse: Path, ctx: IoContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``job_image_overview`` returns ``Continue`` after the step that crosses IMAGE_SLICE_MS:
-    within a slice no step starts after the deadline, each slice hands out a part, and the
-    parts and ``OverviewDone`` hold every overview row exactly once. ``/sparse``: 12 reads of
-    8 MiB gzip chunks, several slices."""
+    within a slice it starts another step only when its check after the last one found the
+    deadline still ahead, it ends a slice only once the deadline has passed, each slice hands
+    out a part, and the parts and ``OverviewDone`` hold every overview row exactly once.
+    ``/sparse``: 12 reads of 8 MiB gzip chunks, several slices. The deadline and the checks are
+    the job's own clock reads: from outside, a step starts a few microseconds after the check
+    that let it run (CI timed one 13 µs past the deadline its check had just missed)."""
     open_file(ctx, huge_sparse)
     opened = opened_of(ctx, open_request(ctx, "/sparse"))
-    steps: list[tuple[float, float]] = []
+    # in order: ("read", t, t) for each clock read of image_jobs, ("step", start, end)
+    events: list[tuple[str, float, float]] = []
     real = isc.overview_step
 
     def timed(*a: Any, **k: Any) -> bool:
         t0 = time.monotonic()
         more = real(*a, **k)
-        steps.append((t0, time.monotonic()))
+        events.append(("step", t0, time.monotonic()))
         return more
 
+    class JobClock:
+        """``image_jobs``' ``time`` module, noting each ``monotonic()`` read."""
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            now = time.monotonic()
+            events.append(("read", now, now))
+            return now
+
     monkeypatch.setattr(isc, "overview_step", timed)
+    monkeypatch.setattr(ij, "time", JobClock())
     job: Callable[..., object] = functools.partial(
         ij.job_image_overview, spec=spec_of(opened, partial_ms=250.0), file_id=1
     )
-    slices: list[list[tuple[float, float]]] = []
+    slices: list[list[tuple[float, float, float | None]]] = []
     parts: list[OverviewPart] = []
     while True:
-        steps.clear()
-        start = time.monotonic()
+        events.clear()
         value = job(ctx, token())
-        slices.append([(a - start, b - start) for a, b in steps])
+        slices.append(_from_deadline(events))
         if isinstance(value, Continue):
             if isinstance(value.value, OverviewPart):
                 parts.append(value.value)
@@ -413,9 +451,15 @@ def test_overview_continues_after_the_step_that_ends_each_slice(
         parts.extend(value.parts)
         break
     assert len(slices) >= 3
-    for s in slices:
-        for a, _ in s[1:]:
-            assert a < ij.IMAGE_SLICE_MS / 1e3, s  # no step starts after the deadline
+    for i, s in enumerate(slices):
+        handed_out = i < len(slices) - 1  # every slice but the last returned Continue
+        for k, (_a, _b, check) in enumerate(s):
+            if k < len(s) - 1:  # it went on: its check came before the deadline
+                assert check is not None, s
+                assert check < 0, s
+            elif handed_out:  # it handed out a part: the step had crossed the deadline
+                assert check is not None, s
+                assert check >= 0, s
     seen = np.zeros(2049, dtype=np.int64)
     for p in parts:
         seen[p.row0 : p.row0 + p.values.shape[0]] += 1
