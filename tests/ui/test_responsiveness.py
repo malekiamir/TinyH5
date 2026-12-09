@@ -1240,7 +1240,7 @@ def test_r5_cached_burst(make_rig: Callable[..., Rig], fixtures: FixtureStore) -
             )
 
     ticker = Ticker(0, BURST_JOBS // BURST_CHUNK, submit_chunk)
-    with rig.measure("R5 cached burst") as m:
+    with rig.measure("R5 cached burst") as m, pacer_note(io, m):
         t0 = time.perf_counter()
         ticker.start()
         ticker.wait(rig.qtbot)
@@ -1248,6 +1248,19 @@ def test_r5_cached_burst(make_rig: Callable[..., Rig], fixtures: FixtureStore) -
         m.notes["jobs"] = f"{len(done):,} in {(time.perf_counter() - t0) * 1000:.0f} ms"
     rig.check(m)
     assert all(done)
+
+
+@contextlib.contextmanager
+def pacer_note(io: Any, m: Measurement) -> Iterator[None]:
+    """Note what the I/O thread's GIL pacer gave away during the block (``tinyh5.core.gilpace``:
+    pauses after every 5 ms of work, repeated while the UI thread held the GIL on waking)."""
+    pacer = io.pacer
+    polls, pauses, paused_ns = pacer.polls, pacer.pauses, pacer.paused_ns
+    yield
+    m.notes["I/O pauses"] = (
+        f"{pacer.polls - polls:,} ({pacer.pauses - pauses:,} sleeps, "
+        f"{(pacer.paused_ns - paused_ns) / 1e6:.1f} ms)"
+    )
 
 
 def _first_paths(path: Path, limit_: int) -> list[str]:
@@ -1660,7 +1673,7 @@ def test_r10_many_chunks(make_rig: Callable[..., Rig], many_chunks_file: ChunksF
     rig.browse.storageSizeReady.connect(sizes.append)
     fid = rig.open(many_chunks_file.path)
     big = "/grp/big"
-    with rig.measure("R10 many chunks") as m:
+    with rig.measure("R10 many chunks") as m, pacer_note(rig.io, m):
         node = rig.expand(fid, "/grp")
         rig.page_all(node)
         view = rig.view

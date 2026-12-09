@@ -218,6 +218,7 @@ from tinyh5.core.filehandle import (
     rdcc_footprint,
 )
 from tinyh5.core.filters import FilterInfo, filters_of
+from tinyh5.core.gilpace import YIELD_EVERY, yield_point
 from tinyh5.core.nodeinfo import (
     STORAGE_SIZE_IO_MAX_CHUNKS,
     FillInfo,
@@ -1785,7 +1786,11 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
     ``H5Dget_num_chunks``, and listed only when there are few enough; larger grids (and
     snapshots whose stored size was not computed) skip the count, which walks the whole index
     holding the GIL, and go straight to the listing. The listing is one ``H5Dchunk_iter``
-    walk, stopped after :data:`MAX_INDEXED_CHUNKS` written chunks."""
+    walk, stopped after :data:`MAX_INDEXED_CHUNKS` written chunks; every :data:`YIELD_EVERY`
+    chunks it is a safe point of the thread's GIL pacer (:func:`tinyh5.core.gilpace.yield_point`):
+    each callback takes and gives back the GIL, which keeps another thread's wait for it from
+    running out, so without a pause the first tile job, the one that walks (133-228 ms at
+    400,000 chunks on CI's Linux runner), could hold the UI thread off for all of its length."""
     shape, chunks = info.shape, info.chunks
     if not shape or chunks is None:
         return None
@@ -1803,8 +1808,11 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
         chunk_offset, _mask, byte_offset, size = stored
         if byte_offset is None or not size:
             return
-        if len(offsets) >= MAX_INDEXED_CHUNKS:
+        written = len(offsets)
+        if written >= MAX_INDEXED_CHUNKS:
             raise _TooManyChunks
+        if not written & (YIELD_EVERY - 1):
+            yield_point()
         append(chunk_offset)
 
     try:

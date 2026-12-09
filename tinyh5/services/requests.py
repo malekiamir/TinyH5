@@ -4,7 +4,8 @@
   pages, badges of painted rows) and METADATA (counts, liveness checks).
 * :class:`Generations` / :class:`CancelToken`: a view bumps its generation when what it shows
   changes, which makes every earlier request of that view stale. Stale requests are dropped
-  when popped, at ``token.check()`` inside long jobs, and again at delivery.
+  when popped, at ``token.check()`` inside long jobs, and again at delivery. ``token.check()``
+  is also a safe point of the I/O thread's GIL pacing (:mod:`tinyh5.core.gilpace`).
 * :class:`Continue`: a job that sliced its work returns the part done so far and the job that
   does the rest (badge batches stop after 20 ms of wall time).
 """
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from enum import IntEnum
 from typing import TYPE_CHECKING
 
+from tinyh5.core.gilpace import yield_point
 from tinyh5.services.errorinfo import ErrorInfo
 
 if TYPE_CHECKING:
@@ -101,7 +103,11 @@ class CancelToken:
         return self._generation
 
     def check(self) -> None:
-        """Raise :class:`Cancelled` if the request was cancelled or became stale."""
+        """Raise :class:`Cancelled` if the request was cancelled or became stale. First a safe
+        point of the calling thread's GIL pacer (:func:`tinyh5.core.gilpace.yield_point`; on
+        the I/O thread a pause once it has worked a slice), so a cancel the UI made during
+        that pause is seen here."""
+        yield_point()
         if self.cancelled:
             raise Cancelled
 

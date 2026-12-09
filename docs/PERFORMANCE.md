@@ -1275,7 +1275,8 @@ window started outside this run (`python -m tinyh5`) stayed open and idle (about
    strict limit 50 ms, 5 runs here 52.9, 61.6, under 50 (passed), 59.3 and 50.1 ms (load 1.9).
    The M2 review measured 40-46 ms; wave 3b profiled the window's own share at 12 ms, the rest
    waiting for the GIL behind the I/O thread's 200 closes (which now also invalidate the
-   Slicer's caches of each file). The relaxed limit passes.
+   Slicer's caches of each file). The relaxed limit passes. Since 2026-12-09 Close All holds the
+   I/O thread until its batch is done: 30.5-40.2 ms (*I/O thread GIL pacing*, the last section).
 5. Costs above the contract's design numbers (no test limit): `locate_addresses` over the
    2,000,004-link file 2.82 s (1.40 µs per link; [RN15] 2.36-2.38 s; it runs in the worker),
    `resolve_refs` 7.0 µs per object reference ([RN14] 5.0-5.8 µs), and the first tile job of
@@ -2772,3 +2773,89 @@ known limits) have no measurement; they wait for the user.
   a person, no CJK input method installed; the palette's input-method path was tested with Qt's
   input-method events offscreen).
 * Windows and Linux; VoiceOver on the search pane, the palette and the Settings dialog.
+
+# I/O thread GIL pacing (2026-12-09)
+
+Hand-written (no script writes this section). The CI run that failed three responsiveness tests
+by a hair: on Linux, R5 (cached burst: p99\* 189 ms, max gap 248.9 ms, the I/O thread busy for
+about 97 % of each stall) and R10 (many chunks: p99\* 100.5 ms against 100; its first tile job's
+chunk-index walk took 133-228 ms and the UI stalled 155 ms beside it); on macOS, Milestone 2's
+Close All of 200 files (250.7 ms against 250). Local numbers below are from the Milestone 1-5
+machine (Apple M1, 8 GB, offscreen, with about 7 GB of swap in use), with a GIL probe preloaded
+into the test process (not committed: it times each thread's `PyGILState_Ensure` and
+`PyEval_RestoreThread`).
+
+## What held the UI thread
+
+PySide enters Python with `PyGILState_Ensure` for every slot, override and event filter, and
+leaves it around every C++ call, so one pass of the UI thread takes the GIL thousands of times.
+CPython 3.12 hands the GIL over in one of two ways: the holder releases it while the waiter is
+awake to take it, or the waiter's wait of one switch interval (1 ms) runs out with no switch in
+between and it forces one. Every release wakes the waiter and restarts that wait, also when the
+holder takes the GIL back first. h5py releases the GIL for about 0.4 µs around `H5Idec_ref`
+(each h5py object dropped: about 2.2 per cached inspect job, one every 35-100 µs at 12,000 jobs
+per second) and each Python callback of `H5Dchunk_iter` takes it back. So beside a busy I/O
+thread the UI thread's wait never runs out: it gets the GIL only when, woken, it wins the race
+for it.
+
+* A synthetic pair of threads: beside a thread busy in Python each GIL entry of the other waited
+  about 1.5 ms (a forced switch); when the busy thread also released the GIL for an `os.stat`
+  every 0.2 ms, the longest wait was 1,440 ms (6 ticks of a 5 ms timer in 2 s).
+* R5 before: the UI's 5,555-5,914 entries waited 193-227 ms in all, the longest 20-26 ms each.
+* R10 before: in its stalls of 62-66 ms the I/O thread was busy 51-53 ms with the walk and the
+  UI's 32-40 entries waited about 1 ms each (34-39 ms).
+* Close All before: 82-84 ms for 28 ms of UI-thread CPU; its 10,936 entries waited 52-53 ms
+  behind the 200 closes it had just submitted.
+
+Here the woken UI thread wins the race often enough (about 1 ms per entry in R10, at worst
+26 ms in R5). On CI's Linux runner the UI did not tick for 249 ms of R5's burst and 155 ms of
+R10's walk: there it likely nearly always loses (a woken thread finds the mutex taken again by
+the thread that just released it). Linux was not measured locally.
+
+## The fix
+
+* **GIL pacing** (`tinyh5/core/gilpace.py`, installed on the I/O thread by `IoService`): once the
+  thread has worked 5 ms since it was last idle or paused, it sleeps 0.25 ms at its next safe
+  point, and again while it finds the GIL taken on waking (the sleep took more than the shortest
+  sleep seen plus 0.5 ms: the UI thread is in the middle of a pass), for at most 20 ms. Safe
+  points: before each job, every `token.check()`, every 1,024 chunks of a chunk-index walk.
+* **Close All holds the I/O thread** (`IoService.hold()`): no job starts until its batch has sent
+  every `fileClosed` and removed the rows, so the 200 closes no longer compete with it.
+
+Measured and not taken:
+
+* A lower switch interval (in a synthetic Qt test, max gap / p99\* for two loads): 0.2 ms gave
+  22.1 / 12.1 and 39.8 / 19.0 ms with jobs 23 % slower; 0.05 ms 8.7 / 2.1 and 15.2 / 8.5 ms with
+  7-18 % less throughput. Every release still restarts the wait, so it does not bound it.
+* Fewer UI entries (no Python event filter for the command palette): R5's entries fell from
+  5,914 to 4,705, its gap and waits did not (23.9 against 26.3 ms; 210 against 223 ms).
+* One pause per slice, not repeated: R10 reached 78.5 / 26.4 ms in one run.
+* A 10 ms slice: 1.6 % throughput cost, R5 11.4-16.5 / 4.0-5.5 ms, R10 36.8-65.7 ms.
+
+## Before and after (local)
+
+| | Before | After |
+| --- | --- | --- |
+| R5 max gap / p99\* (3 runs) | 24.3 / 8.6, 24.4 / 9.5, 29.5 / 13.0 ms | 13.4 / 1.6, 8.3 / 1.8, 12.0 / 2.2 ms |
+| R5 burst of 3,000 jobs | 247-258 ms | 249-260 ms (pauses: 61-64 polls, 64-65 sleeps, 25-35 ms) |
+| R10 max gap / p99\* | 62.3 / 15.7, 62.1 / 17.1, 45.7 / 10.8 ms (a stall each) | 9 runs: 24.8-76.5 ms, median 33.3; p99\* 6.4-21.5, median 8.0 |
+| R10 stall attribution | 62.3 ms: I/O busy 50.9, UI 33 waits = 35.1 ms (longest 1.9) | 51.7 ms: I/O busy 40.4, UI 24 waits = 24.7 ms (longest 1.3) |
+| Close All of 200 files | 82-84 ms, 52-53 ms of it waits | 30.5, 31.6, 40.2 ms, about 3 ms of waits |
+| Cached inspects (20,000 at once, interleaved runs) | 12,207 jobs/s (median 1,638 ms) | 11,621 jobs/s (median 1,721 ms, 4.8 % slower) |
+
+In strict mode R5 passed 3 of 3 runs (9.1 / 1.5, 17.5 / 1.8, 18.9 / 3.6 ms) and R10 3 of 3
+(33.5, 36.9, 26.1 ms). The R10 run of 76.5 ms was under heavy swap. R10's first tile job took
+80-90 ms instead of 52-61 ms: its 17-22 sleeps (22-37 ms) are the UI thread's share. The R5 and
+R10 reports now note the I/O thread's pauses.
+
+## Left open
+
+* Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
+  wait up to the slice (5 ms) there, not about 1 ms as here. The pacer repeats its sleep only
+  when it finds the GIL taken on waking, not when the UI thread is in a C++ call at that moment,
+  so a long paint beside R10's walk may still take several slices. CI will show it.
+* R10's remaining stall here is the UI's 1 ms per entry beside the walk (24 in the 51.7 ms one).
+* The watchdog's stall attribution does not yet show the pauses, and a task's traced time
+  includes its pauses.
+* Windows' coarse sleeps are covered by calibrating against the shortest sleep seen, but were
+  not measured.

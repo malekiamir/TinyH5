@@ -37,6 +37,7 @@ from tinyh5.core.filehandle import (
     open_file,
     rdcc_footprint,
 )
+from tinyh5.core.gilpace import YIELD_EVERY
 from tinyh5.core.nodeinfo import (
     STORAGE_SIZE_IO_MAX_CHUNKS,
     ExternalFile,
@@ -257,6 +258,33 @@ def test_info_does_not_size_large_chunk_indexes(
     assert calls
     assert all(kw == {"storage_size_max_chunks": STORAGE_SIZE_IO_MAX_CHUNKS} for kw in calls)
     assert statistics.median(times) <= limit(15, 75)
+
+
+def test_the_chunk_walk_is_a_safe_point_of_the_gil_pacer_every_yield_every_chunks(
+    tmp_path: Path, budget: MemoryBudget, slicer: Slicer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each callback of the ``H5Dchunk_iter`` walk takes and gives back the GIL, which keeps the
+    UI thread's wait for it from running out, so the walk calls ``yield_point`` (the I/O
+    thread's pacer: a pause once it has worked a slice) at its first written chunk and every
+    :data:`~tinyh5.core.gilpace.YIELD_EVERY` after it."""
+    path = tmp_path / "walk.h5"
+    written = 2 * YIELD_EVERY + 5
+    with h5py.File(path, "w") as f:
+        ds = f.create_dataset("d", shape=(10_000,), dtype="i1", chunks=(1,))
+        ds[:written] = 1
+    points: list[int] = []
+
+    def yield_point() -> bool:
+        points.append(1)
+        return False
+
+    monkeypatch.setattr(slicer_module, "yield_point", yield_point)
+    with open_file(path, budget) as handle:
+        info = slicer.info(handle, "/d")
+        listed = slicer_module._list_written(handle.dataset_for_read("/d").id, info)
+    assert listed is not None
+    assert listed.linear.tolist() == list(range(written))
+    assert len(points) == 3  # chunks 0, YIELD_EVERY and 2 * YIELD_EVERY
 
 
 def test_list_written_skips_the_chunk_count_of_large_grids(

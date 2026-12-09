@@ -19,13 +19,23 @@ from pytestqt.qtbot import QtBot
 
 from tests.conftest import FixtureStore
 from tests.services.plain import assert_plain
+from tinyh5.core import gilpace
 from tinyh5.core.budget import MemoryBudget
 from tinyh5.core.filehandle import LocalH5File
+from tinyh5.core.gilpace import GilPacer
 from tinyh5.core.nodeinfo import inspect_node
 from tinyh5.core.slicer import ReadRequest, Slicer
 from tinyh5.services import io_service as io_mod
 from tinyh5.services.io_service import IoService, check_plain
-from tinyh5.services.requests import CancelToken, Continue, Outcome, Priority, TaskTrace
+from tinyh5.services.requests import (
+    Cancelled,
+    CancelToken,
+    Continue,
+    Generations,
+    Outcome,
+    Priority,
+    TaskTrace,
+)
 
 if TYPE_CHECKING:
     from tinyh5.services.io_context import IoContext
@@ -994,3 +1004,177 @@ def test_dropping_service_without_close_stops_the_thread(qtbot: QtBot) -> None:
     gc.collect()
     thread.join(10)
     assert not thread.is_alive()
+
+
+# ------------------------------------------------------------------ GIL pacing and holds
+MS = 1_000_000
+
+
+class PaceLog:
+    """The I/O thread's pacer on a clock that only jobs move: ``events`` lists the jobs that
+    ran and the pauses taken, in order (each pause lasts its 0.25 ms on that clock)."""
+
+    def __init__(self) -> None:
+        self.now = 0
+        self.events: list[str] = []
+        self.pacer = GilPacer(5 * MS, 0.00025, clock=self.clock, sleep=self.sleep)
+
+    def clock(self) -> int:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.events.append("pause")
+        self.now += round(seconds * 1e9)
+
+    def job(self, name: str, ms: int) -> Any:
+        """A job of ``ms`` milliseconds on this clock (a partial of :func:`job_call`)."""
+
+        def run(c: Ctx, token: CancelToken) -> Any:
+            self.events.append(name)
+            self.now += ms * MS
+            return name
+
+        return functools.partial(job_call, fn=run)
+
+
+def test_token_check_pauses_first_then_sees_a_cancel_made_during_the_pause() -> None:
+    """``check()`` is a safe point of the calling thread's pacer: once the slice is used up it
+    pauses (the UI thread runs), and a cancel made meanwhile raises at once."""
+    gens = Generations()
+    token = CancelToken(gens, VIEW, gens.current(VIEW))
+    log = PaceLog()
+
+    def sleep(seconds: float) -> None:  # the UI thread runs during the pause and cancels
+        log.events.append("pause")
+        token.cancel()
+
+    pacer = GilPacer(5 * MS, 0.00025, clock=log.clock, sleep=sleep)
+    gilpace.install(pacer)
+    try:
+        token.check()  # inside the slice: no pause
+        assert log.events == []
+        log.now = 5 * MS
+        with pytest.raises(Cancelled):
+            token.check()
+        assert log.events == ["pause"]
+    finally:
+        gilpace.install(None)
+
+
+def test_manual_mode_installs_no_pacer() -> None:
+    """Jobs run synchronously on the caller's thread, which has nobody to give the GIL to."""
+    svc, _ctx = manual()
+    seen: list[object] = []
+    svc.submit(
+        Priority.VISIBLE,
+        VIEW,
+        functools.partial(job_call, fn=lambda _c, _t: seen.append(gilpace.current())),
+        Collector(),
+    )
+    svc.run_pending()
+    assert seen == [None]
+
+
+@gui
+def test_io_thread_pauses_between_jobs_once_it_worked_a_slice(qtbot: QtBot) -> None:
+    """Four queued 3 ms jobs: the thread pauses after the second (6 ms of work) and after the
+    fourth, never in between; its own pacer is installed on it (token.check pauses there)."""
+    log = PaceLog()
+    svc = IoService(stand_in(Ctx), check_payloads=True, pacer=log.pacer)
+    assert svc.pacer is log.pacer
+    col = Collector()
+    installed: list[object] = []
+    with svc.hold():  # queued together: no idle wait between them
+        svc.submit(
+            Priority.VISIBLE,
+            VIEW,
+            functools.partial(job_call, fn=lambda _c, _t: installed.append(gilpace.current())),
+            col,
+        )
+        for name in ("a", "b", "c", "d"):
+            svc.submit(Priority.VISIBLE, VIEW, log.job(name, 3), col)
+    qtbot.waitUntil(lambda: len(col.outcomes) == 5, timeout=10_000)
+    qtbot.waitUntil(lambda: log.pacer.polls == 2, timeout=10_000)
+    assert installed == [log.pacer]
+    assert log.events == ["a", "b", "pause", "c", "d", "pause"]
+    assert svc.close()
+
+
+@gui
+def test_an_idle_wait_gives_the_io_thread_a_fresh_slice(qtbot: QtBot) -> None:
+    """4 ms of work, idle, 4 ms more: no pause (8 ms in all, but the thread held no GIL while
+    it waited)."""
+    log = PaceLog()
+    svc = IoService(stand_in(Ctx), check_payloads=True, pacer=log.pacer)
+    col = Collector()
+    svc.submit(Priority.VISIBLE, VIEW, log.job("a", 4), col)
+    qtbot.waitUntil(lambda: len(col.outcomes) == 1, timeout=10_000)
+    # set under the condition just before the thread waits for work: from here on it will
+    # have waited when it pops the next job
+    qtbot.waitUntil(lambda: svc._shared.idle_since is not None, timeout=10_000)
+    svc.submit(Priority.VISIBLE, VIEW, log.job("b", 4), col)
+    qtbot.waitUntil(lambda: len(col.outcomes) == 2, timeout=10_000)
+    _spin(qtbot)
+    assert log.events == ["a", "b"]
+    assert log.pacer.polls == 0
+    assert svc.close()
+
+
+@gui
+def test_token_check_pauses_inside_a_long_job_on_the_io_thread(qtbot: QtBot) -> None:
+    log = PaceLog()
+    svc = IoService(stand_in(Ctx), check_payloads=True, pacer=log.pacer)
+    col = Collector()
+
+    def long_job(c: Ctx, token: CancelToken) -> Any:
+        for part in range(3):
+            log.events.append(f"part {part}")
+            log.now += 3 * MS
+            token.check()
+        return "done"
+
+    svc.submit(Priority.VISIBLE, VIEW, functools.partial(job_call, fn=long_job), col)
+    qtbot.waitUntil(lambda: len(col.outcomes) == 1, timeout=10_000)
+    _spin(qtbot)
+    assert log.events == ["part 0", "part 1", "pause", "part 2"]
+    assert svc.close()
+
+
+@gui
+def test_hold_starts_no_job_until_it_ends(qtbot: QtBot) -> None:
+    """Jobs submitted inside a hold (nested holds count) start when the last one ends; the
+    holds do not keep close from stopping the thread."""
+    svc = IoService(stand_in(Ctx), check_payloads=True)
+    ran = threading.Event()
+    col = Collector()
+
+    def job(c: Ctx, token: CancelToken) -> Any:
+        ran.set()
+        return "ran"
+
+    held: list[bool] = [svc.held]
+    with svc.hold():
+        with svc.hold():
+            svc.submit(Priority.VISIBLE, VIEW, functools.partial(job_call, fn=job), col)
+            held.append(svc.held)
+            assert not ran.wait(0.05)
+        held.append(svc.held)
+        assert not ran.wait(0.05)
+        assert svc.pending_count() == 1
+    held.append(svc.held)
+    assert held == [False, True, True, False]
+    qtbot.waitUntil(lambda: col.values == ["ran"], timeout=10_000)
+    with svc.hold():
+        submit_value(svc, 1, col)
+        assert svc.close()  # stops the held thread; nothing more is delivered
+    _spin(qtbot)
+    assert col.values == ["ran"]
+
+
+def test_manual_mode_runs_pending_jobs_inside_a_hold() -> None:
+    svc, _ctx = manual()
+    col = Collector()
+    with svc.hold():
+        submit_value(svc, 7, col)
+        assert svc.run_pending() == 1
+    assert col.values == [7]

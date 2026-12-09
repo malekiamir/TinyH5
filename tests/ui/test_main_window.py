@@ -1034,6 +1034,49 @@ def test_close_all_of_200_files_stays_responsive(
     qtbot.waitUntil(lambda: not w.registry.action("file.close_all").isEnabled(), timeout=WAIT_MS)
 
 
+def test_close_all_runs_the_closes_after_its_batch(
+    qtbot: QtBot, main_window: MainWindow, tmp_path: Path
+) -> None:
+    """Close All holds the I/O thread (``IoService.hold``) while it submits the closes, sends
+    every ``fileClosed`` and removes the rows: beside the batch the 200 closes made the UI
+    thread wait for the GIL for longer than it worked (82 ms for 28 ms of work); after it they
+    all run."""
+    paths: list[str] = []
+    for name in range(5):
+        path = tmp_path / f"f{name}.h5"
+        with h5py.File(path, "w") as f:
+            f.create_group("g")
+        paths.append(str(path))
+    w = main_window
+    model = w.model()
+    io = w.services.io
+    w.opener().open_paths(paths)
+    qtbot.waitUntil(
+        lambda: (
+            len(model.files()) == 5
+            and all(model.file_kind(fid) == Kind.FILE for fid, _ in model.files())
+        ),
+        timeout=WAIT_MS,
+    )
+    t0 = time.perf_counter_ns()
+
+    def closes() -> int:
+        """Close jobs started since ``t0`` (ended, or running now)."""
+        running = io.busy()
+        ran = [t for t in io.trace() if t.label == "close file" and t.t_start_ns >= t0]
+        return len(ran) + (running is not None and running.label == "close file")
+
+    during: list[tuple[bool, int]] = []
+    w.services.browse.fileClosed.connect(lambda _event: during.append((io.held, closes())))
+    removed: list[tuple[bool, int]] = []
+    model.rowsRemoved.connect(lambda *_args: removed.append((io.held, closes())))
+    w._close_all()
+    assert during == [(True, 0)] * 5
+    assert removed == [(True, 0)]
+    assert not io.held
+    qtbot.waitUntil(lambda: closes() == 5, timeout=WAIT_MS)
+
+
 def test_closing_a_file_keeps_the_selection_on_the_history_entry(
     qtbot: QtBot,
     main_window: MainWindow,

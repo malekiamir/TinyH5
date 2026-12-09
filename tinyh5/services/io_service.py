@@ -20,6 +20,14 @@ reference to the bridge, dereferences it only inside a lock that :meth:`IoServic
 also takes, and never emits after close; after a failed join the bridge is parked in
 ``_ORPHANED_BRIDGES``.
 
+The I/O thread paces itself (:class:`~tinyh5.core.gilpace.GilPacer`): after
+:data:`GIL_SLICE_NS` of work since it was last idle or paused it sleeps :data:`GIL_PAUSE_S` at
+its next safe point (before the next job, at ``token.check()``, in a chunk walk). Its jobs give
+the GIL back for a fraction of a microsecond many times a millisecond (h5py's ``H5Idec_ref``),
+which restarts the UI thread's wait for it each time, so CPython never forces a switch; the
+pause hands the GIL over instead (:mod:`tinyh5.core.gilpace`). :meth:`IoService.hold` keeps the
+thread from starting jobs while the UI runs a batch that submits many (Close All).
+
 ``mode="manual"`` starts no thread: :meth:`IoService.run_pending` runs queued jobs on the
 calling thread and delivers synchronously (deterministic unit tests).
 """
@@ -27,6 +35,7 @@ calling thread and delivers synchronously (deterministic unit tests).
 from __future__ import annotations
 
 import collections
+import contextlib
 import dataclasses
 import functools
 import gc
@@ -37,7 +46,7 @@ import threading
 import time
 import types
 import weakref
-from collections.abc import Callable, Hashable
+from collections.abc import Callable, Hashable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal
 
@@ -45,6 +54,7 @@ import numpy as np
 from PySide6.QtCore import QObject, Qt, Signal
 
 from tinyh5.core.filehandle import FileHandle
+from tinyh5.core.gilpace import GilPacer, install
 from tinyh5.services.errorinfo import ErrorInfo, error_info, strip_exception
 from tinyh5.services.requests import (
     Cancelled,
@@ -64,6 +74,8 @@ if TYPE_CHECKING:
 __all__ = [
     "DELIVERY_TRACE_CAPACITY",
     "DRAIN_BUDGET_NS",
+    "GIL_PAUSE_S",
+    "GIL_SLICE_NS",
     "IO_GC_MIN_INTERVAL_S",
     "IO_IDLE_GC_S",
     "IoService",
@@ -80,6 +92,13 @@ IO_IDLE_GC_S: Final = 2.0
 IO_GC_MIN_INTERVAL_S: Final = 30.0
 #: The UI thread delivers waiting results for at most this long per event (half a 60 Hz frame).
 DRAIN_BUDGET_NS: Final = 8_000_000
+#: The I/O thread pauses at its next safe point once it has worked this long since it was last
+#: idle or paused (:class:`~tinyh5.core.gilpace.GilPacer`): the longest the UI thread waits for
+#: the GIL behind a busy I/O thread, give or take one safe point's distance.
+GIL_SLICE_NS: Final = 5_000_000
+#: The pause: long enough for a UI thread woken when the GIL is released to be scheduled and
+#: take it (it then keeps it through its pass: the I/O thread waits behind it).
+GIL_PAUSE_S: Final = 0.00025
 #: Deliveries (wakeups of the outbox drain) kept for :meth:`IoService.delivery_trace`.
 DELIVERY_TRACE_CAPACITY: Final = 256
 #: The part name of a delivery in :meth:`IoService.delivery_trace` (stalls read "UI I/O
@@ -245,6 +264,8 @@ class _Shared:
     gens: Generations
     check_payloads: bool
     trace: collections.deque[TaskTrace]
+    #: the I/O thread's GIL pacer (installed on that thread; polled between jobs)
+    pacer: GilPacer
     cond: threading.Condition = field(default_factory=threading.Condition)
     emit_lock: threading.Lock = field(default_factory=threading.Lock)
     trace_lock: threading.Lock = field(default_factory=threading.Lock)
@@ -263,6 +284,8 @@ class _Shared:
     stats: IoStats = field(default_factory=IoStats)
     stop: bool = False
     closed: bool = False
+    #: :meth:`IoService.hold` blocks open: no job is popped while it is above 0 (under ``cond``)
+    holds: int = 0
     busy: TaskTrace | None = None
     idle_since: float | None = None
     last_gc: float = float("-inf")
@@ -461,21 +484,30 @@ def _run_one(shared: _Shared, ctx: Any, ctx_error: ErrorInfo | None, req: _Reque
 
 
 def _next_blocking(shared: _Shared) -> _Request | None:
-    """I/O thread: wait for the next request; runs the idle collection when due. ``None``
-    once stopped."""
+    """I/O thread: wait for the next request (none is popped while the service is held); runs
+    the idle collection when due. After a wait the pacer starts a fresh slice. ``None`` once
+    stopped."""
+    waited = False
     while True:
         collect = False
         with shared.cond:
             while True:
                 if shared.stop:
                     return None
+                if shared.holds:
+                    shared.cond.wait()
+                    waited = True
+                    continue
                 req = _pop_locked(shared)
                 if req is not None:
                     shared.idle_since = None
+                    if waited:
+                        shared.pacer.restart()
                     return req
                 now = time.monotonic()
                 if shared.idle_since is None:
                     shared.idle_since = now
+                waited = True
                 if not shared.gc_due:
                     shared.cond.wait()
                     continue
@@ -520,6 +552,7 @@ def _io_loop(shared: _Shared, bridge_ref: weakref.ref[_Bridge]) -> None:
     """Thread target of ``tinyh5-io`` (module level: the thread never holds the service)."""
     ctx: Any = None
     ctx_error: ErrorInfo | None = None
+    install(shared.pacer)  # token.check() and the chunk walk pause on this thread
     try:
         try:
             ctx = shared.context_factory()
@@ -527,6 +560,7 @@ def _io_loop(shared: _Shared, bridge_ref: weakref.ref[_Bridge]) -> None:
             log.exception("creating the I/O context failed")
             ctx_error = error_info(exc)
         while True:
+            shared.pacer.poll()  # before the next job: the UI may queue a more urgent one
             req = _next_blocking(shared)
             if req is None:
                 return
@@ -544,6 +578,7 @@ def _io_loop(shared: _Shared, bridge_ref: weakref.ref[_Bridge]) -> None:
                 except Exception:
                     log.exception("closing the I/O context failed")
         ctx = None
+        install(None)
 
 
 # ---------------------------------------------------------------------------------- UI side
@@ -633,7 +668,11 @@ class IoService:
         mode: Literal["thread", "manual"] = "thread",
         check_payloads: bool = False,
         trace_capacity: int = 4096,
+        pacer: GilPacer | None = None,
     ) -> None:
+        """``pacer``: the I/O thread's GIL pacer (default :data:`GIL_SLICE_NS` and
+        :data:`GIL_PAUSE_S`; tests give one with their own clock). Manual mode installs none:
+        its jobs run on the caller's thread, which then has nobody to give the GIL to."""
         if mode not in ("thread", "manual"):
             raise ValueError(f"mode must be 'thread' or 'manual', got {mode!r}")
         self._mode = mode
@@ -643,6 +682,7 @@ class IoService:
             gens=self._gens,
             check_payloads=check_payloads,
             trace=collections.deque(maxlen=max(1, int(trace_capacity))),
+            pacer=pacer if pacer is not None else GilPacer(GIL_SLICE_NS, GIL_PAUSE_S),
         )
         self._callbacks: dict[int, tuple[ViewKey, Callable[[Outcome], None]]] = {}
         self._rids = itertools.count(1)
@@ -737,6 +777,35 @@ class IoService:
     @property
     def generations(self) -> Generations:
         return self._gens
+
+    @contextlib.contextmanager
+    def hold(self) -> Iterator[None]:
+        """The I/O thread starts no job until the block ends (a job running when it starts
+        finishes; nested holds count). For a UI batch that submits many jobs and then goes on
+        working (Close All: 200 closes, then 200 ``fileClosed`` and the rows' removal): the
+        jobs would otherwise compete with it for the GIL, and its time doubled. Manual mode's
+        :meth:`run_pending` ignores holds. Thread: UI."""
+        shared = self._shared
+        with shared.cond:
+            shared.holds += 1
+        try:
+            yield
+        finally:
+            with shared.cond:
+                shared.holds -= 1
+                if not shared.holds:
+                    shared.cond.notify()
+
+    @property
+    def held(self) -> bool:
+        """Inside a :meth:`hold` block. Thread: any."""
+        return self._shared.holds > 0
+
+    @property
+    def pacer(self) -> GilPacer:
+        """The I/O thread's GIL pacer (its ``pauses`` and ``paused_ns`` count what it gave
+        away). Thread: any (read only)."""
+        return self._shared.pacer
 
     def pending_count(self) -> int:
         """Queued requests that will still run. Thread: any."""

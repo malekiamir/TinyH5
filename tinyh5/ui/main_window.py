@@ -3117,8 +3117,10 @@ class MainWindow(QMainWindow):
 
     def _close_all(self) -> None:
         # One batch: the services update the display names once, and the tree removes the
-        # rows per run of adjacent file rows when the block ends (not once per file).
-        with self._model.removing_files():
+        # rows per run of adjacent file rows when the block ends (not once per file). The I/O
+        # thread starts the 200 closes only after it: running beside the batch they made the
+        # UI thread wait for the GIL for longer than it worked (82 ms for 28 ms of work).
+        with self._services.io.hold(), self._model.removing_files():
             self._browse.close_files([file_id for file_id, _name in self._model.files()])
         self._update_actions()  # once, now (the per-file updates were coalesced)
 
