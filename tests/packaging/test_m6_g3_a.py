@@ -15,12 +15,16 @@ This file decodes every PNG itself (Qt reads the file; the statistics are NumPy,
 script's). It also checks what the shots claim to show where pixels can tell: the image shot's
 Viridis colour bar and the plot shot's painted curve. The two runs must agree pixel for pixel
 apart from the random link-folder names and the live status values, which shows that the
-caller's Qt variables never reach the shots. Neither run may change the committed shots or the
-fixtures, leave a link folder or a process behind, or write into the given ``TINYH5_APP_DIR``.
+caller's Qt variables never reach the shots (a shot that disagrees is reported with where its
+pixels differ and both runs' layout signatures, the script's "<shot> layout:" lines, and each
+run's differing area is attached to the JUnit report as a small PNG). Neither run may change the
+committed shots or the fixtures, leave a link folder or a process behind, or write into the given
+``TINYH5_APP_DIR``.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -34,9 +38,11 @@ import zlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
+from PySide6.QtCore import QBuffer, QIODevice
 from PySide6.QtGui import QImage
 from PySide6.QtWidgets import QApplication
 
@@ -87,6 +93,14 @@ LUMA_TOLERANCE = 10.0
 #: names and the live status-bar values are the only intended differences).
 RUN_AGREEMENT_MIN = 0.97
 AGREEMENT_CHANNEL_ERROR = 8
+#: A disagreement is reported by cells of this many pixels a side (the largest few), and each
+#: run's differing area is attached as a PNG of at most this many base64 characters (halved
+#: until it fits).
+DIFF_CELL = 160
+DIFF_CELLS_SHOWN = 12
+CROP_MAX_CHARS = 64 * 1024
+#: Qt's image format name: PySide6's stub says bytes, but the binding accepts only a str.
+PNG_FORMAT: Any = "PNG"
 #: Viridis' ends (matplotlib's ``viridis``: index 0 and 255).
 VIRIDIS_LOW = (68, 1, 84)
 VIRIDIS_HIGH = (253, 231, 37)
@@ -107,6 +121,8 @@ WROTE_RE = re.compile(
     r"(?P<theme>light|dark), mean brightness (?P<luma>[\d.]+), (?P<seconds>[\d.]+) s$",
     re.M,
 )
+#: The script's "<shot> layout: <JSON>" line after each "wrote" line (its layout signature).
+LAYOUT_RE = re.compile(r"^(?P<name>[\w-]+) layout: (?P<json>.*)$", re.M)
 
 
 # =============================================================================================
@@ -269,6 +285,54 @@ def near(colour: np.ndarray, target: tuple[int, int, int], tolerance: int) -> bo
     return bool(np.abs(colour - np.array(target)).max() <= tolerance)
 
 
+def differing(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Where two shots disagree: a pixel differs by more than ``AGREEMENT_CHANNEL_ERROR`` in a
+    channel."""
+    mask: np.ndarray = np.abs(a - b).max(axis=2) > AGREEMENT_CHANNEL_ERROR
+    return mask
+
+
+def where_they_differ(mask: np.ndarray) -> tuple[str, tuple[int, int, int, int] | None]:
+    """The differing pixels described (how many, their bounding box ``x0, y0, x1, y1`` with
+    the ends excluded, and the ``DIFF_CELL``-pixel cells holding most of them), and that box."""
+    ys, xs = np.nonzero(mask)
+    if xs.size == 0:
+        return "no pixel differs", None
+    box = (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
+    height, width = mask.shape
+    cells = sorted(
+        (
+            (int(mask[y : y + DIFF_CELL, x : x + DIFF_CELL].sum()), x, y)
+            for y in range(0, height, DIFF_CELL)
+            for x in range(0, width, DIFF_CELL)
+        ),
+        reverse=True,
+    )
+    shown = ", ".join(f"x {x}, y {y}: {n:,}" for n, x, y in cells[:DIFF_CELLS_SHOWN] if n)
+    text = (
+        f"{int(xs.size):,} pixels differ within x {box[0]}-{box[2]}, y {box[1]}-{box[3]}; "
+        f"by {DIFF_CELL}-pixel cell: {shown}"
+    )
+    return text, box
+
+
+def png_base64(rgb: np.ndarray, max_chars: int = CROP_MAX_CHARS) -> str:
+    """``rgb`` (an ``(height, width, 3)`` array) as a base64 PNG of at most ``max_chars``
+    characters, halved in size until it fits (a crop for a JUnit property)."""
+    pixels = np.ascontiguousarray(np.clip(rgb, 0, 255).astype(np.uint8))
+    while True:
+        height, width = pixels.shape[:2]
+        image = QImage(pixels.data, width, height, width * 3, QImage.Format.Format_RGB888)
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        assert image.save(buffer, PNG_FORMAT), "Qt could not encode the crop"
+        text = base64.b64encode(bytes(buffer.data().data())).decode("ascii")
+        buffer.close()
+        if len(text) <= max_chars or min(height, width) <= 16:
+            return text
+        pixels = np.ascontiguousarray(pixels[::2, ::2])
+
+
 # =============================================================================================
 # the two runs (once for the module)
 # =============================================================================================
@@ -283,6 +347,7 @@ class Run:
     wall_ms: float
     leftovers: list[str]
     wrote: dict[str, dict[str, str]] = field(default_factory=dict)
+    layouts: dict[str, str] = field(default_factory=dict)
 
     def text(self) -> str:
         return f"[{self.label}] exit {self.returncode}\n{self.stdout}\n{self.stderr}"
@@ -359,6 +424,7 @@ def _run(
         leftovers,
     )
     run.wrote = {m["name"]: m.groupdict() for m in WROTE_RE.finditer(done.stdout)}
+    run.layouts = {m["name"]: m["json"] for m in LAYOUT_RE.finditer(done.stdout)}
     return run
 
 
@@ -563,14 +629,34 @@ def test_the_plot_shot_shows_a_painted_curve(runs: Runs, qapp: QApplication) -> 
         assert length >= CURVE_MIN_RUN, f"{label}: no painted curve (longest {length} px)"
 
 
-def test_the_callers_qt_variables_never_reach_the_shots(runs: Runs, qapp: QApplication) -> None:
+def test_the_callers_qt_variables_never_reach_the_shots(
+    runs: Runs, qapp: QApplication, record_property: Callable[[str, object], None]
+) -> None:
     """The hostile run (scale 2, font dpi 192, the windows style, a missing platform plugin)
-    gives the plain run's pixels: only the random link-folder names and live values differ."""
+    gives the plain run's pixels: only the random link-folder names and live values differ.
+    A shot that disagrees is reported with where its pixels differ, both runs' brightness and
+    layout signatures, and (JUnit properties) each run's differing area as a small PNG."""
+    problems: list[str] = []
     for name in THEMES:
         a = decode_rgb(runs.plain.out / f"{name}.png")
         b = decode_rgb(runs.hostile.out / f"{name}.png")
-        agree = float((np.abs(a - b).max(axis=2) <= AGREEMENT_CHANNEL_ERROR).mean())
-        assert agree >= RUN_AGREEMENT_MIN, f"{name}: only {agree:.2%} of the pixels agree"
+        mask = differing(a, b)
+        agree = float(1.0 - mask.mean())
+        if agree >= RUN_AGREEMENT_MIN:
+            continue
+        where, box = where_they_differ(mask)
+        problems.append(
+            f"{name}: only {agree:.2%} of the pixels agree; {where}; mean brightness plain "
+            f"{float(luma(a).mean()):.1f}, hostile {float(luma(b).mean()):.1f}; layout plain "
+            f"{runs.plain.layouts.get(name)}, hostile {runs.hostile.layouts.get(name)}"
+        )
+        if box is not None:
+            x0, y0, x1, y1 = box
+            record_property(f"g3a_disagree_{name}_box", f"{x0},{y0},{x1},{y1}")
+            for run, rgb in ((runs.plain, a), (runs.hostile, b)):
+                crop = png_base64(rgb[y0:y1, x0:x1])
+                record_property(f"g3a_disagree_{name}_{run.label}_png_base64", crop)
+    assert problems == []
     assert all(run.wrote[n]["dpr"] in ("1", "1.0") for run in runs.both() for n in THEMES)
 
 

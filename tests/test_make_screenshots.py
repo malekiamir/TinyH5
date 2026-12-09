@@ -10,10 +10,11 @@ shot whose file does not open fails with the reason and writes nothing.
 Fast: the script's helpers without a window (``--only`` parsing, the fixture manifest check,
 the child's environment, the PNG header, the per-shot and theme checks, the median cut, the
 legibility test, the sampled statistics, the user-name guard for the displayed file paths, the
-fixture links), its encoder on synthetic images (palette kept when legible, full colour when
-not, no text or time chunk), its usage errors, and the committed PNGs: exactly the four files,
-each 1280 x 800, at most 300,000 bytes, only the chunks the encoder writes, not blank, and the
-dark shots darker on average than the light ones.
+fixture links, the image shot's ``Steady`` quiet condition and the layout line), its encoder
+on synthetic images (palette kept when legible, full colour when not, no text or time chunk),
+its usage errors, and the committed PNGs: exactly the four files, each 1280 x 800, at most
+300,000 bytes, only the chunks the encoder writes, not blank, and the dark shots darker on
+average than the light ones.
 """
 
 from __future__ import annotations
@@ -340,6 +341,24 @@ def test_sample_statistics() -> None:
     assert ms.sample_stats(tiny, 3, 1)[0] == pytest.approx(1 / 3)
     with pytest.raises(ValueError, match="does not match"):
         ms.sample_stats(white, 64, 31)
+
+
+def test_steady_holds_until_its_signature_changes() -> None:
+    """``Steady`` (the image shot's quiet period starts again when the layout changes): False
+    once per change of its signature, True while it stays."""
+    values = iter([1, 1, 1, 2, 2, 3, 3, 3])
+    steady = ms.Steady(lambda: next(values))
+    assert [steady() for _ in range(7)] == [True, True, False, True, False, True, True]
+
+
+def test_layout_text_is_one_line_of_json() -> None:
+    layout = {"splitters": [[280, 678, 320]], "image": {"view": [-1.5, 2.0, 0.0, 512.0]}}
+    text = ms.layout_text({"layout": layout})
+    assert "\n" not in text
+    assert json.loads(text) == layout
+    assert ms.layout_text({}) == "null"
+    line = f"image-light {ms.LAYOUT_LABEL} {text}"
+    assert re.fullmatch(r"(?P<name>[\w-]+) layout: (?P<json>.*)", line) is not None
 
 
 def test_the_displayed_paths_never_name_the_user(

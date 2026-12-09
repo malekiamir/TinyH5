@@ -183,9 +183,9 @@ no tag has been cut and CI has not run yet (the repository has no remote).
   app's disk image measured 41,032,407, 41,033,362 and 41,057,663 bytes in the three builds).
   The start-up and self-test medians above are those of 2026-11-29, measured on an app of the
   same size; `docs/PERFORMANCE.md` dates each part's run.
-- Tests: **1,169 tests in Milestone 6's new test files**, 654 for its code (the workflows 111;
-  the ship tools, packaging files, runtime hook and icon script 371; the desktop integration 37;
-  the measurement and screenshot scripts 50; the self-test 11; the version, About,
+- Tests: **1,172 tests in Milestone 6's new test files**, 657 for its code (the workflows 111;
+  the ship tools, packaging files, runtime hook and icon script 372; the desktop integration 37;
+  the measurement and screenshot scripts 52; the self-test 11; the version, About,
   outside-program opener and app icon 44; the documentation checks 27; and 3 that run against a
   built bundle named in `TINYH5_BUNDLE`) and 515 in the cross-test files of the four integration
   checks (197, 193, 21 and 104), besides additions to the tests of the runtime, the command line,

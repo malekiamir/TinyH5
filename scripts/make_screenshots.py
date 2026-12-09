@@ -13,7 +13,8 @@ self-test build it, each 1280 × 800 at device pixel ratio 1:
 * ``plot-dark``: dark theme; ``huge_sparse.h5 /series_1e9`` plotted and settled (the exact
   plot, painted), the Inspector hidden so the plot is wide enough for its row-axis labels;
 * ``image-light``: light theme; ``zoo.h5 /images/gray`` on the Image tab, Viridis with the
-  colour bar;
+  colour bar (the canvas built, fitted and painted with every axis sized for the labels it
+  shows, :func:`forget_axis_text_space`);
 * ``search-dark``: dark theme; ``wide_group.h5`` searched for ``c00`` with the Search Results
   pane shown.
 
@@ -24,7 +25,9 @@ settings, no recent files, its own plot cache, its log; the user's are never rea
 ``MallocLargeCache=0`` on macOS. The child drives the window through its public APIs
 (``opener()``, ``navigation()``, ``registry.action(...)``, the panels' controllers), waits until
 every view involved has settled, the I/O thread is idle, no task runs and the event loop has
-been quiet for :data:`QUIET_MS`, then saves the window's ``grab()``.
+been quiet for :data:`QUIET_MS` (the image shot: its layout signature unchanged too,
+``_Driver.layout_signature``), then saves the window's ``grab()``. Each shot's "wrote" line is
+followed by its layout signature (:data:`LAYOUT_LABEL`).
 
 No native window opens unless ``--native`` asks for one (contract rule 89): it then captures the
 platform's own window (cocoa, windows, xcb) at the screen's device pixel ratio, for comparison
@@ -133,6 +136,9 @@ STEP_TIMEOUT_S: Final = 60.0
 POLL_MS: Final = 10
 #: The event loop runs this long with every condition still true before the grab (ms).
 QUIET_MS: Final = 600
+#: After each "wrote" line, "<shot> layout: <JSON>" gives the shot's layout signature
+#: (``_Driver.layout_signature``) for comparing two runs' shots.
+LAYOUT_LABEL: Final = "layout:"
 
 #: Qt variables a shot runs without: scaling, fonts and platform themes of the caller's desktop
 #: would change the pixels (``QT_SCALE_FACTOR`` is set to 1 instead).
@@ -686,6 +692,12 @@ def _describe(shot: Shot, data: bytes, result: Mapping[str, Any]) -> str:
     )
 
 
+def layout_text(result: Mapping[str, Any]) -> str:
+    """The shot's layout signature as one line of JSON (``null`` when the child recorded
+    none)."""
+    return json.dumps(result.get("layout"), sort_keys=True, separators=(",", ":"))
+
+
 def _prepare_fixtures(fixtures: Path, shots: Sequence[Shot]) -> None:
     """The ci fixtures ``shots`` need, generated in ``fixtures`` when missing; ``ShotError``
     when one cannot be used or made."""
@@ -755,6 +767,7 @@ def parent_main(args: argparse.Namespace, shots: Sequence[Shot]) -> int:
             target = out / (shot.native_name() if native else shot.file_name)
             _write_atomically(target, data)
             print(f"wrote {_display(target)}: {_describe(shot, data, result)}", flush=True)
+            print(f"{shot.name} {LAYOUT_LABEL} {layout_text(result)}", flush=True)
     except (OSError, ValueError, KeyError) as exc:
         failures.append(f"cannot make the screenshots: {exc!r}")
     finally:
@@ -780,6 +793,52 @@ def _display(path: Path) -> str:
 # =============================================================================================
 # the child: one shot of the real window (Qt)
 # =============================================================================================
+class Steady:
+    """A condition that holds while ``signature()`` equals its value at the previous call
+    (the first call compares with the value at construction): a change makes one call False,
+    so :meth:`_Driver.quiet` starts its quiet period again."""
+
+    def __init__(self, signature: Callable[[], object]) -> None:
+        self._signature = signature
+        self._last: object = signature()
+
+    def __call__(self) -> bool:
+        now = self._signature()
+        same = bool(now == self._last)
+        self._last = now
+        return same
+
+
+def canvas_axes(canvas: Any) -> list[Any]:
+    """The image canvas' visible pyqtgraph axes (the plot's and the colour bar's), by
+    orientation."""
+    import pyqtgraph as pg  # the canvas exists: pyqtgraph is imported
+
+    axes = [
+        item
+        for item in canvas.scene().items()
+        if isinstance(item, pg.AxisItem) and item.isVisible()
+    ]
+    return sorted(axes, key=lambda axis: str(axis.orientation))
+
+
+def forget_axis_text_space(canvas: Any) -> None:
+    """Size every visible axis of the image canvas for the labels it shows now, at its next
+    paint. pyqtgraph's ``AxisItem._updateMaxTextSize`` widens a vertical axis for a wider tick
+    label at once but narrows it only when its labels get more than 10 px narrower (a
+    horizontal axis's height likewise), so an axis remembers the labels of every view it has
+    painted: a passing view with wider labels (on a slower run) left it up to 10 px wider and
+    the image smaller. With no text space remembered, the next paint sizes it from its labels
+    alone."""
+    for axis in canvas_axes(canvas):
+        if axis.orientation in ("left", "right"):
+            axis.textWidth = 0
+        else:
+            axis.textHeight = 0
+        axis.picture = None  # the cached drawing skips the measurement
+        axis.update()
+
+
 class _Driver:
     """Drives the window of one shot on the UI thread: :meth:`wait` runs the event loop until a
     condition holds (a local ``QEventLoop`` polled by a ``QTimer``, both children of the
@@ -877,6 +936,45 @@ class _Driver:
             and len(self.services.tasks) == 0
             and self.services.worker.state == "ready"
         )
+
+    def layout_signature(self) -> dict[str, Any]:
+        """What the window's layout and the image's view are now (each shot's result records
+        it, the run prints it; the image shot's quiet period starts again whenever it
+        changes): every visible splitter's sizes and, on the Image tab, its canvas' view rect,
+        device target, view box geometry, axis sizes, colour bar and levels (None before the
+        canvas is built)."""
+        from PySide6.QtWidgets import QSplitter
+
+        window = self.window
+        out: dict[str, Any] = {
+            "splitters": [
+                [int(n) for n in splitter.sizes()]
+                for splitter in window.findChildren(QSplitter)
+                if splitter.isVisible()
+            ]
+        }
+        if window.center().page() != "image":
+            return out
+        panel = window.image_panel()
+        canvas = panel.canvas()
+        if canvas is None:
+            out["image"] = None
+            return out
+        rect = canvas.view_rect()
+        box = canvas.getPlotItem().getViewBox().geometry()
+        levels = panel.controller.levels
+        out["image"] = {
+            "view": [round(float(v), 3) for v in (rect.r0, rect.r1, rect.c0, rect.c1)],
+            "target": [int(n) for n in canvas.device_target()],
+            "box": [round(float(v), 2) for v in (box.x(), box.y(), box.width(), box.height())],
+            "axes": [
+                [str(axis.orientation), round(float(axis.width()), 2), round(axis.height(), 2)]
+                for axis in canvas_axes(canvas)
+            ],
+            "colorbar": [bool(canvas.colorbar_visible()), *canvas.colorbar_texts()],
+            "levels": None if levels is None else [str(levels.lo), str(levels.hi)],
+        }
+        return out
 
     # ------------------------------------------------------------------ steps
     def start(self, theme: Theme, *, native: bool) -> None:
@@ -1061,6 +1159,7 @@ class _Driver:
                 raise ShotError(f"the image of {IMAGE_OBJECT} is {phase}")
             return bool(
                 phase == "ready"
+                and panel.canvas() is not None  # pyqtgraph is ready and the canvas draws
                 and not controller.mapping_pending()
                 and LOADING_SUFFIX not in controller.status_text()
             )
@@ -1079,7 +1178,26 @@ class _Driver:
                 settled() and controller.colormap == "viridis" and controller.colorbar is True
             )
 
-        self.quiet(styled, f"the Viridis image of {IMAGE_OBJECT} with its colour bar")
+        what = f"the Viridis image of {IMAGE_OBJECT} with its colour bar"
+        self.wait(styled, what)
+        canvas = panel.canvas()
+        if canvas is None:  # settled() needs it; for type checkers
+            raise ShotError(f"the image of {IMAGE_OBJECT} has no canvas")
+        forget_axis_text_space(canvas)
+        canvas.fit()
+        since = time.perf_counter_ns()
+
+        def painted() -> bool:  # the axes measured the labels they show now
+            return any(
+                part == "image" and start >= since
+                for part, start, _ms in panel.paint_trace.entries()
+            )
+
+        canvas.viewport().update()
+        with contextlib.suppress(ShotError):  # a window no screen shows gets no paint event
+            self.wait(painted, "a painted image frame", timeout_s=5.0)
+        steady = Steady(self.layout_signature)
+        self.quiet(lambda: styled() and steady(), what)
 
     def search_dark(self, fixtures: Path) -> None:
         fid = self.open(fixtures / "wide_group.h5")
@@ -1276,6 +1394,7 @@ def _child_shot(
     driver.start(shot.theme, native=bool(args.native))
     scenario: Callable[[Path], None] = getattr(driver, shot.name.replace("-", "_"))
     scenario(Path(args.fixtures))
+    result["layout"] = driver.layout_signature()
     image = driver.grab()
     result["device_pixel_ratio"] = float(driver.window.devicePixelRatioF())
     result["width"], result["height"] = int(image.width()), int(image.height())
