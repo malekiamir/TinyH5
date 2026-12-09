@@ -397,14 +397,25 @@ jobs:
         run: uv run --no-sync python scripts/make_fixtures.py --ci --only zoo --out "$RUNNER_TEMP/fixtures"
 
       # Inno Setup 6.7.1 is preinstalled on windows-2025 [GA2]; the installer script needs 6.3 or
-      # later (rule 85). The version goes into the bundle report through INNO_VERSION.
+      # later (rule 85). The version goes into the bundle report through INNO_VERSION. The
+      # compiler itself is checked, never a launcher: Chocolatey puts a shim of ISCC.exe on PATH
+      # (C:\ProgramData\Chocolatey\bin) whose file version is 0.0.0. Its folder then goes first
+      # on PATH, so the build (which looks ISCC.exe up on PATH) runs the compiler checked here.
       - name: Check Inno Setup
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $default = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-          $command = Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          $iscc =if ($command) { $command.Source } elseif (Test-Path -LiteralPath $default) { $default } else { $null }
+          function Find-Compiler {
+            $paths = @(Get-Command ISCC.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source }) + $default
+            foreach ($path in $paths) {
+              if ((Test-Path -LiteralPath $path) -and (Get-Item -LiteralPath $path).VersionInfo.FileMajorPart -gt 0) {
+                return $path
+              }
+            }
+            return $null
+          }
+          $iscc = Find-Compiler
           if (-not $iscc) {
             Write-Output 'ISCC.exe is missing: installing Inno Setup 6.7.1 with Chocolatey.'
             choco install innosetup --version 6.7.1 -y --no-progress
@@ -412,12 +423,13 @@ jobs:
               Write-Output "::error::choco install innosetup failed with exit code $LASTEXITCODE."
               exit 1
             }
-            $iscc = $default
+            $iscc = Find-Compiler
           }
-          if (-not (Test-Path -LiteralPath $iscc)) {
-            Write-Output "::error::Inno Setup's ISCC.exe was not found at $iscc."
+          if (-not $iscc) {
+            Write-Output "::error::Inno Setup's ISCC.exe (with a file version) was found neither on PATH nor at $default."
             exit 1
           }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $iscc) -Encoding utf8
           $info = (Get-Item -LiteralPath $iscc).VersionInfo
           $version = [version]::new($info.FileMajorPart, $info.FileMinorPart, $info.FileBuildPart)
           if ($version -lt [version]'6.3.0') {

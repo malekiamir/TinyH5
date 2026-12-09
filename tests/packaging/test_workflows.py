@@ -1679,7 +1679,11 @@ def test_inno_setup_check(release: dict[str, Any]) -> None:
     body = check["run"]
     assert "choco install innosetup --version 6.7.1 -y --no-progress" in body
     assert "C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe" in body
-    assert "Get-Command ISCC.exe" in body
+    assert "Get-Command ISCC.exe -All" in body
+    # the compiler, never Chocolatey's shim on PATH (file version 0.0.0; release run 1)
+    assert "VersionInfo.FileMajorPart -gt 0" in body
+    # the build looks ISCC.exe up on PATH: the compiler checked comes first
+    assert "Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $iscc)" in body
     assert "[version]'6.3.0'" in body
     assert '"INNO_VERSION=$version"' in body
     assert "$env:GITHUB_ENV" in body
