@@ -3315,6 +3315,41 @@ def test_export_data_on_a_million_column_grid_under_the_5_ms_watchdog(
     dialog.close()
 
 
+def test_the_image_menu_follows_a_canvas_built_after_the_image_was_ready(
+    qtbot: QtBot,
+    make_main_window: Callable[..., MainWindow],
+    ci_fixture_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Image menu needs the image's canvas, which the panel builds on ``PlotRuntime.ready``:
+    an image ready before pyqtgraph was kept the menu disabled until something else refreshed
+    it (a screenshot run whose pyqtgraph import came 600 ms late waited 60 s for Viridis)."""
+    from tests.ui.conftest import ImageWindow
+    from tinyh5.ui.plot.runtime import PlotRuntime
+
+    monkeypatch.setattr(PlotRuntime, "start", lambda _self: None)  # pyqtgraph later, by hand
+    w = make_main_window(plot_ready=False)
+    runtime = w.plot_runtime()
+    iw = ImageWindow(qtbot, w, ci_fixture_path)
+    zoo = iw.open("zoo.h5")
+    iw.go(zoo, "/images/large")
+    iw.wait_image_offered()
+    trigger(w, "view.center_image")
+    c = iw.image
+    qtbot.waitUntil(lambda: c.phase == "ready", timeout=WAIT_MS)
+    # The worker's start refreshes every action: let it pass first, or it would hide the bug.
+    qtbot.waitUntil(w.services.browse.worker_available, timeout=WAIT_MS)
+    assert not runtime.is_ready
+    before = iw.canvas  # a local: mypy would keep ``iw.canvas`` narrowed past ensure_ready()
+    assert before is None
+    magma = w.registry.action("image.cmap_magma")
+    qtbot.wait(50)  # the actions' coalesced update has run
+    assert not magma.isEnabled()
+    runtime.ensure_ready()
+    assert iw.canvas is not None
+    qtbot.waitUntil(magma.isEnabled, timeout=WAIT_MS)
+
+
 def test_the_image_menu_acts_on_the_shown_image_and_follows_it(
     image_window: Any, tmp_path: Path
 ) -> None:

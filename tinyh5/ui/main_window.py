@@ -1800,6 +1800,10 @@ class MainWindow(QMainWindow):
         for signal in (c.phaseChanged, c.chartChanged, c.noticeRaised):
             signal.connect(self._sync_tab_order_soon)
         self._plot_runtime.ready.connect(self._sync_tab_order_soon)
+        # The Image menu needs the image's canvas, which the panel builds on ready: an image
+        # ready before pyqtgraph was would otherwise keep the menu disabled (coalesced: the
+        # panel's own slot has run when the update does).
+        self._plot_runtime.ready.connect(self._update_actions_soon)
         plots = self._services.plot
         plots.cacheInfo.connect(self._on_cache_info)
         plots.failed.connect(self._on_plot_failed)
