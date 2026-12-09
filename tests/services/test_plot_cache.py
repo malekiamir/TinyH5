@@ -176,9 +176,11 @@ def test_constants_are_the_contracts() -> None:
     assert pc.CACHE_MIN_SCAN_S == 1.0
     assert pc.TEMP_MAX_AGE_S == 3_600.0
     assert pc.TEMP_LIVE_S == 60.0
+    assert pc.IN_USE_PAUSES_S == (0.001, 0.004, 0.016)
+    assert pc._WINDOWS is (sys.platform == "win32")
     assert set(pc.__all__) >= {
         "CACHE_SUBDIR", "CACHE_CAP_DEFAULT", "CACHE_MIN_FREE_BYTES", "CACHE_MIN_SCAN_S",
-        "TEMP_MAX_AGE_S", "TEMP_LIVE_S", "CacheKey", "PlotCache",
+        "TEMP_MAX_AGE_S", "TEMP_LIVE_S", "IN_USE_PAUSES_S", "CacheKey", "PlotCache",
     }  # fmt: skip
 
 
@@ -717,6 +719,245 @@ def test_a_file_that_cannot_be_deleted_is_skipped(
     assert len(_warnings(caplog)) == 2
 
 
+# ------------------------------------------------------------------------ Windows: files in use
+#: Windows' words for the ``OSError.winerror`` codes of a file that another process holds.
+WIN_TEXT: Final = {
+    5: "Access is denied",
+    32: "The process cannot access the file because it is being used by another process",
+}
+#: The DEBUG record of a file a delete kept because it is in use (Windows).
+IN_USE_LOG: Final = "plot cache: %s is in use; it is kept (%s)"
+#: Whether this test runs on Windows (a value, so every platform type-checks both branches).
+ON_WINDOWS: Final = os.name == "nt"
+
+
+class WinError(PermissionError):
+    """Windows' ``PermissionError`` on any system: ``winerror`` 5 (access denied: the file is
+    being deleted by another process, "delete pending", or is the open target of a rename) or
+    32 (a sharing violation: the file is open in another process)."""
+
+    def __init__(self, winerror: int, path: object) -> None:
+        super().__init__(errno.EACCES, WIN_TEXT[winerror], str(path))
+        self.winerror = winerror
+
+
+@pytest.fixture
+def windows(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """The Windows rules of files in use, on any system; the pauses taken (none is slept)."""
+    pauses: list[float] = []
+    monkeypatch.setattr(pc, "_WINDOWS", True)
+    monkeypatch.setattr(pc, "_sleep", pauses.append)
+    return pauses
+
+
+def _debug(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == LOGGER and r.levelno == logging.DEBUG]
+
+
+def test_windows_a_file_open_in_another_process_is_kept_quietly(
+    cache: PlotCache,
+    windows: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Windows: a file a reader holds (the I/O thread keeps up to 8 open while the worker
+    evicts; another instance) cannot be deleted: a sharing violation (32). The delete is
+    retried after each pause, then the file is kept at DEBUG, never a WARNING; eviction deletes
+    the next file instead, so the others fit the cap, and a later pass evicts it."""
+    entries = [_entry(cache, _column_key(c), PAGE, mtime=NOW - 10 + c) for c in range(4)]
+    real_unlink = os.unlink
+    tries: list[str] = []
+
+    def held(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == entries[0]:
+            tries.append(os.fspath(path))
+            raise WinError(32, path)
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", held)
+    cache.cap = 2 * PAGE
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert cache.evict() == 2 * PAGE
+        assert [p.exists() for p in entries] == [True, False, False, True]
+        assert len(tries) == 1 + len(pc.IN_USE_PAUSES_S)
+        assert windows == list(pc.IN_USE_PAUSES_S)
+        assert cache.clear() == PAGE  # entries[3]; entries[0] is still open
+    assert [p.exists() for p in entries] == [True, False, False, False]
+    assert _warnings(caplog) == []
+    kept = _debug(caplog)
+    assert [(r.msg, r.args[0] if isinstance(r.args, tuple) else None) for r in kept] == [
+        (IN_USE_LOG, str(entries[0]))
+    ] * 2
+    monkeypatch.setattr(os, "unlink", real_unlink)  # the reader closed it
+    cache.cap = 0
+    assert cache.evict() == PAGE
+    assert _names(cache.root) == set()
+
+
+def test_windows_codes_mean_nothing_on_other_systems(
+    cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Without the Windows rules a failed delete is never retried and always a WARNING."""
+    pauses: list[float] = []
+    monkeypatch.setattr(pc, "_WINDOWS", False)
+    monkeypatch.setattr(pc, "_sleep", pauses.append)
+    entry = _entry(cache, BASE, mtime=NOW)
+
+    def held(path: Any, *args: Any, **kwargs: Any) -> None:
+        raise WinError(32, path)
+
+    monkeypatch.setattr(os, "unlink", held)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert cache.clear() == 0
+    assert entry.exists()
+    assert pauses == []
+    assert len(_warnings(caplog)) == 1
+    assert _debug(caplog) == []
+
+
+def test_windows_a_file_another_process_is_deleting_is_gone_after_a_pause(
+    cache: PlotCache,
+    windows: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Windows: while another process deletes a file ("delete pending": two evictions pick the
+    same oldest file) this delete is denied (5). After a pause the file is gone: another
+    instance removed it, so it is not freed by this call, it no longer counts against the cap,
+    and nothing is logged."""
+    entries = [_entry(cache, _column_key(c), PAGE, mtime=NOW - 10 + c) for c in range(4)]
+    real_unlink = os.unlink
+
+    def pending(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) == entries[0] and not windows:  # the other process is still at it
+            raise WinError(5, path)
+        real_unlink(path, *args, **kwargs)
+
+    def other_process_finishes(seconds: float) -> None:
+        windows.append(seconds)
+        real_unlink(entries[0])
+
+    monkeypatch.setattr(os, "unlink", pending)
+    monkeypatch.setattr(pc, "_sleep", other_process_finishes)
+    cache.cap = 2 * PAGE
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert cache.evict() == PAGE  # entries[1]; entries[0] went meanwhile
+    assert [p.exists() for p in entries] == [False, False, True, True]
+    assert windows == [pc.IN_USE_PAUSES_S[0]]
+    assert _warnings(caplog) == []
+    assert _debug(caplog) == []
+
+
+def test_windows_permission_problems_stay_warnings(
+    cache: PlotCache,
+    windows: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Windows: a read-only file (denied at once: never retried) and an access denial that
+    outlasts every pause (an access list) are WARNINGs; eviction deletes the next files."""
+    entries = [_entry(cache, _column_key(c), PAGE, mtime=NOW - 10 + c) for c in range(4)]
+    real_unlink = os.unlink
+
+    def denied(path: Any, *args: Any, **kwargs: Any) -> None:
+        if Path(path) in entries[:2]:
+            raise WinError(5, path)
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", denied)
+    entries[0].chmod(0o444)  # Windows: the read-only attribute
+    try:
+        cache.cap = 2 * PAGE
+        with caplog.at_level(logging.DEBUG, logger=LOGGER):
+            assert cache.evict() == 2 * PAGE
+        assert [p.exists() for p in entries] == [True, True, False, False]
+        assert windows == list(pc.IN_USE_PAUSES_S)  # entries[1] only
+        warned = _warnings(caplog)
+        assert len(warned) == 2
+        assert all(w.startswith("plot cache: cannot delete ") for w in warned)
+        assert _debug(caplog) == []
+    finally:
+        entries[0].chmod(0o644)
+
+
+def test_windows_commit_waits_for_a_target_in_use(
+    cache: PlotCache,
+    windows: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Windows: a rename onto the file of the same key while another process reads or deletes
+    it is denied (5). It is retried: once the target is free the commit goes through; a target
+    still open after every pause is kept at DEBUG (it has the same content) and the temporary
+    removed."""
+    existing = _entry(cache, BASE, 3 * PAGE, mtime=NOW - 30)
+    tmp = _temp(cache, BASE, os.getpid(), PAGE, age_s=0)
+    real_replace = os.replace
+    denials = [1]
+
+    def held(src: Any, dst: Any) -> None:
+        if denials[0] > 0:
+            denials[0] -= 1
+            raise WinError(5, src)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", held)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert cache.commit(tmp, BASE) == existing
+    assert existing.read_bytes() == b"\x02" * PAGE  # the new file
+    assert not tmp.exists()
+    assert windows == [pc.IN_USE_PAUSES_S[0]]
+    assert _warnings(caplog) == []
+    assert _debug(caplog) == []
+
+    windows.clear()
+    tmp = _temp(cache, BASE, os.getpid(), PAGE, age_s=0)
+    tmp.write_bytes(b"\x03" * PAGE)
+    denials[0] = 1 + len(pc.IN_USE_PAUSES_S)
+    with caplog.at_level(logging.DEBUG, logger=LOGGER):
+        assert cache.commit(tmp, BASE) == existing
+    assert existing.read_bytes() == b"\x02" * PAGE  # kept
+    assert not tmp.exists()
+    assert windows == list(pc.IN_USE_PAUSES_S)
+    assert _warnings(caplog) == []
+    assert [r.getMessage().split(" (")[0] for r in _debug(caplog)] == [
+        f"plot cache: kept the existing {existing}, in use"
+    ]
+
+
+def test_windows_lookup_of_a_file_being_deleted_is_a_miss(
+    cache: PlotCache,
+    windows: list[float],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Windows: touching a file another process is deleting is denied (5), and so is every open
+    of it: a miss, nothing logged. A file that opens is a hit whose touch failed (an access list
+    without the right to write attributes), logged as on a read-only volume. A lookup never
+    waits."""
+    path = _entry(cache, BASE, mtime=1_000_000.0)
+    real_open = os.open
+
+    def denied(target: Any, *args: Any, **kwargs: Any) -> None:
+        raise WinError(5, target)
+
+    def pending(target: Any, *args: Any, **kwargs: Any) -> int:
+        if Path(target) == path:
+            raise WinError(5, target)
+        return real_open(target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "utime", denied)
+    monkeypatch.setattr(os, "open", pending)
+    with caplog.at_level(logging.WARNING, logger=LOGGER):
+        assert cache.lookup(BASE) is None
+        assert _warnings(caplog) == []
+        monkeypatch.setattr(os, "open", real_open)
+        assert cache.lookup(BASE) == path
+    assert len(_warnings(caplog)) == 1
+    assert windows == []
+    assert path.stat().st_mtime == 1_000_000.0
+
+
 def test_an_unreadable_folder_is_an_empty_cache(
     cache: PlotCache, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1078,7 +1319,7 @@ RACE_OPS: Final = 300
 RACE_SEEDS: Final = (1, 2, 3)
 RACE_COUNTS: Final = (
     "errors", "invalid", "warnings", "writes", "commits", "failed_commits", "refused",
-    "reads", "misses", "vanished", "other_ops",
+    "reads", "misses", "vanished", "in_use", "kept_in_use", "other_ops",
 )  # fmt: skip
 RACE_CHILD: Final = (
     "import json, sys\n"
@@ -1143,6 +1384,31 @@ class _Warnings(logging.Handler):
         self.records.append(record.getMessage())
 
 
+class _KeptInUse(logging.Handler):
+    """The names of the files a delete kept because they were in use (Windows, DEBUG)."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.DEBUG)
+        self.names: set[str] = set()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if record.msg == IN_USE_LOG and isinstance(record.args, tuple):
+            self.names.add(Path(str(record.args[0])).name)
+
+
+def _opened_in_use(exc: pf.CacheFileError) -> bool:
+    """Windows: opening the file failed because another process was deleting it (a sharing
+    violation with its delete, 32, or "delete pending", 5) or renaming onto it: not an invalid
+    file, a read that found the file in use (``PyramidReader`` opens without
+    ``FILE_SHARE_DELETE``)."""
+    cause = exc.__cause__
+    return (
+        ON_WINDOWS
+        and isinstance(cause, PermissionError)
+        and getattr(cause, "winerror", None) in WIN_TEXT
+    )
+
+
 def _race_write(cache: PlotCache, k: int, rng: random.Random, counts: dict[str, int]) -> None:
     key = race_key(k)
     values = race_values(k)
@@ -1185,6 +1451,9 @@ def _race_read(cache: PlotCache, k: int, counts: dict[str, int]) -> None:
         counts["vanished"] += 1
         return
     except pf.CacheFileError as exc:
+        if _opened_in_use(exc):
+            counts["in_use"] += 1
+            return
         counts["invalid"] += 1
         sys.stderr.write(f"invalid file {path}: {exc.detail}\n")
         return
@@ -1196,14 +1465,19 @@ def _race_read(cache: PlotCache, k: int, counts: dict[str, int]) -> None:
     counts["reads"] += 1
 
 
-def race(root: str, seed: int, ops: int = RACE_OPS) -> dict[str, int]:
+def race(root: str, seed: int, ops: int = RACE_OPS) -> dict[str, Any]:
     """One racing process (run in a spawned child): ``ops`` random operations on the 32 keys,
     about 45 % writes (write, finish, commit), 45 % lookups that read and check the file, and
-    sizes, evictions, age cleanups and clears; every unexpected exception is an error."""
+    sizes, evictions, age cleanups and clears; every unexpected exception is an error. The
+    counts of :data:`RACE_COUNTS` and ``"kept"``, the names of the files a delete kept because
+    they were in use (Windows)."""
     rng = random.Random(seed)
     cache = PlotCache(Path(root), RACE_CAP, min_free=0)
     handler = _Warnings()
+    kept = _KeptInUse()
     logging.getLogger("tinyh5").addHandler(handler)
+    logging.getLogger(LOGGER).addHandler(kept)
+    logging.getLogger(LOGGER).setLevel(logging.DEBUG)
     counts = dict.fromkeys(RACE_COUNTS, 0)
     for _ in range(ops):
         k = rng.randrange(RACE_COLUMNS * RACE_VERSIONS)
@@ -1227,14 +1501,19 @@ def race(root: str, seed: int, ops: int = RACE_OPS) -> dict[str, int]:
             counts["errors"] += 1
             traceback.print_exc()
     counts["warnings"] = len(handler.records)
+    counts["kept_in_use"] = len(kept.names)
     for message in handler.records:
         sys.stderr.write(f"warning: {message}\n")
-    return counts
+    return {**counts, "kept": sorted(kept.names)}
 
 
 def test_three_processes_racing_on_32_keys_leave_only_valid_files(tmp_path: Path) -> None:
     """[SC20] 3 spawned processes x 300 random operations on 32 keys with a 1.25 MiB cap:
-    0 errors, 0 invalid files, 0 temporaries left, and the cache within its cap."""
+    0 errors, 0 invalid files, 0 warnings, 0 temporaries left, at most one version of a column
+    and the cache within its cap. Windows (by design, see ``plot_cache``): a file open in
+    another process cannot be deleted, so a read may find its file in use and an older version
+    a delete kept in use may stay; only the files the children reported kept may be such extra
+    versions."""
     root = tmp_path / pc.CACHE_SUBDIR
     root.mkdir()
     started = time.perf_counter()
@@ -1249,7 +1528,7 @@ def test_three_processes_racing_on_32_keys_leave_only_valid_files(tmp_path: Path
         )
         for seed in RACE_SEEDS
     ]
-    results: list[dict[str, int]] = []
+    results: list[dict[str, Any]] = []
     for child in children:
         out, err = child.communicate(timeout=180)
         assert child.returncode == 0, err
@@ -1273,8 +1552,15 @@ def test_three_processes_racing_on_32_keys_leave_only_valid_files(tmp_path: Path
         with pf.PyramidReader(str(root / name)) as reader:
             assert race_problem(reader, by_name[name]) is None
         total += (root / name).stat().st_size
-    prefixes = [name[:16] for name in names]
-    assert len(prefixes) == len(set(prefixes))  # at most one version of a column
+    kept = {name for counts in results for name in counts["kept"]}
+    if sys.platform != "win32":
+        assert not kept
+        assert sum(counts["in_use"] for counts in results) == 0
+    versions: dict[str, set[str]] = {}
+    for name in names:
+        versions.setdefault(name[:16], set()).add(name)
+    for column in versions.values():  # at most one version of a column, but those kept in use
+        assert len(column - kept) <= 1, (column, kept)
     assert total <= RACE_CAP
     assert PlotCache(root, RACE_CAP, min_free=0).size() == (total, len(names))
     sys.stdout.write(f"\nrace: {elapsed:.2f} s, {len(names)} files left, {results}\n")

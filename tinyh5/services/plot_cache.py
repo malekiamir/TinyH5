@@ -17,8 +17,19 @@ column), so every version of one column shares it, and the second part hashes th
   temporary of a worker that crashed or was ended.
 * **No index and no lock across processes**: every method works on the folder as it finds it,
   and files that another TinyH5 instance removes or replaces meanwhile are skipped (3 processes
-  x 300 random operations: 0 errors, 0 invalid files [SC20]). ``PermissionError`` (Windows: a
-  file open in another instance) skips that file.
+  x 300 random operations: 0 errors, 0 invalid files [SC20]).
+* **Windows: files in use** (:func:`_in_use`). A file another process holds cannot be deleted
+  or replaced there: ``ERROR_SHARING_VIOLATION`` (32) while it is open (a reader, which opens
+  without ``FILE_SHARE_DELETE``: the I/O thread keeps up to 8 open while the worker evicts),
+  ``ERROR_ACCESS_DENIED`` (5) while another process deletes it ("delete pending") or when it is
+  the open target of a rename. That is a race of a shared cache, not a fault: the delete or
+  rename is retried after :data:`IN_USE_PAUSES_S` (a racing delete ends within microseconds, a
+  racing read within milliseconds); a file still open after them is kept and logged at DEBUG,
+  and eviction deletes the next file instead (a later pass evicts it). A read-only file and an
+  access denial that outlasts the pauses (an ACL) stay WARNINGs. Readers are not opened with
+  ``FILE_SHARE_DELETE``: deletes of racing processes would still meet "delete pending", and
+  on volumes without POSIX delete semantics (FAT, network shares) a deleted file in use would
+  linger under its name, failing every lookup, commit and open of it until the reader closes.
 * **Failures never fail a plot**: except :meth:`PlotCache.temp_path` (the caller aborts its
   writer), no method raises ``OSError``; failures are logged at WARNING and reported as
   ``None`` / ``False`` / ``0``.
@@ -56,7 +67,7 @@ import secrets
 import shutil
 import stat
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
@@ -80,6 +91,7 @@ __all__ = [
     "CACHE_MIN_SCAN_S",
     "CACHE_SUBDIR",
     "ENTRY_SUFFIX",
+    "IN_USE_PAUSES_S",
     "TEMP_LIVE_S",
     "TEMP_MAX_AGE_S",
     "WRITE_TEST_PREFIX",
@@ -109,6 +121,15 @@ _TEMP_RE: Final = re.compile(r"[0-9a-f]{16}-[0-9a-f]{24}\.pyr\.tmp\.([0-9]+)\.[0
 _KEY_FIELDS: Final = ("path", "size", "mtime_ns", "dataset", "column", "dtype", "shape")
 #: The probe file :func:`check_cache_dir` writes and deletes (``<prefix><pid>``).
 WRITE_TEST_PREFIX: Final = ".tinyh5-write-test-"
+
+#: Windows: the pauses before each retry of a delete or rename that found its file in use by
+#: another process (:func:`_in_use`); 21 ms in all.
+IN_USE_PAUSES_S: Final = (0.001, 0.004, 0.016)
+#: Windows error codes (``OSError.winerror``) of a file another process holds.
+_ERROR_ACCESS_DENIED: Final = 5
+_ERROR_SHARING_VIOLATION: Final = 32
+#: Whether the Windows rules of files in use apply (tests set it to run them on any system).
+_WINDOWS: bool = os.name == "nt"
 
 
 def _digest(parts: list[object]) -> str:
@@ -249,6 +270,65 @@ def _is_file(path: Path) -> bool:
         return False
 
 
+#: The pause between retries of a file in use (tests replace it).
+_sleep: Callable[[float], None] = time.sleep
+
+
+def _winerror(exc: BaseException) -> int | None:
+    """``exc.winerror`` (Windows), else ``None``."""
+    code = getattr(exc, "winerror", None)
+    return code if isinstance(code, int) else None
+
+
+def _in_use(exc: OSError, path: str | os.PathLike[str]) -> bool:
+    """Whether ``exc`` may say that another process holds ``path`` (Windows only): a sharing
+    violation, or an access denial of a file that is not read-only (a read-only file is a real
+    permission problem; a file that vanished meanwhile was being deleted)."""
+    if not _WINDOWS:
+        return False
+    code = _winerror(exc)
+    if code == _ERROR_SHARING_VIOLATION:
+        return True
+    if code != _ERROR_ACCESS_DENIED:
+        return False
+    try:
+        mode = os.stat(path).st_mode
+    except OSError:
+        return True
+    return bool(mode & stat.S_IWRITE)
+
+
+def _patiently(op: Callable[[], object], path: str | os.PathLike[str]) -> None:
+    """Runs ``op``, a delete or rename of ``path``; while it fails because another process
+    holds ``path`` (:func:`_in_use`), runs it again after each pause of
+    :data:`IN_USE_PAUSES_S`. Raises the last error."""
+    for pause in IN_USE_PAUSES_S:
+        try:
+            op()
+        except OSError as exc:
+            if not _in_use(exc, path):
+                raise
+        else:
+            return
+        _sleep(pause)
+    op()
+
+
+def _cannot_open(exc: OSError, path: Path) -> bool:
+    """Windows: whether the access denial ``exc`` of touching ``path`` means the file cannot be
+    used: another process is deleting it ("delete pending": every open fails then) or it
+    cannot be read. A file that opens is a hit whose touch failed (no right to write its
+    attributes)."""
+    if not _WINDOWS or _winerror(exc) != _ERROR_ACCESS_DENIED:
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    except OSError:
+        return True
+    os.close(fd)
+    return False
+
+
 class PlotCache:
     """Any thread; every method tolerates files that vanish (another instance) and, except
     temp_path, never raises OSError: failures are logged at WARNING and reported as
@@ -273,14 +353,15 @@ class PlotCache:
 
     def lookup(self, key: CacheKey) -> Path | None:
         """The committed file of ``key``, touched (LRU), or ``None``. On a volume where the
-        touch fails (read-only), an existing file is still a hit."""
+        touch fails (read-only), an existing file is still a hit; on Windows a file another
+        process is deleting (the touch is denied and it cannot be opened) is a miss."""
         path = self.root / key.name()
         try:
             os.utime(path)
         except (FileNotFoundError, NotADirectoryError):
             return None
         except OSError as exc:
-            if not _is_file(path):
+            if not _is_file(path) or _cannot_open(exc, path):
                 return None
             log.warning("plot cache: cannot mark %s as used (%s)", path, exc)
             return path
@@ -321,13 +402,15 @@ class PlotCache:
         (``os.replace``), deletes the other versions of the column (same prefix), then evicts
         the oldest files beyond the cap (never this one). ``None`` when the rename failed: the
         temporary vanished (another instance's ``clear``) or another ``OSError``, logged at
-        WARNING, the temporary removed. A ``PermissionError`` (Windows: the target is open in
-        another instance) keeps the existing file of the same key, which has the same
-        content."""
+        WARNING, the temporary removed. A ``PermissionError`` keeps the existing file of the
+        same key, which has the same content: on Windows the rename is retried while the target
+        is in use (open in another process, or being deleted; :func:`_in_use`), and a target
+        still in use after the pauses is kept at DEBUG (a race of a shared cache); any other
+        ``PermissionError`` (POSIX, a read-only target) is logged at WARNING."""
         tmp_path = Path(tmp)
         final = self.root / key.name()
         try:
-            os.replace(tmp_path, final)
+            _patiently(functools.partial(os.replace, tmp_path, final), final)
         except FileNotFoundError as exc:
             log.warning("plot cache: %s vanished before its commit (%s)", tmp_path, exc)
             return None
@@ -336,7 +419,10 @@ class PlotCache:
             if not _is_file(final):
                 log.warning("plot cache: cannot commit %s (%s)", final, exc)
                 return None
-            log.warning("plot cache: kept the existing %s (%s)", final, exc)
+            if _in_use(exc, final):
+                log.debug("plot cache: kept the existing %s, in use (%s)", final, exc)
+            else:
+                log.warning("plot cache: kept the existing %s (%s)", final, exc)
         except OSError as exc:
             self._remove(str(tmp_path))
             log.warning("plot cache: cannot commit %s (%s)", final, exc)
@@ -350,7 +436,8 @@ class PlotCache:
 
     def evict(self) -> int:
         """Deletes the least recently used committed files until they fit the cap; the bytes
-        freed (a cap of 0 removes them all)."""
+        freed (a cap of 0 removes them all). A file that cannot be deleted (Windows: in use by
+        another process) is skipped and the next one deleted instead."""
         return self._evict(keep=None)
 
     def _evict(self, *, keep: str | None) -> int:
@@ -365,7 +452,7 @@ class PlotCache:
             if entry.name == keep:
                 continue
             outcome = self._remove(entry.path)
-            if outcome != "failed":
+            if outcome in ("removed", "missing"):
                 total -= entry.size
             if outcome == "removed":
                 freed += entry.size
@@ -453,13 +540,19 @@ class PlotCache:
 
     @staticmethod
     def _remove(path: str) -> str:
-        """``"removed"``, ``"missing"`` (another instance removed it) or ``"failed"``
-        (``PermissionError`` and other errors: logged, the file skipped)."""
+        """``"removed"``, ``"missing"`` (another instance removed it, also while this delete
+        was retried), ``"in use"`` (Windows: still open in another process after the pauses
+        of :data:`IN_USE_PAUSES_S`; logged at DEBUG, the file kept) or ``"failed"`` (any other
+        error, such as a read-only file or an access denial that outlasts the pauses: logged
+        at WARNING, the file skipped)."""
         try:
-            os.unlink(path)
+            _patiently(functools.partial(os.unlink, path), path)
         except FileNotFoundError:
             return "missing"
         except OSError as exc:
+            if _WINDOWS and _winerror(exc) == _ERROR_SHARING_VIOLATION:
+                log.debug("plot cache: %s is in use; it is kept (%s)", path, exc)
+                return "in use"
             log.warning("plot cache: cannot delete %s (%s)", path, exc)
             return "failed"
         return "removed"
