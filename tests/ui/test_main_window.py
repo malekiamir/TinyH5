@@ -114,6 +114,20 @@ def activate(qtbot: QtBot, window: QWidget) -> None:
     qtbot.waitUntil(window.isActiveWindow, timeout=10_000)
 
 
+def wait_code_settled(qtbot: QtBot, window: MainWindow) -> None:
+    """Wait until the Data tab shows the selected dataset and the Inspector's code reads its
+    grid selection: the snippet follows the grid's on a 0 ms timer, after the grid has opened
+    (which may come after the Inspector's own snippet, as on the Windows CI)."""
+
+    def settled() -> None:
+        grid = window.grid_panel().copy_code()
+        assert grid is not None, "the Data tab's grid has not opened"
+        shown = window.inspector().snippet()
+        assert shown == grid, (shown, grid, window.inspector().isVisible())
+
+    qtbot.waitUntil(settled, timeout=WAIT_MS)
+
+
 def roomy(qtbot: QtBot, window: MainWindow) -> None:
     """Make ``window`` 1200x800: a first start on the 800 x 800 offscreen screen is smaller,
     too narrow for three wide panes."""
@@ -813,17 +827,7 @@ def test_copy_actions(
     trigger(w, "edit.copy")
     assert clipboard_text() == "selected"
     field.clear()
-
-    def code_settled() -> None:
-        """The Data tab shows the dataset, and the Inspector's code reads its grid selection:
-        its snippet follows the grid's on a 0 ms timer, after the grid has opened (which may
-        come after the Inspector's own snippet, as on the Windows CI)."""
-        grid = w.grid_panel().copy_code()
-        assert grid is not None, "the Data tab's grid has not opened"
-        shown = w.inspector().snippet()
-        assert shown == grid, (shown, grid, w.inspector().isVisible())
-
-    qtbot.waitUntil(code_settled, timeout=WAIT_MS)
+    wait_code_settled(qtbot, w)
     trigger(w, "edit.copy_code")
     assert clipboard_text() == w.inspector().snippet()
     assert "h5py.File" in clipboard_text()
@@ -839,7 +843,7 @@ def test_select_all_selects_the_whole_text_of_a_focused_text_view(
     w = main_window
     zoo = open_file(qtbot, w, ci_fixture_path("zoo.h5"))
     go(qtbot, w, zoo, "/dtypes/int32")
-    qtbot.waitUntil(lambda: w.inspector().snippet() is not None, timeout=WAIT_MS)
+    wait_code_settled(qtbot, w)  # the code no longer changes under the keystroke
     activate(qtbot, w)
     view = w.inspector().code_view
     text = view.toPlainText()
