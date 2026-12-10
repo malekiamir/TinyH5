@@ -2925,6 +2925,11 @@ A late answer that covers the view can still be dropped (29 of 72 in the slowed 
 the levels in memory (level 3 here, 262,144 rows per record) are at screen resolution, its
 buckets, a zoom step or more wider than the screen's, are coarser.
 
+macOS CI also stalled 116.1-256.5 ms in G5 (run 7), R1 and R13 (run 8), the I/O thread idle
+or nearly so. The responsiveness tests' stall lines now add a sampler thread's lateness and the
+UI thread's innermost Python frames (`StallSampler`): a sampler late by about the stall means
+the runner paused the process (or a thread held the GIL); one on time names what the UI ran.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may

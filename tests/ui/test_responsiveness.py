@@ -22,7 +22,10 @@ FILE as one JSON line.
 
 Each measuring window also records the swap in use and the 1-minute load average before and
 after it, and stalls list the data grid's ``PaintTrace`` entries that overlap them as well as
-the I/O jobs (M3 8.4 [TS5]).
+the I/O jobs (M3 8.4 [TS5]). A :class:`StallSampler` thread wakes every 10 ms during the window:
+each stall line adds how late it woke (late too: the process, or the interpreter, did not run)
+and the UI thread's innermost Python frames once the UI had not ticked for 50 ms (on time: what
+the UI was doing).
 
 The data grid scenarios (M3 8.4) drive the window's Data tab (``Rig.grid()``, a
 :class:`GridDriver`) at the rig's 512 MiB budget. "Filled" is measured by :class:`FillClock`:
@@ -150,6 +153,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -203,7 +207,7 @@ from tinyh5.ui.tree.filter import FilterResult
 from tinyh5.ui.tree.model import BADGE_ROLE, FlatTreeModel, FNode
 from tinyh5.ui.tree.panel import TreePanel
 from tinyh5.ui.tree.view import FlatTreeView
-from tinyh5.ui.watchdog import TEST_INTERVAL_MS, EventLoopWatchdog, WatchdogReport
+from tinyh5.ui.watchdog import TEST_INTERVAL_MS, EventLoopWatchdog, Stall, WatchdogReport
 
 pytestmark = pytest.mark.gui
 
@@ -214,6 +218,11 @@ MIN_SCENARIO_S: Final = 5.0
 MIN_TICKS: Final = 1_000
 #: Gaps from this length on are listed as stalls (with their I/O tasks) in the report.
 STALL_MS: Final = 40.0
+#: The stall sampler's period, how long the UI must not have ticked before it reads the UI
+#: thread's stack, and how many of the innermost frames a stall line quotes.
+SAMPLE_MS: Final = 10
+SAMPLE_STACK_MS: Final = 50
+SAMPLE_FRAMES: Final = 6
 #: Warm-up before the watchdog starts [S16b].
 WARMUP_MS: Final = 300
 #: Budget of the scenario window (as the ``services`` fixture: roomy, far below 2 GiB).
@@ -322,6 +331,10 @@ class Measurement:
     load_before: float = float("nan")
     load_after: float = float("nan")
     notes: dict[str, object] = field(default_factory=dict)
+    #: The :class:`StallSampler`'s wake-ups (``perf_counter_ns``, ms late) and UI stacks
+    #: (``perf_counter_ns``, the UI's last tick, the innermost frames).
+    wakes: list[tuple[int, float]] = field(default_factory=list)
+    stacks: list[tuple[int, int, str]] = field(default_factory=list)
 
     @property
     def r(self) -> WatchdogReport:
@@ -345,10 +358,82 @@ def describe(m: Measurement, gap_limit: float, p99_limit: float) -> str:
     for stall in r.stalls[:40]:
         at = (stall.at_ns - m.t0_ns) / 1e9
         tasks = ", ".join(stall.tasks) if stall.tasks else "no I/O task overlapped"
-        lines.append(f"  stall {stall.duration_ms:.1f} ms at +{at:.3f} s: {tasks}")
+        lines.append(
+            f"  stall {stall.duration_ms:.1f} ms at +{at:.3f} s: {tasks}{sampled(m, stall)}"
+        )
     if len(r.stalls) > 40:
         lines.append(f"  ... and {len(r.stalls) - 40} more stalls")
     return "\n".join(lines)
+
+
+def sampled(m: Measurement, stall: Stall) -> str:
+    """What the :class:`StallSampler` saw of ``stall``: its latest wake-up from the stall's
+    start to one period after its end (late by about the stall: the whole process, or the
+    interpreter, stood still; on time: only the UI thread was held) and the UI stacks it read
+    during the stall."""
+    end = stall.at_ns
+    start = end - int(stall.duration_ms * 1e6)
+    late = [ms for t, ms in m.wakes if start <= t <= end + SAMPLE_MS * 1_000_000]
+    if not late:
+        return "; sampler: no wake-up"
+    out = f"; sampler late max {max(late):.1f} ms"
+    for t, last, stack in m.stacks:
+        if start <= t <= end:
+            out += f"; UI at +{(t - last) / 1e6:.0f} ms: {stack}"
+    return out
+
+
+class StallSampler:
+    """A thread that wakes every :data:`SAMPLE_MS` while a measuring window runs. Each wake-up
+    records how late it is; when the watchdog has not ticked for :data:`SAMPLE_STACK_MS`, it
+    reads the UI thread's Python stack once per stall (``sys._current_frames``: the innermost
+    :data:`SAMPLE_FRAMES` frames, innermost first). A sampler late by about the stall means the
+    process or the interpreter stood still (the runner paused it, or a thread held the GIL); a
+    sampler on time names what the UI thread was running. Test-side only: it reads the
+    watchdog's last tick (``_last_ns``, one int the UI thread writes)."""
+
+    def __init__(self, dog: EventLoopWatchdog) -> None:
+        self._dog = dog
+        self._ui = threading.get_ident()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self.wakes: list[tuple[int, float]] = []
+        self.stacks: list[tuple[int, int, str]] = []
+
+    def start(self) -> None:
+        self.wakes = []
+        self.stacks = []
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="test-stall-sampler", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+
+    def _run(self) -> None:
+        period = SAMPLE_MS * 1_000_000
+        due = time.perf_counter_ns() + period
+        read_for = 0  # the last tick whose stall has a stack already
+        while not self._stop.wait(max(0, due - time.perf_counter_ns()) / 1e9):
+            now = time.perf_counter_ns()
+            self.wakes.append((now, (now - due) / 1e6))
+            due = now + period
+            last = self._dog._last_ns
+            if now - last >= SAMPLE_STACK_MS * 1_000_000 and last != read_for:
+                read_for = last
+                frame = sys._current_frames().get(self._ui)
+                self.stacks.append((now, last, _innermost(frame)))
+
+
+def _innermost(frame: Any) -> str:
+    """The innermost :data:`SAMPLE_FRAMES` frames of a stack, innermost first."""
+    if frame is None:
+        return "no Python frame"
+    frames = traceback.extract_stack(frame)[-SAMPLE_FRAMES:]
+    return " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(frames))
 
 
 class Watch:
@@ -365,6 +450,7 @@ class Watch:
     ) -> None:
         self.qtbot = qtbot
         self.dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, io=io, diagnostics=True)
+        self.sampler = StallSampler(self.dog)
         deliveries = getattr(io, "delivery_trace", None)
         if callable(deliveries):
             self.dog.add_ui_trace(deliveries)
@@ -386,6 +472,7 @@ class Watch:
         gc.freeze()
         dog = self.dog
         dog.start()
+        self.sampler.start()
         m.t0_ns = time.perf_counter_ns()
         try:
             yield m
@@ -394,8 +481,11 @@ class Watch:
                 self.qtbot.wait(math.ceil(rest * 1000))  # the measuring window itself
             self.qtbot.waitUntil(lambda: dog.report().ticks >= MIN_TICKS, timeout=WAIT_MS)
         finally:
+            self.sampler.stop()
             dog.stop()
             gc.unfreeze()
+        m.wakes = self.sampler.wakes
+        m.stacks = self.sampler.stacks
         m.duration_s = (time.perf_counter_ns() - m.t0_ns) / 1e9
         m.report = dog.report()
         m.swap_mb = swap_used_mb()
@@ -1433,6 +1523,39 @@ def test_cpu_slowdown_only_loosens(monkeypatch: pytest.MonkeyPatch) -> None:
     assert cpu_slowdown(reps=3) > 1_000.0
     with pytest.raises(ValueError, match="reps"):
         cpu_slowdown(reps=0)
+
+
+def _hold_ui(ms: float) -> None:
+    """Keep the UI thread from its event loop with the GIL released (a long C++ call)."""
+    time.sleep(ms / 1000.0)
+
+
+def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
+    """A stall line quotes the :class:`StallSampler`: on time while only the UI thread was
+    held, and the UI thread's innermost frames once it had not ticked for
+    :data:`SAMPLE_STACK_MS`."""
+    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS)
+    sampler = StallSampler(dog)
+    m = Measurement("sampler")
+    dog.start()
+    sampler.start()
+    m.t0_ns = time.perf_counter_ns()
+    try:
+        qtbot.wait(50)
+        _hold_ui(150)
+        qtbot.wait(50)
+    finally:
+        sampler.stop()
+        dog.stop()
+    m.wakes, m.stacks, m.report = sampler.wakes, sampler.stacks, dog.report()
+    stall = next((st for st in m.r.stalls if st.duration_ms >= 150), None)
+    assert stall is not None, m.r.stalls
+    line = sampled(m, stall)
+    assert re.search(r"UI at \+\d+ ms: \S+ _hold_ui < \S+ test_the_stall_sampler_", line), line
+    start = stall.at_ns - int(stall.duration_ms * 1e6)
+    late = [ms for t, ms in m.wakes if start <= t <= stall.at_ns]
+    assert late, m.wakes
+    assert max(late) < 75.0, line  # the sampler ran while the UI thread was held
 
 
 # =============================================================================================
