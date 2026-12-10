@@ -608,7 +608,7 @@ def strip_debug(root: Path, *, run: Runner = subprocess.run) -> list[tuple[str, 
     """Remove the DWARF sections from every ELF file under ``root`` that has them
     (``strip --strip-debug``; nothing at run time reads them): hdf5plugin 7.1.0's manylinux wheel
     ships its 12 filter libraries with 171 MB of them, which put the bundle 131 MiB over its
-    limit (release run 3). Code, symbol tables and every other file stay as they are; so does a
+    limit (release run 7). Code, symbol tables and every other file stay as they are; so does a
     library whose FIPS ``.<name>.hmac`` beside it covers its bytes. Returns ``(path relative to
     root, bytes before, bytes after)`` per stripped file; :class:`ship.meta.ShipError` when
     ``strip`` fails or leaves DWARF behind."""

@@ -5,8 +5,8 @@ A release is a version number in `pyproject.toml`, a `v<version>` tag, and one r
 smoke-tests each one, and uploads them as workflow artifacts with their reports, checksums and a
 release report. Signing and notarization are optional and driven by repository secrets. The
 workflow publishes nothing else: it has `contents: read`, so a GitHub Release is made by hand
-(below). The repository has no remote yet, so CI has never run: [First CI run](#first-ci-run)
-is the plan for bringing it up, including what it costs.
+(below). [First CI run](#first-ci-run) is the plan by which CI was brought up in December 2026,
+including what it costs.
 
 The release workflow's jobs:
 
@@ -340,7 +340,8 @@ options. Which provider, if any, is an open question.
 
 ## First CI run
 
-The repository has no remote yet and no workflow has run. This is the plan for the first runs.
+The plan for the first runs, as followed in December 2026: the repository was made public
+(choice 1 below), and the fixes went in small batches on `milestone-6-ship`.
 
 ### CI budget
 
@@ -424,8 +425,9 @@ gh api --paginate "repos/{owner}/{repo}/actions/artifacts?per_page=100" \
      PowerShell.
    - `macos (x86_64)`: wheel availability for `x86_64-apple-darwin` with
      `MACOSX_DEPLOYMENT_TARGET=12.0` ("Sync the build environment"); Intel runner queue time.
-   - "Check the LaunchServices launch" runs with `continue-on-error: true` until it has passed
-     once (it opens a real cocoa window for about 3 s); then remove `continue-on-error`.
+   - "Check the LaunchServices launch" ran with `continue-on-error: true` until it had passed
+     once (it opens a real cocoa window for about 3 s); it passed on both Macs in release run 11
+     and is now blocking.
    - Size ceilings: if a target exceeds its ceiling in `ship.rules.SIZE_LIMITS`, report it with
      the bundle report; the ceiling changes only with the user's approval.
    - Budget: a job that never starts, or an "Upload the installer" step failing with the artifact
@@ -448,10 +450,11 @@ gh api --paginate "repos/{owner}/{repo}/actions/artifacts?per_page=100" \
    `perf-m4`, `perf-m5a` and `perf-m5b` measurement jobs (on request only).
 6. **After green**: download the four installer artifacts; `measure_m6.py --render-only` with
    `--ci-reports <downloaded folder>` adds the CI targets to the report block (step 6 of
-   [Cutting a release](#cutting-a-release)); update `CHANGELOG.md`'s known limitations
-   (remove "verified only once CI runs", add CI's sizes and self-test times); try the `.dmg` on a
-   Mac by double-clicking it (the Gatekeeper path); then merge, and tag `v0.1.0`
-   ([Cutting a release](#cutting-a-release)), whose run produces the release artifacts.
+   [Cutting a release](#cutting-a-release)); update `CHANGELOG.md`'s known limitations (done
+   after release run 11: removed "verified only once CI runs", added CI's sizes and self-test
+   times); try the `.dmg` on a Mac by double-clicking it (the Gatekeeper path); then merge, and
+   tag `v0.1.0` ([Cutting a release](#cutting-a-release)), whose run produces the release
+   artifacts.
 
 The release workflow's steps, in order, for reading its logs:
 

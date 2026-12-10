@@ -1353,8 +1353,9 @@ def test_smoke_calls(release: dict[str, Any], calls: list[ScriptCall]) -> None:
         assert call.value("--qt-platform") == SMOKE_PLATFORMS[(call.job, call.step)], where
         assert ("--all-users" in call.flags) == (call.step == "Smoke-test the all-users install")
         assert ("--ldd" in call.flags) == (call.step == "Smoke-test the AppImage (ubuntu-24.04)")
+    # blocking since it passed once on CI (section 12 #3)
     launch = step(release, "macos", "Check the LaunchServices launch")
-    assert launch["continue-on-error"] is True
+    assert "continue-on-error" not in launch
     summaries = [c for c in calls if "--summarize" in c.flags]
     assert len(summaries) == 1
     assert (summaries[0].job, summaries[0].step) == ("checksums", "Summarize")
@@ -1677,7 +1678,7 @@ def test_inno_setup_check(release: dict[str, Any]) -> None:
     check = step(release, "windows", "Check Inno Setup")
     assert check["shell"] == "pwsh"
     body = check["run"]
-    # --force: "already installed" installs nothing (release run 2)
+    # --force: "already installed" installs nothing (release run 6)
     assert "choco install innosetup --version 6.7.1 -y --no-progress --force" in body
     assert "C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe" in body
     assert "Get-Command ISCC.exe -All" in body
@@ -1685,8 +1686,8 @@ def test_inno_setup_check(release: dict[str, Any]) -> None:
     # runs 1 and 3): the compiler's folder holds the script's compiler:Default.isl
     assert "Join-Path (Split-Path -Parent $path) 'Default.isl'" in body
     assert "FileMajorPart" not in body
-    # release run 2 found it in neither Program Files folder: a shim's target (named in lower
-    # case, release run 3), the uninstall entries of both install modes and the per-user folder
+    # release run 6 found it in neither Program Files folder: a shim's target (named in lower
+    # case, release run 7), the uninstall entries of both install modes and the per-user folder
     assert "--shimgen-help" in body
     assert r"""'(?i)[a-z]:\\[^''"\r\n]*?iscc\.exe'""" in body
     for root in (

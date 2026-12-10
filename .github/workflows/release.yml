@@ -323,11 +323,10 @@ jobs:
           --work "$RUNNER_TEMP/smoke-cocoa"
           --qt-platform cocoa
 
-      # The LSEnvironment launch with zoo.h5 as the document (contract 3.8). Non-blocking until it
-      # has passed once on CI (section 12 #3); the lead then removes continue-on-error.
+      # The LSEnvironment launch with zoo.h5 as the document (contract 3.8). Blocking since it
+      # passed on both Macs in release run 11 (section 12 #3: non-blocking until it had passed).
       - name: Check the LaunchServices launch
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        continue-on-error: true
         run: >-
           uv run --no-sync python scripts/smoke_release.py
           --target "$TARGET"

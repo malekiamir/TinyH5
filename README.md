@@ -9,9 +9,9 @@ crashes.
 data grid, plots, images, column statistics, data export, whole-file search, the command palette,
 Settings and the pandas, PyTables and NetCDF adapters (Milestones 1-5), and installers for macOS,
 Windows and Linux with file associations and an app icon (Milestone 6). The installers are built
-and smoke-tested by the release workflow in GitHub Actions; that workflow has not run yet (the
-repository has no remote so far), so only the macOS Apple-silicon installer has been built and
-tested, on one Mac. Installers are unsigned unless the repository is given signing certificates
+and smoke-tested by the release workflow in GitHub Actions, on GitHub's runners for all four
+targets; only the macOS Apple-silicon build has also been run by hand, on one Mac. No release
+has been published yet. Installers are unsigned unless the repository is given signing certificates
 ([docs/RELEASING.md](docs/RELEASING.md)); publicly trusted Windows signing now needs a cloud
 signing service, which the workflow does not use yet, so the Windows installer is unsigned for
 now. The design is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), measurements in

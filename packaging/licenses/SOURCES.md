@@ -433,9 +433,9 @@ install no documentation), so its text is committed here as `linux-system/<packa
 copied into the AppImage only; the build fails, naming every such package, when one has neither.
 
 * `libXau/COPYING`: libXau (`libXau.so.6`, which libxcb needs) lists no licence file in
-  AlmaLinux 8 (release run 1, 2026-12-09). The text is `COPYING` of the upstream tag
+  AlmaLinux 8 (release run 5, 2026-12-09). The text is `COPYING` of the upstream tag
   `libXau-1.0.9`, AlmaLinux 8's version: the X11 licence of The Open Group.
-* The other five came to light in release run 2 (2026-12-09), at AlmaLinux 8's versions:
+* The other five came to light in release run 6 (2026-12-09), at AlmaLinux 8's versions:
   `libblkid/` (`libblkid.so.1`): util-linux tag `v2.32.1`, `libblkid/COPYING` (LGPL 2.1 or
   later) and the text it names, `Documentation/licenses/COPYING.LGPLv2.1`; `libxcb/COPYING`
   (the eight `libxcb-*.so` extensions): tag `1.13.1`; `libxkbcommon-x11/LICENSE`

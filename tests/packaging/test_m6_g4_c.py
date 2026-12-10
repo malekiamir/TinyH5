@@ -1173,10 +1173,11 @@ def test_changelog_test_count_is_what_pytest_collects() -> None:
 def test_changelog_states_6_4_appimage_text_and_the_phrase_releasing_quotes() -> None:
     entry = _m6_entry()
     _assert_appimage_statement(entry, "CHANGELOG.md's Milestone 6 entry")
-    quoted = re.search(r'remove "([^"]+)"', _normal(_read(RELEASING)))
+    # section 12 #6 is done: RELEASING names the phrase the first green run took out
+    quoted = re.search(r'removed "([^"]+)"', _normal(_read(RELEASING)))
     assert quoted is not None
     limits = _normal(_section(entry, "#### Known limitations"))
-    assert quoted.group(1) in limits, f"RELEASING says to remove {quoted.group(1)!r}"
+    assert quoted.group(1) not in limits, f"RELEASING says {quoted.group(1)!r} was removed"
 
 
 # --------------------------------------------------------------------------------------------

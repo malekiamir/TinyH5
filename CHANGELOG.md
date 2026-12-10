@@ -13,7 +13,9 @@ app icon, optional signing and notarization, the performance report and a README
 screenshots. It delivers what Milestones 2-5b deferred to it (installers, file associations,
 `LSEnvironment`, the PyInstaller spec that keeps pyqtgraph's Qt modules, signing, the
 performance report as a release artifact and README screenshots). The release version is 0.1.0;
-no tag has been cut and CI has not run yet (the repository has no remote).
+no tag has been cut yet. CI was brought up on GitHub's runners in December 2026 (the repository
+is public); the release workflow builds and tests all four installers there
+(`docs/PERFORMANCE.md`, *CI targets*).
 
 #### Added
 
@@ -350,24 +352,21 @@ no tag has been cut and CI has not run yet (the repository has no remote).
   signed release: a later change resets macOS privacy permissions, and the Windows installer's
   `AppId` must stay); the publisher name "TinyH5 project" in the Windows installer; whether the
   `associate` task stays checked by default; running the release workflow on every push to
-  `main` once the repository is public; the first release number (0.1.0 or 1.0.0; a change needs
-  `uv lock`); Windows signing through a cloud signer, and which; dropping Qt's unused QtNetwork
-  framework; and the CI budget for the first runs (a public repository, a payment method with a
-  spending limit, or a slow bring-up within the included amount).
-- The first CI run (`docs/RELEASING.md`, "First CI run"): after the first green run, the CI
-  targets' sizes and self-tests go into `docs/PERFORMANCE.md` (`measure_m6.py --ci-reports`) and
-  the limitations below that only CI can lift are updated.
+  `main` now that the repository is public; the first release number (0.1.0 or 1.0.0; a change
+  needs `uv lock`); Windows signing through a cloud signer, and which; and dropping Qt's unused
+  QtNetwork framework.
 
 #### Known limitations
 
-- **Only `macos-arm64` was built and tested on this Mac.** The macOS x86_64, Windows and Linux
-  installers are verified only once CI runs (the repository has no remote yet), and their size
-  limits are ceilings, not measurements, until the first run reports them. CI also decides
-  what could not be run here: the PowerShell steps, the native self-tests on Windows and on xcb,
-  the Finder-style launch check in CI (allowed to fail without failing the job until it has
-  passed once), whether the AppImage runtime sets `APPIMAGE` when it runs extracted, the Linux
-  system-library licences read with `rpm`, the screenshots' size with Windows and Linux fonts,
-  and the icon check's pixel tolerance with other Qt builds.
+- **Only `macos-arm64` was run by hand, on this Mac.** The other three installers are tested
+  only by the release workflow on GitHub's runners (release run 11, `docs/PERFORMANCE.md`, *CI
+  targets*): every size within its limit (installers of 41.5 MB for macOS arm64, 49.8 MB for
+  macOS x86_64, 39.6 MB for Windows and 80.5 MB for Linux), the self-tests offscreen and on
+  cocoa, Windows and xcb (1.2-12.2 s each, and 28.6 s once on the Intel Mac runner), the
+  per-user and all-users Windows installs, the LaunchServices launch with a document on both
+  Macs (blocking since it passed) and `ldd` on a plain Ubuntu 24.04. Not checked by CI: whether
+  the AppImage runtime sets `APPIMAGE` when it runs extracted (the desktop integration of an
+  extracted AppImage).
 - **Windows**: `--help` and `--version` print nothing (a windowed program). Windows 10 and 11
   keep the user's own default app over the installer's `associate` task and may ask once "How do
   you want to open this file?".
@@ -398,8 +397,9 @@ no tag has been cut and CI has not run yet (the repository has no remote).
   TinyH5 never declares itself their default.
 - **The AppImage takes glib, fontconfig, freetype, harfbuzz, libpng, graphite and the X11 and
   OpenGL libraries from the system**, as every desktop with glibc 2.31 provides them; the
-  bundled and pruned libraries are reviewed in the first CI run's bundle report. Where FUSE is
-  missing, it runs with `APPIMAGE_EXTRACT_AND_RUN=1`.
+  bundle report lists the 26 container packages whose libraries are bundled and the 12 libraries
+  left out, and on a plain Ubuntu 24.04 `ldd` finds every library of the bundle's 156 binaries.
+  Where FUSE is missing, it runs with `APPIMAGE_EXTRACT_AND_RUN=1`.
 - **A PySide6 or h5py update that brings another ICU or libaec version fails the Linux build**
   until the matching licence text is committed and `ship.licenses.LINUX_NATIVES` records the new
   version (the build checks their versions); a container library whose package holds no licence
@@ -419,8 +419,19 @@ no tag has been cut and CI has not run yet (the repository has no remote).
   the image colour bar's top value label is cut in half at the widget's top edge. The committed
   screenshots show a `/tmp/tinyh5-screenshots-<random>/…` path in the Inspector's
   "Copy as code".
-- Every timing is from macOS arm64 (an 8 GB Apple M1 under heavy swap); the Linux `memory-cap`
-  and Windows `memory` CI jobs have still never run (no remote).
+- **P2 (the zoom-and-pan storm on `/series_1e9`) still misses its strict limit** of 100 ms from
+  an event to its served frame: on this Mac the slowest wheel event took 118.5-198.0 ms in the
+  runs of 2026-12-10. CI runs the timing tests with relaxed limits (500 ms for P2) and passes
+  them, with less room on its macOS and Windows runners than on Linux: the slowest wheel event
+  took 439.5 ms on Windows (CI run 9), 378.0 ms on macOS and 128.2 ms on Linux (CI run 10), the
+  slowest drag 344.9, 316.2 and 24.4 ms. Late view answers are now drawn when they cover the
+  view (Changed from the specification), which helps zooming in; a drag's late answers never
+  cover the view. The limits are unchanged.
+- Every timing in `docs/PERFORMANCE.md`'s tables is from macOS arm64 (an 8 GB Apple M1 under
+  heavy swap); CI records its own runs only in each run's test results. The Linux `memory-cap`
+  job passed in CI run 10 (both sessions under a 768 MB cgroup without swap: peaks 466.6 and
+  477.5 MB against limits of 556.0 and 544.8 MB); the macOS and Windows `memory` jobs run only
+  on pushes to `main` and have not run yet.
 
 ### Milestone 5b: Whole-file search, command palette, Settings and adapters
 

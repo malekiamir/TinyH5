@@ -584,7 +584,7 @@ def test_strip_debug_strips_only_the_files_with_dwarf(
     for name in ("libh5zstd.so", "libh5sz3.so"):
         _put(plugins / name, DEBUG_ELF)
     _put(internal / "libQt6Core.so.6", PLAIN_ELF)
-    # A FIPS HMAC covers the library's bytes: they stay (release run 3 bundles four .hmac files).
+    # A FIPS HMAC covers the library's bytes: they stay (release run 7 bundles four .hmac files).
     _put(internal / "libcrypto.so.1.1", DEBUG_ELF)
     (internal / ".libcrypto.so.1.1.hmac").write_text("0123\n", encoding="utf-8")
     (internal / "base_library.zip").write_bytes(b"PK")

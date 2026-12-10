@@ -84,7 +84,29 @@ The bundle's libraries (its self-test report): h5py 3.16.0, hdf5 2.0.0, hdf5plug
 
 ### CI targets
 
-No CI reports yet: after the first green release run, `--render-only --results DIR --ci-reports DOWNLOADED` adds each CI target's bundle and installer sizes and its self-tests here (contract 12 #6).
+From the reports under `release-run-11` (the downloaded CI artifacts): 4 bundle and 12 self-test reports.
+
+| Target | Installer | Installer size (limit) | Bundle size (limit) | Files / binaries | Floor | Bundle check |
+|---|---|---|---|---|---|---|
+| macos-arm64 | TinyH5-0.1.0-macos-arm64.dmg | 41.5 MB (≤ 50 MB): meets | 134.5 MiB (≤ 150 MiB): meets | 357 / 84 | macOS 12.0 | passed |
+| macos-x86_64 | TinyH5-0.1.0-macos-x86_64.dmg | 49.8 MB (≤ 60 MB): meets | 155.3 MiB (≤ 170 MiB): meets | 357 / 84 | macOS 12.0 | passed |
+| windows-x64 | TinyH5-0.1.0-windows-x64-setup.exe | 39.6 MB (≤ 110 MB): meets | 126.8 MiB (≤ 250 MiB): meets | 409 / 156 | PE x64 | passed |
+| linux-x86_64 | TinyH5-0.1.0-linux-x86_64.AppImage | 80.5 MB (≤ 140 MB): meets | 224.8 MiB (≤ 260 MiB): meets | 449 / 156 | GLIBC 2.28, GLIBCXX 3.4.21 | passed |
+
+| Target | Artifact | Run | Qt platform | Result | Total | Wall | `runtime` | `resources` | `filters` | `open` | `read` | `worker` | `worker_read` | `plot` | `imports` | `shutdown` |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| macos-arm64 | `installer-macos-arm64` | cocoa | cocoa | passed | 4,906 ms | 7,305 ms | 90.4 ms | 40.3 ms | 0.30 ms | 332 ms | 5.90 ms | 0.50 ms | 15.5 ms | 364 ms | 7.60 ms | 197 ms |
+| macos-arm64 | `installer-macos-arm64` | copy | offscreen | passed | 1,832 ms | 2,458 ms | 42.7 ms | 17.2 ms | 0.20 ms | 62.9 ms | 152 ms | 159 ms | 8.80 ms | 208 ms | 14.8 ms | 55.6 ms |
+| macos-arm64 | `installer-macos-arm64` | offscreen | offscreen | passed | 4,948 ms | 7,478 ms | 58.4 ms | 31.6 ms | 0.60 ms | 376 ms | 212 ms | 0.20 ms | 9.20 ms | 419 ms | 12.0 ms | 100 ms |
+| macos-x86_64 | `installer-macos-x86_64` | cocoa | cocoa | passed | 12,249 ms | 16,099 ms | 107 ms | 67.9 ms | 0.60 ms | 597 ms | 14.9 ms | 218 ms | 17.9 ms | 1,007 ms | 35.2 ms | 282 ms |
+| macos-x86_64 | `installer-macos-x86_64` | copy | offscreen | passed | 3,288 ms | 4,724 ms | 21.0 ms | 23.0 ms | 0.40 ms | 122 ms | 273 ms | 265 ms | 8.30 ms | 453 ms | 21.3 ms | 142 ms |
+| macos-x86_64 | `installer-macos-x86_64` | offscreen | offscreen | passed | 28,622 ms | 37,406 ms | 652 ms | 376 ms | 0.50 ms | 335 ms | 759 ms | 2,617 ms | 43.6 ms | 1,029 ms | 212 ms | 224 ms |
+| windows-x64 | `installer-windows-x64` | allusers | offscreen | passed | 2,474 ms | — | 23.5 ms | 21.3 ms | 0.30 ms | 64.8 ms | 170 ms | 272 ms | 10.0 ms | 382 ms | 16.6 ms | 164 ms |
+| windows-x64 | `installer-windows-x64` | windows | windows | passed | 4,892 ms | — | 18.1 ms | 13.8 ms | 0.20 ms | 71.5 ms | 2,860 ms | 0.20 ms | 16.6 ms | 341 ms | 15.8 ms | 96.1 ms |
+| windows-x64 | `installer-windows-x64` | offscreen | offscreen | passed | 1,735 ms | — | 16.7 ms | 14.6 ms | 0.30 ms | 55.0 ms | 32.4 ms | 214 ms | 10.6 ms | 298 ms | 15.4 ms | 74.9 ms |
+| linux-x86_64 | `installer-linux-x86_64` | offscreen | offscreen | passed | 1,172 ms | — | 1.30 ms | 11.9 ms | 0.20 ms | 50.3 ms | 79.5 ms | 45.2 ms | 12.7 ms | 168 ms | 9.00 ms | 58.6 ms |
+| linux-x86_64 | `smoke-linux-ubuntu-24.04` | xcb | xcb | passed | 1,824 ms | — | 1.40 ms | 9.80 ms | 0.20 ms | 26.1 ms | 136 ms | 75.6 ms | 9.80 ms | 151 ms | 7.40 ms | 43.4 ms |
+| linux-x86_64 | `smoke-linux-ubuntu-24.04` | offscreen | offscreen | passed | 1,264 ms | — | 1.30 ms | 9.40 ms | 0.30 ms | 27.7 ms | 91.7 ms | 0.40 ms | 5.60 ms | 165 ms | 7.90 ms | 179 ms |
 
 ## How these numbers were taken
 
@@ -2964,9 +2986,16 @@ device pixel in X against the left one. It now takes the main box's geometry.
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
   wait up to the slice (20 ms) there, not about 1 ms as here. The pacer repeats its sleep only
   when it finds the GIL taken on waking, not when the UI thread is in a C++ call at that moment,
-  so a long paint beside R10's walk may still take several slices. CI will show it.
+  so a long paint beside R10's walk may still take several slices. CI run 10: R10 passed on
+  Linux with a largest gap of 94.3 ms and p99\* 39.3 ms (within the strict 100 / 50 ms too), on
+  macOS 139.4 / 87.9 ms; Windows 70.8 / 33.2 ms in run 9 (relaxed limits 250 / 100 ms).
 * R10's remaining stall here is the UI's 1 ms per entry beside the walk (24 in the 51.7 ms one).
 * The watchdog's stall attribution does not yet show the pauses, and a task's traced time
   includes its pauses.
 * Windows' coarse sleeps are covered by calibrating against the shortest sleep seen, but were
   not measured.
+* P2 still misses its strict limit here (100 ms from an event to its served frame): its slowest
+  wheel event took 118.5-198.0 ms in the runs of 2026-12-10. CI passes it with the relaxed
+  500 ms, with the least room on Windows and macOS: the slowest wheel event 439.5 ms on Windows
+  (CI run 9), 378.0 ms on macOS and 128.2 ms on Linux (CI run 10), the slowest drag 344.9,
+  316.2 and 24.4 ms.
