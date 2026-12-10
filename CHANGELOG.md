@@ -304,6 +304,12 @@ no tag has been cut and CI has not run yet (the repository has no remote).
   nine-digit row-axis labels.
 - `measure_m6.py` also takes `--fixtures DIR` and `--work DIR`, and its `bundle` part fails when
   the bundle fails its check.
+- **A plot's view answer that arrives after the range moved on is drawn while it covers the
+  view** (Milestone 4's 3.6 #6 drew only an answer for the current range): where the view's
+  round trip is longer than the time between wheel events (CI's Windows runner: about 13 ms
+  against 10), every answer was late and the plot refined only once the storm paused. It is
+  drawn on the same pixel grid where it is finer than what is drawn, never over an exact view,
+  and the current range is asked next.
 
 #### Fixed
 

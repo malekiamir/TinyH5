@@ -3032,7 +3032,9 @@ class UpdateRec:
 @dataclass(frozen=True)
 class ViewRec:
     """One ``PlotService.viewReady``: its range, how it was drawn, where it came from and
-    whether the controller applied it (served, for the current range and grid, and drawn)."""
+    whether the controller applied it (served and drawn). ``late``: the view had left its
+    range when it arrived; ``covers``: its range covered the view's then (3.6 #6 draws a late
+    answer that covers the view where it is finer than what is drawn)."""
 
     t_ns: int
     x: tuple[float, float]
@@ -3042,6 +3044,8 @@ class ViewRec:
     decode_bytes: int
     worker: bool
     applied: bool
+    late: bool = False
+    covers: bool = True
 
 
 @dataclass(frozen=True)
@@ -3198,12 +3202,10 @@ class PlotLog(QObject):
             return
         t_ns, _r, worker = pending
         c = self.controller
-        applied = bool(
-            result.served
-            and self._view_emitted
-            and c is not None
-            and (result.x0, result.x1) == c.ranges[0]
-        )
+        applied = bool(result.served and self._view_emitted and c is not None)
+        x0, x1 = c.ranges[0] if c is not None else (result.x0, result.x1)
+        late = (result.x0, result.x1) != (x0, x1)
+        covers = result.x0 <= x0 and result.x1 >= x1
         self.views.append(
             ViewRec(
                 t_ns,
@@ -3214,6 +3216,8 @@ class PlotLog(QObject):
                 int(result.decode_bytes),
                 worker,
                 applied,
+                late,
+                covers,
             )
         )
 
@@ -3764,9 +3768,10 @@ def round_trips(io: Any, views: Sequence[ViewRec], t0: int, t1: int, what: str) 
     """Where the view round trips of an input burst (``t0`` to ``t1``) went, for the notes: the
     I/O thread's view jobs, the wait from an answer's arrival to the next view job's start (the
     UI's handling, the next request and the queue) and from a job's end to the next answer's
-    arrival (the delivery); the answers the controller applied and those it dropped (the range
-    had moved on). P2 missed on CI's Windows runner while the pacer paused for 23-41 ms in all
-    (CI runs 6 and 7): these show which part grew."""
+    arrival (the delivery); the answers the controller applied (late: after the range moved
+    on) and those it dropped: late ones that covered the view (what was drawn was finer) and
+    late ones past it (no longer covering it). P2 missed on CI's Windows runner while the
+    pacer paused for 23-41 ms in all (CI runs 6 and 7): these show which part grew."""
     jobs = sorted(
         (t.t_start_ns, t.t_end_ns)
         for t in io.trace()
@@ -3783,12 +3788,18 @@ def round_trips(io: Any, views: Sequence[ViewRec], t0: int, t1: int, what: str) 
         if after < len(arrivals):
             delivery.append((arrivals[after] - end) / 1e6)
     within = [v for v in views if t0 <= v.t_ns <= t1]
-    applied = sum(1 for v in within if v.applied)
+    applied = [v for v in within if v.applied]
+    dropped = [v for v in within if not v.applied]
+    covering = sum(1 for v in dropped if v.late and v.covers)
+    past = sum(1 for v in dropped if v.late and not v.covers)
     return {
         f"{what}: view jobs (I/O thread)": _note_ms([(end - start) / 1e6 for start, end in jobs]),
         f"{what}: answer to the next view job": _note_ms(turnaround),
         f"{what}: view job to its answer": _note_ms(delivery),
-        f"{what}: answers applied / dropped": f"{applied} / {len(within) - applied}",
+        f"{what}: answers applied (late)": f"{len(applied)} ({sum(v.late for v in applied)})",
+        f"{what}: answers dropped (late covering, late past the view)": (
+            f"{len(dropped)} ({covering}, {past})"
+        ),
     }
 
 
@@ -3797,7 +3808,8 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
     (flow A, levels from the file); then a wheel event every 10 ms (220 events) over
     :data:`P2_ANCHOR_ROW` and a drag of 25 moves 12 ms apart: every input event is followed
     within 100 ms by the frame of a served view (file levels or exact) of its range or a later
-    one; the storm and the drag end on stored values in a range of at most
+    one (drawn late when it covers the view, 3.6 #6); the storm and the drag end on stored
+    values in a range of at most
     ``RAW_VIEW_IO_MAX_BYTES``, which is drawn exactly within 100 ms of the last event; a reset
     to the full range is served from the file at once and refined by the worker's exact
     ``M4_RANGE`` (reported separately)."""

@@ -4,7 +4,8 @@
   buffers are sized by ``ui_level_cap`` counting an X column (1, 3 and 8 columns at 256 MiB
   and 2 GiB), and a refused reservation starts one level coarser.
 * **Zoom and pan** (3.6): the single flight (60 range changes, at most one request in flight,
-  the last range always requested), answers for another range or grid dropped, the immediate
+  the last range always requested), answers for another grid or a range they do not cover
+  dropped, a late answer covering the view drawn only where it is finer, the immediate
   serve within the ``IMMEDIATE_*`` caps, the settled serve once a non-exact answer settles,
   progress repaints at most every 100 ms (rule 38).
 * **Charts** (5.2): X not sorted (both notices), scatter by drawn points (3 × 66,666 rows
@@ -440,7 +441,9 @@ def test_answers_for_another_range_or_grid_are_dropped(rig: Rig) -> None:
     rig.plots.paused = True
     rig.c.on_range((0.0, 100_000.0), (-100.0, 100.0))  # A in flight
     rig.c.on_range((5_000.0, 6_000.0), (-100.0, 100.0))  # B pending
-    rig.plots.deliver(1)  # A's answer: another range, dropped; B is sent
+    # A's answer covers B but its 88 rows per bucket are coarser than level 1's 64: the
+    # memory serve stays; B is sent
+    rig.plots.deliver(1)
     assert not rig.c.drawn_exact(0)
     drawn = rig.c.drawn(0)
     assert drawn is not None
@@ -453,6 +456,53 @@ def test_answers_for_another_range_or_grid_are_dropped(rig: Rig) -> None:
     rig.plots.deliver(1)
     assert not rig.c.drawn_exact(0)
     rig.plots.deliver()
+    assert rig.c.drawn_exact(0)
+
+
+def test_a_late_answer_covering_the_view_is_drawn_where_finer(rig: Rig) -> None:
+    """3.6 #6: an answer that arrives after the range moved on is drawn when it covers the
+    visible range on the same grid and has fewer rows per bucket than the levels drawn; the
+    current range is asked next and its exact answer replaces it."""
+    rig.plots.add_array(1, "/w", walk(200_000))
+    rig.open("/w", spec(ColumnRef("/w")))
+    assert phase_of(rig.c) == "ready"
+    rig.plots.paused = True
+    before = len(rig.plots.calls("request_view"))
+    rig.c.on_range((0.0, 20_000.0), (-100.0, 100.0))  # A in flight
+    rig.c.on_range((5_000.0, 6_000.0), (-100.0, 100.0))  # B pending: drawn from memory
+    assert rig.c.drawn_level(0) == 1
+    shown = len(rig.ev.points)
+    rig.plots.deliver(1)  # A: 17.5 rows per bucket, finer than level 1's 64 rows
+    assert len(rig.ev.points) == shown + 1
+    drawn = rig.c.drawn(0)
+    assert drawn is not None
+    assert float(np.nanmin(drawn.x)) < 1_000.0  # A's points, beyond the view's left edge
+    assert rig.c.drawn_level(0) == 0
+    assert not rig.c.drawn_exact(0)  # exact for A's grid, not for B's
+    requests = [r.args["request"] for r in rig.plots.calls("request_view")[before:]]
+    assert [(r.x0, r.x1) for r in requests] == [(0.0, 20_000.0), (5_000.0, 6_000.0)]
+    rig.plots.deliver(1)  # B's answer
+    assert rig.c.drawn_exact(0)
+    drawn = rig.c.drawn(0)
+    assert drawn is not None
+    assert float(np.nanmin(drawn.x)) >= 5_000.0 - 1
+
+
+def test_a_late_answer_that_does_not_cover_the_view_is_dropped(rig: Rig) -> None:
+    """3.6 #6: after a zoom out the answer for the narrower range is not drawn (the view's
+    edges would be empty); the wider range is asked next."""
+    rig.plots.add_array(1, "/w", walk(200_000))
+    rig.open("/w", spec(ColumnRef("/w")))
+    rig.plots.paused = True
+    rig.c.on_range((5_000.0, 6_000.0), (-100.0, 100.0))  # A in flight
+    rig.c.on_range((4_000.0, 20_000.0), (-100.0, 100.0))  # B pending
+    level = rig.c.drawn_level(0)
+    shown = len(rig.ev.points)
+    rig.plots.deliver(1)  # A's answer: dropped; B is sent
+    assert len(rig.ev.points) == shown
+    assert rig.c.drawn_level(0) == level
+    assert not rig.c.drawn_exact(0)
+    rig.plots.deliver(1)
     assert rig.c.drawn_exact(0)
 
 

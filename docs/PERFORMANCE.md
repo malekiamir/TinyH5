@@ -2901,6 +2901,30 @@ Windows' 22.9 ms of pauses cannot explain its miss: the single flight is a thres
 answer takes longer than the 10 ms between wheel events every answer is stale, and nothing is
 drawn until the storm pauses, so a slow enough runner misses P2 with or without pacing.
 
+## Late view answers drawn (after CI run 8)
+
+CI run 8: P2 passed on macOS and Linux and failed on Windows (wheel event to served frame
+594.4 ms at most, limit 500). Its view round trip took about 13 ms (view job median 7.3 ms, the
+answer's delivery 5.2 ms, the UI's turnaround 0.3 ms) against wheel events 10 ms apart, so 144
+of 152 answers arrived after the range had moved on and were dropped. Now the plot controller
+also draws an answer that arrives late when it covers the view on the same pixel grid and has
+fewer rows per drawn record than what is drawn (its own range's rows per bucket against 64^L
+rows for a level L; never over an exact view); the current range is asked next as before.
+Zooming in, the answer before each step covers it. Zooming out, nothing late covers the view,
+so the step waits for the storm to turn (20 events, 200 ms) or end. A drag pans, so its late
+answers never cover; Windows' drag reached 342.4 and 327.1 ms in CI runs 7 and 8.
+
+Local P2, with each view job's first slice slowed by a sleep (a scratch plugin, GIL released):
+
+| | late answers dropped | late answers drawn |
+| --- | --- | --- |
+| full speed: wheel max; answers applied (late) / dropped | 182.7 ms; 112 (0) / 89 | 118.5 ms; 139 (3) / 74 |
+| view jobs 9 ms slower: wheel max; applied (late) / dropped | 2,258.6 ms (fails); 0 / 124 | 336.1 ms; 43 (43) / 89 |
+
+A late answer that covers the view can still be dropped (29 of 72 in the slowed run): where
+the levels in memory (level 3 here, 262,144 rows per record) are at screen resolution, its
+buckets, a zoom step or more wider than the screen's, are coarser.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may

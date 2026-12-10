@@ -32,9 +32,12 @@ memory (``decimate.serve`` with at most ``IMMEDIATE_RECORDS_PER_COLUMN`` records
 column and ``IMMEDIATE_TOTAL_MAX`` in all), rows no level covers from the coarse spans (with
 dotted joins across unsampled rows), and asks for the visible range at screen resolution
 through a single-flight, latest-wins throttle (one ``ViewRequest`` in flight; a newer range
-waits as the pending one). A ``ViewResult`` is applied only when its range and pixel grid
-equal the current ones; a not-served or non-exact answer with nothing pending gets the settled
-serve from memory (``SERVE_MAX_RECORDS`` per series), and the finer of the two is kept. Log
+waits as the pending one). A ``ViewResult`` for the current range and pixel grid is applied;
+a served answer that arrives after the range moved on (a round trip longer than the input's
+pace) is drawn too when it covers the visible range on the same grid and is finer than what
+is drawn (by rows per drawn record), while the current range is asked next. A not-served or
+non-exact answer with nothing pending gets the settled serve from memory
+(``SERVE_MAX_RECORDS`` per series), and the finer of the two is kept. Log
 axes map data here (log10, values <= 0 dropped) [PL17]. Two consecutive line frames slower
 than :data:`LINE_FRAME_SLOW_MS` switch the pixel grid to one bucket per logical pixel until
 the plot's size changes (3.6 #11).
@@ -356,6 +359,15 @@ class _Drawn:
     exact: bool
     joins: tuple[NDArray[np.float64], NDArray[np.float64]] | None = None
     xs: NDArray[np.float64] | None = None  # x with NaN filled forward (nearest-point search)
+    rows: float | None = None  # a late view answer: rows per bucket of its (wider) range
+
+    @property
+    def step(self) -> float:
+        """Rows per drawn record: a late answer's bucket, ``FACTOR ** level`` for a level (1
+        for raw rows), ``inf`` for the coarse spans."""
+        if self.rows is not None:
+            return self.rows
+        return math.inf if self.level < 0 else float(dec.FACTOR) ** self.level
 
 
 @dataclass(eq=False)
@@ -1532,9 +1544,13 @@ class PlotController(QObject):
             for col in self._columns:
                 if col.cache_path == path:
                     col.cache_path = None
-        matches = (result.x0, result.x1) == self._x_range and result.grid == self._eff_grid()
-        if matches and self._chart == "line":
-            self._apply_view(result, target.series)
+        grid = result.grid == self._eff_grid()
+        x0, x1 = self._x_range
+        matches = (result.x0, result.x1) == (x0, x1) and grid
+        # a late answer (the range moved on while it was read) that still covers the view
+        late = not matches and grid and result.served and result.x0 <= x0 and result.x1 >= x1
+        if (matches or late) and self._chart == "line":
+            self._apply_view(result, target.series, late=late)
         if self._view_pending:
             self._view_pending = False
             self._request_view()
@@ -2569,12 +2585,14 @@ class PlotController(QObject):
 
     @staticmethod
     def _finer(cur: _Drawn, new: _Drawn) -> bool:
-        """``cur`` is at least as fine as ``new`` (exact beats levels beats spans)."""
+        """``cur`` is at least as fine as ``new``: exact beats the rest, which compare by
+        rows per drawn record (:attr:`_Drawn.step`: late answers and levels before spans);
+        drawn spans always give way (a scan extends them)."""
         if cur.exact:
             return True
         if new.exact:
             return False
-        return bool(cur.level > 0 and (new.level < 0 or cur.level <= new.level))
+        return cur.level >= 0 and cur.step <= new.step
 
     def _redraw(self, *, progress: bool = False) -> None:
         """Recompute the current view from memory and announce it. ``progress``: arrays a
@@ -2723,19 +2741,26 @@ class PlotController(QObject):
         self._last_sent = flight
         self._plots.request_view(request)
 
-    def _apply_view(self, result: ViewResult, series: tuple[int, ...]) -> None:
+    def _apply_view(self, result: ViewResult, series: tuple[int, ...], *, late: bool) -> None:
+        """Draw a served answer. ``late``: one for a wider range than the current one (3.6
+        #6), drawn as not exact where it is finer than what is drawn."""
         if not result.served:
             return
+        level = 0 if result.exact else result.level
+        rows: float | None = None
+        if late:
+            bucket = (result.i1 - result.i0) / max(1, result.grid.columns)
+            rows = max(bucket, 1.0 if result.exact else float(dec.FACTOR) ** result.level)
         drawn: dict[int, _Drawn] = {}
         for i, pts in zip(series, result.points, strict=False):
             if not 0 <= i < len(self._columns):
                 continue
-            new = _Drawn(
-                self._view_points(i, pts), 0 if result.exact else result.level, result.exact
-            )
+            new = _Drawn(self._view_points(i, pts), level, result.exact and not late, rows=rows)
             current = self._drawn.get(i)
-            if current is not None and current.exact and not new.exact:
-                continue  # an exact view is never replaced by a coarser one for this range
+            if current is not None and (
+                self._finer(current, new) if late else current.exact and not new.exact
+            ):
+                continue  # an exact view stays; a late answer only where it is finer
             drawn[i] = new
         if not drawn:
             return
