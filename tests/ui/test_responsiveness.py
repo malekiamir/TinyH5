@@ -153,7 +153,6 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -420,20 +419,28 @@ class StallSampler:
         while not self._stop.wait(max(0, due - time.perf_counter_ns()) / 1e9):
             now = time.perf_counter_ns()
             self.wakes.append((now, (now - due) / 1e6))
-            due = now + period
             last = self._dog._last_ns
             if now - last >= SAMPLE_STACK_MS * 1_000_000 and last != read_for:
                 read_for = last
                 frame = sys._current_frames().get(self._ui)
                 self.stacks.append((now, last, _innermost(frame)))
+            # the next wake-up is due one period after this one's work: its own lateness only
+            due = time.perf_counter_ns() + period
 
 
 def _innermost(frame: Any) -> str:
-    """The innermost :data:`SAMPLE_FRAMES` frames of a stack, innermost first."""
+    """The innermost :data:`SAMPLE_FRAMES` frames from ``frame`` outwards, innermost first.
+    Only these frames are walked and no source line is read: ``traceback.extract_stack``
+    reads every frame's source file, and on CI's macOS runner (run 9) the sampler's wake-up
+    after it came 85.6 ms late, in the middle of the stall it described."""
     if frame is None:
         return "no Python frame"
-    frames = traceback.extract_stack(frame)[-SAMPLE_FRAMES:]
-    return " < ".join(f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in reversed(frames))
+    names: list[str] = []
+    while frame is not None and len(names) < SAMPLE_FRAMES:
+        code = frame.f_code
+        names.append(f"{os.path.basename(code.co_filename)}:{frame.f_lineno} {code.co_name}")
+        frame = frame.f_back
+    return " < ".join(names)
 
 
 class Watch:
