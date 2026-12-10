@@ -153,6 +153,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -422,10 +423,19 @@ class StallSampler:
             last = self._dog._last_ns
             if now - last >= SAMPLE_STACK_MS * 1_000_000 and last != read_for:
                 read_for = last
-                frame = sys._current_frames().get(self._ui)
-                self.stacks.append((now, last, _innermost(frame)))
+                self.stacks.append((now, last, _ui_stack(self._ui)))
             # the next wake-up is due one period after this one's work: its own lateness only
             due = time.perf_counter_ns() + period
+
+
+def _ui_stack(ident: int) -> str:
+    """The innermost frames of thread ``ident`` (:func:`_innermost`), holding no frame after
+    it returns. A frame object kept past its function's return keeps that function's locals,
+    and a PySide wrapper of a stack object Qt passed in then outlives the object: CI run 10's
+    sampler kept the UI thread's frame in ``style.py``'s ``drawComplexControl`` until its next
+    read, and a key event Qt made on the stack at the same address got that ``QStyleOption``
+    wrapper (``event.type()`` read its int field ``type``, in two event filters)."""
+    return _innermost(sys._current_frames().get(ident))
 
 
 def _innermost(frame: Any) -> str:
@@ -1532,33 +1542,49 @@ def test_cpu_slowdown_only_loosens(monkeypatch: pytest.MonkeyPatch) -> None:
         cpu_slowdown(reps=0)
 
 
-def _hold_ui(ms: float) -> None:
+class _Local:
+    """A local of :func:`_hold_ui`: the sampler must not keep it alive once the hold returns."""
+
+
+def _hold_ui(ms: float, locals_: list[weakref.ref[_Local]]) -> None:
     """Keep the UI thread from its event loop with the GIL released (a long C++ call)."""
+    local = _Local()
+    locals_.append(weakref.ref(local))
     time.sleep(ms / 1000.0)
 
 
 def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
     """A stall line quotes the :class:`StallSampler`: on time while only the UI thread was
     held, and the UI thread's innermost frames once it had not ticked for
-    :data:`SAMPLE_STACK_MS`."""
-    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS)
+    :data:`SAMPLE_STACK_MS`; the frames it read keep nothing alive after their functions
+    return (:func:`_ui_stack`). As in a measuring window (:meth:`Watch.measure`), the heap is
+    collected and frozen first and the collector's passes are traced: on CI's macOS runner
+    (runs 9 and 10) a wake-up came 80.8-85.6 ms late here without that, as a full collection
+    the sampler's own allocations could start walked the heap of the whole suite before it."""
+    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, diagnostics=True)
     sampler = StallSampler(dog)
     m = Measurement("sampler")
+    held: list[weakref.ref[_Local]] = []
+    gc.collect()
+    gc.freeze()
     dog.start()
     sampler.start()
     m.t0_ns = time.perf_counter_ns()
     try:
         qtbot.wait(50)
-        _hold_ui(150)
+        _hold_ui(150, held)
         qtbot.wait(50)
+        kept = [ref() for ref in held]  # the sampler still runs: it must hold no frame now
     finally:
         sampler.stop()
         dog.stop()
+        gc.unfreeze()
     m.wakes, m.stacks, m.report = sampler.wakes, sampler.stacks, dog.report()
     stall = next((st for st in m.r.stalls if st.duration_ms >= 150), None)
     assert stall is not None, m.r.stalls
-    line = sampled(m, stall)
+    line = f"stall {stall.duration_ms:.1f} ms: {', '.join(stall.tasks)}{sampled(m, stall)}"
     assert re.search(r"UI at \+\d+ ms: \S+ _hold_ui < \S+ test_the_stall_sampler_", line), line
+    assert kept == [None], line
     start = stall.at_ns - int(stall.duration_ms * 1e6)
     late = [ms for t, ms in m.wakes if start <= t <= stall.at_ns]
     assert late, m.wakes
