@@ -14,7 +14,8 @@ otherwise. Steps (each printed as ``== <step>``, with every command line, secret
    <work>/dist`` and ``PYINSTALLER_CONFIG_DIR=<work>/pyinstaller-config``, so its binary cache
    lives and dies with the work folder (rule 83);
 4. on Linux, add the licences of the libraries PyInstaller copied from the build system (the
-   spec lists them in ``TINYH5_SYSTEM_LIBS_FILE``; ``ship.licenses.linux_system_licenses``);
+   spec lists them in ``TINYH5_SYSTEM_LIBS_FILE``; ``ship.licenses.linux_system_licenses``) and
+   remove the DWARF sections of the bundled ELF files that carry them (``ship.linux.strip_debug``);
 5. check the bundle (``ship.bundlecheck``) and write ``<out>/bundle-<target>.json`` (with the
    Linux build-system packages as ``system_packages``); a problem ends the build (exit 1);
 6. package it with ``ship.<os>.package(ctx)`` (imported by name, rule 91) into
@@ -420,6 +421,19 @@ def _system_licences(ctx: meta.BuildContext, run: Runner) -> tuple[list[str], li
     return pruned, packages
 
 
+def _strip_debug(ctx: meta.BuildContext, module: ModuleType, run: Runner) -> None:
+    """Linux: ``ship.linux.strip_debug`` on the bundle, each file and the bytes it saved."""
+    step("Linux debug sections")
+    if ctx.dry_run:
+        echo([module.STRIP, "--strip-debug", "<each bundled ELF file with DWARF sections>"])
+        return
+    stripped = module.strip_debug(ctx.onedir(), run=run)
+    for rel, before, after in stripped:
+        print(f"stripped {rel}: {before:,} -> {after:,} bytes")
+    saved = sum(before - after for _rel, before, after in stripped)
+    print(f"files stripped: {len(stripped)}; bytes saved: {saved:,}", flush=True)
+
+
 def run_build(
     ctx: meta.BuildContext, *, skip_installer: bool = False, run: Runner | None = None
 ) -> int:
@@ -459,6 +473,7 @@ def run_build(
     packages: list[str] = []
     if system == "linux":
         pruned, packages = _system_licences(ctx, runner)
+        _strip_debug(ctx, module or _os_module(ctx), runner)
 
     tools = tool_versions(ctx, module)
     step("bundle check")

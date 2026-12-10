@@ -319,6 +319,11 @@ options. Which provider, if any, is an open question.
   `packaging/licenses/linux-system/<package>/<file>` with its source in
   `packaging/licenses/SOURCES.md` (the build then ships that text for the package), or the
   library is no longer bundled.
+- **Debug sections.** hdf5plugin's manylinux wheel ships its 12 filter libraries with their
+  DWARF sections (171 MB of 194 MB in 7.1.0), which nothing reads at run time. The build removes
+  them with `strip --strip-debug` from every bundled ELF file that has them
+  (`ship.linux.strip_debug`), except a library whose FIPS `.hmac` covers its bytes, and prints
+  each file with the bytes saved; code and symbol tables stay.
 - **Smoke tests.** The `linux` job runs the extracted AppImage's self-test in the container. The
   `linux smoke (ubuntu-24.04)` job runs it on a plain system: offscreen with `--ldd` (a library
   that the host normally provides and the runner lacks is listed, not a failure; any other

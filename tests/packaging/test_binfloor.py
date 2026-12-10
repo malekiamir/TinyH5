@@ -15,6 +15,7 @@ import sys
 import sysconfig
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from typing import Final
 
 import pytest
 from ship import binfloor, meta
@@ -196,6 +197,74 @@ def elf(
     return bytes(data)
 
 
+def named_elf(
+    sections: Sequence[tuple[str, int, int]],
+    *,
+    bits: int = 64,
+    big_endian: bool = False,
+    xindex: bool = False,
+) -> bytes:
+    """An ELF file whose sections are ``(name, type, size)`` (zero contents; ``SHT_NOBITS``,
+    type 8, takes no file bytes), named through a trailing ``.shstrtab``. ``xindex``: the
+    header's ``e_shstrndx`` is ``SHN_XINDEX`` and section 0's link holds the index."""
+    end = ">" if big_endian else "<"
+    wide = bits == 64
+    ehsize, shentsize = (64, 64) if wide else (52, 40)
+    names = _Strings()
+    headers: list[tuple[int, int, int, int]] = []
+    offset = ehsize
+    for name, kind, size in sections:
+        headers.append((names.add(name), kind, offset, size))
+        offset += 0 if kind == 8 else size
+    headers.append((names.add(".shstrtab"), 3, offset, len(names.data)))
+    strtab_off = offset
+    shoff = offset + len(names.data)
+    shoff += -shoff % 8
+    shstrndx = len(headers)  # section 0 comes first
+    fmt = end + ("IIQQQQIIQQ" if wide else "IIIIIIIIII")
+    table = [struct.pack(fmt, 0, 0, 0, 0, 0, 0, shstrndx if xindex else 0, 0, 0, 0)]
+    table += [
+        struct.pack(fmt, n, kind, 0, 0, at, size, 0, 0, 1, 0) for n, kind, at, size in headers
+    ]
+    data = bytearray(shoff + len(table) * shentsize)
+    data[:4] = b"\x7fELF"
+    data[4:7] = bytes([2 if wide else 1, 2 if big_endian else 1, 1])
+    struct.pack_into(
+        end + ("HHIQQQIHHHHHH" if wide else "HHIIIIIHHHHHH"),
+        data,
+        16,
+        3,  # ET_DYN
+        62,
+        1,
+        0,
+        0,
+        shoff,
+        0,
+        ehsize,
+        0,
+        0,
+        shentsize,
+        len(table),
+        0xFFFF if xindex else shstrndx,
+    )
+    data[strtab_off : strtab_off + len(names.data)] = names.data
+    data[shoff:] = b"".join(table)
+    return bytes(data)
+
+
+#: ``.debug*`` and ``.zdebug*`` count, by name; an ``SHT_NOBITS`` one holds no bytes, and
+#: ``.gnu_debuglink`` is no DWARF.
+DEBUG_SECTIONS: Final = (
+    (".text", 1, 64),
+    (".debug_info", 1, 300),
+    (".debug_line", 1, 50),
+    (".zdebug_str", 1, 20),
+    (".debug_empty", 8, 1000),
+    (".gnu_debuglink", 1, 16),
+    (".symtab", 2, 48),
+)
+DEBUG_BYTES: Final = 300 + 50 + 20
+
 LIBC = "libc.so.6"
 LIBSTDCXX = "libstdc++.so.6"
 
@@ -326,6 +395,29 @@ def test_non_elf_and_truncated_elf() -> None:
     for size in range(0, len(data), 5):
         binfloor.elf_info(data[:size])
         binfloor.elf_needed(data[:size])
+
+
+@pytest.mark.parametrize(
+    ("bits", "big_endian", "xindex"), [(64, False, False), (32, True, False), (64, False, True)]
+)
+def test_elf_debug_bytes_counts_the_dwarf_sections_by_name(
+    bits: int, big_endian: bool, xindex: bool
+) -> None:
+    data = named_elf(DEBUG_SECTIONS, bits=bits, big_endian=big_endian, xindex=xindex)
+    assert binfloor.elf_debug_bytes(data) == DEBUG_BYTES
+
+
+def test_elf_debug_bytes_of_files_without_dwarf_and_of_other_files() -> None:
+    stripped = named_elf([(".text", 1, 64), (".gnu_debugdata", 1, 30), (".symtab", 2, 48)])
+    assert binfloor.elf_debug_bytes(stripped) == 0
+    assert binfloor.elf_debug_bytes(elf(needed=[LIBC])) == 0  # no section-name table
+    assert binfloor.elf_debug_bytes(elf(needed=[LIBC], sections=False)) == 0
+    assert binfloor.elf_debug_bytes(macho()) is None
+    assert binfloor.elf_debug_bytes(pe()) is None
+    assert binfloor.elf_debug_bytes(b"") is None
+    data = named_elf(DEBUG_SECTIONS)
+    for size in range(0, len(data), 7):
+        binfloor.elf_debug_bytes(data[:size])  # never raises
 
 
 def test_pe_machine() -> None:

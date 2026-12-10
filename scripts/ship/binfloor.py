@@ -8,7 +8,7 @@ search:
   that claims more than 30 slices is a Java class file and no Mach-O.
 * ELF (32- and 64-bit, either byte order): the version needs of ``.gnu.version_r`` and the
   ``DT_NEEDED``/``DT_SONAME`` entries of ``.dynamic``, found through the section headers, or
-  through ``PT_DYNAMIC`` when a file has none.
+  through ``PT_DYNAMIC`` when a file has none; the size of the DWARF sections, by name.
 * PE: the COFF ``Machine`` field behind the ``PE\\0\\0`` signature.
 
 Every reader accepts ``bytes`` or a read-only ``mmap`` (:func:`scan` maps each candidate file
@@ -40,6 +40,7 @@ __all__ = [
     "ElfInfo",
     "FloorReport",
     "Slice",
+    "elf_debug_bytes",
     "elf_info",
     "elf_needed",
     "elf_soname",
@@ -73,6 +74,11 @@ _CPU_NAMES: Final = {
 
 _ELF_MAGIC: Final = b"\x7fELF"
 _SHT_DYNAMIC: Final = 6
+_SHT_NOBITS: Final = 8
+_SHN_XINDEX: Final = 0xFFFF
+#: Section names of DWARF data (``.zdebug``: the old compressed form), which
+#: ``strip --strip-debug`` removes.
+_DEBUG_PREFIXES: Final = (".debug", ".zdebug")
 _SHT_GNU_VERNEED: Final = 0x6FFFFFFE
 _PT_LOAD: Final = 1
 _PT_DYNAMIC: Final = 2
@@ -245,6 +251,7 @@ class _Elf:
     shoff: int
     shentsize: int
     shnum: int
+    shstrndx: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +262,7 @@ class _Section:
     link: int
     info: int
     entsize: int
+    name: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,12 +289,20 @@ def _elf_header(data: Data) -> _Elf | None:
     else:
         fields = struct.unpack_from(end + "HHIIIIIHHHHHH", data, 16)
     _type, machine, _ver, _entry, phoff, shoff, _flags, _ehsize = fields[:8]
-    phentsize, phnum, shentsize, shnum, _shstrndx = fields[8:]
-    elf = _Elf(end, ei_class == 2, machine, phoff, phentsize, phnum, shoff, shentsize, shnum)
-    if shnum == 0 and shoff:  # more sections than e_shnum holds: section 0's size has the count
+    phentsize, phnum, shentsize, shnum, shstrndx = fields[8:]
+    elf = _Elf(
+        end, ei_class == 2, machine, phoff, phentsize, phnum, shoff, shentsize, shnum, shstrndx
+    )
+    # Too many sections for the header's fields: section 0's size has the count and its link
+    # the index of the section-name table.
+    if (shnum == 0 or shstrndx == _SHN_XINDEX) and shoff:
         first = _sections(data, dataclasses.replace(elf, shnum=1))
         if first:
-            elf = dataclasses.replace(elf, shnum=first[0].size)
+            elf = dataclasses.replace(
+                elf,
+                shnum=first[0].size if shnum == 0 else shnum,
+                shstrndx=first[0].link if shstrndx == _SHN_XINDEX else shstrndx,
+            )
     return elf
 
 
@@ -301,10 +317,10 @@ def _sections(data: Data, elf: _Elf) -> list[_Section]:
         if offset + need > len(data):
             break
         # The 32- and 64-bit section headers list the same fields in the same order.
-        _name, sh_type, _flags, _addr, sh_offset, sh_size, link, info, _align, entsize = (
+        name, sh_type, _flags, _addr, sh_offset, sh_size, link, info, _align, entsize = (
             struct.unpack_from(fmt, data, offset)
         )
-        out.append(_Section(sh_type, sh_offset, sh_size, link, info, entsize))
+        out.append(_Section(sh_type, sh_offset, sh_size, link, info, entsize, name))
     return out
 
 
@@ -482,6 +498,26 @@ def elf_info(data: Data) -> ElfInfo | None:
         cxxabi=best.get("CXXABI"),
         problems=tuple(dict.fromkeys(problems)),
     )
+
+
+def elf_debug_bytes(data: Data) -> int | None:
+    """The bytes of an ELF file's DWARF sections (``.debug*``, ``.zdebug*``: what
+    ``strip --strip-debug`` removes and nothing at run time reads); None for a file that is not
+    ELF."""
+    elf = _elf_header(data)
+    if elf is None:
+        return None
+    sections = _sections(data, elf)
+    if not 0 < elf.shstrndx < len(sections):
+        return 0
+    names = sections[elf.shstrndx]
+    table = (names.offset, names.size)
+    total = 0
+    for section in sections:
+        name = _cstr(data, table, section.name)
+        if section.type != _SHT_NOBITS and name is not None and name.startswith(_DEBUG_PREFIXES):
+            total += section.size
+    return total
 
 
 def elf_needed(data: Data) -> list[str]:

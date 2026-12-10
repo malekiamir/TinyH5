@@ -85,7 +85,14 @@ def fake_linux() -> types.ModuleType:
         )
         return artifact
 
+    def strip_debug(root: Path, *, run: Any) -> list[tuple[str, int, int]]:
+        module.stripped.append((root, run))
+        return [("_internal/hdf5plugin/plugins/libh5sz3.so", 98_832_696, 12_920_319)]
+
     module.package = package  # type: ignore[attr-defined]
+    module.STRIP = "strip"  # type: ignore[attr-defined]
+    module.stripped = []  # type: ignore[attr-defined]
+    module.strip_debug = strip_debug  # type: ignore[attr-defined]
     return module
 
 
@@ -117,7 +124,14 @@ EXPECTED_STEPS = {
     ],
     "macos-x86_64": ["-format ULMO", "ditto "],
     "windows-x64": ["== Windows version resource", "ISCC.exe", "/DOutputDir="],
-    "linux-x86_64": ["== Linux build-system licences", "rpm -qf", "rpm -qL", "appimagetool"],
+    "linux-x86_64": [
+        "== Linux build-system licences",
+        "rpm -qf",
+        "rpm -qL",
+        "== Linux debug sections",
+        "strip --strip-debug",
+        "appimagetool",
+    ],
 }
 
 
@@ -319,7 +333,9 @@ def test_a_failing_installer_step_keeps_the_bundle_report(
 
 
 def test_skip_installer_writes_the_bundle_report_only(
-    recorded_build: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    recorded_build: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     work, out = recorded_build["work"], recorded_build["out"]
     ctx = meta.BuildContext("linux-x86_64", VERSION, meta.REPO_ROOT, work, out)
@@ -329,20 +345,35 @@ def test_skip_installer_writes_the_bundle_report_only(
     calls: list[tuple[Path, list[Path]]] = []
     recorder = Recorder()
 
+    stripped = sys.modules["ship.linux"].stripped
+
     def system_licenses(dest: Path, libraries: Sequence[Path], **kwargs: object) -> list[Any]:
         # Wave-1 notes 3.2: right after PyInstaller, before the first bundle check, with the
         # build's own runner (rpm runs only in the container).
         assert [command[1:3] for command in recorder.calls] == [["-m", "PyInstaller"]]
         assert recorded_build["checks"] == []
+        assert stripped == []
         assert kwargs.get("run") is recorder
         calls.append((dest, list(libraries)))
         return [licenses.Component("libxkbcommon (from the build system: x)", "0.9", "MIT", (), "")]
 
+    checked = bundlecheck.check
+
+    def check_after_strip(root: Path, target: str, **kwargs: Any) -> Any:
+        assert stripped == [(ctx.onedir(), recorder)]
+        return checked(root, target, **kwargs)
+
     noticed: list[Path] = []
+    monkeypatch.setattr(bundlecheck, "check", check_after_strip)
     monkeypatch.setattr(licenses, "linux_system_licenses", system_licenses)
     monkeypatch.setattr(licenses, "append_notices", lambda dest, _components: noticed.append(dest))
     monkeypatch.setattr(sys.modules["ship.linux"], "package", no_process)
     assert build.run_build(ctx, skip_installer=True, run=recorder) == 0
+    # The debug sections go after the licences, before the bundle check, with the same runner.
+    assert stripped == [(ctx.onedir(), recorder)]
+    printed = capsys.readouterr().out
+    assert "stripped _internal/hdf5plugin/plugins/libh5sz3.so: 98,832,696 -> 12,920,319" in printed
+    assert "files stripped: 1; bytes saved: 85,912,377" in printed
     assert calls == [
         (ctx.onedir() / "_internal" / "licenses", [Path("/usr/lib64/libxkbcommon.so.0")])
     ]

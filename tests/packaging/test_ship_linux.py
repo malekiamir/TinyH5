@@ -20,10 +20,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from ship import binfloor, licenses, linux, meta
+
+from tests.packaging.test_binfloor import DEBUG_BYTES, DEBUG_SECTIONS, named_elf
 
 TARGET = "linux-x86_64"
 FIXTURE_OBJECT = "/filters/zstd"
@@ -554,6 +556,76 @@ def test_ldd_check_reports_a_runner_failure(tmp_path: Path) -> None:
     assert report.problems == [
         "usr/lib/tinyh5/TinyH5: ldd failed ([Errno 2] No such file or directory: 'ldd')"
     ]
+
+
+# ---------------------------------------------------------------------------------------------
+# Debug sections
+
+DEBUG_ELF: Final = named_elf(DEBUG_SECTIONS)
+PLAIN_ELF: Final = named_elf([(".text", 1, 64), (".symtab", 2, 48)])
+
+
+def _put(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _strips(args: list[str], kwargs: Mapping[str, Any]) -> Completed:
+    Path(args[-1]).write_bytes(PLAIN_ELF)
+    return _done(args)
+
+
+def test_strip_debug_strips_only_the_files_with_dwarf(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "Tiny H5"
+    internal = root / "_internal"
+    plugins = internal / "hdf5plugin" / "plugins"
+    for name in ("libh5zstd.so", "libh5sz3.so"):
+        _put(plugins / name, DEBUG_ELF)
+    _put(internal / "libQt6Core.so.6", PLAIN_ELF)
+    # A FIPS HMAC covers the library's bytes: they stay (release run 3 bundles four .hmac files).
+    _put(internal / "libcrypto.so.1.1", DEBUG_ELF)
+    (internal / ".libcrypto.so.1.1.hmac").write_text("0123\n", encoding="utf-8")
+    (internal / "base_library.zip").write_bytes(b"PK")
+    runner = Recorder(_strips)
+    stripped = linux.strip_debug(root, run=runner)
+    # In walk order: a folder's files before its subfolders, each sorted.
+    order = ("libh5sz3.so", "libh5zstd.so")
+    assert [args for args, _k in runner.calls] == [
+        ["strip", "--strip-debug", str(plugins / name)] for name in order
+    ]
+    assert all(kwargs["timeout"] == linux.STRIP_TIMEOUT_S for _a, kwargs in runner.calls)
+    assert stripped == [
+        (f"_internal/hdf5plugin/plugins/{name}", len(DEBUG_ELF), len(PLAIN_ELF)) for name in order
+    ]
+    assert binfloor.elf_debug_bytes(DEBUG_ELF) == DEBUG_BYTES
+    assert (internal / "libcrypto.so.1.1").read_bytes() == DEBUG_ELF
+    assert (internal / "libQt6Core.so.6").read_bytes() == PLAIN_ELF
+    assert (
+        "kept the debug sections of _internal/libcrypto.so.1.1: its .hmac covers its bytes"
+        in capsys.readouterr().out
+    )
+    assert linux.strip_debug(root, run=_never) == []  # nothing left to strip
+    assert linux.strip_debug(tmp_path / "missing", run=_never) == []
+
+
+def test_strip_debug_fails_when_strip_fails_or_leaves_dwarf(tmp_path: Path) -> None:
+    _put(tmp_path / "lib.so", DEBUG_ELF)
+    failing = Recorder(lambda a, _k: _done(a, 1, "strip: lib.so: file format not recognized\n"))
+    with pytest.raises(
+        meta.ShipError, match=r"strip exited with 1 on lib\.so:\nstrip: lib\.so: file"
+    ):
+        linux.strip_debug(tmp_path, run=failing)
+    with pytest.raises(meta.ShipError, match=f"left {DEBUG_BYTES:,} bytes of DWARF in lib.so"):
+        linux.strip_debug(tmp_path, run=Recorder())  # exits 0 and strips nothing
+
+    def broken(args: Any, **kwargs: Any) -> Completed:
+        raise FileNotFoundError(2, "No such file or directory: 'strip'")
+
+    with pytest.raises(meta.ShipError, match="strip could not start"):
+        linux.strip_debug(tmp_path, run=broken)
+    assert (tmp_path / "lib.so").read_bytes() == DEBUG_ELF
 
 
 # ---------------------------------------------------------------------------------------------

@@ -28,7 +28,8 @@ no tag has been cut and CI has not run yet (the repository has no remote).
     desktop icon, shows the MIT licence, closes a running TinyH5 before updating, and its
     uninstaller removes everything it added.
   - Linux: `TinyH5-<version>-linux-x86_64.AppImage`, built inside the `manylinux_2_28` container
-    (glibc 2.28) for desktops with glibc 2.31 or later.
+    (glibc 2.28) for desktops with glibc 2.31 or later. hdf5plugin's Linux filter libraries
+    arrive with 171 MB of debug sections; the build strips those (`strip --strip-debug`).
   - The bundles leave out the Qt modules and translations TinyH5 does not use, the tests and the
     fixtures: on this Mac the app is 133.7 MiB (357 files) and its disk image 41.1 MB, within the
     limits of 150 MiB and 50 MB.
@@ -183,8 +184,8 @@ no tag has been cut and CI has not run yet (the repository has no remote).
   app's disk image measured 41,032,407, 41,033,362 and 41,057,663 bytes in the three builds).
   The start-up and self-test medians above are those of 2026-11-29, measured on an app of the
   same size; `docs/PERFORMANCE.md` dates each part's run.
-- Tests: **1,172 tests in Milestone 6's new test files**, 657 for its code (the workflows 111;
-  the ship tools, packaging files, runtime hook and icon script 372; the desktop integration 37;
+- Tests: **1,178 tests in Milestone 6's new test files**, 663 for its code (the workflows 111;
+  the ship tools, packaging files, runtime hook and icon script 378; the desktop integration 37;
   the measurement and screenshot scripts 52; the self-test 11; the version, About,
   outside-program opener and app icon 44; the documentation checks 27; and 3 that run against a
   built bundle named in `TINYH5_BUNDLE`) and 515 in the cross-test files of the four integration

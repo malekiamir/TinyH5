@@ -4,6 +4,8 @@ and the ``ldd`` check (Milestone 6 contract 3.10, 4.6.8, 6.4).
 Standard library only (rule 80); nothing here needs Linux to be imported, and the tests drive
 every step with recording runners and fake trees (no download, no AppImage run).
 
+* :func:`strip_debug` removes the DWARF sections of the bundled ELF files that carry them
+  (``strip --strip-debug``): hdf5plugin's filter libraries.
 * :func:`make_appdir` lays out the AppDir of 3.10 around a copy of the PyInstaller one-folder
   bundle: ``usr/lib/tinyh5/`` (the bundle), ``usr/bin/tinyh5`` (a relative link to
   ``../lib/tinyh5/TinyH5``), ``AppRun``, the desktop entry, the MIME package and the icons.
@@ -44,6 +46,7 @@ __all__ = [
     "ICON_NAME",
     "INTEGRATION_FILES",
     "RUNTIME",
+    "STRIP",
     "LddReport",
     "Runner",
     "appdir_problems",
@@ -56,6 +59,7 @@ __all__ = [
     "release_of",
     "run_bounded",
     "smoke",
+    "strip_debug",
     "tool_versions",
 ]
 
@@ -110,6 +114,9 @@ INTEGRATION_FILES: Final = (
     f"mime/packages/{MIME_NAME}",
 )
 
+#: binutils' ``strip`` (PyInstaller needs binutils on Linux, so the build container has it).
+STRIP: Final = "strip"
+STRIP_TIMEOUT_S: Final = 300.0
 SELFTEST_TIMEOUT_S: Final = 240.0
 INTEGRATION_TIMEOUT_S: Final = 120.0
 EXTRACT_TIMEOUT_S: Final = 600.0
@@ -595,6 +602,35 @@ def _elf_files(root: Path) -> list[Path]:
             if head == _ELF:
                 found.append(path)
     return found
+
+
+def strip_debug(root: Path, *, run: Runner = subprocess.run) -> list[tuple[str, int, int]]:
+    """Remove the DWARF sections from every ELF file under ``root`` that has them
+    (``strip --strip-debug``; nothing at run time reads them): hdf5plugin 7.1.0's manylinux wheel
+    ships its 12 filter libraries with 171 MB of them, which put the bundle 131 MiB over its
+    limit (release run 3). Code, symbol tables and every other file stay as they are; so does a
+    library whose FIPS ``.<name>.hmac`` beside it covers its bytes. Returns ``(path relative to
+    root, bytes before, bytes after)`` per stripped file; :class:`ship.meta.ShipError` when
+    ``strip`` fails or leaves DWARF behind."""
+    stripped: list[tuple[str, int, int]] = []
+    for path in _elf_files(root):
+        if not binfloor.elf_debug_bytes(path.read_bytes()):
+            continue
+        rel = path.relative_to(root).as_posix()
+        if path.with_name(f".{path.name}.hmac").exists():
+            _say(f"kept the debug sections of {rel}: its .hmac covers its bytes")
+            continue
+        before = path.stat().st_size
+        command = [STRIP, "--strip-debug", str(path)]
+        done = _run(run, command, what="strip", timeout=STRIP_TIMEOUT_S)
+        if done.returncode != 0:
+            tail = _tail(done.stderr or done.stdout)
+            raise meta.ShipError(f"strip exited with {done.returncode} on {rel}:\n{tail}")
+        left = binfloor.elf_debug_bytes(path.read_bytes())
+        if left:
+            raise meta.ShipError(f"strip --strip-debug left {left:,} bytes of DWARF in {rel}")
+        stripped.append((rel, before, path.stat().st_size))
+    return stripped
 
 
 def ldd_check(root: Path, *, run: Runner = subprocess.run) -> LddReport:

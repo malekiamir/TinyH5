@@ -74,7 +74,8 @@ MAX_SHOT_BYTES: Final = 300_000
 #: Options of the outside tools the docs quote, each a documented option of that tool (its manual
 #: or ``--help``): ``uv sync``/``run``/``lock``, ``gh`` (``pr``, ``api``, ``run``, ``release``,
 #: ``workflow``), ``codesign``, ``xcrun notarytool``, ``spctl``, GNU ``sha256sum`` and Perl
-#: ``shasum``, ``apt-get``, ``ruff format``, ``mypy`` and the AppImage type-2 runtime's own option.
+#: ``shasum``, ``apt-get``, GNU binutils' ``strip``, ``ruff format``, ``mypy`` and the AppImage
+#: type-2 runtime's own option.
 #: A flag not listed here fails the test until it is checked and added.
 EXTERNAL_FLAGS: Final[Mapping[str, frozenset[str]]] = {
     "uv": frozenset(
@@ -122,6 +123,7 @@ EXTERNAL_FLAGS: Final[Mapping[str, frozenset[str]]] = {
     "sha256sum": frozenset({"--check", "--ignore-missing"}),
     "shasum": frozenset({"--check", "--ignore-missing"}),
     "apt-get": frozenset({"--no-install-recommends"}),
+    "strip": frozenset({"--strip-debug"}),
     "ruff": frozenset({"--check"}),
     "mypy": frozenset({"--strict"}),
     "pytest": frozenset(),
