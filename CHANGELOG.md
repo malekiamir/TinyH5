@@ -320,6 +320,14 @@ no tag has been cut and CI has not run yet (the repository has no remote).
 - `.gitignore` hides the release workflow's output folders (`dist-release/`, `smoke-report/`,
   `release/`), so a workflow command repeated locally leaves no installer or report for a
   commit to pick up.
+- A scatter plot (Milestone 4) drew its points into its cached image three times as it opened:
+  the panel pushed the same points again and each push counted as new, and the left axis
+  widened for its new tick texts only after a frame was drawn. 200,000 points take 70-110 ms a
+  render on CI's Windows runner. Now the same points change nothing and the axes are sized
+  and laid out when the ranges are set.
+- A series on the right Y axis (Milestone 4) could be drawn one device pixel off in X against
+  the left axis' series: the right view took the main view's bounding rectangle, half a pixel
+  larger than its box.
 
 #### Deferred
 

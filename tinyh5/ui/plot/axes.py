@@ -41,7 +41,7 @@ from fractions import Fraction
 from typing import ClassVar, Final, Literal
 
 import pyqtgraph as pg
-from PySide6.QtGui import QColor
+from PySide6.QtGui import QColor, QPainter, QPicture
 
 from tinyh5.services.plot_axes import ROW_AXIS, AxisKind, AxisSpec, tick_texts
 from tinyh5.ui.plot.theme import PlotTheme
@@ -527,6 +527,27 @@ class PlotAxis(pg.AxisItem):
     def text_of(self, value: float, spacing: float) -> str:
         """The text of a tick at ``value`` (a coordinate of this axis) at ``spacing``."""
         return self.tickStrings([value], 1.0, spacing)[0]
+
+    def settle_text_space(self) -> bool:
+        """Size a left or right axis for its tick texts now; True when its width changed.
+        pyqtgraph sizes it while it paints the axis, so a wider text re-lays the plot out one
+        frame later and a cached scatter renders twice (P4: 70-110 ms a render of 200,000
+        points on CI's Windows runner). This runs the paint's own measuring pass
+        (``generateDrawSpecs`` on a ``QPicture`` painter with the tick font, as
+        ``AxisItem.paint``); the caller lays the plot out again before the next frame (the
+        view's ``set_ranges``). The paint draws the ticks as before."""
+        if self.orientation not in ("left", "right") or not self.isVisible():
+            return False
+        before = self.minimumWidth()
+        picture = QPicture()
+        painter = QPainter(picture)
+        try:
+            if self.style["tickFont"]:
+                painter.setFont(self.style["tickFont"])
+            self.generateDrawSpecs(painter)
+        finally:
+            painter.end()
+        return bool(self.minimumWidth() != before)
 
     # -- pyqtgraph overrides -----------------------------------------------------------------
     def tickValues(self, min_val, max_val, size):  # noqa: N802

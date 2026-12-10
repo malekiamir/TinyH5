@@ -720,6 +720,15 @@ class PlotView(pg.PlotWidget):
             rr = clean_range(*y_right)
             if rr is not None:
                 right.setYRange(*rr, padding=0)
+        # the axes' new widths laid out now: the next frame draws (and a cached scatter
+        # renders) at the final size, not once before the axes resize and once after
+        resized = False
+        for side in ("left", "right"):
+            axis = self._axes.get(side)
+            if axis is not None and axis.settle_text_space():
+                resized = True
+        if resized:
+            self.getPlotItem().layout.activate()
         self._refresh_selection_marker()
 
     def view_range(self) -> tuple[Range, Range]:
@@ -1100,7 +1109,10 @@ class PlotView(pg.PlotWidget):
         right = self._right_vb
         if right is None:
             return
-        right.setGeometry(self._vb.sceneBoundingRect())
+        # the main box's geometry in the scene: its sceneBoundingRect is half a pixel wider
+        # and taller (pyqtgraph's ViewBox.boundingRect), which, rounded to device pixels, can
+        # shift the right view's X by a pixel against the main one
+        right.setGeometry(self._vb.mapRectToScene(self._vb.rect()))
         right.linkedViewChanged(self._vb, right.XAxis)
 
     # =========================================================================== internals

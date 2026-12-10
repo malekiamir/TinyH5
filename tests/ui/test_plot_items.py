@@ -496,6 +496,27 @@ def test_hover_repaints_draw_the_cached_image_not_the_points(
     assert now(spy, "widget") == 0
 
 
+def test_the_same_points_again_keep_the_cached_image(plot: Plot) -> None:
+    """The panel pushes every series again on a full sync: the same arrays in the same slot
+    keep the cached image (P4 rendered 200,000 points a second time for nothing, 70-110 ms on
+    CI's Windows runner); another slot or other arrays render again."""
+    scatter = FastScatter(plot.theme)
+    plot.vb.addItem(scatter, ignoreBounds=True)
+    x, y = scatter_data(50_000)
+    scatter.set_series(0, x, y, 0)
+    plot.grab()
+    assert now(scatter, "cache_renders") == 1
+    scatter.set_series(0, x, y, 0)
+    plot.grab()
+    assert now(scatter, "cache_renders") == 1
+    scatter.set_series(0, x, y, 2)
+    plot.grab()
+    assert now(scatter, "cache_renders") == 2
+    scatter.set_series(0, x.copy(), y, 2)  # equal values in a new array: drawn again
+    plot.grab()
+    assert now(scatter, "cache_renders") == 3
+
+
 def test_a_refused_reservation_draws_the_points(
     plot: Plot, monkeypatch: pytest.MonkeyPatch
 ) -> None:

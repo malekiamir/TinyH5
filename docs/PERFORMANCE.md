@@ -2930,6 +2930,35 @@ or nearly so. The responsiveness tests' stall lines now add a sampler thread's l
 UI thread's innermost Python frames (`StallSampler`): a sampler late by about the stall means
 the runner paused the process (or a thread held the GIL); one on time names what the UI ran.
 
+## Scatter renders (after CI run 9)
+
+CI run 9: P2 passed on every runner. P4 missed on Windows (`/three` in the DPR-2 child: p99\*
+110.1 ms against 100; run 7 had missed in its DPR-1 window), and the sampler's stack named
+the stalls: the UI thread in `FastScatter._draw_points`, drawing 200,000 points into the
+scatter's cache image, 68-155 ms a render, two renders in one 165 ms gap. A scatter that opened
+was rendered three times: at the ranges from before the column's statistics, at its own
+ranges, and once more. For `/pair` that last render was for nothing: the panel's progress
+repaint and full sync push every series again (the same arrays), and `set_series` took each
+push for new points. For `/three` it followed the left axis widening for the new tick texts:
+pyqtgraph sizes an axis while it paints it, so the plot was laid out again one frame after the
+render. Now the same arrays in the same slot change nothing, and the view's `set_ranges`
+sizes the left and right axes for their texts (pyqtgraph's own measuring pass) and lays the
+plot out at once; P2's storms do not set ranges this way (8 times in all P2, none in a storm).
+
+| renders as a scatter opens, local (DPR 1 and 2) | before | after |
+| --- | --- | --- |
+| `/pair` | 3 | 2 |
+| `/three` (the first all but culled) | 3 | 2 |
+| `/pair` for the DPR-2 hover window | 2 | 1 |
+
+The first render, at the ranges from before the statistics, stays: a scatter's ranges follow
+the column statistics, which arrive after its points (Milestone 4's design).
+
+Laying the axes out at once exposed an older error: the right view box took the main box's
+`sceneBoundingRect`, half a pixel wider and taller than the box (pyqtgraph's
+`ViewBox.boundingRect`), which after a layout change could shift the right axis' series by a
+device pixel in X against the left one. It now takes the main box's geometry.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may

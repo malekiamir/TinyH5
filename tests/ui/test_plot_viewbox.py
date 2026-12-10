@@ -469,7 +469,9 @@ def test_the_plot_views_right_view_follows_a_move_of_the_main_view(qtbot: Any) -
     qtbot.waitUntil(moved, timeout=5_000)
     after = vb.geometry()
     assert (after.x(), after.size()) == (before.x() - 12, before.size())  # moved, not resized
-    assert right.geometry() == vb.sceneBoundingRect()  # where PlotView puts its right view
+    # where PlotView puts its right view: the main view's box (its geometry in the scene, not
+    # its bounding rect, half a pixel larger)
+    assert right.sceneBoundingRect() == vb.sceneBoundingRect()
     view.set_ranges(X_RANGE, Y_RANGE, RIGHT_Y)
     assert right.viewRange()[0][0] == vb.viewRange()[0][0] == X_RANGE[0]
     send_wheel(view, QPointF(plotdriver.viewport_pos(view, 400.0, 2.5).toPoint()), 120)

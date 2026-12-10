@@ -360,12 +360,16 @@ class FastScatter(_ViewSized):
     def set_series(self, i: int, x: FloatArray, y: FloatArray, slot: int) -> None:
         """Series ``i``'s points (plot coordinates, float64; non-finite pairs are not drawn)
         in palette ``slot``. The arrays are kept as they are (no copy, no pass over them), so
-        this costs microseconds at 200,000 points."""
+        this costs microseconds at 200,000 points. The same arrays (the same objects) in the
+        same slot again change nothing: the panel pushes every series again on a full sync,
+        and a render of 200,000 points took 70-110 ms on CI's Windows runner (P4)."""
         key = operator.index(i)
         if key < 0:
             raise ValueError(f"series {key} is negative")
         xa, ya = _pair(x, y)
         old = self._series.get(key)
+        if old is not None and old.x is xa and old.y is ya and old.slot == _slot(slot):
+            return
         visible = True if old is None else old.visible
         had = self._has_content()
         self._series[key] = _Series(xa, ya, _slot(slot), visible)

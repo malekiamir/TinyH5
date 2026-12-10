@@ -380,6 +380,23 @@ def test_zoomed_and_panned_are_overflow_safe() -> None:
         assert all(math.isfinite(v) for v in zoomed(-1e307, 1e307, 1.25))
 
 
+def test_set_ranges_lays_out_the_axes_for_their_new_texts_at_once(rig: Rig) -> None:
+    """A left axis whose tick texts grow is sized and laid out inside ``set_ranges``, not in
+    the next paint, so the next frame draws the view box (and a cached scatter renders) once,
+    at its final size (P4: twice before, 70-110 ms each at 200,000 points on CI's Windows
+    runner)."""
+    one_line(rig)
+    rig.view.set_ranges((0.0, 99.0), (0.0, 1.0))
+    settle(rig)
+    narrow = rig.vb.sceneBoundingRect()
+    rig.view.set_ranges((0.0, 99.0), (-571_416.37, 546_565.68))  # longer tick texts
+    wide = rig.vb.sceneBoundingRect()  # nothing painted and no event delivered yet
+    assert wide.left() > narrow.left(), layout_state(rig)
+    assert wide.right() == narrow.right(), layout_state(rig)
+    settle(rig)  # paints and delivers the posted events: the box stays
+    assert rig.vb.sceneBoundingRect() == wide, layout_state(rig)
+
+
 # =============================================================================================
 # mouse: wheel, axis wheel, box zoom, pan
 # =============================================================================================
@@ -1023,10 +1040,15 @@ def test_the_right_axis_follows_the_series_and_takes_the_wheel(rig: Rig) -> None
     view.set_series(styles)
     view.set_axes(ROW_AXIS, NUMBER, AxisSpec("number", "big"))
     view.set_line_points(0, line(), columns=1_000)
-    view.set_line_points(1, line(slope=500.0), columns=1_000)
+    # half as steep on the screen as the left series: at slope 500 the two curves fill the
+    # same pixels, and a hit there is the left series' (the first of equals)
+    view.set_line_points(1, line(slope=250.0), columns=1_000)
     view.set_ranges((0.0, 99.0), (0.0, 99.0), (0.0, 49_500.0))
     right = view._right_vb
     assert right is not None
+    # the same box as the main view (not its bounding rect, half a pixel larger): pyqtgraph
+    # lines linked views up by device pixels
+    assert right.sceneBoundingRect() == rig.vb.sceneBoundingRect()
     assert view.curve(1).getViewBox() is right
     assert view.curve(1).dashed
     assert view.right_range() == (0.0, 49_500.0)
@@ -1042,7 +1064,7 @@ def test_the_right_axis_follows_the_series_and_takes_the_wheel(rig: Rig) -> None
     assert (r1 - r0) / 49_500.0 == pytest.approx(NOTCH, rel=1e-9)
     assert (y1 - y0) / 99.0 == pytest.approx(NOTCH, rel=1e-9)
     assert right.viewRange()[0] == pytest.approx([x0, x1])  # X linked
-    hit = view.hit(right.mapViewToScene(QPointF(40.0, 20_000.0)))
+    hit = view.hit(right.mapViewToScene(QPointF(40.0, 10_000.0)))
     assert isinstance(hit, PlotPoint)
     assert (hit.series, hit.row) == (1, 40)
     # back to one axis: the right view box goes, the curve moves to the main one
