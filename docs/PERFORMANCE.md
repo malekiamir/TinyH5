@@ -2878,6 +2878,29 @@ Clamped: `taskpolicy -c background`, the efficiency cores at about a third of th
 fails with or without pacing (its answers are all stale), so P2 was compared at full speed.
 Linux was not measured locally.
 
+## No pause before an idle wait (after CI run 6)
+
+CI run 6 (20 ms slices): R5 and R10 passed on every runner, Linux included; P2 passed on Linux
+but failed on macOS and Windows: wheel event to served frame 1,674.1 and 667.7 ms at most
+(limit 500; CI run 4, before pacing, passed on all three). On macOS the pacer paused 38 times
+for 768.9 ms in all (200 sleeps: each pause ran to its 20 ms hold, the UI thread busy with the
+storm), on Windows 24 times for 22.9 ms. Locally 27 of P2's 33 pauses came before the next job
+right after an answer, with nothing queued: the thread was about to wait for the next request,
+which gives the GIL away by itself, but a pause there held that request back (on macOS CI for
+up to 20 ms, twice the time between wheel events). Now the thread polls between jobs only when
+a job is queued; bursts (R5) and badge runs (R10) queue theirs, so they stay paced.
+
+| | before | after |
+| --- | --- | --- |
+| P2, local runs: pauses in the test; wheel max | 33, 33; 322.1, 717.1 ms | 13, 9, 6; 136.8, 198.0, 119.9 ms |
+| R5 strict, 2 runs: max gap / p99\* | 24.6 / 7.2, 21.9 / 6.2 ms | 18.6 / 6.1, 19.3 / 7.6 ms |
+| R10 strict, 2 runs: max gap / p99\* | 37.8 / 9.8, 73.2 / 38.6 ms | 43.4 / 9.9, 55.7 / 9.8 ms |
+
+With pacing off, P2 on this machine (7.5 GB of swap in use) also reached 187.5-330.2 ms, and
+Windows' 22.9 ms of pauses cannot explain its miss: the single flight is a threshold. Once an
+answer takes longer than the 10 ms between wheel events every answer is stale, and nothing is
+drawn until the storm pauses, so a slow enough runner misses P2 with or without pacing.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may

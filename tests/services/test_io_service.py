@@ -1077,8 +1077,9 @@ def test_manual_mode_installs_no_pacer() -> None:
 
 @gui
 def test_io_thread_pauses_between_jobs_once_it_worked_a_slice(qtbot: QtBot) -> None:
-    """Four queued 3 ms jobs: the thread pauses after the second (6 ms of work) and after the
-    fourth, never in between; its own pacer is installed on it (token.check pauses there)."""
+    """Four queued 3 ms jobs: the thread pauses after the second (6 ms of work), before the
+    third, and not after the fourth, when nothing is queued (it waits for work, which gives
+    the GIL away); its own pacer is installed on it (token.check pauses there)."""
     log = PaceLog()
     svc = IoService(stand_in(Ctx), check_payloads=True, pacer=log.pacer)
     assert svc.pacer is log.pacer
@@ -1094,9 +1095,11 @@ def test_io_thread_pauses_between_jobs_once_it_worked_a_slice(qtbot: QtBot) -> N
         for name in ("a", "b", "c", "d"):
             svc.submit(Priority.VISIBLE, VIEW, log.job(name, 3), col)
     qtbot.waitUntil(lambda: len(col.outcomes) == 5, timeout=10_000)
-    qtbot.waitUntil(lambda: log.pacer.polls == 2, timeout=10_000)
+    # set under the condition once the thread waits for work: it polled (or not) before that
+    qtbot.waitUntil(lambda: svc._shared.idle_since is not None, timeout=10_000)
     assert installed == [log.pacer]
-    assert log.events == ["a", "b", "pause", "c", "d", "pause"]
+    assert log.events == ["a", "b", "pause", "c", "d"]
+    assert log.pacer.polls == 1
     assert svc.close()
 
 

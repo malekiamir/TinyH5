@@ -22,7 +22,8 @@ also takes, and never emits after close; after a failed join the bridge is parke
 
 The I/O thread paces itself (:class:`~tinyh5.core.gilpace.GilPacer`): after
 :data:`GIL_SLICE_NS` of work since it was last idle or paused it sleeps :data:`GIL_PAUSE_S` at
-its next safe point (before the next job, at ``token.check()``, in a chunk walk). Its jobs give
+its next safe point (before a queued job, at ``token.check()``, in a chunk walk; with nothing
+queued it waits for work, which gives the GIL away by itself). Its jobs give
 the GIL back for a fraction of a microsecond many times a millisecond (h5py's ``H5Idec_ref``),
 which restarts the UI thread's wait for it each time, so CPython never forces a switch; the
 pause hands the GIL over instead (:mod:`tinyh5.core.gilpace`). :meth:`IoService.hold` keeps the
@@ -564,7 +565,12 @@ def _io_loop(shared: _Shared, bridge_ref: weakref.ref[_Bridge]) -> None:
             log.exception("creating the I/O context failed")
             ctx_error = error_info(exc)
         while True:
-            shared.pacer.poll()  # before the next job: the UI may queue a more urgent one
+            # Before a queued job (the UI may queue a more urgent one meanwhile). With none
+            # queued the thread waits for work, which hands the GIL over anyway; a pause there
+            # only delays the next request of a single-flight view (P2 on CI run 6: 38 pauses
+            # of up to 20 ms on macOS while the UI thread was busy).
+            if shared.heap:
+                shared.pacer.poll()
             req = _next_blocking(shared)
             if req is None:
                 return
