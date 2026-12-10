@@ -1681,11 +1681,14 @@ def test_inno_setup_check(release: dict[str, Any]) -> None:
     assert "choco install innosetup --version 6.7.1 -y --no-progress --force" in body
     assert "C:\\Program Files (x86)\\Inno Setup 6\\ISCC.exe" in body
     assert "Get-Command ISCC.exe -All" in body
-    # the compiler, never Chocolatey's shim on PATH (file version 0.0.0; release run 1)
-    assert "VersionInfo.FileMajorPart -gt 0" in body
-    # release run 2 found it in neither Program Files folder: a shim's target, the uninstall
-    # entries of both install modes and the per-user folder count too
+    # the compiler, never Chocolatey's shim on PATH; neither has a numeric file version (release
+    # runs 1 and 3): the compiler's folder holds the script's compiler:Default.isl
+    assert "Join-Path (Split-Path -Parent $path) 'Default.isl'" in body
+    assert "FileMajorPart" not in body
+    # release run 2 found it in neither Program Files folder: a shim's target (named in lower
+    # case, release run 3), the uninstall entries of both install modes and the per-user folder
     assert "--shimgen-help" in body
+    assert r"""'(?i)[a-z]:\\[^''"\r\n]*?iscc\.exe'""" in body
     for root in (
         "HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
         "HKLM:\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
@@ -1697,6 +1700,11 @@ def test_inno_setup_check(release: dict[str, Any]) -> None:
     assert "C:\\Users\\*\\AppData\\Local\\Programs\\Inno Setup 6\\ISCC.exe" in body
     # the build looks ISCC.exe up on PATH: the compiler checked comes first
     assert "Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $iscc)" in body
+    # the compiler names its version on a probe that writes nothing; the uninstall entry's
+    # DisplayVersion is the fallback
+    assert "'Output=no'" in body
+    assert r"'Compiler engine version: Inno Setup (\d+\.\d+\.\d+)'" in body
+    assert "[string]$entry.DisplayVersion" in body
     assert "[version]'6.3.0'" in body
     assert '"INNO_VERSION=$version"' in body
     assert "$env:GITHUB_ENV" in body
