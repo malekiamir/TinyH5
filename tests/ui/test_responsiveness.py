@@ -133,6 +133,7 @@ This module also holds the harness the other system tests use (``Rig``, ``make_r
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import csv
 import dataclasses
@@ -3759,6 +3760,38 @@ def _regimes(views: Sequence[ViewRec]) -> dict[str, int]:
     return out
 
 
+def round_trips(io: Any, views: Sequence[ViewRec], t0: int, t1: int, what: str) -> dict[str, str]:
+    """Where the view round trips of an input burst (``t0`` to ``t1``) went, for the notes: the
+    I/O thread's view jobs, the wait from an answer's arrival to the next view job's start (the
+    UI's handling, the next request and the queue) and from a job's end to the next answer's
+    arrival (the delivery); the answers the controller applied and those it dropped (the range
+    had moved on). P2 missed on CI's Windows runner while the pacer paused for 23-41 ms in all
+    (CI runs 6 and 7): these show which part grew."""
+    jobs = sorted(
+        (t.t_start_ns, t.t_end_ns)
+        for t in io.trace()
+        if t.label.startswith("plot view ") and t.t_end_ns and t0 <= t.t_start_ns <= t1
+    )
+    arrivals = sorted(v.t_ns for v in views if not v.worker and t0 <= v.t_ns <= t1)
+    turnaround: list[float] = []
+    delivery: list[float] = []
+    for start, end in jobs:
+        before = bisect.bisect_right(arrivals, start)
+        if before:
+            turnaround.append((start - arrivals[before - 1]) / 1e6)
+        after = bisect.bisect_left(arrivals, end)
+        if after < len(arrivals):
+            delivery.append((arrivals[after] - end) / 1e6)
+    within = [v for v in views if t0 <= v.t_ns <= t1]
+    applied = sum(1 for v in within if v.applied)
+    return {
+        f"{what}: view jobs (I/O thread)": _note_ms([(end - start) / 1e6 for start, end in jobs]),
+        f"{what}: answer to the next view job": _note_ms(turnaround),
+        f"{what}: view job to its answer": _note_ms(delivery),
+        f"{what}: answers applied / dropped": f"{applied} / {len(within) - applied}",
+    }
+
+
 def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
     """``/series_1e9`` scanned with ``min_cache_s=0`` (a cache file), left and selected again
     (flow A, levels from the file); then a wheel event every 10 ms (220 events) over
@@ -3830,6 +3863,7 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
             wheel_settled, wheel_view = settled_after(t_last, x_last, log.views, clock)
             wheel_lat = served_latencies(wheel.events, log.views, clock)
             wheel_regimes = _regimes(log.views)
+            wheel_trips = round_trips(rig.io, log.views, wheel.events[0][0], t_last, "wheel")
             wheel_m4 = log.m4_ranges
             # the drag: press, 25 moves of 8 px to the right and back, release
             log.clear()
@@ -3868,6 +3902,7 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
             drag_settled, drag_view = settled_after(t_drag, x_drag, log.views, clock)
             drag_lat = served_latencies(drag_log.events, log.views, clock)
             drag_regimes = _regimes(log.views)
+            drag_trips = round_trips(rig.io, log.views, drag_log.events[0][0], t_drag, "drag")
             # reset to the full range: the file's levels at once, then the worker's exact M4
             log.clear()
             t_reset = time.perf_counter_ns()
@@ -3889,6 +3924,7 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
             m.notes["wheel events (that moved the view)"] = f"{wheel.inputs} ({len(wheel.events)})"
             m.notes["wheel: event to served frame"] = _note_ms(wheel_lat)
             m.notes["wheel: views applied"] = wheel_regimes
+            m.notes.update(wheel_trips)
             wheel_bytes = wheel_view.decode_bytes if wheel_view is not None else -1
             m.notes["wheel: settled (exact) after the last event"] = (
                 f"{wheel_settled:.1f} ms, decode {wheel_bytes:,} B"
@@ -3896,6 +3932,7 @@ def test_p2_zoom_and_pan_storm(make_rig: Callable[..., Rig], fixtures: FixtureSt
             m.notes["drag moves (that moved the view)"] = f"{drag.inputs} ({len(drag.events)})"
             m.notes["drag: move to served frame"] = _note_ms(drag_lat)
             m.notes["drag: views applied"] = drag_regimes
+            m.notes.update(drag_trips)
             drag_bytes = drag_view.decode_bytes if drag_view is not None else -1
             m.notes["drag: settled (exact) after the last move"] = (
                 f"{drag_settled:.1f} ms, decode {drag_bytes:,} B"
