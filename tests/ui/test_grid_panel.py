@@ -1386,6 +1386,10 @@ def test_a_value_after_the_popover_closed_is_released(
 ) -> None:
     rig = make_rig()
     panel = rig.show(rig.file(zoo), "/dtypes/long_text")
+    # The grid caches its texts as it paints, on the same account (TextCache): paint first, or
+    # a first paint during the wait below adds them (CI run 11 on Windows: 946 B).
+    panel.grid.cells.viewport().repaint()
+    assert rig.c.text_cache.nbytes > 0
     base = rig.budget.used(DECODED_STRINGS)
     # the worker answers on a later event-loop pass (FakeWorker "deferred")
     with rig.qtbot.waitSignal(rig.service.cellReady, timeout=WAIT_MS):

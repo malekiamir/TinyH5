@@ -2995,7 +2995,9 @@ device pixel in X against the left one. It now takes the main box's geometry.
 * Windows' coarse sleeps are covered by calibrating against the shortest sleep seen, but were
   not measured.
 * P2 still misses its strict limit here (100 ms from an event to its served frame): its slowest
-  wheel event took 118.5-198.0 ms in the runs of 2026-12-10. CI passes it with the relaxed
-  500 ms, with the least room on Windows and macOS: the slowest wheel event 439.5 ms on Windows
-  (CI run 9), 378.0 ms on macOS and 128.2 ms on Linux (CI run 10), the slowest drag 344.9,
-  316.2 and 24.4 ms.
+  wheel event took 118.5-198.0 ms in the runs of 2026-12-10. On CI (relaxed limit 500 ms) the
+  slowest wheel event took 128.2 ms on Linux and 378.0 ms on macOS (CI run 10), and on Windows
+  439.5 ms (run 9, passed) and 526.1 ms (run 11, missed); the slowest drag 24.4, 316.2 and
+  344.9-358.2 ms. A view's round trip, view job and answer, takes about 6 ms on Linux, 14 ms
+  on macOS and 19 ms on Windows (medians), against wheel events 10 ms apart; while zooming out
+  no late answer covers the view, so nothing new is drawn until the storm turns.

@@ -421,12 +421,13 @@ is public); the release workflow builds and tests all four installers there
   "Copy as code".
 - **P2 (the zoom-and-pan storm on `/series_1e9`) still misses its strict limit** of 100 ms from
   an event to its served frame: on this Mac the slowest wheel event took 118.5-198.0 ms in the
-  runs of 2026-12-10. CI runs the timing tests with relaxed limits (500 ms for P2) and passes
-  them, with less room on its macOS and Windows runners than on Linux: the slowest wheel event
-  took 439.5 ms on Windows (CI run 9), 378.0 ms on macOS and 128.2 ms on Linux (CI run 10), the
-  slowest drag 344.9, 316.2 and 24.4 ms. Late view answers are now drawn when they cover the
-  view (Changed from the specification), which helps zooming in; a drag's late answers never
-  cover the view. The limits are unchanged.
+  runs of 2026-12-10. CI runs the timing tests with relaxed limits (500 ms for P2); Linux
+  passes P2 with room (128.2 ms, CI run 10), macOS with less (378.0 ms), and Windows passed in
+  CI run 9 (439.5 ms) and missed in CI run 11 (526.1 ms): a view's round trip there (a view job
+  of 11.4 ms and 7.7 ms until its answer is handled, medians) is longer than the 10 ms between
+  wheel events, and while zooming out no late answer covers the view. Late view answers are now
+  drawn when they cover the view (Changed from the specification), which helps zooming in; a
+  drag's late answers never cover the view. The limits are unchanged.
 - Every timing in `docs/PERFORMANCE.md`'s tables is from macOS arm64 (an 8 GB Apple M1 under
   heavy swap); CI records its own runs only in each run's test results. The Linux `memory-cap`
   job passed in CI run 10 (both sessions under a 768 MB cgroup without swap: peaks 466.6 and

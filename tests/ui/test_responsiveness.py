@@ -142,6 +142,7 @@ import csv
 import dataclasses
 import functools
 import gc
+import hashlib
 import itertools
 import json
 import math
@@ -1546,11 +1547,20 @@ class _Local:
     """A local of :func:`_hold_ui`: the sampler must not keep it alive once the hold returns."""
 
 
+#: What :func:`_hold_ui` hashes per call (hashlib releases the GIL for it).
+_HOLD_BYTES: Final = bytes(1 << 20)
+
+
 def _hold_ui(ms: float, locals_: list[weakref.ref[_Local]]) -> None:
-    """Keep the UI thread from its event loop with the GIL released (a long C++ call)."""
+    """Keep the UI thread from its event loop with the GIL released and a core busy, as a long
+    C++ call does: 1 MiB hashes until ``ms`` have passed. Not a sleep: on CI's macOS runner (a
+    virtual machine) an idle process woke late, and a 150 ms sleep stalled 267.6 ms (run 11)."""
     local = _Local()
     locals_.append(weakref.ref(local))
-    time.sleep(ms / 1000.0)
+    end = time.perf_counter_ns() + int(ms * 1e6)
+    digest = hashlib.sha256()
+    while time.perf_counter_ns() < end:
+        digest.update(_HOLD_BYTES)
 
 
 def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
@@ -4484,13 +4494,20 @@ def run_plot_child(tmp_path: Path, scenario: str, files: Sequence[str]) -> dict[
     return result
 
 
-def _watchdog_json(dog: EventLoopWatchdog) -> dict[str, Any]:
+def _watchdog_json(dog: EventLoopWatchdog, sampler: StallSampler) -> dict[str, Any]:
+    """A child's window for its parent: each stall with its first tasks and what the
+    :class:`StallSampler` saw of it (:func:`sampled`)."""
     rep = dog.report()
+    m = Measurement("child")
+    m.wakes, m.stacks = sampler.wakes, sampler.stacks
     return {
         "ticks": rep.ticks,
         "p99_corrected_ms": round(rep.p99_corrected_ms, 2),
         "max_gap_ms": round(rep.max_gap_ms, 2),
-        "stalls": [[round(st.duration_ms, 1), list(st.tasks)[:6]] for st in rep.stalls[:20]],
+        "stalls": [
+            [round(st.duration_ms, 1), list(st.tasks)[:8], sampled(m, st).removeprefix("; ")]
+            for st in rep.stalls[:20]
+        ],
     }
 
 
@@ -4542,8 +4559,10 @@ def plot_child_main(argv: Sequence[str]) -> int:
     window = MainWindow(services, theme, icons, settings, fallback_data_font())
     log.attach(window.plot_panel().controller)
     result: dict[str, Any] = {"errors": [], "watchdog": {}, "shown": {}}
-    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, io=services.io)
+    # as the in-process windows (Watch): the collector's passes and the sampler name a stall
+    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, io=services.io, diagnostics=True)
     dog.add_ui_trace(window.plot_panel().paint_trace.entries)
+    sampler = StallSampler(dog)
     try:
         window.plot_runtime().ensure_ready()
         window.restore_layout()
@@ -4584,22 +4603,26 @@ def plot_child_main(argv: Sequence[str]) -> int:
         for path, (spec, points) in scatter_specs().items():
             gc.collect()
             dog.start()
+            sampler.start()
             t0 = time.perf_counter()
             driver.show(fid, path, spec)
             _loop_wait(drawn_is(driver, points), WAIT_MS)
             result["shown"][path] = scatter_drawn(driver.controller)
             _loop_wait(window_end(t0), WAIT_MS)
+            sampler.stop()
             dog.stop()
-            result["watchdog"][f"scatter {path}"] = _watchdog_json(dog)
+            result["watchdog"][f"scatter {path}"] = _watchdog_json(dog, sampler)
         driver.show(fid, "/pair", scatter_specs()["/pair"][0])
         _loop_wait(lambda: scatter_drawn(driver.controller) == SCATTER_PAIR_ROWS, WAIT_MS)
         gc.collect()
         dog.start()
+        sampler.start()
         t0 = time.perf_counter()
         moves, h0, h1 = hover(driver, _loop_wait)
         _loop_wait(window_end(t0), WAIT_MS)
+        sampler.stop()
         dog.stop()
-        result["watchdog"]["hover /pair"] = _watchdog_json(dog)
+        result["watchdog"]["hover /pair"] = _watchdog_json(dog, sampler)
         result["hover_moves"] = moves
         result["hover_frames"] = _frame_json(clock.frame_ms(h0, h1))
         clock.close()
@@ -4610,6 +4633,7 @@ def plot_child_main(argv: Sequence[str]) -> int:
     except Exception as exc:
         result["errors"].append(f"{type(exc).__name__}: {exc}")
     finally:
+        sampler.stop()
         log.close()
         shiboken6.delete(log)
         window.release()
