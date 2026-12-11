@@ -3013,6 +3013,36 @@ per run, 5-6 drawn), and the slowest event stays within the spread of the runs b
 (118.5-198.0 ms on 2026-12-10). Most answers asked ahead that were not drawn covered the view
 but were coarser than what was drawn (the memory levels at screen resolution, as above).
 
+## A clamped test process on macOS (after CI run 13)
+
+CI run 13 passed on Linux and Windows; on macOS only the stall sampler's self-test failed: during
+its 150 ms hold of the UI thread the sampler woke twice, 35.8 and 84.9 ms late, against a 75 ms
+bound (runs 9 and 10 failed the same way at 80.8-85.6 ms, run 12 passed; in run 11 a 150 ms
+sleep took 267.6 ms). In P4's stalls the sampler came up to 82.9 ms late on macOS (runs 12
+and 13), up to 23.6 ms on Linux and 51.3 ms on Windows (run 12). This is how a process
+clamped to background QoS behaves: macOS gives its timers up to about 100 ms of leeway. A process that launchd starts as
+a background job (`ProcessType` `Background`) is clamped, and so is every process it starts;
+nothing inside the process lifts the clamp (a foreground role is refused, a task category is
+ignored), but a process it starts with launchd's `Interactive` process type runs unclamped.
+On this machine, a thread waiting 10 ms at a time while another hashes for 150 ms (three to
+five runs each):
+
+| Started as | QoS | wakes in the hold | latest wake | 150 ms sleep took |
+| --- | --- | --- | --- | --- |
+| a terminal's child | user-interactive | 12 | 2.5 ms | +5.0 ms |
+| a background launchd job | background | 1-2 | 90.0-99.5 ms | +98.4 ms |
+| the same, then re-executed as interactive | default | 12 | 2.5 ms | +5.1 ms |
+| `taskpolicy -c utility` | utility | 4-6 | 23.9-40.1 ms | +75.0 ms |
+
+The self-test itself, started as a background launchd job, failed in four runs of six (two
+wakes, 78.4-102.7 ms late) and passed in six of six once re-executed. So `tests/conftest.py`
+now re-executes a pytest process whose QoS is clamped (`utility` or lower) as an interactive
+process, as an app the user opens runs, and every macOS run's report header names the QoS
+(`macOS QoS: default (re-executed as an interactive process; it started clamped to
+background)`). Whether CI's macOS runner clamps its jobs is not yet known: the next run's
+header says. If it does, the macOS timings CI recorded until then, P2's among them, were
+measured clamped.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may

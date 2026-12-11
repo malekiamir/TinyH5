@@ -1543,6 +1543,28 @@ def test_cpu_slowdown_only_loosens(monkeypatch: pytest.MonkeyPatch) -> None:
         cpu_slowdown(reps=0)
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="QoS clamps are macOS's")
+def test_a_clamped_test_process_runs_itself_unclamped(tmp_path: Path) -> None:
+    """``tests/conftest.py``: a pytest process started as a background launchd job's (clamped to
+    background QoS) re-executes itself as an interactive process, and its report header says
+    so; the stall sampler cannot be on time in a clamped process (its self-test below)."""
+    out = tmp_path / "pytest.txt"
+    env = {k: v for k, v in os.environ.items() if k != timing.UNCLAMPED_FROM_ENV}
+    node = f"{__file__}::test_cpu_slowdown_only_loosens"
+    command = 'exec "$0" -m pytest --collect-only -p no:cacheprovider "$1" > "$2" 2>&1'
+    argv = ["/bin/sh", "-c", command, sys.executable, node, str(out)]
+    pid = timing.spawn_as(timing.PROC_TYPE_BACKGROUND, argv, env)
+    _, status = os.waitpid(pid, 0)
+    text = out.read_text(encoding="utf-8", errors="replace")
+    assert os.waitstatus_to_exitcode(status) == 0, text
+    header = re.search(
+        r"^macOS QoS: (\S+) \(re-executed .* started clamped to (\S+)\)$", text, re.M
+    )
+    assert header is not None, text
+    assert header[2] == "background", text
+    assert header[1] not in {timing.QOS_CLASSES[q] for q in timing.CLAMPED_QOS}, text
+
+
 class _Local:
     """A local of :func:`_hold_ui`: the sampler must not keep it alive once the hold returns."""
 
@@ -1568,9 +1590,11 @@ def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
     held, and the UI thread's innermost frames once it had not ticked for
     :data:`SAMPLE_STACK_MS`; the frames it read keep nothing alive after their functions
     return (:func:`_ui_stack`). As in a measuring window (:meth:`Watch.measure`), the heap is
-    collected and frozen first and the collector's passes are traced: on CI's macOS runner
-    (runs 9 and 10) a wake-up came 80.8-85.6 ms late here without that, as a full collection
-    the sampler's own allocations could start walked the heap of the whole suite before it."""
+    collected and frozen first and the collector's passes are traced. On CI's macOS runner a
+    wake-up came 80.8-85.6 ms late here (runs 9, 10 and 13), as one does in a process clamped
+    to background QoS: run that way on the development machine, this test's wake-ups came
+    78-103 ms late in four runs of six (2.5 ms unclamped). ``tests/conftest.py`` re-executes
+    such a pytest process unclamped; the failure line names the QoS."""
     dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, diagnostics=True)
     sampler = StallSampler(dog)
     m = Measurement("sampler")
@@ -1598,7 +1622,8 @@ def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
     start = stall.at_ns - int(stall.duration_ms * 1e6)
     late = [ms for t, ms in m.wakes if start <= t <= stall.at_ns]
     assert late, m.wakes
-    assert max(late) < 75.0, line  # the sampler ran while the UI thread was held
+    # the sampler ran while the UI thread was held
+    assert max(late) < 75.0, f"{line}; QoS {timing.qos_note()}"
 
 
 # =============================================================================================
