@@ -311,7 +311,11 @@ is public); the release workflow builds and tests all four installers there
   round trip is longer than the time between wheel events (CI's Windows runner: about 13 ms
   against 10), every answer was late and the plot refined only once the storm paused. It is
   drawn on the same pixel grid where it is finer than what is drawn, never over an exact view,
-  and the current range is asked next.
+  and the current range is asked next. **While the view grows in steps** (zooming out: two
+  steps in a row, each at most `AHEAD_MAX_FACTOR`, 2×) faster than the answers come, that next
+  range is asked ahead, grown about the zoom's anchor by the steps one round trip spans plus
+  one (at most `AHEAD_MAX_STEPS`, 4), so that its answer covers the view it arrives in; it is
+  drawn as a late answer, and once the view stops growing its own range is asked.
 
 #### Fixed
 
@@ -423,11 +427,12 @@ is public); the release workflow builds and tests all four installers there
   an event to its served frame: on this Mac the slowest wheel event took 118.5-198.0 ms in the
   runs of 2026-12-10. CI runs the timing tests with relaxed limits (500 ms for P2); Linux
   passes P2 with room (128.2 ms, CI run 10), macOS with less (378.0 ms), and Windows passed in
-  CI run 9 (439.5 ms) and missed in CI run 11 (526.1 ms): a view's round trip there (a view job
-  of 11.4 ms and 7.7 ms until its answer is handled, medians) is longer than the 10 ms between
-  wheel events, and while zooming out no late answer covers the view. Late view answers are now
-  drawn when they cover the view (Changed from the specification), which helps zooming in; a
-  drag's late answers never cover the view. The limits are unchanged.
+  CI runs 9 and 12 (439.5 and 290.6 ms) and missed in CI run 11 (526.1 ms): a view's round
+  trip there (a view job of 11.4 ms and 7.7 ms until its answer is handled, medians) is longer
+  than the 10 ms between wheel events. Late view answers are now drawn when they cover the view, and while zooming out
+  the range is asked ahead of the view (Changed from the specification): here, with each view
+  job slowed by 9 ms, P2's slowest wheel event went from 329.0-347.6 ms to 232.5-238.8 ms; CI
+  has not yet run it. A drag's late answers never cover the view. The limits are unchanged.
 - Every timing in `docs/PERFORMANCE.md`'s tables is from macOS arm64 (an 8 GB Apple M1 under
   heavy swap); CI records its own runs only in each run's test results. The Linux `memory-cap`
   job passed in CI run 10 (both sessions under a 768 MB cgroup without swap: peaks 466.6 and

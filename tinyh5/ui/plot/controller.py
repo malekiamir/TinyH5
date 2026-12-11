@@ -35,7 +35,10 @@ through a single-flight, latest-wins throttle (one ``ViewRequest`` in flight; a 
 waits as the pending one). A ``ViewResult`` for the current range and pixel grid is applied;
 a served answer that arrives after the range moved on (a round trip longer than the input's
 pace) is drawn too when it covers the visible range on the same grid and is finer than what
-is drawn (by rows per drawn record), while the current range is asked next. A not-served or
+is drawn (by rows per drawn record), while the current range is asked next. While the view
+grows (zooming out) faster than the answers come, the next range is asked ahead: grown about
+the zoom's anchor by the steps one round trip sees, so that its answer covers the view it
+arrives in; once the view stops growing, the range itself is asked. A not-served or
 non-exact answer with nothing pending gets the settled serve from memory
 (``SERVE_MAX_RECORDS`` per series), and the finer of the two is kept. Log
 axes map data here (log10, values <= 0 dropped) [PL17]. Two consecutive line frames slower
@@ -138,6 +141,8 @@ __all__ = [
     "ACTION_RIGHT_AXIS",
     "ACTION_SHOW_SOURCES",
     "ACTION_STOP_RAISE",
+    "AHEAD_MAX_FACTOR",
+    "AHEAD_MAX_STEPS",
     "CONVENTIONS_WAIT_MS",
     "DENSITY_REREQUEST_MS",
     "LINE_FRAME_SLOW_MS",
@@ -176,6 +181,11 @@ RIGHT_AXIS_SUGGEST_RATIO: Final = 1_000.0
 CONVENTIONS_WAIT_MS: Final = 500
 #: Two consecutive line frames slower than this switch to logical-pixel buckets (3.6 #11).
 LINE_FRAME_SLOW_MS: Final = 50.0
+#: A range asked ahead while the view grows (3.6 #6) is grown by at most this many more steps.
+AHEAD_MAX_STEPS: Final = 4
+#: Only steps that grow the range by at most this factor each are a growing view's steps (a
+#: wheel notch is about 1.35; a box zoom out or a reset is one step, not a storm).
+AHEAD_MAX_FACTOR: Final = 2.0
 #: A density plot asks for the visible ranges again this long after the last range change.
 DENSITY_REREQUEST_MS: Final = 300
 
@@ -383,6 +393,8 @@ class _Scatter:
 class _InFlight:
     request: ViewRequest
     series: tuple[int, ...]
+    sent_ns: int = 0  # ``time.perf_counter_ns()`` when it was sent: the round trip's start
+    ahead: bool = False  # its range was asked ahead of a growing view (3.6 #6)
 
 
 # =============================================================================== helpers
@@ -756,6 +768,12 @@ class PlotController(QObject):
         self._view_in_flight: _InFlight | None = None
         self._view_pending = False
         self._last_sent: _InFlight | None = None
+        # the last change's (factor, anchor, the range it made) when it grew the view
+        self._growth: tuple[float, float, tuple[float, float]] | None = None
+        self._grew = False  # the last change was a zoom-out step
+        self._change_ns = 0  # when the range last changed
+        self._change_gap_ns = 0  # the time between its last two changes
+        self._rtt_ns = 0  # the last view answer's round trip
         # timers (rule 25: parented)
         self._last_emit = 0.0
         self._dirty: set[int] = set()
@@ -968,6 +986,8 @@ class PlotController(QObject):
         self._view_in_flight = None
         self._view_pending = False
         self._last_sent = None
+        self._growth = None
+        self._grew = False
         self._dirty.clear()
         self._hold_draw = False
         self._coarse_rows = 0
@@ -1535,6 +1555,7 @@ class PlotController(QObject):
         last = self._last_sent
         if flight is not None and result.seq == flight.request.seq:
             self._view_in_flight = None
+            self._rtt_ns = time.perf_counter_ns() - flight.sent_ns
         elif last is None or result.seq != last.request.seq:
             return  # an answer for an older request
         target = flight if flight is not None and flight.request.seq == result.seq else last
@@ -1553,7 +1574,9 @@ class PlotController(QObject):
             self._apply_view(result, target.series, late=late)
         if self._view_pending:
             self._view_pending = False
-            self._request_view()
+            self._request_view(ahead=True)
+        elif target.ahead and not matches:
+            self._request_view()  # the view stopped growing: ask for its own range
         elif matches and self._chart == "line" and not (result.served and result.exact):
             self._settled_serve()
         self._emit_status()
@@ -1697,6 +1720,8 @@ class PlotController(QObject):
         self._drawn.clear()
         self._view_in_flight = None
         self._view_pending = False
+        self._growth = None
+        self._grew = False
         if self._chart == "scatter":
             # Points requests drop non-positive pairs on a log axis: ask again.
             self._scatter.clear()
@@ -2402,9 +2427,46 @@ class PlotController(QObject):
             ls = _span(ly0, ly1)
             scale = _span(ry0, ry1) / ls if ls > 0 else 1.0
             self._y_right = (ry0 + (y0 - ly0) * scale, ry0 + (y1 - ly0) * scale)
+        self._note_change(self._x_range, (x0, x1))
         self._x_range = (x0, x1)
         self._y_range = (y0, y1)
         self._after_range_change()
+
+    def _note_change(self, old: tuple[float, float], new: tuple[float, float]) -> None:
+        """Keep what asking ahead needs (3.6 #6): when the X range changed and the time since
+        its change before, and its growth (factor and anchor) when it grew about a point of
+        the old range by at most :data:`AHEAD_MAX_FACTOR`, as a zoom-out step does, right
+        after a step that grew it too (a storm, not one step)."""
+        now = time.perf_counter_ns()
+        self._change_gap_ns = now - self._change_ns if self._change_ns else 0
+        self._change_ns = now
+        grew, self._growth, self._grew = self._grew, None, False
+        (o0, o1), (n0, n1) = old, new
+        span, grown = o1 - o0, n1 - n0
+        if not (span > 0 and span < grown <= span * AHEAD_MAX_FACTOR and n0 <= o0 and n1 >= o1):
+            return
+        factor = grown / span
+        anchor = (n0 - factor * o0) / (1.0 - factor)  # n0 = anchor - (anchor - o0) * factor
+        if not (math.isfinite(anchor) and o0 <= anchor <= o1):
+            return
+        self._grew = True
+        if grew:
+            self._growth = (factor, anchor, new)
+
+    def _ahead(self, x0: float, x1: float) -> tuple[float, float] | None:
+        """The range ``(x0, x1)`` grown about the last change's anchor by the steps one round
+        trip sees, plus one, at most :data:`AHEAD_MAX_STEPS` (3.6 #6); ``None`` unless the view
+        grows, its changes come faster than the answers and nothing else (a reset, the keys)
+        has set the range since."""
+        growth, gap, rtt = self._growth, self._change_gap_ns, self._rtt_ns
+        if growth is None or growth[2] != (x0, x1) or gap <= 0 or rtt <= gap:
+            return None
+        factor, anchor, _made = growth
+        scale = factor ** min(AHEAD_MAX_STEPS, math.ceil(rtt / gap) + 1)
+        a, b = anchor - (anchor - x0) * scale, anchor + (x1 - anchor) * scale
+        if not (math.isfinite(a) and math.isfinite(b) and a < b):
+            return None
+        return a, b
 
     def _after_range_change(self) -> None:
         if self._chart == "line":
@@ -2684,8 +2746,10 @@ class PlotController(QObject):
             return False
         return True
 
-    def _request_view(self) -> None:
-        """The single flight (3.6 #6): one ``ViewRequest`` in flight; a newer range waits."""
+    def _request_view(self, *, ahead: bool = False) -> None:
+        """The single flight (3.6 #6): one ``ViewRequest`` in flight; a newer range waits.
+        ``ahead``: the range moved while the last one was read; while it grows faster than the
+        answers come, a range grown ahead of it is asked (:meth:`_ahead`)."""
         spec = self._spec
         grid = self._eff_grid()
         if (
@@ -2704,6 +2768,9 @@ class PlotController(QObject):
         if not visible:
             return
         x0, x1 = self._x_range
+        grown = self._ahead(x0, x1) if ahead else None
+        if grown is not None:
+            x0, x1 = grown
         a, b = x0, x1
         if self._log_x:
             a = 10.0**x0 if x0 < 308 else math.inf
@@ -2736,7 +2803,7 @@ class PlotController(QObject):
             tuple(self._columns[i].cache_path for i in visible),
             self._allow,
         )
-        flight = _InFlight(request, tuple(visible))
+        flight = _InFlight(request, tuple(visible), time.perf_counter_ns(), grown is not None)
         self._view_in_flight = flight
         self._last_sent = flight
         self._plots.request_view(request)

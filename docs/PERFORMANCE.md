@@ -2981,6 +2981,38 @@ Laying the axes out at once exposed an older error: the right view box took the 
 `ViewBox.boundingRect`), which after a layout change could shift the right axis' series by a
 device pixel in X against the left one. It now takes the main box's geometry.
 
+## Asking ahead while zooming out (after CI run 11)
+
+CI run 11: P2 missed on Windows (wheel event to served frame 526.1 ms at most, limit 500; run
+9 passed at 439.5 ms, and run 12, the last before this change, at 290.6 ms). A view's round trip there (view job 11.4 ms, then 7.7 ms until its
+answer is handled, medians) is longer than the 10 ms between wheel events. Zooming in, the
+late answers drawn since CI run 8 cover the view; zooming out, each answer is for a range the
+view has already grown past, so a zoom-out block waited for the storm to turn. Now, when an
+answer arrives after the range moved on while the view grows (two changes in a row, each
+growing it about a point within it by at most `AHEAD_MAX_FACTOR`, 2×), the controller asks for
+the range grown by the steps that fit into the last round trip at the pace of the last two
+changes, plus one (at most `AHEAD_MAX_STEPS`, 4). Its answer covers the view it arrives in and
+is drawn as a late answer; once the view stops growing, an answer asked ahead that does not
+match it is followed by a request for the view's own range. A zoom in, a pan, a single step (a
+box zoom out, a reset) or input slower than the answers asks for the range as it is. P2's log
+credits an answer asked ahead to the event its request was made for, and never counts it as an
+exact view.
+
+Local P2, with each view job's first slice slowed as in the CI run 8 section (3 runs each;
+"before" with asking ahead switched off by a scratch plugin):
+
+| P2 wheel events, local | before | after |
+| --- | --- | --- |
+| full speed: slowest; median | 103.5-128.3 ms; 8.6-8.7 ms | 119.8-173.6 ms; 8.1-11.3 ms (6 runs) |
+| view jobs 9 ms slower: slowest; median | 329.0-347.6 ms; 109.4-117.3 ms | 232.5-238.8 ms; 47.4-48.7 ms |
+| view jobs 12 ms slower: slowest; median | 337.7-348.2 ms; 117.4-125.1 ms | 238.1-249.7 ms; 56.4-57.8 ms |
+| 9 ms slower: answers drawn late; asked ahead (drawn) | 38-39; 0 | 58-61; 45-48 (18-20) |
+
+At full speed few answers are late, so asking ahead changes little (20-26 ranges asked ahead
+per run, 5-6 drawn), and the slowest event stays within the spread of the runs before it
+(118.5-198.0 ms on 2026-12-10). Most answers asked ahead that were not drawn covered the view
+but were coarser than what was drawn (the memory levels at screen resolution, as above).
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
@@ -2998,6 +3030,9 @@ device pixel in X against the left one. It now takes the main box's geometry.
   wheel event took 118.5-198.0 ms in the runs of 2026-12-10. On CI (relaxed limit 500 ms) the
   slowest wheel event took 128.2 ms on Linux and 378.0 ms on macOS (CI run 10), and on Windows
   439.5 ms (run 9, passed) and 526.1 ms (run 11, missed); the slowest drag 24.4, 316.2 and
-  344.9-358.2 ms. A view's round trip, view job and answer, takes about 6 ms on Linux, 14 ms
-  on macOS and 19 ms on Windows (medians), against wheel events 10 ms apart; while zooming out
-  no late answer covers the view, so nothing new is drawn until the storm turns.
+  344.9-358.2 ms. CI run 12, the last before asking ahead, passed on every runner: slowest
+  wheel event 104.1 ms on Linux, 311.4 ms on macOS and 290.6 ms on Windows, slowest drag 305.8,
+  401.8 and 313.9 ms. A view's round trip, view job and answer, takes about 6 ms on Linux, 14 ms
+  on macOS and 19 ms on Windows (medians), against wheel events 10 ms apart. Asking ahead while
+  zooming out (above) has not yet run on CI. A drag's late answers never cover the view, so a
+  drag is drawn from memory until it pauses.

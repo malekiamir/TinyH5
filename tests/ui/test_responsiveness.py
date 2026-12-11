@@ -3198,9 +3198,11 @@ class UpdateRec:
 @dataclass(frozen=True)
 class ViewRec:
     """One ``PlotService.viewReady``: its range, how it was drawn, where it came from and
-    whether the controller applied it (served and drawn). ``late``: the view had left its
-    range when it arrived; ``covers``: its range covered the view's then (3.6 #6 draws a late
-    answer that covers the view where it is finer than what is drawn)."""
+    whether the controller applied it (served and drawn). ``x`` is the view's range when it
+    was asked; ``asked`` the range asked instead, when it was asked ahead of a growing view
+    (3.6 #6: such an answer is never an exact view of ``x``). ``late``: the view had left
+    ``x`` when it arrived; ``covers``: the range asked covered the view's then (3.6 #6 draws a
+    late answer that covers the view where it is finer than what is drawn)."""
 
     t_ns: int
     x: tuple[float, float]
@@ -3212,6 +3214,7 @@ class ViewRec:
     applied: bool
     late: bool = False
     covers: bool = True
+    asked: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -3290,6 +3293,18 @@ class PlotLog(QObject):
             return int(submit(op, **kwargs))
 
         worker.submit = submit_spy  # type: ignore[method-assign]
+        # the view's range when each view was asked, by (view, seq): the range asked may be
+        # grown ahead of a growing view (3.6 #6)
+        self._asked_for: dict[tuple[object, int], tuple[float, float]] = {}
+        request_view = plot.request_view
+
+        def asked(request: Any, _real: Callable[[Any], None] = request_view) -> None:
+            c = self.controller
+            if c is not None:
+                self._asked_for[(request.view, request.seq)] = c.ranges[0]
+            _real(request)
+
+        plot.request_view = asked  # type: ignore[method-assign]
         for name in ("request_hist", "request_density"):
             real = getattr(plot, name)
 
@@ -3370,20 +3385,24 @@ class PlotLog(QObject):
         c = self.controller
         applied = bool(result.served and self._view_emitted and c is not None)
         x0, x1 = c.ranges[0] if c is not None else (result.x0, result.x1)
-        late = (result.x0, result.x1) != (x0, x1)
+        asked = (float(result.x0), float(result.x1))
+        base = self._asked_for.pop((result.view, result.seq), asked)
+        ahead = asked != base
+        late = base != (x0, x1)
         covers = result.x0 <= x0 and result.x1 >= x1
         self.views.append(
             ViewRec(
                 t_ns,
-                (result.x0, result.x1),
+                base,
                 bool(result.served),
-                bool(result.exact),
+                bool(result.exact) and not ahead,
                 int(result.level),
                 int(result.decode_bytes),
                 worker,
                 applied,
                 late,
                 covers,
+                asked if ahead else None,
             )
         )
 
@@ -3958,6 +3977,7 @@ def round_trips(io: Any, views: Sequence[ViewRec], t0: int, t1: int, what: str) 
     dropped = [v for v in within if not v.applied]
     covering = sum(1 for v in dropped if v.late and v.covers)
     past = sum(1 for v in dropped if v.late and not v.covers)
+    ahead = [v for v in within if v.asked is not None]
     return {
         f"{what}: view jobs (I/O thread)": _note_ms([(end - start) / 1e6 for start, end in jobs]),
         f"{what}: answer to the next view job": _note_ms(turnaround),
@@ -3965,6 +3985,9 @@ def round_trips(io: Any, views: Sequence[ViewRec], t0: int, t1: int, what: str) 
         f"{what}: answers applied (late)": f"{len(applied)} ({sum(v.late for v in applied)})",
         f"{what}: answers dropped (late covering, late past the view)": (
             f"{len(dropped)} ({covering}, {past})"
+        ),
+        f"{what}: asked ahead of a growing view (applied)": (
+            f"{len(ahead)} ({sum(v.applied for v in ahead)})"
         ),
     }
 

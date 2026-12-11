@@ -61,7 +61,9 @@ from tinyh5.services.plot_types import (
 )
 from tinyh5.services.ports import BrowsePort
 from tinyh5.services.settings import Settings
+from tinyh5.ui.plot import controller as controller_module
 from tinyh5.ui.plot.controller import (
+    AHEAD_MAX_FACTOR,
     CONVENTIONS_WAIT_MS,
     NOTICE_DENSITY_AUTO,
     NOTICE_DENSITY_ONE_SERIES,
@@ -504,6 +506,145 @@ def test_a_late_answer_that_does_not_cover_the_view_is_dropped(rig: Rig) -> None
     assert not rig.c.drawn_exact(0)
     rig.plots.deliver(1)
     assert rig.c.drawn_exact(0)
+
+
+class _Clock:
+    """The controller's ``time`` in the asking-ahead tests: ``perf_counter_ns`` moves only when
+    told to, so the input's pace and the round trips are set by hand."""
+
+    def __init__(self) -> None:
+        self.ns = 1_000_000_000
+
+    def perf_counter_ns(self) -> int:
+        return self.ns
+
+    def monotonic(self) -> float:
+        return time.monotonic()
+
+    def advance(self, ms: float) -> None:
+        self.ns += int(ms * 1_000_000)
+
+
+def _grown(x: tuple[float, float], anchor: float, scale: float) -> tuple[float, float]:
+    return anchor - (anchor - x[0]) * scale, anchor + (x[1] - anchor) * scale
+
+
+def _asked(rig: Rig, before: int) -> list[tuple[float, float]]:
+    return [(r.args["request"].x0, r.args["request"].x1) for r in rig.plots.calls("request_view")][
+        before:
+    ]
+
+
+def test_a_growing_view_is_asked_ahead_and_its_answer_drawn(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3.6 #6: while the view grows (zoom-out steps about one anchor) faster than the answers
+    come, the next range is asked grown about the anchor by the steps one round trip sees, plus
+    one; its answer covers the view it arrives in and is drawn where finer; once the view stops
+    growing, its own range is asked and the exact answer replaces the grown one."""
+    clock = _Clock()
+    monkeypatch.setattr(controller_module, "time", clock)
+    rig.plots.add_array(1, "/w", walk(200_000))
+    rig.open("/w", spec(ColumnRef("/w")))
+    rig.plots.paused = True
+    before = len(rig.plots.calls("request_view"))
+    anchor, step = 50_000.0, 1.25
+    y = (-100.0, 100.0)
+    r0 = (49_000.0, 51_000.0)
+    rig.c.on_range(r0, y)  # A in flight
+    r1 = _grown(r0, anchor, step)
+    clock.advance(10)
+    rig.c.on_range(r1, y)  # pending; one step is no storm yet
+    r2 = _grown(r1, anchor, step)
+    clock.advance(10)
+    rig.c.on_range(r2, y)  # a second step 10 ms later: a storm
+    clock.advance(5)
+    rig.plots.deliver(1)  # A after 25 ms: past the view; ceil(25 / 10) + 1 = 4 steps ahead
+    asked = _asked(rig, before)
+    assert asked[0] == r0
+    assert asked[1] == pytest.approx(_grown(r2, anchor, step**4))
+    r3 = _grown(r2, anchor, step)
+    clock.advance(10)
+    rig.c.on_range(r3, y)
+    r4 = _grown(r3, anchor, step)
+    clock.advance(10)
+    rig.c.on_range(r4, y)  # drawn from memory: level 1
+    assert rig.c.drawn_level(0) == 1
+    shown = len(rig.ev.points)
+    rig.plots.deliver(1)  # the grown range after 20 ms: it covers r4, finer than level 1
+    assert len(rig.ev.points) == shown + 1
+    drawn = rig.c.drawn(0)
+    assert drawn is not None
+    assert float(np.nanmin(drawn.x)) < r4[0]  # the grown range's points beyond the view
+    assert rig.c.drawn_level(0) == 0
+    assert not rig.c.drawn_exact(0)
+    asked = _asked(rig, before)
+    assert asked[2] == pytest.approx(_grown(r4, anchor, step**3))  # ceil(20 / 10) + 1
+    rig.plots.deliver(1)  # the view stopped growing: its own range is asked
+    assert _asked(rig, before)[3] == r4
+    assert not rig.c.drawn_exact(0)
+    rig.plots.deliver(1)
+    assert rig.c.drawn_exact(0)
+    assert len(_asked(rig, before)) == 4
+
+
+@pytest.mark.parametrize("move", ["zoom in", "pan", "one step", "big steps"])
+def test_a_view_is_asked_as_it_is_unless_it_grows_in_steps(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, move: str
+) -> None:
+    """3.6 #6: zooming in, panning, a single zoom-out step and steps larger than
+    ``AHEAD_MAX_FACTOR`` (a box zoom out) ask for the view's own range, however slow the
+    answers."""
+    clock = _Clock()
+    monkeypatch.setattr(controller_module, "time", clock)
+    rig.plots.add_array(1, "/w", walk(200_000))
+    rig.open("/w", spec(ColumnRef("/w")))
+    rig.plots.paused = True
+    before = len(rig.plots.calls("request_view"))
+    y = (-100.0, 100.0)
+    x = first = (40_000.0, 60_000.0)
+    rig.c.on_range(x, y)  # A in flight
+    for k in range(3):
+        if move == "zoom in":
+            x = _grown(x, 50_000.0, 0.8)
+        elif move == "pan":
+            x = (x[0] + 500.0, x[1] + 500.0)
+        elif move == "big steps":
+            x = _grown(x, 50_000.0, AHEAD_MAX_FACTOR * 1.01)
+        elif k == 0:  # one step, then the same range again (a Y change)
+            x = _grown(x, 50_000.0, 1.25)
+        clock.advance(10)
+        rig.c.on_range(x, y)
+    clock.advance(10)
+    rig.plots.deliver(1)  # A after 40 ms
+    assert _asked(rig, before) == [first, x]
+
+
+def test_answers_faster_than_the_input_ask_the_view_itself(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """3.6 #6: a zoom-out storm whose last round trip was shorter than the time between its
+    steps asks for the view's own range."""
+    clock = _Clock()
+    monkeypatch.setattr(controller_module, "time", clock)
+    rig.plots.add_array(1, "/w", walk(200_000))
+    rig.open("/w", spec(ColumnRef("/w")))
+    rig.plots.paused = True
+    before = len(rig.plots.calls("request_view"))
+    anchor, y = 50_000.0, (-100.0, 100.0)
+    r0 = (49_000.0, 51_000.0)
+    rig.c.on_range(r0, y)  # A in flight
+    r1 = _grown(r0, anchor, 1.25)
+    clock.advance(10)
+    rig.c.on_range(r1, y)  # pending
+    clock.advance(5)
+    rig.plots.deliver(1)  # A; r1 is asked (one step is no storm)
+    r2 = _grown(r1, anchor, 1.25)
+    clock.advance(5)
+    rig.c.on_range(r2, y)  # a storm, 10 ms after the step before
+    clock.advance(2)
+    rig.plots.deliver(1)  # r1's answer after 7 ms: shorter than the steps' 10 ms
+    assert _asked(rig, before) == [r0, r1, r2]
 
 
 def test_immediate_serve_stays_within_its_caps(rig: Rig, monkeypatch: pytest.MonkeyPatch) -> None:
