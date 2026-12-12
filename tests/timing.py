@@ -17,14 +17,13 @@ than the development machine's although nothing had regressed, so it multiplies 
 :func:`cpu_slowdown`, measured on the runner; that factor is never below 1, so no limit is
 tightened.
 
-macOS clamps the QoS of a process that launchd starts as a background job (``ProcessType``
-``Background``), and of every process it starts in turn, to ``background``: its timers then
-fire up to about 100 ms late (a 10 ms wait on this machine came 61-103 ms late while another
-thread was busy, against 2.5 ms unclamped), which no limit of a user's app is meant for, as an
-app the user opens is never clamped. Nothing inside a clamped process lifts the clamp, but a
-process it starts with launchd's ``Interactive`` process type runs unclamped, so
-``tests/conftest.py`` re-executes a clamped pytest process that way (:func:`exec_unclamped`)
-and names the QoS in the report header (:func:`qos_note`).
+CI's macOS runner runs its jobs with their QoS clamped to ``utility`` (CI run 14's report
+header, :func:`qos_note`), which no process of the job can lift. macOS gives the timers of such
+a process tens of milliseconds of leeway: on the development machine under ``taskpolicy -c
+utility`` a thread waiting 10 ms at a time came 24-40 ms late while another thread was busy,
+and 2.5 ms late unclamped. A real-time thread's timers have no leeway there (at most 0.1 ms late
+under that clamp, though not under a ``background`` one), so the stall sampler of
+``tests/ui/test_responsiveness.py`` makes its thread real-time (:func:`realtime_thread`).
 """
 
 from __future__ import annotations
@@ -35,7 +34,6 @@ import os
 import platform
 import statistics
 import time
-from collections.abc import Mapping, Sequence
 
 STRICT_ENV = "TINYH5_STRICT_TIMING"
 #: Factor applied by :func:`ui_limit` for UI-cost assertions outside strict mode.
@@ -57,19 +55,24 @@ QOS_CLASSES = {
     0x05: "maintenance",
     0x00: "unspecified",
 }
-#: The QoS a clamped process's threads report (``taskpolicy -c utility`` or ``background``, a
-#: background launchd job).
+#: The QoS a clamped process's threads report (``taskpolicy -c utility`` or ``background``).
 CLAMPED_QOS = frozenset({0x11, 0x09, 0x05})
-#: Set by :func:`exec_unclamped` to the QoS the process had, so that the new process does not
-#: try again and its report header says what it started as.
-UNCLAMPED_FROM_ENV = "TINYH5_TEST_UNCLAMPED_FROM"
-#: launchd's process types (``POSIX_SPAWN_PROC_TYPE_DAEMON_*`` in ``spawn_private.h``):
-#: ``Interactive`` runs "with the same resource limitations as apps, that is to say, none"
-#: (``launchd.plist(5)``); ``Background`` is clamped.
-PROC_TYPE_INTERACTIVE = 0x400
-PROC_TYPE_BACKGROUND = 0x500
-#: ``posix_spawn`` replaces the calling process instead of starting a new one (``spawn.h``).
-_POSIX_SPAWN_SETEXEC = 0x40
+#: ``THREAD_TIME_CONSTRAINT_POLICY`` and its field count (``mach/thread_policy.h``).
+_TIME_CONSTRAINT_POLICY = 2
+_TIME_CONSTRAINT_POLICY_COUNT = 4
+
+
+class _Timebase(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+class _TimeConstraint(ctypes.Structure):
+    _fields_ = [
+        ("period", ctypes.c_uint32),
+        ("computation", ctypes.c_uint32),
+        ("constraint", ctypes.c_uint32),
+        ("preemptible", ctypes.c_int),
+    ]
 
 
 def strict() -> bool:
@@ -147,59 +150,41 @@ def qos_class() -> int | None:
 
 
 def qos_note() -> str:
-    """The report header's QoS: the class, and whether the process was clamped or re-executed
-    unclamped (:func:`exec_unclamped`)."""
+    """The report header's QoS on macOS: the main thread's class, and whether it is clamped."""
     qos = qos_class()
     if qos is None:
         return "not macOS"
     name = QOS_CLASSES.get(qos, hex(qos))
-    started = os.environ.get(UNCLAMPED_FROM_ENV)
-    if started:
-        return f"{name} (re-executed as an interactive process; it started clamped to {started})"
     return f"{name} (clamped)" if qos in CLAMPED_QOS else name
 
 
-def _check(rc: int) -> None:
-    if rc != 0:
-        raise OSError(rc, os.strerror(rc))
+def realtime_thread(period_ms: float, computation_ms: float, constraint_ms: float) -> bool:
+    """Make the calling thread real-time on macOS (``thread_policy_set`` with
+    ``THREAD_TIME_CONSTRAINT_POLICY``, preemptible): every ``period_ms`` it needs
+    ``computation_ms`` of CPU within ``constraint_ms``; the kernel demotes a thread that takes
+    more. True when the policy was set; False elsewhere or when the kernel refused it."""
+    if platform.system() != "Darwin":
+        return False
+    libc = ctypes.CDLL(None)
+    timebase = _Timebase()
+    if libc.mach_timebase_info(ctypes.byref(timebase)) != 0 or not timebase.numer:
+        return False
 
+    def ticks(ms: float) -> int:
+        return int(ms * 1e6 * timebase.denom / timebase.numer)
 
-def spawn_as(
-    process_type: int, argv: Sequence[str], env: Mapping[str, str], *, replace: bool = False
-) -> int:
-    """Start ``argv`` (its first item a path) as a process of launchd's ``process_type`` with
-    ``env``, inheriting the working directory and the standard streams, and return its id. With
-    ``replace`` the calling process becomes it and this returns only by raising
-    :class:`OSError`. macOS only (``posix_spawnattr_setprocesstype_np``)."""
-    libc = ctypes.CDLL(None, use_errno=True)
-    attr = ctypes.c_void_p()
-    _check(libc.posix_spawnattr_init(ctypes.byref(attr)))
+    policy = _TimeConstraint(ticks(period_ms), ticks(computation_ms), ticks(constraint_ms), 1)
+    libc.mach_thread_self.restype = ctypes.c_uint
+    thread = libc.mach_thread_self()
     try:
-        _check(libc.posix_spawnattr_setprocesstype_np(ctypes.byref(attr), process_type))
-        if replace:
-            _check(
-                libc.posix_spawnattr_setflags(
-                    ctypes.byref(attr), ctypes.c_short(_POSIX_SPAWN_SETEXEC)
-                )
+        return bool(
+            libc.thread_policy_set(
+                thread,
+                _TIME_CONSTRAINT_POLICY,
+                ctypes.byref(policy),
+                _TIME_CONSTRAINT_POLICY_COUNT,
             )
-        args = [os.fsencode(a) for a in argv]
-        c_argv = (ctypes.c_char_p * (len(args) + 1))(*args, None)
-        pairs = [os.fsencode(f"{k}={v}") for k, v in env.items()]
-        c_env = (ctypes.c_char_p * (len(pairs) + 1))(*pairs, None)
-        pid = ctypes.c_int()
-        _check(
-            libc.posix_spawn(ctypes.byref(pid), args[0], None, ctypes.byref(attr), c_argv, c_env)
+            == 0
         )
-        return pid.value
     finally:
-        libc.posix_spawnattr_destroy(ctypes.byref(attr))
-
-
-def exec_unclamped(argv: Sequence[str]) -> None:
-    """Replace this process with ``argv`` run as an interactive process (:func:`spawn_as`), its
-    environment naming this one's QoS in :data:`UNCLAMPED_FROM_ENV`. Returns only by raising
-    :class:`OSError`."""
-    qos = qos_class()
-    env = dict(os.environ)
-    env[UNCLAMPED_FROM_ENV] = QOS_CLASSES.get(qos, hex(qos)) if qos is not None else "unknown"
-    spawn_as(PROC_TYPE_INTERACTIVE, argv, env, replace=True)
+        libc.mach_port_deallocate(ctypes.c_uint.in_dll(libc, "mach_task_self_").value, thread)

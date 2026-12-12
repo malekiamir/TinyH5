@@ -5,10 +5,8 @@
   chunk otherwise leaves about the chunk's decoded size in the process footprint for good
   (libmalloc's large-allocation cache: +1,611.8 MB after twelve 128 MiB decodes), and the
   variable is read only when a process starts (M3 contract 3.7, rule 0.24).
-* On macOS a pytest process whose QoS is clamped (started by a background launchd job, as CI's
-  runner may start it) re-executes itself in ``pytest_configure`` as an interactive process,
-  as an app the user opens runs, and the report header names the QoS (``tests/timing.py``):
-  clamped, its timers fire up to about 100 ms late.
+* On macOS the report header names the process's QoS (``macOS QoS: …``): CI's runner clamps
+  its jobs to ``utility``, whose timers fire tens of milliseconds late (``tests/timing.py``).
 * ``TINYH5_NO_REEXEC=1`` is set for the whole session (``pytest_configure``; restored by
   ``pytest_unconfigure``), so an in-process ``tinyh5.app.main`` never re-executes the pytest
   runner to set the macOS allocator policy; subprocess tests of the re-exec remove it from their
@@ -170,40 +168,15 @@ def _restore_environ(saved: dict[str, str | None]) -> None:
     saved.clear()
 
 
-#: Why a clamped pytest process still runs clamped (:func:`_run_unclamped`), for the header.
-_unclamp_failure: list[str] = []
-
-
-def _run_unclamped(config: pytest.Config) -> None:
-    """macOS: replace a pytest process whose QoS is clamped with the same command run as an
-    interactive process (``timing.exec_unclamped``), once; the standard streams are given back
-    from pytest's capture first. If that fails the run goes on clamped and the header says
-    why."""
-    if timing.qos_class() not in timing.CLAMPED_QOS or os.environ.get(timing.UNCLAMPED_FROM_ENV):
-        return
-    capture = config.pluginmanager.getplugin("capturemanager")
-    if capture is not None:
-        capture.stop_global_capturing()
-    sys.stdout.flush()
-    sys.stderr.flush()
-    try:
-        timing.exec_unclamped([sys.executable, *sys.orig_argv[1:]])
-    except OSError as exc:
-        _unclamp_failure.append(f"re-executing it failed: {exc}")
-        if capture is not None:
-            capture.start_global_capturing()
-
-
 def pytest_report_header(config: pytest.Config) -> list[str]:
     if platform.system() != "Darwin":
         return []
-    return [f"macOS QoS: {'; '.join([timing.qos_note(), *_unclamp_failure])}"]
+    return [f"macOS QoS: {timing.qos_note()}"]
 
 
 def pytest_configure(config: pytest.Config) -> None:
     if sys.platform == "darwin" and os.environ.get(MALLOC_ENV) != "0":
         raise pytest.UsageError(MALLOC_USAGE)
-    _run_unclamped(config)
     try:
         property_trials()
     except ValueError as exc:

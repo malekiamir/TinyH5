@@ -434,7 +434,10 @@ is public); the release workflow builds and tests all four installers there
   job slowed by 9 ms, P2's slowest wheel event went from 329.0-347.6 ms to 232.5-238.8 ms; CI
   has not yet run it. A drag's late answers never cover the view. The limits are unchanged.
 - Every timing in `docs/PERFORMANCE.md`'s tables is from macOS arm64 (an 8 GB Apple M1 under
-  heavy swap); CI records its own runs only in each run's test results. The Linux `memory-cap`
+  heavy swap); CI records its own runs only in each run's test results. CI's macOS runner runs
+  its jobs with their QoS clamped to `utility` (each macOS run's report header names it, since
+  CI run 14), whose timers macOS lets fire tens of milliseconds late, so the macOS timings CI
+  records, P2's included, are those of a clamped process. The Linux `memory-cap`
   job passed in CI run 10 (both sessions under a 768 MB cgroup without swap: peaks 466.6 and
   477.5 MB against limits of 556.0 and 544.8 MB); the macOS and Windows `memory` jobs run only
   on pushes to `main` and have not run yet.

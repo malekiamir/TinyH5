@@ -147,6 +147,7 @@ import itertools
 import json
 import math
 import os
+import platform
 import random
 import re
 import statistics
@@ -224,6 +225,10 @@ STALL_MS: Final = 40.0
 SAMPLE_MS: Final = 10
 SAMPLE_STACK_MS: Final = 50
 SAMPLE_FRAMES: Final = 6
+#: The sampler thread's real-time budget on macOS (``timing.realtime_thread``): this much CPU
+#: per :data:`SAMPLE_MS` period, within this much of its start.
+SAMPLE_COMPUTATION_MS: Final = 1.0
+SAMPLE_CONSTRAINT_MS: Final = 5.0
 #: Warm-up before the watchdog starts [S16b].
 WARMUP_MS: Final = 300
 #: Budget of the scenario window (as the ``services`` fixture: roomy, far below 2 GiB).
@@ -391,7 +396,9 @@ class StallSampler:
     :data:`SAMPLE_FRAMES` frames, innermost first). A sampler late by about the stall means the
     process or the interpreter stood still (the runner paused it, or a thread held the GIL); a
     sampler on time names what the UI thread was running. Test-side only: it reads the
-    watchdog's last tick (``_last_ns``, one int the UI thread writes)."""
+    watchdog's last tick (``_last_ns``, one int the UI thread writes). On macOS its thread is
+    real-time (``realtime`` true once set), as CI's runner clamps its jobs to ``utility`` QoS,
+    whose timers macOS lets fire tens of milliseconds late (``tests/timing.py``)."""
 
     def __init__(self, dog: EventLoopWatchdog) -> None:
         self._dog = dog
@@ -400,10 +407,12 @@ class StallSampler:
         self._thread: threading.Thread | None = None
         self.wakes: list[tuple[int, float]] = []
         self.stacks: list[tuple[int, int, str]] = []
+        self.realtime = False
 
     def start(self) -> None:
         self.wakes = []
         self.stacks = []
+        self.realtime = False
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="test-stall-sampler", daemon=True)
         self._thread.start()
@@ -415,6 +424,9 @@ class StallSampler:
             self._thread = None
 
     def _run(self) -> None:
+        self.realtime = timing.realtime_thread(
+            SAMPLE_MS, SAMPLE_COMPUTATION_MS, SAMPLE_CONSTRAINT_MS
+        )
         period = SAMPLE_MS * 1_000_000
         due = time.perf_counter_ns() + period
         read_for = 0  # the last tick whose stall has a stack already
@@ -1543,26 +1555,54 @@ def test_cpu_slowdown_only_loosens(monkeypatch: pytest.MonkeyPatch) -> None:
         cpu_slowdown(reps=0)
 
 
+#: A real-time thread that waits 10 ms at a time while the main thread is busy for 150 ms with
+#: the GIL released; prints the QoS, whether the thread became real-time and its lateness.
+_CLAMPED_WAITER: Final = """
+import hashlib, json, threading, time
+from tests import timing
+stop, wakes, status = threading.Event(), [], []
+def wait() -> None:
+    status.append(timing.realtime_thread(10, 1, 5))
+    due = time.perf_counter_ns() + 10_000_000
+    while not stop.wait(max(0, due - time.perf_counter_ns()) / 1e9):
+        now = time.perf_counter_ns()
+        wakes.append((now, (now - due) / 1e6))
+        due = time.perf_counter_ns() + 10_000_000
+thread = threading.Thread(target=wait)
+thread.start()
+time.sleep(0.05)
+start, data, digest = time.perf_counter_ns(), bytes(1 << 20), hashlib.sha256()
+while time.perf_counter_ns() < start + 150_000_000:
+    digest.update(data)
+end = time.perf_counter_ns()
+stop.set()
+thread.join()
+late = [ms for t, ms in wakes if start <= t <= end]
+print(json.dumps({"qos": timing.qos_note(), "realtime": status[0], "late": late}))
+"""
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="QoS clamps are macOS's")
-def test_a_clamped_test_process_runs_itself_unclamped(tmp_path: Path) -> None:
-    """``tests/conftest.py``: a pytest process started as a background launchd job's (clamped to
-    background QoS) re-executes itself as an interactive process, and its report header says
-    so; the stall sampler cannot be on time in a clamped process (its self-test below)."""
-    out = tmp_path / "pytest.txt"
-    env = {k: v for k, v in os.environ.items() if k != timing.UNCLAMPED_FROM_ENV}
-    node = f"{__file__}::test_cpu_slowdown_only_loosens"
-    command = 'exec "$0" -m pytest --collect-only -p no:cacheprovider "$1" > "$2" 2>&1'
-    argv = ["/bin/sh", "-c", command, sys.executable, node, str(out)]
-    pid = timing.spawn_as(timing.PROC_TYPE_BACKGROUND, argv, env)
-    _, status = os.waitpid(pid, 0)
-    text = out.read_text(encoding="utf-8", errors="replace")
-    assert os.waitstatus_to_exitcode(status) == 0, text
-    header = re.search(
-        r"^macOS QoS: (\S+) \(re-executed .* started clamped to (\S+)\)$", text, re.M
+def test_a_real_time_thread_wakes_on_time_in_a_clamped_process() -> None:
+    """``timing.realtime_thread``, as the stall sampler uses it: in a process clamped to
+    ``utility`` QoS (``taskpolicy -c utility``, as CI's macOS runner runs its jobs) a real-time
+    thread that waits 10 ms at a time wakes on time while another thread is busy. Not
+    real-time, such a thread came 23.9-40.1 ms late on the development machine, and the stall
+    sampler's latest wake-up in its self-test 80.8-85.6 ms on CI's runner."""
+    result = subprocess.run(
+        ["/usr/sbin/taskpolicy", "-c", "utility", sys.executable, "-c", _CLAMPED_WAITER],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        cwd=Path(__file__).resolve().parents[2],
+        check=False,
     )
-    assert header is not None, text
-    assert header[2] == "background", text
-    assert header[1] not in {timing.QOS_CLASSES[q] for q in timing.CLAMPED_QOS}, text
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert out["qos"] == "utility (clamped)", out
+    assert out["realtime"] is True, out
+    assert len(out["late"]) >= 10, out  # one wake-up per 10 ms of the 150 ms hold, give or take
+    assert max(out["late"]) < 20.0, out
 
 
 class _Local:
@@ -1590,11 +1630,10 @@ def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
     held, and the UI thread's innermost frames once it had not ticked for
     :data:`SAMPLE_STACK_MS`; the frames it read keep nothing alive after their functions
     return (:func:`_ui_stack`). As in a measuring window (:meth:`Watch.measure`), the heap is
-    collected and frozen first and the collector's passes are traced. On CI's macOS runner a
-    wake-up came 80.8-85.6 ms late here (runs 9, 10 and 13), as one does in a process clamped
-    to background QoS: run that way on the development machine, this test's wake-ups came
-    78-103 ms late in four runs of six (2.5 ms unclamped). ``tests/conftest.py`` re-executes
-    such a pytest process unclamped; the failure line names the QoS."""
+    collected and frozen first and the collector's passes are traced. On CI's macOS runner,
+    which clamps its jobs to ``utility`` QoS, a wake-up came 80.8-85.6 ms late here (runs 9, 10,
+    13 and 14) until the sampler's thread was made real-time there, which this test checks;
+    the failure line names the QoS."""
     dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS, diagnostics=True)
     sampler = StallSampler(dog)
     m = Measurement("sampler")
@@ -1622,8 +1661,9 @@ def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
     start = stall.at_ns - int(stall.duration_ms * 1e6)
     late = [ms for t, ms in m.wakes if start <= t <= stall.at_ns]
     assert late, m.wakes
-    # the sampler ran while the UI thread was held
-    assert max(late) < 75.0, f"{line}; QoS {timing.qos_note()}"
+    note = f"{line}; QoS {timing.qos_note()}; real-time sampler {sampler.realtime}"
+    assert sampler.realtime or platform.system() != "Darwin", note
+    assert max(late) < 75.0, note  # the sampler ran while the UI thread was held
 
 
 # =============================================================================================
