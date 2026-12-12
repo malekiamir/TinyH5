@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=TinyH5
+GenericName=HDF5 Viewer
+Comment=Browse, inspect and plot HDF5 files of any size
+Exec=tinyh5 %F
+TryExec=tinyh5
+Icon=org.tinyh5.TinyH5
+Terminal=false
+Categories=Science;DataVisualization;Qt;
+MimeType=application/x-hdf;application/x-hdf5;application/x-netcdf;
+Keywords=HDF5;h5;NetCDF;viewer;data;
+StartupWMClass=TinyH5

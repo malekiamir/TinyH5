@@ -29,6 +29,9 @@ dependencies = [
   "platformdirs==4.14.0",       # MIT
 ]
 
+[project.scripts]
+tinyh5 = "tinyh5.app:main"
+
 [dependency-groups]
 dev = [
   "pytest==9.2.0",
@@ -37,7 +40,7 @@ dev = [
   "ruff==0.17.3",
   "mypy==2.4.1",
   "psutil==7.2.2",
-  "types-psutil",
+  "types-psutil==7.2.2.20260906",
 ]
 # Only the fixture generator's child process imports these (PyTables bundles its own HDF5).
 fixtures = [
@@ -67,16 +70,18 @@ extend-exclude = ["fixtures", "build", "dist"]
 [tool.ruff.lint]
 select = [
   "E", "W", "F", "I", "B", "UP", "N", "SIM", "C4", "PT", "RUF", "PL", "T20",
-  "PTH", "ARG", "PERF", "S", "ISC", "PIE", "RET", "TC", "LOG", "G",
+  "ARG", "PERF", "S", "ISC", "PIE", "RET", "LOG", "G",
 ]
 ignore = [
   "PLR0911", "PLR0912", "PLR0913", "PLR0915",  # complexity counts; reviewed by hand
   "PLR2004",                                   # magic numbers are fine in geometry code
   "ISC001",                                    # conflicts with the formatter
+  "N818",                                      # exception names need not end in "Error"
+  "RUF001", "RUF002", "RUF003",                # "×" and "…" are deliberate in UI text
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101", "ARG001", "S311", "PLC0415"]
+"tests/**" = ["S101", "ARG001", "S311", "S603", "S607", "S108", "PLC0415", "PLR0904"]
 "scripts/**" = ["T201", "S311", "S603", "S607", "PLC0415"]
 
 [tool.ruff.lint.isort]
@@ -95,8 +100,46 @@ enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 exclude = ["^fixtures/", "^build/", "^dist/"]
 
 [[tool.mypy.overrides]]
-# The Qt layer is typed best-effort: PySide6 stubs are incomplete.
-module = "tinyh5.ui.*"
+# The Qt layer is typed best-effort: PySide6 stubs are incomplete. Milestone 5b's search pane,
+# command palette and Settings dialog packages are named too (contract 2.5; ``tinyh5.ui.*``
+# already covers them, no pyqtgraph there, so no subclassing relaxation). The overrides only
+# relax: every 5b module written in wave 1 or 2 must pass mypy without them.
+module = ["tinyh5.ui.*", "tinyh5.ui.search.*", "tinyh5.ui.palette.*", "tinyh5.ui.settings.*"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+warn_return_any = false
+disallow_any_generics = false
+
+[[tool.mypy.overrides]]
+# The plot widgets (Milestone 4, rule 33) and the image widgets (Milestone 5a, contract 2.5): the
+# UI relaxations, and subclassing pyqtgraph's classes is allowed because pyqtgraph ships no
+# py.typed (its names are Any, and strict mypy rejects every subclass: "Class cannot subclass X
+# (has type Any)" [PL33]).
+module = ["tinyh5.ui.plot.*", "tinyh5.ui.image.*"]
+disallow_untyped_defs = false
+disallow_incomplete_defs = false
+disallow_untyped_calls = false
+warn_return_any = false
+disallow_any_generics = false
+disallow_subclassing_any = false
+
+[[tool.mypy.overrides]]
+# Qt-using services modules and the Qt test helpers get the same relaxations as the UI layer;
+# every Qt-free services module stays fully strict (Milestone 4's plot_types, plot_axes,
+# plot_scan, plot_jobs and plot_cache and Milestone 5a's image, statistics and export records
+# and jobs included; PlotService and 5a's ImageService, StatsService and ExportService are
+# QObjects). The overrides only relax: each 5a module passes without them (contract 2.5).
+# Milestone 5b: SearchService is a QObject (5b contract 2.5); the Qt-free 5b services (search
+# records and scan, fuzzy matching, palette records, preferences, table helpers) stay strict.
+module = [
+  "tinyh5.services.io_service", "tinyh5.services.budget_bridge", "tinyh5.services.browse",
+  "tinyh5.services.worker_client", "tinyh5.services.tasks", "tinyh5.services.settings",
+  "tinyh5.services.grid_service", "tinyh5.services.plot_service",
+  "tinyh5.services.image_service", "tinyh5.services.stats_service",
+  "tinyh5.services.export_service", "tinyh5.services.search_service",
+  "tests.ui.*", "tests.fakes.*", "tests.system.*",
+]
 disallow_untyped_defs = false
 disallow_incomplete_defs = false
 disallow_untyped_calls = false
@@ -115,12 +158,33 @@ minversion = "9.0"
 testpaths = ["tests"]
 addopts = "-ra --strict-markers --strict-config"
 qt_api = "pyside6"
+qt_qapp_name = "TinyH5-tests"
+# Any Qt warning fails the test that caused it, except benign platform-plugin noise. The lead
+# extends this list with each OS's benign messages from the first CI run of tests/ui/test_canary.py.
+# The offscreen plugin cannot raise a window or grab the keyboard/mouse, and says so whenever a
+# Qt.Popup (value popup, task/gauge popups, QMenu.popup) is shown (wave-2 integration).
+qt_log_level_fail = "WARNING"
+qt_log_ignore = [
+  "propagateSizeHints",
+  "Populating font family aliases",
+  "This plugin does not support raise\\(\\)",
+  "This plugin does not support grabbing the (keyboard|mouse)",
+]
+# pytest-timeout picks its signal method where SIGALRM exists: a test that runs over fails alone
+# and the session goes on (the thread method, the only one on Windows, ends the whole process).
+# A signal cannot interrupt a hang inside C code (an HDF5 call), so faulthandler dumps every
+# thread's stack shortly before the timeout. CI raises both (ci.yml).
 timeout = 300
-timeout_method = "thread"
+faulthandler_timeout = 280
 xfail_strict = true
+# The canary, scenario and robustness tests attach their numbers to the JUnit XML that CI
+# uploads (record_property); pytest's default family xunit2 warns on every such test.
+junit_family = "xunit1"
 markers = [
   "slow: takes more than 10 s",
   "large_fixtures: needs fixtures generated with --profile full; skipped in CI",
   "gui: instantiates Qt widgets (CI sets QT_QPA_PLATFORM=offscreen)",
   "memory: RSS / cgroup session test; run on its own",
+  "allow_logged_errors: the test logs ERROR records from tinyh5.* loggers on purpose",
+  "bundle: needs a built bundle in TINYH5_BUNDLE; skipped otherwise",
 ]

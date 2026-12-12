@@ -1,0 +1,586 @@
+# Lint and test TinyH5 on Linux, Windows and macOS (Apple silicon; Intel is experimental).
+#
+# Action versions (checked on their GitHub release and tag pages, 2026-10-31):
+#   actions/checkout@v7, actions/cache@v6, actions/upload-artifact@v7 are the current majors and
+#   carry moving major tags. astral-sh/setup-uv publishes immutable releases without a major tag
+#   (no "v10" tag exists), so it is pinned to v10.3.0, the newest release older than two weeks.
+#   release.yml, which handles signing secrets, pins every action by commit SHA instead (rule 85).
+#
+# Runners (Milestone 6): Linux jobs name ubuntu-24.04, because the `ubuntu-latest` label now means
+# 26.04 [GA1] and the apt package names below are 24.04's.
+#
+# Budget (Milestone 6 rule 92, contract 12.0): macOS minutes cost ten times Linux minutes in a
+# private repository. The experimental Intel macOS test leg and the `memory` sessions (macOS and
+# Windows) therefore run on pushes to main and on manual runs, never on pull requests; a
+# pull-request push runs lint, the three test groups on Linux, Windows and macOS arm64, and the
+# capped Linux memory session. The installers are built by release.yml (tags, manual runs and
+# pull requests labelled `release`).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONFAULTHANDLER: "1"
+  QT_QPA_PLATFORM: offscreen
+  UV_NO_PROGRESS: "1"
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Check that uv.lock matches pyproject.toml
+        run: uv lock --check
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: ruff check
+        run: uv run ruff check .
+
+      - name: ruff format --check
+        run: uv run ruff format --check .
+
+      - name: mypy
+        run: uv run mypy
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+        experimental: [false]
+        # Intel macOS matters for packaging; failures there do not fail the run. The leg is added
+        # on pushes to main and on manual runs only, never on pull requests (rule 92).
+        include: ${{ fromJSON(github.event_name != 'pull_request' && '[{"os":"macos-15-intel","experimental":true}]' || '[]') }}
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      # macOS runners have a window server: one launch test also runs on cocoa there.
+      TINYH5_NATIVE_GUI: ${{ startsWith(matrix.os, 'macos') && '1' || '0' }}
+      # Only macOS's libmalloc reads it (other systems ignore it); tests/conftest.py stops a macOS
+      # pytest run without it, because each big chunk decode would otherwise stay in the process
+      # footprint for good (contract 3.7, rule 0.24).
+      MallocLargeCache: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      # Windows: temporary files on the checkout's drive (D:, the runner's work disk). The DPR-2
+      # child processes name their offscreen screen config relative to the repository, because
+      # QT_QPA_PLATFORM's arguments are split at colons and a drive letter has one; from the
+      # default C:\Users\...\Temp no relative path reaches D:\a.
+      - name: Keep temporary files on the checkout's drive (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          echo "TEMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+          echo "TMP=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
+      # The PySide6 wheels ship no fonts; offscreen Qt on a bare runner needs at least one.
+      - name: Install Qt runtime libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 \
+            libglib2.0-0t64 \
+            libxkbcommon-x11-0 libx11-xcb1 libxcb1 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 \
+            libxcb-xkb1 \
+            fonts-dejavu-core
+
+      # The key follows the generator's sources, so a changed generator (Milestone 5b's pandas
+      # variants and zoo's /netcdf_dsg) misses the cache and the next step regenerates the set.
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      # The suite runs as three pytest processes (M4 contract 8.8): in one process it peaked at
+      # 845-1,101 MB, mostly from the M1/M2 tests [TS26]; three steps take the same total time
+      # with a lower peak per process, and a failure is named by its group. Together they select
+      # every test of `-m "not memory and not large_fixtures"` exactly once: (a) and (b) the
+      # tests that are not slow, by directory (tests/system holds test_session_command.py, a
+      # gui, darwin-only test that runs the memory session's command with its plot, Milestone 5a
+      # and Milestone 5b steps), (c) every slow one (the robustness walk among them). The later
+      # two run even when an earlier one failed. Milestone 5b's tests fall into the same three
+      # steps; the session-wide 200,000-name file of tests/conftest.py (scenario F2, about
+      # 23 MB) is written under pytest's base temp and deleted when its session ends.
+      # Per-test limits (pyproject.toml has the local ones): pytest-timeout fails a test after
+      # 900 s, and faulthandler dumps every thread's stack at 840 s first, for hangs inside C code
+      # that the timeout signal cannot interrupt (on Windows the timeout ends the whole run).
+      - name: Run tests (core, services, fixtures, system)
+        run: >-
+          uv run pytest tests/core tests/services tests/fixturegen tests/system tests/packaging tests/test_*.py
+          -m "not slow and not memory and not large_fixtures"
+          --timeout=900
+          -o faulthandler_timeout=840
+          --junitxml="junit-core-${{ matrix.os }}.xml"
+
+      - name: Run tests (ui)
+        if: always()
+        run: >-
+          uv run pytest tests/ui
+          -m "not slow and not memory and not large_fixtures"
+          --timeout=900
+          -o faulthandler_timeout=840
+          --junitxml="junit-ui-${{ matrix.os }}.xml"
+
+      - name: Run tests (slow)
+        if: always()
+        run: >-
+          uv run pytest tests
+          -m "slow and not memory and not large_fixtures"
+          --timeout=900
+          -o faulthandler_timeout=840
+          --junitxml="junit-slow-${{ matrix.os }}.xml"
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-results-${{ matrix.os }}
+          path: |
+            junit-*-${{ matrix.os }}.xml
+            fixtures/manifest.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Milestone 4's measurements (contract 8.8, 8.9), on request only and never failing the run:
+  # scripts/measure_m4.py generates its measurement files in its work folder (deleted with
+  # --clean), measures the first plot, zoom and the frame costs, and uploads its JSON without
+  # writing docs/PERFORMANCE.md (--no-write).
+  perf-m4:
+    name: perf-m4 (macos-latest, measurements)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      # tests/conftest.py and the measurement children need it on macOS (rule 0.24).
+      MallocLargeCache: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Measure the plot (generate, first plot, zoom, costs)
+        run: >-
+          uv run python scripts/measure_m4.py
+          --only generate,first_plot,zoom,costs
+          --results out
+          --clean
+          --no-write
+
+      - name: Upload the measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-m4-results
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Milestone 5a's measurements (M5a contract 8.7, 8.8), on request only and never failing the
+  # run: scripts/measure_m5a.py generates its 8192² image in its work folder (only with 3 GiB
+  # free; deleted with --clean), measures the image, statistics and export flows and the canvas
+  # costs, and uploads its JSON without writing docs/PERFORMANCE.md (--no-write). Its `export`
+  # part writes the 1 GB CSV only with 3 GiB free and deletes it at once.
+  perf-m5a:
+    name: perf-m5a (macos-latest, measurements)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      # tests/conftest.py and the measurement children need it on macOS (rule 0.24).
+      MallocLargeCache: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Show free disk
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Measure the image, statistics and export (generate, image, stats, export, costs)
+        run: >-
+          uv run python scripts/measure_m5a.py
+          --only generate,image,stats,export,costs
+          --results out
+          --clean
+          --no-write
+
+      - name: Upload the measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-m5a-results
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Milestone 5b's measurements (M5b contract 8.7, 8.8), on request only and never failing the
+  # run: scripts/measure_m5b.py generates an old-style and a dense file of 400,000 links each
+  # in its work folder (about 62 MB, only with 2 GiB free; deleted after its part and with
+  # --clean), measures the whole-file search through the real worker, the command palette at
+  # 200,000 names, the live Settings changes and the pandas tables, and uploads its JSON
+  # without writing docs/PERFORMANCE.md (--no-write). Its 10-minute `soak` part is not run here.
+  perf-m5b:
+    name: perf-m5b (macos-latest, measurements)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    continue-on-error: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      # tests/conftest.py and the measurement children need it on macOS (rule 0.24).
+      MallocLargeCache: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Show free disk
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Measure the search, palette, settings and tables (generate, search, palette, settings, tables)
+        run: >-
+          uv run python scripts/measure_m5b.py
+          --only generate,search,palette,settings,tables
+          --results out
+          --clean
+          --no-write
+
+      - name: Upload the measurements
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: perf-m5b-results
+          path: out/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The scripted memory session (M3 contract 8.6, 8.8; tests/system/test_memory_session.py) runs
+  # in its own jobs: the main matrix excludes the `memory` marker. None of these jobs has run yet
+  # (the repository has no remote), so they do not fail the workflow until their first numbers
+  # are recorded in docs/PERFORMANCE.md (11.3 #2, #4).
+  #
+  # Linux: the whole pytest process tree (pytest, the session child, its spawned worker) runs in
+  # a transient systemd scope with a hard 768 MiB cap and no swap (hosted runners have
+  # passwordless sudo; ubuntu-24.04 has systemd 255; `systemd-run --scope -- runuser -u USER`
+  # keeps the runner user, systemd#23190; `--user` scopes are not relied on). pytest collects the
+  # session's file alone: collecting the whole suite kept about 315 MB in the pytest process, inside
+  # the cap, and a session was OOM-killed (CI run 2). The test asserts
+  # from inside that memory.max is the cap and memory.events reports no OOM kill, and its JSON
+  # records each process's VmHWM and the scope's memory.peak. The session runs twice, each in
+  # its own scope: with runtime.malloc_env("linux") (MALLOC_MMAP_THRESHOLD_/MALLOC_TRIM_THRESHOLD_)
+  # and without it (TINYH5_SESSION_MALLOC=0), so the glibc retention of 3.7 is measured.
+  # Since Milestone 5a the session also exports 1 GB of CSV, which needs 3 GiB free on the work
+  # folder's volume; TINYH5_REQUIRE_EXPORT_STEP=1 fails a session that had to skip it (hosted
+  # runners have about 14 GB free, M5a 8.6, 8.7), and each session step prints `df -h` first.
+  # Since Milestone 5b the session also searches wide_group.h5 and shows pandas_store.h5's
+  # /table with its plot (steps 11-12), and fails when the worker's footprint at the end exceeds
+  # its footprint after step 1 by more than 64 MB (M5b 3.10, 8.6).
+  memory-cap:
+    name: memory session under MemoryMax (Linux, no swap)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    continue-on-error: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      TINYH5_SESSION_JSON_DIR: ${{ github.workspace }}
+      TINYH5_REQUIRE_EXPORT_STEP: "1"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Install Qt runtime libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libopengl0 libxkbcommon0 libfontconfig1 libdbus-1-3 \
+            libglib2.0-0t64 \
+            libxkbcommon-x11-0 libx11-xcb1 libxcb1 libxcb-cursor0 libxcb-icccm4 \
+            libxcb-image0 libxcb-keysyms1 libxcb-randr0 libxcb-render-util0 \
+            libxcb-shape0 libxcb-shm0 libxcb-sync1 libxcb-xfixes0 libxcb-xinerama0 \
+            libxcb-xkb1 \
+            fonts-dejavu-core
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      # Outside the cap: generation peaks at about 360 MB RSS [TS12].
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Show the cgroup setup
+        run: |
+          stat -fc %T /sys/fs/cgroup
+          cat /proc/self/cgroup
+          swapon --show || true
+          systemctl --version | head -1
+
+      - name: Memory session under a hard cap, with runtime.malloc_env("linux")
+        run: |
+          df -h "$GITHUB_WORKSPACE" /tmp
+          sudo systemd-run --scope --quiet --collect \
+            --unit="tinyh5-memory-malloc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            -p MemoryMax=768M -p MemorySwapMax=0 \
+            -- runuser -u "$(id -un)" -- \
+            env "PATH=$PATH" "HOME=$HOME" "QT_QPA_PLATFORM=offscreen" "PYTHONUTF8=1" \
+                "PYTHONFAULTHANDLER=1" "UV_NO_PROGRESS=1" \
+                "TINYH5_FIXTURES=$TINYH5_FIXTURES" "TINYH5_FIXTURE_PROFILE=ci" \
+                "TINYH5_SESSION_JSON_DIR=$TINYH5_SESSION_JSON_DIR" \
+                "TINYH5_REQUIRE_EXPORT_STEP=$TINYH5_REQUIRE_EXPORT_STEP" \
+                "TINYH5_EXPECT_MEMORY_CAP=805306368" "TINYH5_SESSION_MALLOC=1" \
+            uv run --directory "$GITHUB_WORKSPACE" pytest tests/system/test_memory_session.py \
+              -m memory -p no:cacheprovider -s \
+              --timeout=900 -o faulthandler_timeout=840 --junitxml=junit-memory-cap-malloc.xml
+
+      - name: Memory session under a hard cap, without the glibc variables
+        if: always()
+        run: |
+          df -h "$GITHUB_WORKSPACE" /tmp
+          sudo systemd-run --scope --quiet --collect \
+            --unit="tinyh5-memory-nomalloc-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            -p MemoryMax=768M -p MemorySwapMax=0 \
+            -- runuser -u "$(id -un)" -- \
+            env "PATH=$PATH" "HOME=$HOME" "QT_QPA_PLATFORM=offscreen" "PYTHONUTF8=1" \
+                "PYTHONFAULTHANDLER=1" "UV_NO_PROGRESS=1" \
+                "TINYH5_FIXTURES=$TINYH5_FIXTURES" "TINYH5_FIXTURE_PROFILE=ci" \
+                "TINYH5_SESSION_JSON_DIR=$TINYH5_SESSION_JSON_DIR" \
+                "TINYH5_REQUIRE_EXPORT_STEP=$TINYH5_REQUIRE_EXPORT_STEP" \
+                "TINYH5_EXPECT_MEMORY_CAP=805306368" "TINYH5_SESSION_MALLOC=0" \
+            uv run --directory "$GITHUB_WORKSPACE" pytest tests/system/test_memory_session.py \
+              -m memory -p no:cacheprovider -s \
+              --timeout=900 -o faulthandler_timeout=840 --junitxml=junit-memory-cap-nomalloc.xml
+
+      - name: Upload the session results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: memory-cap-results
+          path: |
+            junit-memory-cap-*.xml
+            memory-session-*.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The same session without a cap: macOS (each process's peak phys_footprint) and Windows (peak
+  # working set; peak pagefile reported). Windows does not fail the workflow until its first
+  # numbers are recorded; macOS is the session verified locally (docs/PERFORMANCE.md). Both
+  # require the session's 1 GB CSV export step (M5a 8.7) and print the free disk first. They run on
+  # pushes to main and on manual runs, never on pull requests (Milestone 6 rule 92).
+  memory:
+    name: memory session (${{ matrix.os }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            experimental: false
+          - os: windows-latest
+            experimental: true
+    env:
+      TINYH5_FIXTURES: ${{ github.workspace }}/fixtures
+      TINYH5_FIXTURE_PROFILE: ci
+      TINYH5_SESSION_JSON_DIR: ${{ github.workspace }}
+      # The 1 GB CSV export of M5a 8.6 must run here (its skip fails the session).
+      TINYH5_REQUIRE_EXPORT_STEP: "1"
+      # tests/conftest.py stops a macOS pytest run without it (contract 3.7, rule 0.24); the
+      # session child gets runtime.malloc_env() on every platform anyway.
+      MallocLargeCache: "0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.3.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Restore generated fixtures
+        uses: actions/cache@v6
+        with:
+          path: fixtures
+          key: fixtures-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fixturegen/**', 'scripts/make_fixtures.py', 'uv.lock') }}
+
+      - name: Generate fixtures (ci profile)
+        run: uv run python scripts/make_fixtures.py --ci --out "$TINYH5_FIXTURES"
+
+      - name: Show free disk
+        run: df -h "$GITHUB_WORKSPACE"
+
+      - name: Memory session
+        run: >-
+          uv run pytest -m memory -p no:cacheprovider -s
+          --timeout=900 -o faulthandler_timeout=840
+          --junitxml="junit-memory-${{ matrix.os }}.xml"
+
+      - name: Upload the session results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: memory-results-${{ matrix.os }}
+          path: |
+            junit-memory-${{ matrix.os }}.xml
+            memory-session-*.json
+          if-no-files-found: warn
+          retention-days: 14

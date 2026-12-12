@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  TinyH5 application icon: original artwork drawn for this project (no letters, no logo).
+  A rounded tile in two blues holding a white hierarchy: a group with two datasets, a table
+  and a line plot. The tile follows the macOS icon grid (824 of 1024 units, 100 margin); the
+  hierarchy sits on a 64-unit grid, so its edges land on whole pixels at 16, 32, 48 and 64 px.
+  Elements with class="detail" are left out below 48 px by scripts/make_app_icon.py, which
+  renders every PNG, the .icns and the .ico from this file.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="100" x2="0" y2="924" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3A88DD"/>
+      <stop offset="1" stop-color="#1B4B96"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="184" fill="url(#tile)"/>
+  <path d="M288 384V736H512M288 480H512" fill="none" stroke="#FFFFFF" stroke-width="64"
+        stroke-linejoin="round"/>
+  <rect x="192" y="192" width="256" height="192" rx="40" fill="#FFFFFF"/>
+  <rect x="512" y="384" width="320" height="192" rx="40" fill="#FFFFFF"/>
+  <rect x="512" y="640" width="320" height="192" rx="40" fill="#FFFFFF"/>
+  <path class="detail" d="M619 384V576M725 384V576M512 448H832M512 512H832" fill="none"
+        stroke="#8DB3E2" stroke-width="16"/>
+  <path class="detail" d="M560 780L640 716L712 748L784 684" fill="none" stroke="#1F56A8"
+        stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

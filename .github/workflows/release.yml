@@ -1,0 +1,892 @@
+# Build, smoke-test and upload TinyH5's installers (Milestone 6 contract 4.8-4.10, 5.6, 7 #2-#3).
+#
+# One run builds four installers, each on the platform it is for: a .dmg per macOS architecture
+# (macos-15 arm64, macos-15-intel x86_64), an Inno Setup installer on windows-2025 and an AppImage
+# inside the manylinux_2_28 container (glibc 2.28, below the 2.31 floor). Every build job smoke-tests
+# its own artifact on the same runner (offscreen, then on the native Qt platform), and linux-smoke
+# tests the AppImage again on a plain ubuntu-24.04 runner (offscreen with an ldd check, then xcb under
+# Xvfb with the GNOME gtk3 theme). The scripts are called only with the command lines of contract 4.7:
+# build_release.py, make_fixtures.py and (in build jobs) smoke_release.py run in the synced build
+# environment through `uv run --no-sync python`; the stdlib-only smoke tool runs under the runner's
+# python3 elsewhere (rule 80).
+#
+# Budget (rule 92, contract 12.0): macOS minutes cost ten times Linux minutes in a private
+# repository, so this workflow runs only on version tags (the release), on demand, and on pull
+# requests that touch the packaging paths while they carry the label `release`. Adding any other
+# label to a pull request neither starts a build nor cancels a running one: such a run gets its own
+# concurrency group and skips every job. Artifacts are kept 3 days (30 on tags); installers upload
+# once, uncompressed (`compression-level: 0`: they are compressed already).
+#
+# Signing (rule 82, contract 4.10, 5.6): only a signing run signs (a `v*` tag, or a manual run with
+# sign=true; never a pull request). A group signs only when its first secret is set; a step of the
+# group then needs every secret of its group and fails the job when one is missing or a tool fails.
+# A tag that signs macOS without notarization fails. Otherwise one notice per platform says why
+# signing was skipped and the build goes on unsigned (ad hoc on macOS). Secrets reach only the step
+# that needs them through its `env:`, are decoded under $RUNNER_TEMP with mode 600 and removed in an
+# `if: always()` step; no password reaches a command line (rule 81): the macOS passwords go to
+# `security` on its standard input and the Windows PFX is imported into the user's certificate
+# store and selected by thumbprint.
+#
+# Pins (rule 85, [GA5]): every action by its full commit SHA (the tag in the comment), the build
+# container by digest, uv by version.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      sign:
+        description: "Sign and notarize with the repository's secrets"
+        type: boolean
+        default: false
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+    paths:
+      - "packaging/**"
+      - "scripts/ship/**"
+      - "scripts/build_release.py"
+      - "scripts/smoke_release.py"
+      - "scripts/check_bundle.py"
+      - "scripts/make_app_icon.py"
+      - "tinyh5/__main__.py"
+      - "tinyh5/app.py"
+      - "tinyh5/selftest.py"
+      - "tinyh5/services/runtime.py"
+      - ".github/workflows/release.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+
+permissions:
+  contents: read
+
+# A newer push to a labelled pull request cancels its running build. A label other than `release`
+# gets a group of its own, so labelling a pull request for another reason never cancels a build.
+concurrency:
+  group: release-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'release' && format('-{0}', github.run_id) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONFAULTHANDLER: "1"
+  UV_NO_PROGRESS: "1"
+  # True only on a version tag and on a manual run with sign=true (rule 82); the skip notices
+  # read it. Each job's HAS_* flags repeat the expression inline (job env cannot read `env`).
+  SIGNING_RUN: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign) }}
+
+jobs:
+  version:
+    name: version
+    # Every other job needs this one and is skipped with it (rule 92).
+    if: >-
+      (github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'release'))
+      && (github.event.action != 'labeled' || github.event.label.name == 'release')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The release version lives only in pyproject.toml (rule 79). It names files and reaches
+      # shell scripts, so only a canonical release version is accepted.
+      - name: Read the version
+        id: read
+        run: |
+          python3 -I - <<'EOF'
+          import os
+          import re
+          import tomllib
+
+          with open("pyproject.toml", "rb") as file:
+              version = tomllib.load(file)["project"]["version"]
+          pattern = r"[0-9]+(\.[0-9]+)*((a|b|rc)[0-9]+)?(\.post[0-9]+)?(\.dev[0-9]+)?"
+          if not isinstance(version, str) or re.fullmatch(pattern, version) is None:
+              print(f"::error::The version {version!r} in pyproject.toml is not a canonical release version such as 1.2.3 or 1.2.3rc1.")
+              raise SystemExit(1)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"version={version}\n")
+          print(f"TinyH5 {version}")
+          EOF
+
+      - name: Check the tag
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          VERSION: ${{ steps.read.outputs.version }}
+        run: |
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the version $VERSION in pyproject.toml (expected v$VERSION)"
+            exit 1
+          fi
+
+  macos:
+    name: macos (${{ matrix.arch }})
+    needs: version
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+            python-platform: aarch64-apple-darwin
+          - arch: x86_64
+            runner: macos-15-intel
+            python-platform: x86_64-apple-darwin
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: macos-${{ matrix.arch }}
+      VERSION: ${{ needs.version.outputs.version }}
+      QT_QPA_PLATFORM: offscreen
+      HAS_MACOS_SIGNING: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign)) && secrets.MACOS_CERTIFICATE_P12_BASE64 != '' }}
+      HAS_MACOS_NOTARY: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign)) && secrets.MACOS_NOTARY_KEY_P8_BASE64 != '' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.8.17"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      # A plain sync on a current macOS picks NumPy's macosx_14_0 wheel; the platform and the
+      # deployment target keep every Mach-O file at minos 12.0 or lower (rule 84, [FL1], [UV1]).
+      - name: Sync the build environment
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+          PYTHON_PLATFORM: ${{ matrix.python-platform }}
+        run: uv sync --locked --no-dev --group build --python-platform "$PYTHON_PLATFORM"
+
+      - name: Generate the zoo fixture
+        run: uv run --no-sync python scripts/make_fixtures.py --ci --only zoo --out "$RUNNER_TEMP/fixtures"
+
+      # A signed but unnotarized app is rejected by Gatekeeper like an unsigned one (rule 82).
+      - name: Check the signing configuration
+        if: env.SIGNING_RUN == 'true' && startsWith(github.ref, 'refs/tags/v') && env.HAS_MACOS_SIGNING == 'true' && env.HAS_MACOS_NOTARY != 'true'
+        run: |
+          echo "::error::A signed macOS release must be notarized: set MACOS_NOTARY_KEY_P8_BASE64, MACOS_NOTARY_KEY_ID and MACOS_NOTARY_ISSUER_ID, or remove the signing secrets."
+          exit 1
+
+      # A temporary keychain that codesign searches. Passwords reach `security` on its standard
+      # input (`security -i`; printf is a shell builtin), never on a command line (rule 81); `\` and
+      # `"` are escaped inside the quotes. The step fails unless the keychain then holds a valid
+      # code-signing identity named MACOS_SIGNING_IDENTITY.
+      - name: Import the signing certificate
+        if: env.HAS_MACOS_SIGNING == 'true'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          for name in MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD MACOS_SIGNING_IDENTITY; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::macOS signing is partly configured: the secret $name is not set."
+              exit 1
+            fi
+          done
+          quote() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/[\\"]/\\&/g')"; }
+          run_security() {
+            local output
+            if ! output="$(printf '%s\n' "$1" | security -i 2>&1)"; then
+              echo "::error::security ${1%% *} failed: $output"
+              exit 1
+            fi
+            case "$output" in
+              *": returned "*)
+                echo "::error::security ${1%% *} failed: $output"
+                exit 1
+                ;;
+            esac
+          }
+          keychain="$RUNNER_TEMP/tinyh5-signing.keychain-db"
+          certificate="$RUNNER_TEMP/tinyh5-certificate.p12"
+          umask 077
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | tr -d ' \r\n' | base64 --decode > "$certificate"
+          chmod 600 "$certificate"
+          keychain_password="$(uuidgen)"
+          run_security "create-keychain -p $(quote "$keychain_password") $(quote "$keychain")"
+          run_security "set-keychain-settings -lut 21600 $(quote "$keychain")"
+          run_security "unlock-keychain -p $(quote "$keychain_password") $(quote "$keychain")"
+          run_security "import $(quote "$certificate") -k $(quote "$keychain") -P $(quote "$MACOS_CERTIFICATE_PASSWORD") -T /usr/bin/codesign -f pkcs12"
+          rm -f "$certificate"
+          run_security "set-key-partition-list -S apple-tool:,apple:,codesign: -s -k $(quote "$keychain_password") $(quote "$keychain")"
+          searched=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line#\"}"
+            line="${line%\"}"
+            if [ -n "$line" ]; then searched+=("$line"); fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" ${searched[@]+"${searched[@]}"}
+          identities="$(security find-identity -v -p codesigning "$keychain")"
+          if [[ "$identities" != *"\"$MACOS_SIGNING_IDENTITY\""* ]]; then
+            echo "::error::The certificate in MACOS_CERTIFICATE_P12_BASE64 holds no valid code-signing identity named as MACOS_SIGNING_IDENTITY."
+            exit 1
+          fi
+          echo "Imported the code-signing identity into a temporary keychain."
+
+      # Exactly one notice of 5.6 when something is skipped: a run that does not sign, a missing
+      # signing secret, or (with signing configured, on a manual run) a missing notarization secret.
+      - name: Note that signing is skipped
+        if: env.HAS_MACOS_SIGNING != 'true' || env.HAS_MACOS_NOTARY != 'true'
+        run: |
+          if [ "$SIGNING_RUN" != "true" ]; then
+            echo "::notice::macOS signing skipped: this run does not sign (only version tags and manual runs with sign=true do); the app is signed ad hoc."
+          elif [ "$HAS_MACOS_SIGNING" != "true" ]; then
+            echo "::notice::macOS signing skipped: the secret MACOS_CERTIFICATE_P12_BASE64 is not set; the app is signed ad hoc."
+          else
+            echo "::notice::macOS notarization skipped: the secret MACOS_NOTARY_KEY_P8_BASE64 is not set."
+          fi
+
+      # Notarization needs a Developer ID signature and all three notarization secrets.
+      - name: Write the notarization key
+        if: env.HAS_MACOS_NOTARY == 'true'
+        env:
+          MACOS_NOTARY_KEY_P8_BASE64: ${{ secrets.MACOS_NOTARY_KEY_P8_BASE64 }}
+          HAS_NOTARY_KEY_ID: ${{ secrets.MACOS_NOTARY_KEY_ID != '' }}
+          HAS_NOTARY_ISSUER_ID: ${{ secrets.MACOS_NOTARY_ISSUER_ID != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_MACOS_SIGNING" != "true" ]; then
+            echo "::error::macOS notarization needs a signed app: set MACOS_CERTIFICATE_P12_BASE64, MACOS_CERTIFICATE_PASSWORD and MACOS_SIGNING_IDENTITY, or remove the notarization secrets."
+            exit 1
+          fi
+          if [ "$HAS_NOTARY_KEY_ID" != "true" ] || [ "$HAS_NOTARY_ISSUER_ID" != "true" ]; then
+            echo "::error::macOS notarization is partly configured: set MACOS_NOTARY_KEY_P8_BASE64, MACOS_NOTARY_KEY_ID and MACOS_NOTARY_ISSUER_ID together."
+            exit 1
+          fi
+          key="$RUNNER_TEMP/tinyh5-notary/AuthKey.p8"
+          umask 077
+          mkdir -p "$RUNNER_TEMP/tinyh5-notary"
+          printf '%s' "$MACOS_NOTARY_KEY_P8_BASE64" | tr -d ' \r\n' | base64 --decode > "$key"
+          chmod 600 "$key"
+          if ! grep -q "BEGIN PRIVATE KEY" "$key"; then
+            echo "::error::MACOS_NOTARY_KEY_P8_BASE64 does not decode to an App Store Connect API key (.p8)."
+            exit 1
+          fi
+          echo "Wrote the notarization key."
+
+      - name: Build the app and the disk image
+        id: build
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ env.HAS_MACOS_SIGNING == 'true' && secrets.MACOS_SIGNING_IDENTITY || '' }}
+          MACOS_NOTARY_KEY_ID: ${{ env.HAS_MACOS_NOTARY == 'true' && secrets.MACOS_NOTARY_KEY_ID || '' }}
+          MACOS_NOTARY_ISSUER_ID: ${{ env.HAS_MACOS_NOTARY == 'true' && secrets.MACOS_NOTARY_ISSUER_ID || '' }}
+          MACOS_NOTARY_KEY_PATH: ${{ runner.temp }}/tinyh5-notary/AuthKey.p8
+        run: |
+          set -euo pipefail
+          if [ "$HAS_MACOS_NOTARY" = "true" ]; then
+            uv run --no-sync python scripts/build_release.py --target "$TARGET" --work "$RUNNER_TEMP/work" --out dist-release --sign-identity "$MACOS_SIGNING_IDENTITY" --notarize
+          elif [ "$HAS_MACOS_SIGNING" = "true" ]; then
+            uv run --no-sync python scripts/build_release.py --target "$TARGET" --work "$RUNNER_TEMP/work" --out dist-release --sign-identity "$MACOS_SIGNING_IDENTITY"
+          else
+            uv run --no-sync python scripts/build_release.py --target "$TARGET" --work "$RUNNER_TEMP/work" --out dist-release
+          fi
+
+      # The mounted image, then a copy in a folder named with a space and a non-ASCII letter.
+      - name: Smoke-test the disk image
+        run: >-
+          uv run --no-sync python scripts/smoke_release.py
+          --target "$TARGET"
+          --artifact "dist-release/TinyH5-$VERSION-$TARGET.dmg"
+          --fixture "$RUNNER_TEMP/fixtures/zoo.h5"
+          --object /filters/zstd
+          --out dist-release
+          --work "$RUNNER_TEMP/smoke"
+          --qt-platform offscreen
+
+      # A real window for a few seconds that quits by itself (rule 89's CI exception). It runs
+      # after a failed offscreen smoke too, so one run reports both.
+      - name: Smoke-test the disk image (cocoa)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          uv run --no-sync python scripts/smoke_release.py
+          --target "$TARGET"
+          --artifact "dist-release/TinyH5-$VERSION-$TARGET.dmg"
+          --fixture "$RUNNER_TEMP/fixtures/zoo.h5"
+          --object /filters/zstd
+          --out dist-release
+          --work "$RUNNER_TEMP/smoke-cocoa"
+          --qt-platform cocoa
+
+      # The LSEnvironment launch with zoo.h5 as the document (contract 3.8). Blocking since it
+      # passed on both Macs in release run 11 (section 12 #3: non-blocking until it had passed).
+      - name: Check the LaunchServices launch
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          uv run --no-sync python scripts/smoke_release.py
+          --target "$TARGET"
+          --artifact "dist-release/TinyH5-$VERSION-$TARGET.dmg"
+          --fixture "$RUNNER_TEMP/fixtures/zoo.h5"
+          --object /filters/zstd
+          --out dist-release
+          --work "$RUNNER_TEMP/launchservices"
+          --launchservices
+
+      # Also after a failed smoke test: its reports are what the bring-up reads (section 12 #4).
+      - name: Upload the installer
+        if: ${{ !cancelled() && hashFiles('dist-release/*') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-macos-${{ matrix.arch }}
+          path: dist-release/
+          if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 30 || 3 }}
+          compression-level: 0
+
+      - name: Remove the keychain and keys
+        if: always()
+        run: |
+          keychain="$RUNNER_TEMP/tinyh5-signing.keychain-db"
+          if [ -e "$keychain" ]; then
+            security delete-keychain "$keychain" || echo "::warning::The temporary keychain could not be deleted."
+          fi
+          rm -rf "$RUNNER_TEMP/tinyh5-notary" "$RUNNER_TEMP/tinyh5-certificate.p12"
+
+  windows:
+    name: windows (x64)
+    needs: version
+    runs-on: windows-2025
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: windows-x64
+      VERSION: ${{ needs.version.outputs.version }}
+      QT_QPA_PLATFORM: offscreen
+      # Git Bash must pass /-switches and /OBJECT paths to native programs unchanged (3.9).
+      MSYS_NO_PATHCONV: "1"
+      MSYS2_ARG_CONV_EXCL: "*"
+      HAS_WINDOWS_SIGNING: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign)) && secrets.WINDOWS_CERTIFICATE_PFX_BASE64 != '' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.8.17"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync the build environment
+        run: uv sync --locked --no-dev --group build
+
+      - name: Generate the zoo fixture
+        run: uv run --no-sync python scripts/make_fixtures.py --ci --only zoo --out "$RUNNER_TEMP/fixtures"
+
+      # Inno Setup 6.7.1 is preinstalled on windows-2025 [GA2]; the installer script needs 6.3 or
+      # later (rule 85). The version goes into the bundle report through INNO_VERSION. The
+      # compiler itself is used, never a launcher: Chocolatey puts a shim of ISCC.exe on PATH
+      # (C:\ProgramData\Chocolatey\bin). Neither has a numeric file version (release runs 1 and
+      # 3), so the compiler is the ISCC.exe with Default.isl beside it (the script's
+      # compiler:Default.isl). Candidates, in order: PATH and each shim's target (its
+      # --shimgen-help names it, in lower case), the uninstall entries of either install mode,
+      # the default folders of both; the step lists what it found. The compiler then names its
+      # own version ("Compiler engine version") on a probe script that writes nothing
+      # (Output=no); its uninstall entry's DisplayVersion is the fallback. Its folder goes first
+      # on PATH, so the build (which looks ISCC.exe up on PATH) runs the compiler checked here.
+      - name: Check Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $default = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          $uninstall = @(
+            'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall',
+            'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'
+          )
+          function Get-InnoEntries {
+            foreach ($root in $uninstall) {
+              Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue |
+                Get-ItemProperty -ErrorAction SilentlyContinue |
+                Where-Object { $_.DisplayName -like 'Inno Setup*' -and $_.InstallLocation }
+            }
+          }
+          function Test-Compiler([string] $path) {
+            Test-Path -LiteralPath (Join-Path (Split-Path -Parent $path) 'Default.isl')
+          }
+          function Find-Compiler {
+            $candidates = [System.Collections.Generic.List[string]]::new()
+            foreach ($command in @(Get-Command ISCC.exe -All -ErrorAction SilentlyContinue)) {
+              $candidates.Add($command.Source)
+              if (Test-Compiler $command.Source) { continue }
+              try {
+                $help = (& $command.Source --shimgen-help 2>&1 | Out-String)
+                foreach ($match in [regex]::Matches($help, '(?i)[a-z]:\\[^''"\r\n]*?iscc\.exe')) {
+                  $candidates.Add($match.Value)
+                }
+              } catch {
+                Write-Host "  $($command.Source) --shimgen-help failed: $_"
+              }
+            }
+            foreach ($entry in @(Get-InnoEntries)) {
+              $candidates.Add((Join-Path $entry.InstallLocation 'ISCC.exe'))
+            }
+            $candidates.Add($default)
+            if ($env:ProgramFiles) { $candidates.Add((Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')) }
+            if ($env:LOCALAPPDATA) { $candidates.Add((Join-Path $env:LOCALAPPDATA 'Programs\Inno Setup 6\ISCC.exe')) }
+            foreach ($found in @(Get-ChildItem -Path 'C:\Users\*\AppData\Local\Programs\Inno Setup 6\ISCC.exe' -ErrorAction SilentlyContinue)) {
+              $candidates.Add($found.FullName)
+            }
+            foreach ($path in $candidates) {
+              if (-not (Test-Path -LiteralPath $path)) { Write-Host "  missing: $path"; continue }
+              if (Test-Compiler $path) { Write-Host "  compiler: $path"; return $path }
+              Write-Host "  no Default.isl beside it (a launcher): $path"
+            }
+            return $null
+          }
+          function Get-CompilerVersion([string] $iscc) {
+            $probe = Join-Path $env:RUNNER_TEMP 'inno-version-probe.iss'
+            Set-Content -LiteralPath $probe -Encoding utf8 -Value @(
+              '[Setup]', 'AppName=Probe', 'AppVersion=1', 'DefaultDirName={autopf}\Probe', 'Output=no'
+            )
+            $log = (& $iscc $probe 2>&1 | Out-String)
+            $code = $LASTEXITCODE
+            Write-Host $log
+            $match = [regex]::Match($log, 'Compiler engine version: Inno Setup (\d+\.\d+\.\d+)')
+            if ($code -eq 0 -and $match.Success) { return [version]$match.Groups[1].Value }
+            Write-Host "  the probe compile exited with $code and named no engine version"
+            $folder = (Split-Path -Parent $iscc).TrimEnd('\')
+            foreach ($entry in @(Get-InnoEntries)) {
+              if ($entry.InstallLocation.TrimEnd('\') -ne $folder) { continue }
+              $listed = [regex]::Match([string]$entry.DisplayVersion, '^\d+\.\d+\.\d+')
+              Write-Host "  uninstall entry $($entry.PSChildName): DisplayVersion $($entry.DisplayVersion)"
+              if ($listed.Success) { return [version]$listed.Value }
+            }
+            return $null
+          }
+          $iscc = Find-Compiler
+          if (-not $iscc) {
+            Write-Output 'No ISCC.exe with Default.isl beside it: installing Inno Setup 6.7.1 with Chocolatey.'
+            choco install innosetup --version 6.7.1 -y --no-progress --force
+            if ($LASTEXITCODE -ne 0) {
+              Write-Output "::error::choco install innosetup failed with exit code $LASTEXITCODE."
+              exit 1
+            }
+            $iscc = Find-Compiler
+          }
+          if (-not $iscc) {
+            Write-Output "::error::Inno Setup's ISCC.exe (with Default.isl beside it) was found in none of the places listed above."
+            exit 1
+          }
+          $version = Get-CompilerVersion $iscc
+          if (-not $version) {
+            Write-Output "::error::Neither the compiler at $iscc nor its uninstall entry named its version."
+            exit 1
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value (Split-Path -Parent $iscc) -Encoding utf8
+          if ($version -lt [version]'6.3.0') {
+            Write-Output "::error::Inno Setup $version at $iscc is older than 6.3.0, the oldest version TinyH5's installer script supports."
+            exit 1
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "INNO_VERSION=$version" -Encoding utf8
+          Write-Output "Inno Setup $version at $iscc"
+
+      # The PFX goes into Cert:\CurrentUser\My; signtool and Inno's SignTool then select it by its
+      # thumbprint (/sha1), so the password never reaches a command line (rule 81, 3.11). The
+      # decoded file is deleted at once; "Remove the certificate" deletes the store entries.
+      - name: Import the signing certificate
+        if: env.HAS_WINDOWS_SIGNING == 'true'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE_PFX_BASE64: ${{ secrets.WINDOWS_CERTIFICATE_PFX_BASE64 }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in 'WINDOWS_CERTIFICATE_PFX_BASE64', 'WINDOWS_CERTIFICATE_PASSWORD') {
+            if ([string]::IsNullOrEmpty([Environment]::GetEnvironmentVariable($name))) {
+              Write-Output "::error::Windows signing is partly configured: the secret $name is not set."
+              exit 1
+            }
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'tinyh5-certificate.pfx'
+          try {
+            $bytes = [Convert]::FromBase64String(($env:WINDOWS_CERTIFICATE_PFX_BASE64 -replace '\s', ''))
+            [IO.File]::WriteAllBytes($pfx, $bytes)
+            $password = ConvertTo-SecureString -String $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+            $imported = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $password)
+          } finally {
+            Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          }
+          $thumbprints = @($imported | ForEach-Object { $_.Thumbprint })
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "WINDOWS_IMPORTED_CERTS=$($thumbprints -join ',')" -Encoding utf8
+          $certificate = Get-ChildItem -Path Cert:\CurrentUser\My -CodeSigningCert |
+            Where-Object { $thumbprints -contains $_.Thumbprint -and $_.HasPrivateKey } |
+            Select-Object -First 1
+          if (-not $certificate) {
+            Write-Output "::error::WINDOWS_CERTIFICATE_PFX_BASE64 holds no code-signing certificate with its private key."
+            exit 1
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "WINDOWS_CERT_SHA1=$($certificate.Thumbprint)" -Encoding utf8
+          Write-Output "Imported the code-signing certificate $($certificate.Thumbprint) into Cert:\CurrentUser\My."
+
+      - name: Note that signing is skipped
+        if: env.HAS_WINDOWS_SIGNING != 'true'
+        run: |
+          if [ "$SIGNING_RUN" != "true" ]; then
+            echo "::notice::Windows signing skipped: this run does not sign (only version tags and manual runs with sign=true do); the installer is unsigned."
+          else
+            echo "::notice::Windows signing skipped: the secret WINDOWS_CERTIFICATE_PFX_BASE64 is not set; the installer is unsigned."
+          fi
+
+      - name: Build the app and the installer
+        id: build
+        env:
+          WINDOWS_TIMESTAMP_URL: ${{ env.HAS_WINDOWS_SIGNING == 'true' && (secrets.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com') || '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_WINDOWS_SIGNING" = "true" ]; then
+            uv run --no-sync python scripts/build_release.py --target "$TARGET" --work "$RUNNER_TEMP/work" --out dist-release --sign-sha1 "$WINDOWS_CERT_SHA1"
+          else
+            uv run --no-sync python scripts/build_release.py --target "$TARGET" --work "$RUNNER_TEMP/work" --out dist-release
+          fi
+
+      # Per-user install into "<RUNNER_TEMP>\TinyH5 Prüfung" with the associate task, the self-test
+      # offscreen and on the windows plugin, the registry checks, the uninstall and its clean-up.
+      - name: Smoke-test the installer (install, self-test, uninstall)
+        run: >-
+          uv run --no-sync python scripts/smoke_release.py
+          --target "$TARGET"
+          --artifact "dist-release/TinyH5-$VERSION-windows-x64-setup.exe"
+          --fixture "$RUNNER_TEMP/fixtures/zoo.h5"
+          --object /filters/zstd
+          --out dist-release
+          --work "$RUNNER_TEMP/smoke"
+          --qt-platform offscreen,windows
+
+      # /ALLUSERS into "C:\Program Files\TinyH5 Prüfung" (HKLM); hosted runners are administrators.
+      - name: Smoke-test the all-users install
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: >-
+          uv run --no-sync python scripts/smoke_release.py
+          --target "$TARGET"
+          --artifact "dist-release/TinyH5-$VERSION-windows-x64-setup.exe"
+          --fixture "$RUNNER_TEMP/fixtures/zoo.h5"
+          --object /filters/zstd
+          --out dist-release
+          --work "$RUNNER_TEMP/smoke-allusers"
+          --qt-platform offscreen
+          --all-users
+
+      - name: Upload the installer
+        if: ${{ !cancelled() && hashFiles('dist-release/*') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-windows-x64
+          path: dist-release/
+          if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 30 || 3 }}
+          compression-level: 0
+
+      - name: Remove the certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'tinyh5-certificate.pfx'
+          Remove-Item -LiteralPath $pfx -Force -ErrorAction SilentlyContinue
+          foreach ($thumbprint in @("$env:WINDOWS_IMPORTED_CERTS" -split ',' | Where-Object { $_ })) {
+            $path = "Cert:\CurrentUser\My\$thumbprint"
+            if (Test-Path -LiteralPath $path) {
+              try {
+                Remove-Item -LiteralPath $path -DeleteKey -Force
+              } catch {
+                Write-Output "::warning::The certificate $thumbprint could not be removed: $_"
+              }
+            }
+          }
+
+  linux:
+    name: linux (x86_64, manylinux_2_28)
+    needs: version
+    runs-on: ubuntu-24.04
+    # AlmaLinux 8, glibc 2.28: every library PyInstaller copies from the system needs at most the
+    # 2.31 floor (rule 84). Tag 2026.11.27-1 (= latest on 2026-11-27), pinned by digest [GA5].
+    container:
+      image: quay.io/pypa/manylinux_2_28_x86_64@sha256:138aa47510791068def4919c447e639cbcf5b40ccd70950015782bfda3f0503f # 2026.11.27-1
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: linux-x86_64
+      VERSION: ${{ needs.version.outputs.version }}
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      # Deliberately not gtk3: PyInstaller collects libqgtk3.so while GTK, pango and cairo stay
+      # unresolved and come from the user's desktop at run time, as they must [PI6]. git is for
+      # the checkout, file for appimagetool.
+      - name: Install build packages
+        run: |
+          set -euo pipefail
+          dnf -y install epel-release
+          dnf -y install git glib2 libX11 libxcb xcb-util-cursor xcb-util-image xcb-util-keysyms \
+            xcb-util-renderutil xcb-util-wm libxkbcommon libxkbcommon-x11 fontconfig freetype \
+            dbus-libs mesa-libGL mesa-libEGL libglvnd-glx libglvnd-egl libwayland-client \
+            libwayland-cursor libwayland-egl dejavu-sans-fonts file
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.8.17"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync the build environment
+        run: uv sync --locked --no-dev --group build --python-platform x86_64-manylinux_2_28
+
+      - name: Generate the zoo fixture
+        run: uv run --no-sync python scripts/make_fixtures.py --ci --only zoo --out "$RUNNER_TEMP/fixtures"
+
+      - name: Build the app and the AppImage
+        run: uv run --no-sync python scripts/build_release.py --target "$TARGET" --work "$RUNNER_TEMP/work" --out dist-release
+
+      # Extract-and-run (no FUSE in a container) on the glibc floor.
+      - name: Smoke-test the AppImage (container, glibc 2.28)
+        run: >-
+          uv run --no-sync python scripts/smoke_release.py
+          --target "$TARGET"
+          --artifact "dist-release/TinyH5-$VERSION-linux-x86_64.AppImage"
+          --fixture "$RUNNER_TEMP/fixtures/zoo.h5"
+          --object /filters/zstd
+          --out dist-release
+          --work "$RUNNER_TEMP/smoke"
+          --qt-platform offscreen
+
+      - name: Upload the installer
+        if: ${{ !cancelled() && hashFiles('dist-release/*') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-linux-x86_64
+          path: dist-release/
+          if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 30 || 3 }}
+          compression-level: 0
+
+  # The container is the floor, not a desktop: the AppImage runs again on a plain ubuntu-24.04
+  # runner with the libraries a desktop has (7 #3), offscreen with the ldd check and then on xcb
+  # under Xvfb with the GNOME gtk3 theme (libqxcb.so and libqgtk3.so must load).
+  linux-smoke:
+    name: linux smoke (ubuntu-24.04)
+    needs: [linux, version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: linux-x86_64
+      VERSION: ${{ needs.version.outputs.version }}
+      QT_QPA_PLATFORM: offscreen
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Deliberately not libxcb-cursor0 and the other xcb helpers: the AppImage bundles them.
+      - name: Install runtime libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libegl1 libgl1 libopengl0 libxkbcommon0 libxkbcommon-x11-0 libfontconfig1 libfreetype6 \
+            libharfbuzz0b libx11-6 libx11-xcb1 libdbus-1-3 libglib2.0-0t64 libgtk-3-0t64 xvfb xauth \
+            fonts-dejavu-core
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.8.17"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install Python
+        run: uv python install
+
+      # Only for the fixture generator: the smoke tool is stdlib-only and runs under python3.
+      - name: Sync the runtime environment
+        run: uv sync --locked --no-dev
+
+      - name: Generate the zoo fixture
+        run: uv run --no-sync python scripts/make_fixtures.py --ci --only zoo --out "$RUNNER_TEMP/fixtures"
+
+      - name: Download the AppImage
+        id: download
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: installer-linux-x86_64
+          path: ${{ runner.temp }}/appimage
+
+      - name: Smoke-test the AppImage (ubuntu-24.04)
+        run: >-
+          python3 scripts/smoke_release.py
+          --target linux-x86_64
+          --artifact "$RUNNER_TEMP/appimage/TinyH5-$VERSION-linux-x86_64.AppImage"
+          --fixture "$RUNNER_TEMP/fixtures/zoo.h5"
+          --object /filters/zstd
+          --out smoke-report
+          --work "$RUNNER_TEMP/smoke"
+          --qt-platform offscreen
+          --ldd
+
+      - name: Smoke-test the AppImage (xcb, GNOME theme)
+        if: ${{ !cancelled() && steps.download.outcome == 'success' }}
+        env:
+          XDG_CURRENT_DESKTOP: GNOME
+          QT_QPA_PLATFORMTHEME: gtk3
+        run: >-
+          xvfb-run -a -s "-screen 0 1920x1080x24"
+          python3 scripts/smoke_release.py
+          --target linux-x86_64
+          --artifact "$RUNNER_TEMP/appimage/TinyH5-$VERSION-linux-x86_64.AppImage"
+          --fixture "$RUNNER_TEMP/fixtures/zoo.h5"
+          --object /filters/zstd
+          --out smoke-report
+          --work "$RUNNER_TEMP/smoke-xcb"
+          --qt-platform xcb
+
+      - name: Upload the report
+        if: ${{ !cancelled() && hashFiles('smoke-report/*') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: smoke-linux-ubuntu-24.04
+          path: smoke-report/
+          if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 30 || 3 }}
+
+  # Runs whenever the version job passed, also after a failed build, so the summary says what was
+  # built and what is missing.
+  checksums:
+    name: checksums
+    needs: [version, macos, windows, linux, linux-smoke]
+    if: ${{ !cancelled() && needs.version.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      LC_ALL: C
+      BUILDS_OK: ${{ needs.macos.result == 'success' && needs.windows.result == 'success' && needs.linux.result == 'success' }}
+      HAS_MACOS_SIGNING: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign)) && secrets.MACOS_CERTIFICATE_P12_BASE64 != '' }}
+      HAS_MACOS_NOTARY: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign)) && secrets.MACOS_NOTARY_KEY_P8_BASE64 != '' }}
+      HAS_WINDOWS_SIGNING: ${{ (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.sign)) && secrets.WINDOWS_CERTIFICATE_PFX_BASE64 != '' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download the installers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: installer-*
+          path: ${{ runner.temp }}/installers
+
+      # One sha256sum line per installer, in the order of the targets.
+      - name: Write SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          : > release/SHA256SUMS.txt
+          missing=()
+          for suffix in macos-arm64.dmg macos-x86_64.dmg windows-x64-setup.exe linux-x86_64.AppImage; do
+            name="TinyH5-$VERSION-$suffix"
+            file="$(find "$RUNNER_TEMP/installers" -type f -name "$name" -print -quit)"
+            if [ -z "$file" ]; then
+              missing+=("$name")
+              continue
+            fi
+            (cd "$(dirname "$file")" && sha256sum -- "$name") >> release/SHA256SUMS.txt
+          done
+          cat release/SHA256SUMS.txt
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::warning::Not built: ${missing[*]}"
+            if [ "$BUILDS_OK" = "true" ]; then
+              echo "::error::Every build job passed, but these installers were not downloaded: ${missing[*]}"
+              exit 1
+            fi
+          fi
+
+      # The installer table goes into the job summary even when the report lists problems; the
+      # step then fails with the smoke tool's exit code.
+      - name: Summarize
+        run: |
+          set -euo pipefail
+          status=0
+          python3 scripts/smoke_release.py --summarize "$RUNNER_TEMP/installers" --out release || status=$?
+          if [ "$HAS_MACOS_SIGNING" != "true" ]; then
+            macos_signed="no (ad hoc)"
+          elif [ "$HAS_MACOS_NOTARY" = "true" ]; then
+            macos_signed="yes (Developer ID, notarized)"
+          else
+            macos_signed="yes (Developer ID, not notarized)"
+          fi
+          if [ "$HAS_WINDOWS_SIGNING" = "true" ]; then windows_signed="yes"; else windows_signed="no"; fi
+          {
+            echo "## Installers"
+            echo
+            echo "| Target | Installer | Size (bytes) | Signed |"
+            echo "|---|---|---:|---|"
+            for target in macos-arm64 macos-x86_64 windows-x64 linux-x86_64; do
+              case "$target" in
+                macos-*) name="TinyH5-$VERSION-$target.dmg"; signed="$macos_signed" ;;
+                windows-x64) name="TinyH5-$VERSION-windows-x64-setup.exe"; signed="$windows_signed" ;;
+                *) name="TinyH5-$VERSION-linux-x86_64.AppImage"; signed="no" ;;
+              esac
+              file="$(find "$RUNNER_TEMP/installers" -type f -name "$name" -print -quit)"
+              if [ -n "$file" ]; then
+                echo "| $target | $name | $(stat -c %s "$file") | $signed |"
+              else
+                echo "| $target | $name | missing | - |"
+              fi
+            done
+            echo
+            if [ -f release/release-report.md ]; then
+              cat release/release-report.md
+            else
+              echo "smoke_release.py --summarize wrote no release-report.md (exit code $status)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: Upload the checksums
+        if: ${{ !cancelled() && hashFiles('release/*') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-checksums
+          path: |
+            release/SHA256SUMS.txt
+            release/release-report.md
+          if-no-files-found: error
+          retention-days: ${{ startsWith(github.ref, 'refs/tags/') && 30 || 3 }}
