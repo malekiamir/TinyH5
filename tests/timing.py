@@ -1,0 +1,190 @@
+"""Wall-clock limits for timing assertions (contract rule 0.10).
+
+Developers set ``TINYH5_STRICT_TIMING=1`` locally (``scripts/measure_m2.py`` sets it too) and get
+the limits measured on the development machine. Everywhere else, CI included, the relaxed limit
+applies: no threshold has been measured on a CI runner yet, so CI limits stay loose (5x for
+UI-cost assertions, 250 ms max gap / 100 ms corrected p99 for scenarios) until the per-OS noise
+floors recorded from ``tests/ui/test_canary.py`` replace them.
+
+Usage::
+
+    from tests.timing import limit
+
+    assert elapsed_ms <= limit(10, 50)
+
+R7b (selections deep in the 1,024-level chain) failed its relaxed limits on cores 3x slower
+than the development machine's although nothing had regressed, so it multiplies them by
+:func:`cpu_slowdown`, measured on the runner; that factor is never below 1, so no limit is
+tightened.
+
+CI's macOS runner runs its jobs with their QoS clamped to ``utility`` (CI run 14's report
+header, :func:`qos_note`), which no process of the job can lift. macOS gives the timers of such
+a process tens of milliseconds of leeway: on the development machine under ``taskpolicy -c
+utility`` a thread waiting 10 ms at a time came 24-40 ms late while another thread was busy,
+and 2.5 ms late unclamped. A real-time thread's timers have no leeway there (at most 0.1 ms late
+under that clamp, though not under a ``background`` one), so the stall sampler of
+``tests/ui/test_responsiveness.py`` makes its thread real-time (:func:`realtime_thread`).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import gc
+import os
+import platform
+import statistics
+import time
+
+STRICT_ENV = "TINYH5_STRICT_TIMING"
+#: Factor applied by :func:`ui_limit` for UI-cost assertions outside strict mode.
+CI_FACTOR = 5.0
+#: Scenario limits (contract 8.3): strict / relaxed.
+SCENARIO_MAX_GAP_MS = (100.0, 250.0)
+SCENARIO_P99_MS = (50.0, 100.0)
+#: Median wall time of :func:`reference_work` on the development machine (Apple M1 performance
+#: core, Python 3.12.11, garbage collector off): 7.1-7.4 ms in three processes, 22.8-27.4 ms on
+#: its efficiency cores (``taskpolicy -c background``), where R7b's UI thread used 3.2x the CPU.
+REFERENCE_WORK_MS = 7.2
+#: macOS QoS classes (``qos_class_t`` in ``sys/qos.h``) by value.
+QOS_CLASSES = {
+    0x21: "user-interactive",
+    0x19: "user-initiated",
+    0x15: "default",
+    0x11: "utility",
+    0x09: "background",
+    0x05: "maintenance",
+    0x00: "unspecified",
+}
+#: The QoS a clamped process's threads report (``taskpolicy -c utility`` or ``background``).
+CLAMPED_QOS = frozenset({0x11, 0x09, 0x05})
+#: ``THREAD_TIME_CONSTRAINT_POLICY`` and its field count (``mach/thread_policy.h``).
+_TIME_CONSTRAINT_POLICY = 2
+_TIME_CONSTRAINT_POLICY_COUNT = 4
+
+
+class _Timebase(ctypes.Structure):
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+class _TimeConstraint(ctypes.Structure):
+    _fields_ = [
+        ("period", ctypes.c_uint32),
+        ("computation", ctypes.c_uint32),
+        ("constraint", ctypes.c_uint32),
+        ("preemptible", ctypes.c_int),
+    ]
+
+
+def strict() -> bool:
+    """True when ``TINYH5_STRICT_TIMING=1``: assert the locally measured limits."""
+    return os.environ.get(STRICT_ENV, "").strip() == "1"
+
+
+def limit(local_ms: float, ci_ms: float) -> float:
+    """``local_ms`` in strict mode, ``ci_ms`` otherwise.
+
+    Works for upper and lower bounds alike: a window such as the watchdog self-test's
+    ``[118, 135]`` ms locally and ``[110, 250]`` ms in CI is ``limit(118, 110)`` to
+    ``limit(135, 250)``.
+    """
+    return local_ms if strict() else ci_ms
+
+
+def ui_limit(local_ms: float) -> float:
+    """A UI-cost limit: ``local_ms`` in strict mode, ``CI_FACTOR`` times it otherwise."""
+    return limit(local_ms, local_ms * CI_FACTOR)
+
+
+def scenario_max_gap_ms() -> float:
+    """Maximum raw event-loop gap allowed in a responsiveness scenario (8.3)."""
+    return limit(*SCENARIO_MAX_GAP_MS)
+
+
+def scenario_p99_ms() -> float:
+    """Maximum coordinated-omission-corrected p99 lateness in a scenario (8.3)."""
+    return limit(*SCENARIO_P99_MS)
+
+
+def reference_work() -> int:
+    """A fixed pure-Python workload of the kind the UI thread runs (string formatting, ``dict``
+    stores, ``split``): :data:`REFERENCE_WORK_MS` on the development machine."""
+    total = 0
+    table: dict[str, int] = {}
+    for i in range(20_000):
+        key = f"/deep/l{i % 1_024}/row {i:,}"
+        table[key] = len(key)
+        total += table[key] + len(key.split("/"))
+    return total
+
+
+def cpu_slowdown(reps: int = 7) -> float:
+    """How many times longer :func:`reference_work` takes on the calling thread now than on the
+    development machine: the median of ``reps`` runs (after one warm-up run, with the garbage
+    collector off so that the process's heap does not count) divided by
+    :data:`REFERENCE_WORK_MS`, at least 1 (a faster runner never tightens a limit)."""
+    if reps < 1:
+        raise ValueError(f"reps must be at least 1, got {reps}")
+    collecting = gc.isenabled()
+    gc.disable()
+    try:
+        reference_work()
+        runs = []
+        for _ in range(reps):
+            t0 = time.perf_counter()
+            reference_work()
+            runs.append((time.perf_counter() - t0) * 1000.0)
+    finally:
+        if collecting:
+            gc.enable()
+    return max(1.0, statistics.median(runs) / REFERENCE_WORK_MS)
+
+
+def qos_class() -> int | None:
+    """The calling thread's QoS class on macOS (``qos_class_self``, which a clamp lowers), else
+    None."""
+    if platform.system() != "Darwin":
+        return None
+    libc = ctypes.CDLL(None)
+    libc.qos_class_self.restype = ctypes.c_uint
+    return int(libc.qos_class_self())
+
+
+def qos_note() -> str:
+    """The report header's QoS on macOS: the main thread's class, and whether it is clamped."""
+    qos = qos_class()
+    if qos is None:
+        return "not macOS"
+    name = QOS_CLASSES.get(qos, hex(qos))
+    return f"{name} (clamped)" if qos in CLAMPED_QOS else name
+
+
+def realtime_thread(period_ms: float, computation_ms: float, constraint_ms: float) -> bool:
+    """Make the calling thread real-time on macOS (``thread_policy_set`` with
+    ``THREAD_TIME_CONSTRAINT_POLICY``, preemptible): every ``period_ms`` it needs
+    ``computation_ms`` of CPU within ``constraint_ms``; the kernel demotes a thread that takes
+    more. True when the policy was set; False elsewhere or when the kernel refused it."""
+    if platform.system() != "Darwin":
+        return False
+    libc = ctypes.CDLL(None)
+    timebase = _Timebase()
+    if libc.mach_timebase_info(ctypes.byref(timebase)) != 0 or not timebase.numer:
+        return False
+
+    def ticks(ms: float) -> int:
+        return int(ms * 1e6 * timebase.denom / timebase.numer)
+
+    policy = _TimeConstraint(ticks(period_ms), ticks(computation_ms), ticks(constraint_ms), 1)
+    libc.mach_thread_self.restype = ctypes.c_uint
+    thread = libc.mach_thread_self()
+    try:
+        return bool(
+            libc.thread_policy_set(
+                thread,
+                _TIME_CONSTRAINT_POLICY,
+                ctypes.byref(policy),
+                _TIME_CONSTRAINT_POLICY_COUNT,
+            )
+            == 0
+        )
+    finally:
+        libc.mach_port_deallocate(ctypes.c_uint.in_dll(libc, "mach_task_self_").value, thread)

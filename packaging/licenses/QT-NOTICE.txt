@@ -1,0 +1,62 @@
+Qt and Qt for Python in TinyH5
+==============================
+
+TinyH5's installers contain these libraries of The Qt Company Ltd. and the Qt Project:
+
+  * Qt 6.9.3: the libraries QtCore, QtGui, QtWidgets, QtSvg, QtOpenGL, QtOpenGLWidgets and
+    QtTest that TinyH5 and pyqtgraph use, the Qt libraries these load (such as QtDBus, and on
+    Linux the xcb and Wayland integration libraries), the unused QtNetwork library that the
+    build collects, and the Qt plugins TinyH5 loads: platform
+    integrations (including offscreen), styles, the SVG icon engine, the SVG image format, and
+    on Linux the input contexts, the xcb and Wayland integrations and the GTK 3 and desktop
+    portal themes.
+  * Qt for Python 6.9.3: the PySide6 binding modules (the PySide6-Essentials 6.9.3 package)
+    and shiboken6 6.9.3.
+
+Licence
+-------
+
+Qt and Qt for Python are available under the GNU Lesser General Public License version 3
+(LGPL-3.0), the GNU General Public License version 2 or 3, or a commercial licence from The Qt
+Company. TinyH5 uses them under the LGPL-3.0, whose text is in LGPL-3.0.txt; the LGPL-3.0 is a
+set of additional permissions on top of the GNU General Public License version 3, whose text
+is in GPL-3.0.txt. PySide6-Essentials 6.9.3 and shiboken6 6.9.3 declare the licence
+"LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only"; their wheels contain no text of those licences
+(the Windows wheels carry only the terms of a commercial Qt licence, which TinyH5 does not use
+and does not ship), so the texts are part of TinyH5's installers instead.
+
+Copyright (C) The Qt Company Ltd. and other contributors. Qt is a registered trademark of The
+Qt Company Ltd.
+
+The libraries are the unmodified binaries from the PySide6-Essentials 6.9.3 and shiboken6
+6.9.3 wheels on PyPI. The build only leaves out plugin folders and Qt translations that TinyH5
+does not use and, on macOS, keeps the slice of each universal2 library for the installer's
+processor (arm64 or x86_64) and signs it again.
+
+Third-party code inside the Qt libraries
+----------------------------------------
+
+Qt contains code from other projects (PCRE2, HarfBuzz, FreeType, double-conversion, zlib,
+libpng, md4c and others). QT-THIRD-PARTY.txt lists each of them with its licence and copyright
+and holds their licence texts; Qt's own list is https://doc.qt.io/qt-6/licenses-used-in-qt.html.
+
+On Linux the Qt libraries come with ICU 73.2, the International Components for Unicode
+(libicuuc, libicui18n and libicudata in PySide6/Qt/lib), under the Unicode licence; its text
+and ICU's third-party terms are in ICU-LICENSE.txt. The Linux AppImage also carries libraries
+of the system it was built on that Qt and its plugins link (the xcb helpers, xkbcommon, D-Bus,
+zstd); their licence files are in the linux-system folder.
+
+Source code
+-----------
+
+  * Qt 6.9.3: https://download.qt.io/archive/qt/6.9/6.9.3/ (the complete source in single/,
+    each module in submodules/) and https://code.qt.io/ (the Git repositories, tag v6.9.3).
+  * Qt for Python 6.9.3 (PySide6 and shiboken6):
+    https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.9.3-src/ and
+    https://code.qt.io/cgit/pyside/pyside-setup.git/ (tag v6.9.3).
+
+Replacing the libraries
+-----------------------
+
+The LGPL-3.0 lets you replace these libraries with your own builds. LGPL-RELINKING.txt says
+where they are in each installer and how to replace them.

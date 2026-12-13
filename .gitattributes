@@ -1,0 +1,7 @@
+# Packaging inputs reach the installers byte for byte: the licence texts verbatim, with the
+# SHA-256 that packaging/licenses/SOURCES.md records, and the Linux files read by Linux tools.
+# Git must not convert their line endings on any checkout (core.autocrlf on a Windows runner
+# would otherwise write CRLF). Milestone 6, wave-1 integration check.
+packaging/icons/** -text
+packaging/licenses/** -text
+packaging/linux/** -text

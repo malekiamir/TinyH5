@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-hdf5">
+    <comment>HDF5 file</comment>
+    <sub-class-of type="application/x-hdf"/>
+    <glob pattern="*.he5"/>
+  </mime-type>
+  <mime-type type="application/x-netcdf">
+    <glob pattern="*.nc4"/>
+  </mime-type>
+</mime-info>

@@ -16,6 +16,10 @@ htmlcov/
 # Build output (PyInstaller spec files under packaging/ are committed)
 dist/
 build/
+# Output folders of .github/workflows/release.yml, if one of its commands is run locally
+dist-release/
+smoke-report/
+/release/
 junit-*.xml
 *.partial
 

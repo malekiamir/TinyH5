@@ -1,0 +1,72 @@
+Replacing the Qt and PySide6 libraries in TinyH5
+================================================
+
+TinyH5 uses Qt 6.9.3 and Qt for Python 6.9.3 (PySide6 6.9.3 with shiboken6 6.9.3) under the
+GNU Lesser General Public License version 3 (LGPL-3.0.txt, which builds on GPL-3.0.txt; see
+QT-NOTICE.txt). The installers are built with PyInstaller in its one-folder mode: the Qt and
+PySide6 libraries are separate files inside the installed application and are not linked into
+TinyH5's own program, so you can replace them with modified or rebuilt versions. TinyH5's own
+source code is published under the MIT License (TinyH5/LICENSE), which does not restrict
+modifying the combined application or reverse engineering it to debug such modifications.
+
+A replacement must be binary compatible with what it replaces: Qt libraries of version 6.9.x
+built for the same platform, compiler ABI and processor. The PySide6 binding modules and
+shiboken6 are built against one Qt version; to move to another Qt version, replace PySide6 and
+shiboken6 together with Qt.
+
+Windows
+-------
+
+TinyH5 is installed into {app}: by default %LOCALAPPDATA%\Programs\TinyH5 for one user, or
+C:\Program Files\TinyH5 for all users (the folder chosen during installation).
+
+  * Qt libraries: {app}\_internal\PySide6\Qt6*.dll
+  * Qt plugins: {app}\_internal\PySide6\plugins\
+  * PySide6 binding modules: {app}\_internal\PySide6\*.pyd
+  * shiboken6: {app}\_internal\shiboken6\
+
+Replace the files (close TinyH5 first) and start {app}\TinyH5.exe. An all-users installation
+needs administrator rights to change files under C:\Program Files.
+
+macOS
+-----
+
+  * Qt libraries: TinyH5.app/Contents/Frameworks/PySide6/Qt/lib/*.framework
+  * Qt plugins: TinyH5.app/Contents/Frameworks/PySide6/Qt/plugins/
+  * PySide6 binding modules: TinyH5.app/Contents/Frameworks/PySide6/*.so
+  * shiboken6: TinyH5.app/Contents/Frameworks/shiboken6/
+
+Copy TinyH5.app out of the disk image first (for example into /Applications). After replacing
+a library, the app's signature no longer matches and macOS refuses to start it; sign it again
+ad hoc:
+
+    codesign --force --deep --sign - TinyH5.app
+
+Linux (AppImage)
+----------------
+
+The AppImage is a read-only image. Extract it, replace the libraries and run the extracted
+folder, or pack it into a new AppImage:
+
+    ./TinyH5-<version>-linux-x86_64.AppImage --appimage-extract
+
+  * Qt libraries: squashfs-root/usr/lib/tinyh5/_internal/PySide6/Qt/lib/libQt6*.so.6
+  * Qt plugins: squashfs-root/usr/lib/tinyh5/_internal/PySide6/Qt/plugins/
+  * PySide6 binding modules: squashfs-root/usr/lib/tinyh5/_internal/PySide6/*.so
+  * shiboken6: squashfs-root/usr/lib/tinyh5/_internal/shiboken6/
+
+Then start squashfs-root/AppRun, or build a new AppImage from the folder with appimagetool
+(https://github.com/AppImage/appimagetool):
+
+    appimagetool squashfs-root TinyH5-modified-x86_64.AppImage
+
+Versions and source code
+------------------------
+
+  * Qt 6.9.3: https://download.qt.io/archive/qt/6.9/6.9.3/ and https://code.qt.io/
+  * Qt for Python 6.9.3 (PySide6 and shiboken6):
+    https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.9.3-src/ and
+    https://code.qt.io/cgit/pyside/pyside-setup.git/ (tag v6.9.3)
+  * The libraries in the installers are the binaries of the PySide6-Essentials 6.9.3 and
+    shiboken6 6.9.3 wheels on PyPI (https://pypi.org/project/PySide6-Essentials/6.9.3/ and
+    https://pypi.org/project/shiboken6/6.9.3/), unmodified (QT-NOTICE.txt).

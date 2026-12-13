@@ -1,0 +1,7 @@
+#!/bin/sh
+# TinyH5 AppImage entry point (Milestone 6 contract 3.10). The AppImage runtime mounts the image
+# (or extracts it with --appimage-extract-and-run) and starts this script; it starts the bundled
+# executable through usr/bin/tinyh5 (a relative link to usr/lib/tinyh5/TinyH5) with every
+# argument unchanged. Paths are quoted, so folders with spaces or non-ASCII names work.
+HERE="$(dirname "$(readlink -f "$0")")"
+exec "$HERE/usr/bin/tinyh5" "$@"
