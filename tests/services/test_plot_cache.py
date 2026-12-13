@@ -1400,13 +1400,14 @@ def _opened_in_use(exc: pf.CacheFileError) -> bool:
     """Windows: opening the file failed because another process was deleting it (a sharing
     violation with its delete, 32, or "delete pending", 5) or renaming onto it: not an invalid
     file, a read that found the file in use (``PyramidReader`` opens without
-    ``FILE_SHARE_DELETE``)."""
+    ``FILE_SHARE_DELETE``). ``PyramidReader`` opens with ``os.open``, which goes through the C
+    runtime: it reports both as ``EACCES`` without a ``winerror`` (CI run 17:
+    ``[Errno 13] Permission denied``)."""
     cause = exc.__cause__
-    return (
-        ON_WINDOWS
-        and isinstance(cause, PermissionError)
-        and getattr(cause, "winerror", None) in WIN_TEXT
-    )
+    if not ON_WINDOWS or not isinstance(cause, PermissionError):
+        return False
+    code = getattr(cause, "winerror", None)
+    return code in WIN_TEXT or (code is None and cause.errno == errno.EACCES)
 
 
 def _race_write(cache: PlotCache, k: int, rng: random.Random, counts: dict[str, int]) -> None:

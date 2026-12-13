@@ -1103,12 +1103,18 @@ def test_many_chunks_go_to_size_pending(chunks_file: Path, ctx: IoContext) -> No
     values, times = drain(
         ctx, functools.partial(job_badges, file_id=1, node_id=0, gen=0, group="/", rows=rows)
     )
-    batch = values[-1]
-    assert isinstance(batch, BadgeBatch)
+    # a slice that runs past BADGE_SLICE_MS delivers its rows as a partial batch (a slow
+    # machine may need several): the rows of every batch, not only the last one's
+    batches = [v for v in values if isinstance(v, BadgeBatch)]
+    assert len(batches) == len(values)
+    assert [b.final for b in batches] == [False] * (len(batches) - 1) + [True]
+    delivered = [r for b in batches for r in b.rows]
+    assert sorted(delivered) == [i for i, _n, _k in rows]
+    sizes = dict(zip(delivered, (s for b in batches for s in b.sizes), strict=True))
     big = names.index("big")
-    assert batch.size_pending == [big]
-    assert batch.sizes[batch.rows.index(big)] == -1
-    assert all(s > 0 for r, s in zip(batch.rows, batch.sizes, strict=True) if r != big)
+    assert [r for b in batches for r in b.size_pending] == [big]
+    assert sizes[big] == -1
+    assert all(s > 0 for r, s in sizes.items() if r != big)
     assert max(times) < limit(BADGE_SLICE_MS, 5 * BADGE_SLICE_MS)
     t0 = time.perf_counter()
     inspected = job_inspect(ctx, token(), token_id=1, view=VIEW, file_id=1, path="/big")
