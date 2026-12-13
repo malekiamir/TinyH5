@@ -3045,6 +3045,18 @@ in a process clamped to `utility`, P2's and P4's among them; the UI thread's own
 event-loop watchdog's 5 ms ticks included, run clamped there too. How much of the macOS
 runner's stalls with the I/O thread idle that accounts for was not measured.
 
+With the real-time sampler, CI runs 15-17 each missed one or two macOS timings once, and each
+passed when the same commit was run again: in run 15 a keystroke turn after the masks were
+built (395.6 ms against 80), R4 (p99* 173.4 ms, a 233.3 ms stall while its worker closed) and
+R13 (p99* 102.5 ms against 100); in run 16 a fuzzy-search scan turn on the 50,000-node arena
+(315.45 ms against 80, median 8.05 ms, the collector frozen); in run 17 P1 (p99* 108.6 ms
+against 100) and the macOS memory session's watchdog (largest gap 328.4 ms against 250, load
+48 at its start). P1's two stalls (126.8 and 148.6 ms) came with the UI thread idle in the
+event loop, the I/O thread idle and the real-time sampler at most 0.4 ms late: the clamped
+UI thread's own wake-ups ran late, not the app's work. A single turn forty times its median
+with the collector frozen fits the same picture. The limits are unchanged: a lone macOS miss
+is run again, and a miss that comes back on the second run is investigated.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
