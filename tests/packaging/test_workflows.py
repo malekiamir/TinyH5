@@ -2065,6 +2065,14 @@ def test_ci_jobs_per_event(ci: dict[str, Any], event: Event, jobs: set[str], leg
     assert "macos-15-intel" not in matrix["os"]
 
 
+@pytest.mark.parametrize(("experimental", "minutes"), [(False, 60), (True, 120)])
+def test_ci_test_leg_timeouts(ci: dict[str, Any], experimental: bool, minutes: int) -> None:
+    """The three standard legs get 60 minutes; the Intel leg (experimental) 120, since it ran
+    out of 60 in the core tests (CI run 17)."""
+    context = {**Context(PUSH_MAIN).base(), "matrix": {"experimental": experimental}}
+    assert render(job(ci, "test")["timeout-minutes"], context) == minutes
+
+
 def test_ci_triggers_unchanged(ci: dict[str, Any]) -> None:
     assert triggers(ci) == {
         "push": {"branches": ["main"]},
