@@ -6,6 +6,23 @@ cut, if anything, so nothing is left as a silent gap.
 
 ## [Unreleased]
 
+### After 0.1.0
+
+#### Fixed
+
+- Copy as code shows a line longer than 1,000 characters shortened in the middle, under a
+  comment saying so; Copy still copies the full code. Laying out a 100,001-character name there
+  took about 100 ms on every selection of the object (R13: p99* 31.4-31.6 ms before, 7.5-8.9 ms
+  after on the development Mac; CI run 18 missed at 105.1 ms on macOS).
+- Task progress in the status bar comes at most every 250 ms on Windows too: the throttle used
+  `time.monotonic`, which steps by 15.6 ms there under Python 3.12, so an update could come one
+  step early (234 ms apart; CI run 18).
+
+#### Changed
+
+- CI's experimental Intel macOS test leg (pushes to `main` and manual runs) has 120 minutes; it
+  ran out of the test job's 60 in its first run (CI run 17).
+
 ### Milestone 6: Ship
 
 The last milestone: installers for macOS, Windows and Linux built in CI, file associations, an

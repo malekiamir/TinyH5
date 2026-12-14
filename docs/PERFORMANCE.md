@@ -3057,6 +3057,14 @@ UI thread's own wake-ups ran late, not the app's work. A single turn forty times
 with the collector frozen fits the same picture. The limits are unchanged: a lone macOS miss
 is run again, and a miss that comes back on the second run is investigated.
 
+R13 came back (CI run 18, p99* 105.1 ms), and its two largest stalls (120.7 and 145.0 ms) were
+the app's: the Inspector's Copy as code view laid out the whole snippet, one line holding the
+100,001-character name, in about 1 ms per 1,000 characters (99.9 ms here for that line, on
+every selection). The view now shows a line over 1,000 characters shortened in the middle
+under a comment saying so, and Copy copies the full code. R13 on this machine, three runs
+each: p99* 31.4-31.6 ms, largest gap 71.3-71.6 ms, 2-3 stalls with the whole line; 7.5-8.9
+ms, 24.7-28.9 ms, no stall now.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
