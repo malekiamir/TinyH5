@@ -142,7 +142,9 @@ def test_several_delays_reveal_in_order(qtbot: QtBot) -> None:
 
 # ------------------------------------------------------------------ progress (M3 4.2.12)
 class Stamps:
-    """``changed`` slot recording when each signal came and the progress it showed."""
+    """``changed`` slot recording when each signal came and the progress it showed, by
+    ``time.perf_counter`` (the progress throttle's clock): Python 3.12's ``time.monotonic``
+    steps by 15.6 ms on Windows, so its gaps of 250 ms read 234 or 250 (CI run 18)."""
 
     def __init__(self, registry: TaskRegistry, task_id: int) -> None:
         self.registry = registry
@@ -152,7 +154,7 @@ class Stamps:
     def __call__(self) -> None:
         shown = {t.task_id: t for t in self.registry.tasks()}
         task = shown.get(self.task_id)
-        self.items.append((time.monotonic(), None if task is None else task.progress))
+        self.items.append((time.perf_counter(), None if task is None else task.progress))
 
 
 def _progress(registry: TaskRegistry, task_id: int) -> float | None:
@@ -171,11 +173,13 @@ def test_first_progress_shows_at_once_then_at_most_every_250_ms(qtbot: QtBot) ->
     stamps = Stamps(registry, task_id)
     # The add's own signal was 0 ms ago, so wait until a progress change may show at once.
     qtbot.waitUntil(
-        lambda: time.monotonic_ns() - (registry._last_emit_ns or 0) >= PROGRESS_INTERVAL_MS * 1e6,
+        lambda: (
+            time.perf_counter_ns() - (registry._last_emit_ns or 0) >= PROGRESS_INTERVAL_MS * 1e6
+        ),
         timeout=10_000,
     )
     registry.changed.connect(stamps)
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     registry.set_progress(task_id, 0.10)
     assert [p for _, p in stamps.items] == [0.10]  # synchronously
     assert _progress(registry, task_id) == 0.10
@@ -210,10 +214,10 @@ def test_steady_progress_is_throttled(qtbot: QtBot) -> None:
             timer.stop()
 
     timer.timeout.connect(tick)
-    t0 = time.monotonic()
+    t0 = time.perf_counter()
     timer.start()
     qtbot.waitUntil(lambda: bool(stamps.items) and stamps.items[-1][1] == 1.0, timeout=20_000)
-    elapsed = time.monotonic() - t0
+    elapsed = time.perf_counter() - t0
     times = [t for t, _ in stamps.items]
     gaps = [b - a for a, b in itertools.pairwise(times)]
     assert all(g >= PROGRESS_INTERVAL_MS / 1000 - 0.002 for g in gaps), gaps
@@ -266,7 +270,9 @@ def test_unchanged_progress_and_unknown_ids_emit_nothing(qtbot: QtBot) -> None:
     registry, changed = _registry(qtbot)
     task_id = registry.add("x", None, show_after_ms=0)
     qtbot.waitUntil(
-        lambda: time.monotonic_ns() - (registry._last_emit_ns or 0) >= PROGRESS_INTERVAL_MS * 1e6,
+        lambda: (
+            time.perf_counter_ns() - (registry._last_emit_ns or 0) >= PROGRESS_INTERVAL_MS * 1e6
+        ),
         timeout=10_000,
     )
     registry.set_progress(task_id, 0.5)

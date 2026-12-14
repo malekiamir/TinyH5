@@ -72,7 +72,9 @@ class TaskRegistry(QObject):
         self._progress_timer.setSingleShot(True)
         self._progress_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._progress_timer.timeout.connect(self._progress_due)
-        #: ``time.monotonic_ns()`` of the last ``changed`` (any cause); None before the first.
+        #: ``time.perf_counter_ns()`` of the last ``changed`` (any cause); None before the
+        #: first. Not ``monotonic``: Python 3.12's steps by 15.6 ms on Windows, which let a
+        #: progress signal come one step early (234 ms apart; CI run 18).
         self._last_emit_ns: int | None = None
 
     # ------------------------------------------------------------------ API
@@ -109,7 +111,7 @@ class TaskRegistry(QObject):
             return
         if self._progress_timer.isActive():
             return  # the trailing signal shows this value too
-        now = time.monotonic_ns()
+        now = time.perf_counter_ns()
         last = self._last_emit_ns
         if last is None or now - last >= _PROGRESS_INTERVAL_NS:
             self._emit_changed()
@@ -159,7 +161,7 @@ class TaskRegistry(QObject):
         """Emit ``changed``; it shows every progress recorded so far, so a pending trailing
         progress signal is dropped."""
         self._progress_timer.stop()
-        self._last_emit_ns = time.monotonic_ns()
+        self._last_emit_ns = time.perf_counter_ns()
         self.changed.emit()
 
     def _progress_due(self) -> None:
