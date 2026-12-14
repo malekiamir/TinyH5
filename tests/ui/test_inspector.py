@@ -48,11 +48,15 @@ from tinyh5.ui.inspector.overview import (
     unbreakable,
 )
 from tinyh5.ui.inspector.panel import (
+    CODE_LINE_EDGE,
+    CODE_LINE_MAX,
+    CODE_SHORTENED_NOTE,
     EMPTY_TITLE,
     LRU_ENTRIES,
     STORAGE_WORKER_STOPPED,
     VIEW,
     InspectorPanel,
+    display_code,
 )
 from tinyh5.ui.theme.fonts import fallback_data_font
 from tinyh5.ui.theme.tokens import DARK, LIGHT
@@ -806,6 +810,50 @@ def test_copy_as_code_writes_locking_and_swmr(env: Env, zoo: Path, monkeypatch) 
     assert snippet is not None
     assert "locking=False" in snippet
     assert "swmr=True" in snippet
+
+
+def test_display_code_shortens_only_long_lines() -> None:
+    short = 'import h5py\n\nwith h5py.File("/tmp/x.h5", "r") as f:\n    obj = f["/g"]\n'
+    assert display_code(short) == short
+    edge = "x" * CODE_LINE_MAX
+    assert display_code(edge) == edge
+    name = "n" + "a" * 100_000
+    text = f'import h5py\n\nwith h5py.File("/tmp/x.h5", "r") as f:\n    obj = f["/g/{name}"]\n'
+    long_line = f'    obj = f["/g/{name}"]'
+    shown = display_code(text).split("\n")
+    assert shown[0] == CODE_SHORTENED_NOTE
+    assert shown[1:4] == text.split("\n")[:3]  # the short lines are kept as they are
+    assert shown[5:] == text.split("\n")[4:]
+    assert shown[4] == (
+        f"{long_line[:CODE_LINE_EDGE]} … {len(long_line) - 2 * CODE_LINE_EDGE:,} characters … "
+        f"{long_line[-CODE_LINE_EDGE:]}"
+    )
+    assert max(len(line) for line in shown) <= CODE_LINE_MAX
+
+
+def test_a_huge_name_is_shortened_in_the_code_view_and_copied_whole(
+    env: Env, tmp_path: Path
+) -> None:
+    """A 100,001-character name (R13): the code view lays out no line longer than
+    CODE_LINE_MAX (a whole such line took about 100 ms per selection, CI run 18), while the
+    snippet and the clipboard keep the exact code."""
+    import h5py
+
+    name = "n" + "a" * 100_000
+    path = tmp_path / "long_name.h5"
+    with h5py.File(path, "w", libver="latest") as f:
+        f.create_group("g").create_group(name)
+    file_id = env.open(path)
+    env.show(file_id, f"/g/{name}")
+    snippet = env.panel.snippet()
+    assert snippet is not None
+    assert f'f["/g/{name}"]' in snippet
+    shown = env.panel.code_view.toPlainText()
+    assert shown == display_code(snippet) != snippet
+    assert shown.startswith(CODE_SHORTENED_NOTE)
+    assert max(len(line) for line in shown.split("\n")) <= CODE_LINE_MAX
+    env.panel.copy_code_button.click()
+    assert QGuiApplication.clipboard().text() == snippet
 
 
 # ------------------------------------------------------------------ synthetic objects
