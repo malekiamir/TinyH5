@@ -14,6 +14,9 @@ cut, if anything, so nothing is left as a silent gap.
   comment saying so; Copy still copies the full code. Laying out a 100,001-character name there
   took about 100 ms on every selection of the object (R13: p99* 31.4-31.6 ms before, 7.5-8.9 ms
   after on the development Mac; CI run 18 missed at 105.1 ms on macOS).
+- The end of an image overview build takes the Auto contrast levels once, not once per part
+  it brings: a build that finished out of order ends with a part per run of rows, and each part
+  took percentiles over the whole overview (CI run 19: I1 stalled 211 ms on Linux in them).
 - Task progress in the status bar comes at most every 250 ms on Windows too: the throttle used
   `time.monotonic`, which steps by 15.6 ms there under Python 3.12, so an update could come one
   step early (234 ms apart; CI run 18).

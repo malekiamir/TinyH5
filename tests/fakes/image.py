@@ -30,8 +30,10 @@ plane decodes at most ``io_build_max_bytes``, ``"worker_build"`` otherwise, ``"d
 that when the worker is unavailable. ``"constant"`` opens with the complete overview and exact
 statistics. A build delivers ``overview_parts`` partials (``updated``, phase ``"building"``;
 overview rows in the order first, last, then the rest) and the end (phase ``"complete"``, its
-``OverviewDone.parts`` holding the rows not yet delivered). A worker build registers the task
-"Building image overview of {name}" with ``tasks`` (progress, Cancel = :meth:`stop_overview`).
+``OverviewDone.parts`` holding the rows not yet delivered: the last ``overview_done_parts``
+chunks, one by default, more as a worker build that finished out of order sends). A worker
+build registers the task "Building image overview of {name}" with ``tasks`` (progress, Cancel
+= :meth:`stop_overview`).
 :meth:`stop_overview` delivers phase ``"stopped"``; :meth:`rebuild_overview` starts a new build
 (a new ``build_id``) of the view's last plane.
 
@@ -249,6 +251,7 @@ class FakeImage(QObject):
         tasks: TaskRegistry | None = None,
         delay_ms: int | None = 0,
         overview_parts: int = 2,
+        overview_done_parts: int = 1,
         region_bands: int = 2,
         io_build_max_bytes: int = IO_BUILD_MAX_BYTES,
         io_region_max_bytes: int = IO_REGION_MAX_BYTES,
@@ -264,6 +267,8 @@ class FakeImage(QObject):
         #: While True results wait for :meth:`deliver` / :meth:`resume`.
         self.paused = False
         self.overview_parts = int(overview_parts)
+        #: Chunks the build's end delivers together in ``OverviewDone.parts`` (at least 1).
+        self.overview_done_parts = max(1, int(overview_done_parts))
         self.region_bands = max(1, int(region_bands))
         self.io_build_max_bytes = int(io_build_max_bytes)
         self.io_region_max_bytes = int(io_region_max_bytes)
@@ -756,7 +761,7 @@ class FakeImage(QObject):
         if build.restart_after is not None and build.delivered >= build.restart_after:
             self._restart(build)
             return
-        if build.delivered < len(build.order) - 1:
+        if build.delivered < len(build.order) - self.overview_done_parts:
             part = self._part(build, build.order[build.delivered])
             build.delivered += 1
             if build.task is not None and self.tasks is not None:

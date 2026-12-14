@@ -804,6 +804,44 @@ def _levels_across_layers(rig: Rig) -> None:
     )
 
 
+def test_a_build_end_with_many_parts_takes_the_levels_once(
+    qtbot: QtBot, settings: Settings, tasks: TaskRegistry, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A build whose end brings every part at once (a worker build that finished out of order
+    sends a part per run of rows) takes the Auto levels once for the batch, not once per part:
+    CI run 19's I1 stalled 211 ms on Linux with the UI thread in those per-part percentiles.
+    Every row is still placed and mapped."""
+    r = _make(qtbot, settings, tasks, overview_parts=7, overview_done_parts=8)
+    try:
+        values = np.arange(1024 * 512, dtype=np.float32).reshape(1024, 512)
+        r.add("/img", shape=(1024, 512), dtype="f4", values=values)
+        calls: list[int] = []
+        percentile = imaging.percentile_levels
+
+        def counted(values: Any, *args: Any, **kwargs: Any) -> tuple[float, float] | None:
+            calls.append(int(values.size))
+            return percentile(values, *args, **kwargs)
+
+        monkeypatch.setattr(imaging, "percentile_levels", counted)
+        ends: list[int] = []
+        r.fake.updated.connect(
+            lambda u: ends.append(len(u.done.parts)) if u.done is not None else None
+        )
+        r.open("/img")
+        assert ends == [8]  # the end brought all eight parts
+        assert len(calls) <= 2  # the open's pass (an empty overview) and the end's one
+        c = r.controller
+        ov = c.overview
+        assert ov is not None
+        assert ov.index is not None
+        assert np.isfinite(ov.values).all()  # every row placed
+        assert int(ov.index.min()) >= 1  # and mapped
+        assert c.levels is not None
+    finally:
+        r.controller.release()
+        r.host.deleteLater()
+
+
 def test_auto_follows_partials_only_when_it_moves(
     qtbot: QtBot, settings: Settings, tasks: TaskRegistry
 ) -> None:

@@ -1336,8 +1336,18 @@ class ImageController(QObject):
             self._place_part(ov, update.part, update.build_id)
         done = update.done
         if done is not None:
-            for part in done.parts:
-                self._place_part(ov, part, update.build_id)
+            # One level pass for the whole batch, not one per part: the end of a build that
+            # finished out of order brings a part per run of rows (CI run 19: I1 stalled
+            # 211 ms on the Linux runner with the UI thread in these per-part percentiles).
+            placed = [
+                rows
+                for part in done.parts
+                if (rows := self._place_part(ov, part, update.build_id, levels=False)) is not None
+            ]
+            if placed and not self._recompute_levels(force=False, remap=True):
+                width = ov.layer.values.shape[1]
+                for a, b in placed:
+                    self._queue(ov.layer, a * width, b * width, "overview")
             self._place_end(ov, done)
         if update.phase == "complete":
             self._drop_banner(BANNER_STOPPED)
@@ -1357,7 +1367,12 @@ class ImageController(QObject):
             self._set_phase("building")
         self._emit_texts()
 
-    def _place_part(self, ov: _Overview, part: OverviewPart, build_id: int) -> None:
+    def _place_part(
+        self, ov: _Overview, part: OverviewPart, build_id: int, *, levels: bool = True
+    ) -> tuple[int, int] | None:
+        """Place ``part``'s rows in the overview. With ``levels`` the contrast levels follow
+        and the rows are queued for mapping (``None`` returned); without, the caller does both
+        once for a batch: the rows placed come back (``None`` when none or an RGB part)."""
         layer = ov.layer
         if build_id != ov.build_id:
             if (
@@ -1382,7 +1397,7 @@ class ImageController(QObject):
         self._rows_total = max(1, int(part.rows_total))
         self._stats = part.stats
         if b <= a:
-            return
+            return None
         if layer.rgb:
             channels = values.shape[2] if values.ndim == 3 else 0
             if channels in (3, 4) and values.shape[1] == layer.values.shape[1]:
@@ -1393,10 +1408,10 @@ class ImageController(QObject):
             ov.drawable = True
             self._announce_plane()
             self.layersChanged.emit()
-            return
+            return None
         if values.ndim != 2 or values.shape[1] != layer.values.shape[1]:
             log.warning("image: an overview part of shape %s does not fit", values.shape)
-            return
+            return None
         if not ov.offset_known:
             layer.offset = part.offset
             ov.offset_known = True
@@ -1404,10 +1419,13 @@ class ImageController(QObject):
         ov.built[a:b] = True
         if self._base is None:
             self._base = layer.offset
+        if not levels:
+            return a, b
         if self._recompute_levels(force=False, remap=True):
-            return  # every layer is re-mapped
+            return None  # every layer is re-mapped
         width = layer.values.shape[1]
         self._queue(layer, a * width, b * width, "overview")
+        return None
 
     def _place_end(self, ov: _Overview, done: OverviewDone) -> None:
         self._stats = done.stats
