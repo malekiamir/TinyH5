@@ -643,7 +643,8 @@ def percentile_levels(
 ) -> tuple[float, float] | None:
     """The ``low`` and ``high`` percentiles of the residuals ``values``: of the finite values of
     a strided subsample of at most ``samples`` elements, by ``np.partition`` (the nearest
-    rank). ``None`` when no sampled value is finite; ``lo == hi`` is widened to
+    rank; a value filling more than half the samples is counted, not partitioned, see
+    :func:`_dominant_split`). ``None`` when no sampled value is finite; ``lo == hi`` is widened to
     ``(lo - 0.5, hi + 0.5)`` for display (by more when 0.5 is below the values' precision)."""
     if not isinstance(values, np.ndarray):
         raise TypeError(f"values must be a NumPy array, not {type(values).__name__}")
@@ -662,20 +663,58 @@ def percentile_levels(
         return None
     k_lo = math.floor(lo_pct / 100.0 * (m - 1) + 0.5)
     k_hi = math.floor(hi_pct / 100.0 * (m - 1) + 0.5)
-    # One selection each: the high rank is selected among the values above the low one
-    # (2.5 ms for 2**18 samples here, against 3.1 ms for np.partition with both ranks).
-    finite.partition(k_lo)
-    lo = float(finite[k_lo])
-    if k_hi > k_lo:
-        upper = finite[k_lo + 1 :]
-        upper.partition(k_hi - k_lo - 1)
-    hi = float(finite[k_hi])
+    split = _dominant_split(finite)
+    if split is not None:
+        lo, hi = _split_rank(split, k_lo), _split_rank(split, k_hi)
+    else:
+        # One selection each: the high rank is selected among the values above the low one
+        # (2.5 ms for 2**18 samples here, against 3.1 ms for np.partition with both ranks).
+        finite.partition(k_lo)
+        lo = float(finite[k_lo])
+        if k_hi > k_lo:
+            upper = finite[k_lo + 1 :]
+            upper.partition(k_hi - k_lo - 1)
+        hi = float(finite[k_hi])
     if lo == hi:
         width = 0.5
         if lo - width == lo or hi + width == hi:
             width = max(abs(lo), abs(hi)) * 2.0**-20
         return lo - width, hi + width
     return lo, hi
+
+
+#: ``(values below, the value, its count, values above)`` of :func:`_dominant_split`.
+_Split = tuple[NDArray[Any], float, int, NDArray[Any]]
+
+
+def _dominant_split(finite: NDArray[Any]) -> _Split | None:
+    """The samples split around a value that fills more than half of them, tried at the
+    middle, first and last sample; None when none of the three does.
+
+    Such a value is counted rather than partitioned: an overview of unwritten chunks is one
+    fill value, and CI run 22's Linux runner spent 88-160 ms in ``np.partition`` on such
+    samples (0.1-0.8 ms on the development machine, arm64 and x86-64 alike)."""
+    m = int(finite.size)
+    for index in (m // 2, 0, m - 1):
+        value = finite[index]
+        count = int(np.count_nonzero(finite == value))
+        if 2 * count > m:
+            return finite[finite < value], float(value), count, finite[finite > value]
+    return None
+
+
+def _split_rank(split: _Split, k: int) -> float:
+    """The ``k``-th smallest sample (0-based) of a :func:`_dominant_split`: the same nearest
+    rank ``np.partition`` selects over all of them."""
+    below, value, count, above = split
+    if k < below.size:
+        below.partition(k)
+        return float(below[k])
+    k -= int(below.size) + count
+    if k < 0:
+        return value
+    above.partition(k)
+    return float(above[k])
 
 
 def symmetric_levels(lo: float, hi: float) -> tuple[float, float]:

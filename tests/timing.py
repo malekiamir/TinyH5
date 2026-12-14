@@ -30,9 +30,11 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import importlib
 import os
 import platform
 import statistics
+import subprocess
 import time
 
 STRICT_ENV = "TINYH5_STRICT_TIMING"
@@ -147,6 +149,73 @@ def qos_class() -> int | None:
     libc = ctypes.CDLL(None)
     libc.qos_class_self.restype = ctypes.c_uint
     return int(libc.qos_class_self())
+
+
+def cpu_name() -> str:
+    """The processor's model name (``/proc/cpuinfo`` on Linux, ``sysctl`` on macOS, else what
+    ``platform.processor()`` says)."""
+    system = platform.system()
+    if system == "Linux":
+        try:
+            with open("/proc/cpuinfo", encoding="utf-8") as cpuinfo:
+                for line in cpuinfo:
+                    if line.startswith("model name"):
+                        return line.split(":", 1)[1].strip()
+        except OSError:
+            pass
+    elif system == "Darwin":
+        out = subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    return platform.processor() or platform.machine() or "unknown"
+
+
+#: The SIMD extensions NumPy's sorts and selections dispatch on, as NumPy names them.
+SORT_SIMD = ("AVX2", "AVX512F", "AVX512_SKX", "AVX512_ICL", "AVX512_SPR", "ASIMD", "SVE")
+
+
+def partition_note(samples: int = 1 << 18) -> str:
+    """The report header's NumPy line: the CPU, which of :data:`SORT_SIMD` NumPy found, and
+    the median of three ``np.partition`` runs at the 1 % rank of ``samples`` float32 values
+    all equal, all but one in 1,000 equal, and random.
+
+    CI run 22: the image levels spent 88-160 ms in ``np.partition`` on a Linux runner, on
+    overview samples of one value that take 0.1-0.8 ms on the development machine; CI run 21's
+    Linux runner had no such stall. The line tells the runners apart."""
+    import numpy as np  # here: the module's other helpers need no NumPy
+
+    umath = importlib.import_module("numpy._core._multiarray_umath")
+    features = getattr(umath, "__cpu_features__", {})
+    simd = " ".join(name for name in SORT_SIMD if features.get(name)) or "none of " + "/".join(
+        SORT_SIMD
+    )
+    rng = np.random.default_rng(0)
+    mostly = np.zeros(samples, dtype=np.float32)
+    mostly[::1000] = rng.random(len(mostly[::1000]), dtype=np.float32)
+    cases = {
+        "equal": np.zeros(samples, dtype=np.float32),
+        "99.9 % equal": mostly,
+        "random": rng.random(samples, dtype=np.float32),
+    }
+    timings = []
+    for name, values in cases.items():
+        runs = []
+        for _ in range(3):
+            work = values.copy()
+            t0 = time.perf_counter()
+            work.partition(samples // 100)
+            runs.append((time.perf_counter() - t0) * 1000.0)
+        timings.append(f"{name} {statistics.median(runs):.2f} ms")
+    return (
+        f"CPU {cpu_name()}; NumPy {np.__version__} SIMD {simd}; np.partition of {samples:,} "
+        f"float32: {', '.join(timings)}"
+    )
 
 
 def qos_note() -> str:

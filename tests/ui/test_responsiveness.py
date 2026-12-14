@@ -1555,6 +1555,18 @@ def test_cpu_slowdown_only_loosens(monkeypatch: pytest.MonkeyPatch) -> None:
         cpu_slowdown(reps=0)
 
 
+def test_the_partition_note_names_the_cpu_and_three_timings() -> None:
+    """The report header's NumPy line (CI run 22: the image levels' np.partition stalled on
+    one Linux runner only), so a run's log tells which CPU and SIMD path it ran on."""
+    note = timing.partition_note(samples=4_096)
+    ms = r"\d+\.\d\d ms"
+    assert re.fullmatch(
+        rf"CPU .+; NumPy \S+ SIMD .+; np\.partition of 4,096 float32: equal {ms}, "
+        rf"99\.9 % equal {ms}, random {ms}",
+        note,
+    ), note
+
+
 #: A real-time thread that waits 10 ms at a time while the main thread is busy for 150 ms with
 #: the GIL released; prints the QoS, whether the thread became real-time and its lateness.
 _CLAMPED_WAITER: Final = """
