@@ -30,7 +30,9 @@ a second refusal of that read (a variable-length value is checked against its es
 against its decoded size) reports only the gap above the allowance: the raise offered then is
 the allowance plus that gap (:func:`with_allowance`). Offering the gap alone replaced the first
 allowance, and the offers alternated 4 MB <-> 7 MB with every read refused (review). Copy as
-code shows ``snippet_for`` for the object, or for the attribute selected in the table.
+code shows ``snippet_for`` for the object, or for the attribute selected in the table; a line
+longer than :data:`CODE_LINE_MAX` characters is shown shortened in the middle under a comment
+saying so (:func:`display_code`), and Copy copies the full snippet.
 
 While the Data tab shows a dataset, the window passes the grid's selection to
 :meth:`InspectorPanel.set_grid_selection` and the code view shows ``snippet_for(...,
@@ -126,6 +128,9 @@ from tinyh5.ui.widgets.states import (
 )
 
 __all__ = [
+    "CODE_LINE_EDGE",
+    "CODE_LINE_MAX",
+    "CODE_SHORTENED_NOTE",
     "EMPTY_TITLE",
     "LRU_ENTRIES",
     "NO_ATTRIBUTES",
@@ -134,6 +139,7 @@ __all__ = [
     "VIEW",
     "InspectorPanel",
     "SectionHeading",
+    "display_code",
     "partial_text",
     "with_allowance",
 ]
@@ -149,6 +155,14 @@ NO_CODE: Final = "No code: the object could not be read"
 STORAGE_WORKER_STOPPED: Final = "Not computed (background worker stopped)"
 #: Visible lines of the Copy as code preview before it scrolls.
 CODE_LINES: Final = 9
+#: The longest line the code view lays out whole: a longer one (a 100,001-character name in
+#: ``f["..."]``) is shown shortened in the middle, keeping :data:`CODE_LINE_EDGE` characters at
+#: each end. The view lays out a line in about 1 ms per 1,000 characters (100 ms for that
+#: name, on every selection; CI run 18's R13 stalls). Copy copies the full snippet.
+CODE_LINE_MAX: Final = 1_000
+CODE_LINE_EDGE: Final = 200
+#: The first line of a snippet shown with shortened lines.
+CODE_SHORTENED_NOTE: Final = "# Long lines are shortened here; Copy copies the full code."
 
 type _Mode = Literal["empty", "waiting", "object", "page_error", "file_error"]
 
@@ -156,6 +170,25 @@ type _Mode = Literal["empty", "waiting", "object", "page_error", "file_error"]
 def partial_text(shown: int, total: int) -> str:
     """ "Showing the first 10,000 of 12,345 attributes." """
     return f"Showing the first {shown:,} of {total:,} attributes."
+
+
+def display_code(text: str) -> str:
+    """The snippet as the code view shows it: ``text`` itself, unless a line is longer than
+    :data:`CODE_LINE_MAX`; then each such line keeps :data:`CODE_LINE_EDGE` characters at
+    either end around ``… 99,601 characters …`` and :data:`CODE_SHORTENED_NOTE` comes first."""
+    lines = text.split("\n")
+    if all(len(line) <= CODE_LINE_MAX for line in lines):
+        return text
+    shown = [
+        line
+        if len(line) <= CODE_LINE_MAX
+        else (
+            f"{line[:CODE_LINE_EDGE]} … {len(line) - 2 * CODE_LINE_EDGE:,} characters … "
+            f"{line[-CODE_LINE_EDGE:]}"
+        )
+        for line in lines
+    ]
+    return "\n".join([CODE_SHORTENED_NOTE, *shown])
 
 
 def with_allowance(error: ErrorInfo, allowance: int) -> ErrorInfo:
@@ -964,7 +997,7 @@ class InspectorPanel(QWidget):
         )
         self._snippet = text
         self._code_attr = attr
-        self.code_view.setPlainText(text)
+        self.code_view.setPlainText(display_code(text))
         self.copy_code_button.setEnabled(True)
         self.code_page.show_content()
 
