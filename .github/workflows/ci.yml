@@ -569,6 +569,37 @@ jobs:
       - name: Show free disk
         run: df -h "$GITHUB_WORKSPACE"
 
+      # CI runs 17 and 21: the macOS session started 20 s into the job with the 3-core runner still
+      # busy (load 48-55, 15-minute load 16) and missed the 250 ms gap limit by stalls a quiet
+      # machine never shows. Wait until the 1-minute load is at most SETTLE_LOAD, for SETTLE_MAX_S
+      # seconds at most; the session starts either way, its limits unchanged, and reports its load.
+      - name: Wait for the runner to settle
+        if: runner.os == 'macOS'
+        env:
+          SETTLE_LOAD: "4"
+          SETTLE_EVERY_S: "15"
+          SETTLE_MAX_S: "600"
+        run: |
+          waited=0
+          while :; do
+            if ! loads=$(sysctl -n vm.loadavg | awk '{ print $2, $3, $4 }'); then
+              echo "::warning title=Runner load::sysctl gave no load average; the session starts now."
+              break
+            fi
+            echo "Load average (1, 5, 15 minutes): ${loads} after ${waited} s"
+            if awk -v loads="${loads}" -v limit="${SETTLE_LOAD}" \
+              'BEGIN { split(loads, l, " "); exit !(l[1] + 0 <= limit + 0) }'; then
+              echo "The runner has settled."
+              break
+            fi
+            if [ "${waited}" -ge "${SETTLE_MAX_S}" ]; then
+              echo "::notice title=Runner load::The 1-minute load is still over ${SETTLE_LOAD} after ${SETTLE_MAX_S} s; the session starts anyway."
+              break
+            fi
+            sleep "${SETTLE_EVERY_S}"
+            waited=$((waited + SETTLE_EVERY_S))
+          done
+
       - name: Memory session
         run: >-
           uv run pytest -m memory -p no:cacheprovider -s

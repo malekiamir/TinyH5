@@ -2073,6 +2073,87 @@ def test_ci_test_leg_timeouts(ci: dict[str, Any], experimental: bool, minutes: i
     assert render(job(ci, "test")["timeout-minutes"], context) == minutes
 
 
+SETTLE_STEP: Final = "Wait for the runner to settle"
+
+
+def test_ci_memory_session_waits_for_the_macos_runner(ci: dict[str, Any]) -> None:
+    """CI runs 17 and 21: the macOS session started on a runner still busy (load 48-55) and
+    missed the gap limit. The wait comes right before the session, on macOS only, and its
+    settings are the ones the comment states (load 4, every 15 s, 600 s at most)."""
+    names = [item.get("name") for item in job(ci, "memory")["steps"]]
+    assert names.index(SETTLE_STEP) + 1 == names.index("Memory session")
+    item = step(ci, "memory", SETTLE_STEP)
+    assert item["env"] == {"SETTLE_LOAD": "4", "SETTLE_EVERY_S": "15", "SETTLE_MAX_S": "600"}
+    assert "continue-on-error" not in item
+    assert "timeout-minutes" not in item
+    for os_name, expected in (("macOS", True), ("Windows", False), ("Linux", False)):
+        context = {**Context(PUSH_MAIN).base(), "runner": {"os": os_name}}
+        assert runs(item, context) is expected, os_name
+
+
+def _settle(
+    ci: dict[str, Any], tmp_path: Path, loads: Sequence[str] | None, every: int, most: int
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """Run the wait with a fake ``sysctl`` (``loads`` one reading per call, ``None``: it fails)
+    and a ``sleep`` that only records its argument, under GitHub's ``bash -eo pipefail``."""
+    shim = tmp_path / "bin"
+    shim.mkdir()
+    readings = tmp_path / "loads.txt"
+    calls = tmp_path / "calls.txt"
+    sleeps = tmp_path / "sleeps.txt"
+    readings.write_text("".join(f"{line}\n" for line in loads or ()), encoding="utf-8")
+    calls.write_text("0\n", encoding="utf-8")
+    sleeps.write_text("", encoding="utf-8")
+    sysctl = (
+        "#!/bin/sh\n"
+        '[ "$*" = "-n vm.loadavg" ] || exit 2\n'
+        + ("exit 1\n" if loads is None else "")
+        + f'n=$(($(cat "{calls}") + 1)); echo "$n" > "{calls}"\n'
+        f'sed -n "${{n}}p" "{readings}"\n'
+    )
+    for name, text in (("sysctl", sysctl), ("sleep", f'#!/bin/sh\necho "$1" >> "{sleeps}"\n')):
+        (shim / name).write_text(text, encoding="utf-8")
+        (shim / name).chmod(0o755)
+    body = "set -eo pipefail\n" + step(ci, "memory", SETTLE_STEP)["run"]
+    env = {"SETTLE_LOAD": "4", "SETTLE_EVERY_S": str(every), "SETTLE_MAX_S": str(most)}
+    result = _run_bash(body, env, tmp_path, extra_path=shim)
+    return result, sleeps.read_text(encoding="utf-8").split()
+
+
+def test_the_settle_wait_stops_once_the_load_is_low(ci: dict[str, Any], tmp_path: Path) -> None:
+    loads = ["{ 55.63 38.07 16.37 }", "{ 20.10 30.00 16.00 }", "{ 4.00 25.00 15.90 }"]
+    result, sleeps = _settle(ci, tmp_path, loads, every=15, most=600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == [
+        "Load average (1, 5, 15 minutes): 55.63 38.07 16.37 after 0 s",
+        "Load average (1, 5, 15 minutes): 20.10 30.00 16.00 after 15 s",
+        "Load average (1, 5, 15 minutes): 4.00 25.00 15.90 after 30 s",
+        "The runner has settled.",
+    ]
+    assert sleeps == ["15", "15"]
+
+
+def test_the_settle_wait_gives_up_after_its_maximum(ci: dict[str, Any], tmp_path: Path) -> None:
+    result, sleeps = _settle(ci, tmp_path, ["{ 30.00 30.00 30.00 }"] * 10, every=15, most=45)
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert [line.rsplit(" after ", 1)[1] for line in lines[:-1]] == ["0 s", "15 s", "30 s", "45 s"]
+    assert lines[-1] == (
+        "::notice title=Runner load::The 1-minute load is still over 4 after 45 s;"
+        " the session starts anyway."
+    )
+    assert sleeps == ["15", "15", "15"]
+
+
+def test_the_settle_wait_never_fails_the_job(ci: dict[str, Any], tmp_path: Path) -> None:
+    result, sleeps = _settle(ci, tmp_path, None, every=15, most=600)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == [
+        "::warning title=Runner load::sysctl gave no load average; the session starts now."
+    ]
+    assert sleeps == []
+
+
 def test_ci_triggers_unchanged(ci: dict[str, Any]) -> None:
     assert triggers(ci) == {
         "push": {"branches": ["main"]},

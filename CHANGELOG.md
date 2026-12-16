@@ -17,6 +17,11 @@ cut, if anything, so nothing is left as a silent gap.
 - The end of an image overview build takes the Auto contrast levels once, not once per part
   it brings: a build that finished out of order ends with a part per run of rows, and each part
   took percentiles over the whole overview (CI run 19: I1 stalled 211 ms on Linux in them).
+- Auto contrast counts a value that fills more than half of the overview's samples instead of
+  partitioning it, with the same levels: an overview of unwritten chunks is one fill value, and
+  on one Linux runner `np.partition` took 88-160 ms on such samples, against 0.1-0.8 ms on the
+  development Mac (CI run 22: I1 p99* 104.8 ms). The test report header now names the CPU,
+  NumPy's SIMD extensions and `np.partition`'s times, so a run's log tells the runners apart.
 - Task progress in the status bar comes at most every 250 ms on Windows too: the throttle used
   `time.monotonic`, which steps by 15.6 ms there under Python 3.12, so an update could come one
   step early (234 ms apart; CI run 18).
@@ -25,6 +30,10 @@ cut, if anything, so nothing is left as a silent gap.
 
 - CI's experimental Intel macOS test leg (pushes to `main` and manual runs) has 120 minutes; it
   ran out of the test job's 60 in its first run (CI run 17).
+- CI's macOS memory session waits until the runner's 1-minute load is at most 4 (checked every
+  15 s, for 10 minutes at most) and starts either way, its limits unchanged. Both its CI runs
+  so far (17 and 21) started on a runner still busy (load 48-55) and missed the 250 ms gap
+  limit in stalls such as a 257.9 ms grid paint that otherwise takes at most 3.5 ms.
 
 ### Milestone 6: Ship
 
@@ -206,7 +215,7 @@ is public); the release workflow builds and tests all four installers there
   app's disk image measured 41,032,407, 41,033,362 and 41,057,663 bytes in the three builds).
   The start-up and self-test medians above are those of 2026-11-29, measured on an app of the
   same size; `docs/PERFORMANCE.md` dates each part's run.
-- Tests: **1,180 tests in Milestone 6's new test files**, 665 for its code (the workflows 113;
+- Tests: **1,184 tests in Milestone 6's new test files**, 669 for its code (the workflows 117;
   the ship tools, packaging files, runtime hook and icon script 378; the desktop integration 37;
   the measurement and screenshot scripts 52; the self-test 11; the version, About,
   outside-program opener and app icon 44; the documentation checks 27; and 3 that run against a

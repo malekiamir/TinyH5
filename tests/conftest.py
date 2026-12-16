@@ -169,9 +169,10 @@ def _restore_environ(saved: dict[str, str | None]) -> None:
 
 
 def pytest_report_header(config: pytest.Config) -> list[str]:
-    if platform.system() != "Darwin":
-        return []
-    return [f"macOS QoS: {timing.qos_note()}"]
+    lines = [f"NumPy partition: {timing.partition_note()}"]
+    if platform.system() == "Darwin":
+        lines.append(f"macOS QoS: {timing.qos_note()}")
+    return lines
 
 
 def pytest_configure(config: pytest.Config) -> None:

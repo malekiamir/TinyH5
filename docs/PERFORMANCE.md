@@ -3065,6 +3065,26 @@ under a comment saying so, and Copy copies the full code. R13 on this machine, t
 each: p99* 31.4-31.6 ms, largest gap 71.3-71.6 ms, 2-3 stalls with the whole line; 7.5-8.9
 ms, 24.7-28.9 ms, no stall now.
 
+The macOS memory session came back too (CI run 21: largest gap 285.6 ms against 250, p99* 59.3
+ms; peaks 300.5 MB against 443.5 MB). It has run on CI twice, in runs 17 and 21 (pushes to
+`main`), and both times it started about 20 s into the job on a runner already busy: load 48
+and 55.6 on its 3 cores (15-minute load 16.4 in run 21), while the job's own steps before it
+took 3 s (dependencies) and 10 s (fixtures). Run 21's largest stall was one cells paint of
+`/table` in the step jumps, 257.9 ms, where the session's other paints of it took 0.1-3.5 ms
+and no collection ran: the UI thread lost the CPU in the middle of the paint. The macOS memory
+job now waits before the session until the 1-minute load is at most 4, checking every 15 s for
+10 minutes at most, and starts it either way; the limits are unchanged.
+
+I1 missed on Linux in CI run 22 (p99* 104.8 ms against 100). Both its stalls (159.8 and 88.6
+ms) were in `np.partition` under `percentile_levels`, on overview samples of `/sparse` that were
+all one value (all but 26 at the build's end). Here those partitions take 0.1-0.8 ms, on arm64
+and under Rosetta's x86-64 NumPy (which finds no AVX2) alike, and CI run 21's Linux runner ran
+the same code with I1's largest gap at 52.8-64.5 ms. What that runner did differently was not
+measured: every pytest report header now names the CPU, which of NumPy's sort SIMD extensions
+it found, and `np.partition`'s times on equal, mostly equal and random samples. A value filling
+more than half the samples is now counted rather than partitioned (the same nearest ranks;
+0.1-0.8 ms on the captured overviews, 0.2-0.5 ms more than before on random samples).
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may

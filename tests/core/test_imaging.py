@@ -748,6 +748,52 @@ def test_percentile_levels_edge_cases() -> None:
         percentile_levels(values, samples=0)
 
 
+def _nearest_ranks(values: NDArray[Any], low: float, high: float) -> tuple[float, float]:
+    """The nearest ranks ``percentile_levels`` selects, from a full sort (widened when equal)."""
+    finite = np.sort(values[np.isfinite(values)])
+    m = finite.size
+    lo = float(finite[math.floor(low / 100.0 * (m - 1) + 0.5)])
+    hi = float(finite[math.floor(high / 100.0 * (m - 1) + 0.5)])
+    return (lo - 0.5, hi + 0.5) if lo == hi else (lo, hi)
+
+
+@pytest.mark.parametrize("share", [1.0, 0.9999, 0.9, 0.6, 0.51])
+@pytest.mark.parametrize("found_at", ["middle", "first", "last"])
+def test_percentile_levels_count_a_dominant_value(share: float, found_at: str) -> None:
+    """CI run 22: samples mostly of one value (an overview of unwritten chunks) are split
+    around it, found at whichever of the three tried samples holds it, and the levels are
+    exactly the nearest ranks np.partition selects (with and without NaN)."""
+    rng = _rng(11)
+    n = 1 << 18
+    dominant = np.zeros(n, dtype=bool)
+    dominant[rng.permutation(n)[: math.ceil(share * n)]] = True
+    tried = (n // 2, 0, n - 1)  # the order _dominant_split tries them in
+    if share < 1.0:  # only the sample at `found_at` holds the value; the count is kept
+        for index in tried:
+            want = index == tried[("middle", "first", "last").index(found_at)]
+            if dominant[index] != want:
+                swap = next(i for i in range(1, n - 1) if i != n // 2 and dominant[i] == want)
+                dominant[index], dominant[swap] = want, not want
+    values = np.where(dominant, np.float32(0.25), rng.normal(size=n).astype(np.float32))
+    split = im._dominant_split(values.copy())
+    assert split is not None
+    assert split[1:3] == (0.25, int(np.count_nonzero(values == np.float32(0.25))))
+    with_nan = values.copy()
+    with_nan[1::1000] = np.nan
+    for low, high in ((1.0, 99.0), (0.0, 100.0), (50.0, 50.0), (0.0, 0.0), (99.0, 100.0)):
+        assert percentile_levels(values, low, high) == _nearest_ranks(values, low, high)
+        assert percentile_levels(with_nan, low, high) == _nearest_ranks(with_nan, low, high)
+
+
+def test_percentile_levels_without_a_dominant_value() -> None:
+    rng = _rng(12)
+    values = rng.normal(size=1 << 18).astype(np.float32)
+    values[: 1 << 16] = 0.25  # a quarter of the samples: not more than half
+    rng.shuffle(values)
+    assert im._dominant_split(values.copy()) is None
+    assert percentile_levels(values) == _nearest_ranks(values, 1.0, 99.0)
+
+
 def test_symmetric_levels() -> None:
     assert symmetric_levels(-2.0, 5.0) == (-5.0, 5.0)
     assert symmetric_levels(-7.0, 1.0) == (-7.0, 7.0)
