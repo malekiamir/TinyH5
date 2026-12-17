@@ -341,6 +341,8 @@ class Measurement:
     #: (``perf_counter_ns``, the UI's last tick, the innermost frames).
     wakes: list[tuple[int, float]] = field(default_factory=list)
     stacks: list[tuple[int, int, str]] = field(default_factory=list)
+    #: The UI thread's CPU time (ns) at each wake-up that could read it (``perf_counter_ns``).
+    cpu: list[tuple[int, int]] = field(default_factory=list)
 
     @property
     def r(self) -> WatchdogReport:
@@ -383,10 +385,24 @@ def sampled(m: Measurement, stall: Stall) -> str:
     if not late:
         return "; sampler: no wake-up"
     out = f"; sampler late max {max(late):.1f} ms"
+    out += ui_cpu(m, start, end)
     for t, last, stack in m.stacks:
         if start <= t <= end:
             out += f"; UI at +{(t - last) / 1e6:.0f} ms: {stack}"
     return out
+
+
+def ui_cpu(m: Measurement, start: int, end: int) -> str:
+    """The UI thread's CPU time from the sampler's last read at or before ``start`` to its first
+    at or after ``end``: about the window when the UI thread worked through the stall (in C++
+    too, where its Python stack shows only the event loop), near 0 when it got no CPU or waited
+    (CI runs 17 and 21: such stacks on macOS)."""
+    before = [(t, ns) for t, ns in m.cpu if t <= start]
+    after = [(t, ns) for t, ns in m.cpu if t >= end]
+    if not before or not after:
+        return ""
+    (t0, c0), (t1, c1) = before[-1], after[0]
+    return f"; UI thread CPU {(c1 - c0) / 1e6:.0f} ms of {(t1 - t0) / 1e6:.0f}"
 
 
 class StallSampler:
@@ -403,15 +419,18 @@ class StallSampler:
     def __init__(self, dog: EventLoopWatchdog) -> None:
         self._dog = dog
         self._ui = threading.get_ident()
+        self._ui_cpu = timing.thread_cpu_clock()  # built on the UI thread: it reads that one
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.wakes: list[tuple[int, float]] = []
         self.stacks: list[tuple[int, int, str]] = []
+        self.cpu: list[tuple[int, int]] = []
         self.realtime = False
 
     def start(self) -> None:
         self.wakes = []
         self.stacks = []
+        self.cpu = []
         self.realtime = False
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, name="test-stall-sampler", daemon=True)
@@ -433,6 +452,9 @@ class StallSampler:
         while not self._stop.wait(max(0, due - time.perf_counter_ns()) / 1e9):
             now = time.perf_counter_ns()
             self.wakes.append((now, (now - due) / 1e6))
+            used = self._ui_cpu()
+            if used is not None:
+                self.cpu.append((now, used))
             last = self._dog._last_ns
             if now - last >= SAMPLE_STACK_MS * 1_000_000 and last != read_for:
                 read_for = last
@@ -516,6 +538,7 @@ class Watch:
             gc.unfreeze()
         m.wakes = self.sampler.wakes
         m.stacks = self.sampler.stacks
+        m.cpu = self.sampler.cpu
         m.duration_s = (time.perf_counter_ns() - m.t0_ns) / 1e9
         m.report = dog.report()
         m.swap_mb = swap_used_mb()
@@ -1555,6 +1578,36 @@ def test_cpu_slowdown_only_loosens(monkeypatch: pytest.MonkeyPatch) -> None:
         cpu_slowdown(reps=0)
 
 
+def test_the_thread_cpu_clock_reads_its_thread_from_another() -> None:
+    """The stall sampler's reader of the UI thread's CPU time (:func:`timing.thread_cpu_clock`),
+    called from another thread, agrees with the thread's own ``time.thread_time_ns`` while it
+    computes for 100 ms and while it sleeps for 100 ms (within two of Windows' 15.6 ms
+    ticks)."""
+    read = timing.thread_cpu_clock()
+    seen: list[int | None] = []
+
+    def from_another() -> None:
+        thread = threading.Thread(target=lambda: seen.append(read()))
+        thread.start()
+        thread.join()
+
+    for busy in (True, False):
+        seen.clear()
+        from_another()
+        own = time.thread_time_ns()
+        if busy:
+            while time.thread_time_ns() - own < 100_000_000:
+                pass
+        else:
+            time.sleep(0.1)
+        own = time.thread_time_ns() - own
+        from_another()
+        first, last = seen
+        assert first is not None
+        assert last is not None
+        assert abs((last - first) - own) <= 32_000_000, (busy, last - first, own)
+
+
 def test_the_partition_note_names_the_cpu_and_three_timings() -> None:
     """The report header's NumPy line (CI run 22: the image levels' np.partition stalled on
     one Linux runner only), so a run's log tells which CPU and SIMD path it ran on."""
@@ -1665,10 +1718,13 @@ def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
         dog.stop()
         gc.unfreeze()
     m.wakes, m.stacks, m.report = sampler.wakes, sampler.stacks, dog.report()
+    m.cpu = sampler.cpu
     stall = next((st for st in m.r.stalls if st.duration_ms >= 150), None)
     assert stall is not None, m.r.stalls
     line = f"stall {stall.duration_ms:.1f} ms: {', '.join(stall.tasks)}{sampled(m, stall)}"
     assert re.search(r"UI at \+\d+ ms: \S+ _hold_ui < \S+ test_the_stall_sampler_", line), line
+    # the hold kept a core busy: the line says how much CPU the UI thread had over the stall
+    assert re.search(r"; UI thread CPU \d+ ms of \d+;", line), line
     assert kept == [None], line
     start = stall.at_ns - int(stall.duration_ms * 1e6)
     late = [ms for t, ms in m.wakes if start <= t <= stall.at_ns]
@@ -4599,7 +4655,7 @@ def _watchdog_json(dog: EventLoopWatchdog, sampler: StallSampler) -> dict[str, A
     :class:`StallSampler` saw of it (:func:`sampled`)."""
     rep = dog.report()
     m = Measurement("child")
-    m.wakes, m.stacks = sampler.wakes, sampler.stacks
+    m.wakes, m.stacks, m.cpu = sampler.wakes, sampler.stacks, sampler.cpu
     return {
         "ticks": rep.ticks,
         "p99_corrected_ms": round(rep.p99_corrected_ms, 2),

@@ -4277,3 +4277,75 @@ def test_shutdown_during_a_search(search_window: Any) -> None:
     emitted.clear()
     qtbot.wait(300)
     assert emitted == []
+
+
+# ---------------------------------------------------------------- fallback fonts (CI run 24)
+def test_the_main_window_warms_the_fallback_fonts(
+    monkeypatch: pytest.MonkeyPatch, make_main_window: Callable[..., Any]
+) -> None:
+    """The window finds the fallback fonts for CJK, Hangul and emoji while it is built (in the
+    data font and its own), not in the first paint that shows such text."""
+    calls: list[tuple[Any, ...]] = []
+
+    def spy(*fonts: Any) -> float:
+        calls.append(fonts)
+        return 0.0
+
+    monkeypatch.setattr(main_window_module, "warm_fallback_fonts", spy)
+    window = make_main_window(show=False)
+    assert len(calls) == 1
+    data, ui = calls[0]
+    assert data == window._data_font
+    assert ui == window.font()
+
+
+#: A fresh process times its first draw of text in the scripts of ``FALLBACK_SAMPLE`` (other
+#: characters of them), after ``warm_fallback_fonts`` when argv[1] is "warm".
+_FALLBACK_CHILD = """
+import json, sys, time
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QImage, QPainter
+from PySide6.QtWidgets import QApplication
+app = QApplication(sys.argv[:1])
+from tinyh5.ui.theme.fonts import data_font, warm_fallback_fonts
+font = data_font()
+warmed = warm_fallback_fonts(font, app.font()) if sys.argv[1] == "warm" else 0.0
+image = QImage(400, 32, QImage.Format.Format_ARGB32_Premultiplied)
+image.fill(0)
+painter = QPainter(image)
+painter.setFont(font)
+t0 = time.perf_counter()
+painter.drawText(QRectF(image.rect()), Qt.AlignmentFlag.AlignLeft, "漢字 カタカナ 한글 🌍")
+first = (time.perf_counter() - t0) * 1000.0
+painter.end()
+print(json.dumps({"warm_ms": warmed, "first_ms": first}))
+"""
+
+
+def _first_cjk_draw(mode: str) -> dict[str, float]:
+    from tests.ui import plotdriver
+
+    env = {**os.environ, "QT_QPA_PLATFORM": "offscreen"}
+    done = subprocess.run(
+        [sys.executable, "-c", _FALLBACK_CHILD, mode],
+        cwd=plotdriver.REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+        check=False,
+    )
+    assert done.returncode == 0, done.stderr[-4000:]
+    result: dict[str, float] = json.loads(done.stdout.strip().splitlines()[-1])
+    return result
+
+
+def test_the_fallback_warm_up_spares_the_first_cjk_paint() -> None:
+    """CI runs 21 and 24: the memory session's largest stall was the first paint of CJK text in
+    a process (235-258 ms on CI's macOS runner, 31-93 ms on the development Mac). After the
+    warm-up, a first draw of other characters of the same scripts costs at most a third of a
+    cold one (or 5 ms where the cold one is cheap, as where no CJK font is installed)."""
+    cold = _first_cjk_draw("cold")
+    warm = _first_cjk_draw("warm")
+    assert warm["first_ms"] <= max(cold["first_ms"] / 3.0, 5.0), (cold, warm)

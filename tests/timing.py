@@ -35,7 +35,9 @@ import os
 import platform
 import statistics
 import subprocess
+import threading
 import time
+from collections.abc import Callable
 
 STRICT_ENV = "TINYH5_STRICT_TIMING"
 #: Factor applied by :func:`ui_limit` for UI-cost assertions outside strict mode.
@@ -257,3 +259,73 @@ def realtime_thread(period_ms: float, computation_ms: float, constraint_ms: floa
         )
     finally:
         libc.mach_port_deallocate(ctypes.c_uint.in_dll(libc, "mach_task_self_").value, thread)
+
+
+#: ``THREAD_BASIC_INFO`` and its size in ints (``mach/thread_info.h``): user and system time
+#: (seconds, microseconds each) come first.
+_THREAD_BASIC_INFO = 3
+_THREAD_BASIC_INFO_COUNT = 10
+#: ``THREAD_QUERY_LIMITED_INFORMATION`` (``OpenThread``'s access right for ``GetThreadTimes``).
+_THREAD_QUERY_LIMITED_INFORMATION = 0x0800
+
+
+def thread_cpu_clock() -> Callable[[], int | None]:
+    """A reader of the calling thread's CPU time (user + system, ns) that any thread may call:
+    ``thread_info`` on macOS (1 us steps), the thread's CPU clock on Linux, ``GetThreadTimes``
+    on Windows (steps of the 15.6 ms clock tick). The reader returns None where there is no
+    such clock or a read fails.
+
+    The stall sampler reads the UI thread's over each stall: CI's macOS runner had stalls of
+    140-360 ms with the UI thread's Python stack in the event loop (CI runs 17 and 21), which
+    is both a UI thread busy in C++ and a UI thread that got no CPU; its CPU time tells them
+    apart."""
+    system = platform.system()
+    if system == "Darwin":
+        libc = ctypes.CDLL(None)
+        libc.pthread_self.restype = ctypes.c_void_p
+        libc.pthread_mach_thread_np.restype = ctypes.c_uint
+        libc.pthread_mach_thread_np.argtypes = [ctypes.c_void_p]
+        libc.thread_info.argtypes = [
+            ctypes.c_uint,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        port = libc.pthread_mach_thread_np(libc.pthread_self())
+
+        def read_mach() -> int | None:
+            info = (ctypes.c_int * _THREAD_BASIC_INFO_COUNT)()
+            count = ctypes.c_uint(_THREAD_BASIC_INFO_COUNT)
+            if libc.thread_info(port, _THREAD_BASIC_INFO, info, ctypes.byref(count)) != 0:
+                return None
+            return ((info[0] + info[2]) * 1_000_000 + info[1] + info[3]) * 1_000
+
+        return read_mach
+    if system == "Linux" and hasattr(time, "pthread_getcpuclockid"):
+        clock = time.pthread_getcpuclockid(threading.get_ident())
+
+        def read_clock() -> int | None:
+            try:
+                return time.clock_gettime_ns(clock)
+            except OSError:  # the thread has ended
+                return None
+
+        return read_clock
+    if system == "Windows":
+        kernel32 = getattr(ctypes, "windll").kernel32  # noqa: B009  (absent from Linux stubs)
+        kernel32.OpenThread.restype = ctypes.c_void_p
+        kernel32.GetThreadTimes.argtypes = [ctypes.c_void_p] + [ctypes.c_void_p] * 4
+        handle = kernel32.OpenThread(
+            _THREAD_QUERY_LIMITED_INFORMATION, False, threading.get_native_id()
+        )
+        if not handle:
+            return lambda: None
+
+        def read_times() -> int | None:
+            times = [ctypes.c_ulonglong() for _ in range(4)]  # creation, exit, kernel, user
+            if not kernel32.GetThreadTimes(handle, *(ctypes.byref(x) for x in times)):
+                return None
+            return (times[2].value + times[3].value) * 100
+
+        return read_times
+    return lambda: None

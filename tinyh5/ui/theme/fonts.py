@@ -3,13 +3,17 @@
 Measured on cocoa (fact H8): the UI font is ``.AppleSystemUIFont`` 13 pt; ``data_font()`` costs
 49 ms on its first call (``QFontInfo.fixedPitch`` alone is 44.7 ms on cocoa, 156 ms offscreen),
 so ``app.main()`` calls it once and passes the result down. ``ui_numeric_font()`` is cheap.
+``warm_fallback_fonts()`` finds the fallback fonts for scripts the fonts lack (CJK, Hangul,
+emoji) while the main window is built, not in the first paint that shows such text.
 """
 
 from __future__ import annotations
 
+import time
 from typing import Final
 
-from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QFontMetricsF
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QFontMetricsF, QImage, QPainter
 
 from .tokens import Type
 
@@ -18,6 +22,9 @@ _TNUM = QFont.Tag("tnum")
 #: (advances are floats): the data grid's own check (``GridMetrics.monospaced``).
 _MONO_PROBE: Final = ("0", "W", "i")
 _MONO_EPS: Final = 0.01
+#: Text in scripts the data and UI fonts usually lack (Han, kana, Hangul, symbols, emoji) and
+#: in some they have: :func:`warm_fallback_fonts` draws it once.
+FALLBACK_SAMPLE: Final = "Ωж 日本語のメモ・東京 中文 한국어 → ★ ✓ € 😀🚀"
 
 
 def ui_font() -> QFont:
@@ -102,3 +109,27 @@ def fallback_data_font() -> QFont:
             if _draws_monospaced(f):
                 return f
     return system
+
+
+def warm_fallback_fonts(*fonts: QFont) -> float:
+    """Draw :data:`FALLBACK_SAMPLE` once in each of ``fonts`` into a small image (UI thread) and
+    return the milliseconds it took.
+
+    Qt finds the fallback font for a character a font lacks the first time a process draws
+    one: the first CJK character costs 31-93 ms on the development Mac (the platform's fallback
+    list and the CJK face; 0.1-3 ms for each script after it) and 235-258 ms on CI's macOS
+    runner, where it was the memory session's largest stall (one cells paint of big_table's
+    ``/table``, CI runs 21 and 24). The main window pays it while it is built, before it takes
+    input. A background thread would not spare the UI thread: PySide holds the GIL while it
+    draws text."""
+    t0 = time.perf_counter()
+    image = QImage(256, 32, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(0)
+    painter = QPainter(image)
+    try:
+        for font in fonts:
+            painter.setFont(font)
+            painter.drawText(QRectF(image.rect()), Qt.AlignmentFlag.AlignLeft, FALLBACK_SAMPLE)
+    finally:
+        painter.end()
+    return (time.perf_counter() - t0) * 1000.0
