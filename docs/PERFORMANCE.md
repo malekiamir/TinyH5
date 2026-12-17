@@ -1320,7 +1320,9 @@ the start-up warm-up would move this cost before the window takes input; that ch
 to the application's start-up (`app.py` / `ui/theme/fonts.py`), not to this measurement, and
 is left to the lead. The same cause gave the one slow random jump of `/table` (51.8 ms, of which
 38.8 ms paint, `probe/table_jumps.py`); its other uncached jumps take about 13 ms of tile job
-(one 65,536-row chunk of all fields) and 3 ms of paint.
+(one 65,536-row chunk of all fields) and 3 ms of paint. After 0.1.0 the main window warms the
+fallback fonts while it is built (`fonts.warm_fallback_fonts`; *CI's macOS runner clamps its
+jobs*, CI run 24).
 
 ### Copy of one row of 100,000 columns
 
@@ -3071,7 +3073,7 @@ ms; peaks 300.5 MB against 443.5 MB). It has run on CI twice, in runs 17 and 21 
 and 55.6 on its 3 cores (15-minute load 16.4 in run 21), while the job's own steps before it
 took 3 s (dependencies) and 10 s (fixtures). Run 21's largest stall was one cells paint of
 `/table` in the step jumps, 257.9 ms, where the session's other paints of it took 0.1-3.5 ms
-and no collection ran: the UI thread lost the CPU in the middle of the paint. The macOS memory
+and no collection ran (it was the process's first CJK paint, as run 24 showed). The macOS memory
 job now waits before the session until the 1-minute load is at most 4, checking every 15 s for
 10 minutes at most, and starts it either way; the limits are unchanged.
 
@@ -3083,7 +3085,34 @@ the same code with I1's largest gap at 52.8-64.5 ms. What that runner did differ
 measured: every pytest report header now names the CPU, which of NumPy's sort SIMD extensions
 it found, and `np.partition`'s times on equal, mostly equal and random samples. A value filling
 more than half the samples is now counted rather than partitioned (the same nearest ranks;
-0.1-0.8 ms on the captured overviews, 0.2-0.5 ms more than before on random samples).
+0.1-0.8 ms on the captured overviews, 0.2-0.5 ms more than before on random samples). CI run
+23's headers: Linux on an Intel Xeon 6975P-C (AVX-512) partitioned 2**18 equal float32 in
+0.2 ms, all but one in 1,000 equal in 2.6 ms and random ones in 0.2 ms; Windows on an AMD EPYC
+(AVX2) in 0.9, 3.4-5.7 and 0.9 ms; macOS (Apple M1, virtual) in 0.4-0.6, 0.4-0.6 and 1.7-2.1
+ms. Mostly equal samples are slower on both x86-64 runners, but not 88-160 ms slower; run 22's
+runner was another one.
+
+The memory session's settle wait worked in CI run 24 (load 105.6 at the job's start, 3.5 after
+330 s), and the session still missed: largest gap 259.2 ms, of which 235.4 ms was one cells
+paint of `/table`, as in run 21 (257.9 ms). It is the stall *The one stall of a fresh process*
+describes: the first CJK character a process draws makes Qt find a fallback font (31-93 ms
+here; 120.4 ms in the same paint on CI's Windows runner in run 24). The main window now draws a
+sample of CJK, Hangul, symbol and emoji text in the data font and its own while it is built,
+before it takes input: 56-58 ms in a fresh process here, after which a first draw of other
+characters of those scripts takes 0.47-0.49 ms (37-46 ms without it). Two local sessions with
+it had largest gaps of 58.6 and 112.2 ms (the latter a grid open with 13 ms of UI work), no
+cells paint over 1.4 ms among their longest stalls, against 154.1 ms before (a 132.2 ms cells
+paint of `/table`). Drawing the sample on another thread spares the UI thread nothing: PySide
+holds the GIL while it draws text (the UI thread's largest gap equalled the draw, 43.6-127.3
+ms).
+
+CI run 21's macOS test leg missed R13 (two stalls of 141.7 and 358.9 ms) and, run again, P2
+(154.6 and 239.9 ms; R13 then passed): each stall came after the scenario's actions, with the
+I/O thread idle, the sampler on time and the UI thread's Python stack in the event loop, as in
+run 17's P1. Such a stack is both a UI thread busy in C++ and one that got no CPU; every stall
+line now also gives the UI thread's CPU time over the stall (`timing.thread_cpu_clock`: its
+`thread_info` on macOS, its CPU clock on Linux, `GetThreadTimes` on Windows), read by the
+sampler at each wake-up.
 
 ## Left open
 

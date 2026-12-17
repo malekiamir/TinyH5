@@ -291,6 +291,7 @@ from tinyh5.ui.settings.dialog import SettingsDialog
 from tinyh5.ui.stats.controller import StatsController
 from tinyh5.ui.stats.pane import StatsPane
 from tinyh5.ui.statusbar import WORKER_NOTICE, MainStatusBar
+from tinyh5.ui.theme.fonts import warm_fallback_fonts
 from tinyh5.ui.theme.icons import IconSet
 from tinyh5.ui.theme.manager import Preference, ThemeManager
 from tinyh5.ui.theme.tokens import Space
@@ -841,6 +842,8 @@ class MainWindow(QMainWindow):
         self._icons = icons
         self._settings = settings
         self._data_font = data_font
+        # The fallback fonts for CJK, Hangul and emoji now, not in the first paint showing them.
+        log.debug("fallback fonts found in %.1f ms", warm_fallback_fonts(data_font, self.font()))
         self._crash = crash
         self._released = False
         browse = services.browse

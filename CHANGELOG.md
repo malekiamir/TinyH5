@@ -22,6 +22,11 @@ cut, if anything, so nothing is left as a silent gap.
   on one Linux runner `np.partition` took 88-160 ms on such samples, against 0.1-0.8 ms on the
   development Mac (CI run 22: I1 p99* 104.8 ms). The test report header now names the CPU,
   NumPy's SIMD extensions and `np.partition`'s times, so a run's log tells the runners apart.
+- The first paint of CJK, Hangul or emoji text in a session no longer stalls: the main window
+  finds their fallback fonts while it is built, before it takes input (56-58 ms once on the
+  development Mac). That paint was the macOS memory session's largest stall on CI, one cells
+  paint of `/table` taking 235.4-257.9 ms (CI runs 21 and 24; 31-93 ms on the development Mac,
+  120.4 ms on CI's Windows runner).
 - Task progress in the status bar comes at most every 250 ms on Windows too: the throttle used
   `time.monotonic`, which steps by 15.6 ms there under Python 3.12, so an update could come one
   step early (234 ms apart; CI run 18).
@@ -30,10 +35,14 @@ cut, if anything, so nothing is left as a silent gap.
 
 - CI's experimental Intel macOS test leg (pushes to `main` and manual runs) has 120 minutes; it
   ran out of the test job's 60 in its first run (CI run 17).
+- The responsiveness tests' stall lines give the UI thread's CPU time over each stall, which
+  tells a UI thread busy in C++ from one that got no CPU when its Python stack shows only the
+  event loop (CI run 21's macOS stalls of 140-360 ms).
 - CI's macOS memory session waits until the runner's 1-minute load is at most 4 (checked every
   15 s, for 10 minutes at most) and starts either way, its limits unchanged. Both its CI runs
   so far (17 and 21) started on a runner still busy (load 48-55) and missed the 250 ms gap
-  limit in stalls such as a 257.9 ms grid paint that otherwise takes at most 3.5 ms.
+  limit in stalls such as a 257.9 ms grid paint that otherwise takes at most 3.5 ms. Started
+  quiet (CI run 24), it still missed in that paint: the first CJK paint, fixed above.
 
 ### Milestone 6: Ship
 
