@@ -67,10 +67,20 @@ thread.
   thread (a third GIL-active thread raised UI stalls [G13]).
 * An ``EventLoopWatchdog`` at 5 ms measures the steps (PROMPT 7 measures responsiveness during
   the scripted session); its max gap and p99* go into the JSON (with the first 20 stalls and the
-  20 longest, each named by its step; stalls list the grid's and the plot's paints), as do the
+  20 longest, each named by its step; stalls list the grid's and the plot's paints and the UI
+  thread's deliveries of I/O results), as do the
   cgroup v2 memory files
   on Linux (``memory.max``, ``memory.peak``, ``memory.events``), the worker's pid and states,
   the budget's peaks and every ``ERROR`` record of a ``tinyh5`` logger.
+* After 0.1.0 the watchdog's stalls also say what held them, as in the responsiveness tests:
+  its ``diagnostics`` (the garbage collector's passes, the I/O thread's share) first, and last
+  what ``tests.timing.StallSampler`` saw (:func:`watchdog_result`): how late its thread woke,
+  the UI thread's CPU time over the stall and the UI thread's innermost frames. CI's Windows
+  session missed its gap limit twice in a row with almost no UI work in the stall (CI runs 24
+  and 26: 682 ms in the CSV export, 625 ms in the plot's scan of ``/table``); these tell a UI
+  thread that waited for the GIL from a process the runner did not run. The sampler is the one
+  thread more: it wakes every 10 ms for a few microseconds of work, as in every responsiveness
+  scenario.
 
 Spawn re-imports this module in the worker as ``__mp_main__``: everything that imports Qt,
 NumPy or h5py stays inside :func:`main` (the worker must load no Qt).
@@ -126,6 +136,7 @@ __all__ = [
     "main",
     "session_argv",
     "session_env",
+    "watchdog_result",
 ]
 
 REPO: Final = Path(__file__).resolve().parents[2]
@@ -1370,6 +1381,44 @@ def _gaps_by_step(stalls: Iterable[Any], step_of: Callable[[int], str]) -> dict[
     return out
 
 
+def watchdog_result(
+    rep: Any, stall_count: int, step_of: Callable[[int], str], sampler: Any
+) -> dict[str, Any]:
+    """The JSON's ``watchdog`` from the steps' report ``rep``: its figures, the first 20 stalls
+    ``[ms, tasks, seen]`` and the 20 longest ``[ms, step, tasks, seen]``, where ``seen`` is what
+    the stall sampler ``sampler`` (a ``tests.timing.StallSampler`` or its record) saw of the
+    stall (``tests.timing.sampled``: ``"sampler late max 2.1 ms; UI thread CPU 40 ms of 92;
+    UI at +51 ms: ..."``), the longest stall of each step, and the sampler's wake-up count,
+    latest wake-up and whether its thread was real-time."""
+    from tests.timing import sampled
+
+    def seen(stall: Any) -> str:
+        return sampled(sampler, stall).removeprefix("; ")
+
+    longest = sorted(rep.stalls, key=lambda st: -st.duration_ms)[:20]
+    wakes = [late for _t, late in sampler.wakes]
+    return {
+        "interval_ms": rep.interval_ms,
+        "ticks": rep.ticks,
+        "p50_ms": round(rep.p50_ms, 2),
+        "p99_ms": round(rep.p99_ms, 2),
+        "p99_corrected_ms": round(rep.p99_corrected_ms, 2),
+        "max_ms": round(rep.max_ms, 2),
+        "max_gap_ms": round(rep.max_gap_ms, 2),
+        "stall_count": stall_count,
+        "stalls": [[round(s.duration_ms, 1), list(s.tasks), seen(s)] for s in rep.stalls[:20]],
+        "stalls_longest": [
+            [round(s.duration_ms, 1), step_of(s.at_ns), list(s.tasks), seen(s)] for s in longest
+        ],
+        "max_gap_by_step": _gaps_by_step(rep.stalls, step_of),
+        "sampler": {
+            "wakes": len(wakes),
+            "late_max_ms": round(max(wakes), 1) if wakes else None,
+            "realtime": bool(getattr(sampler, "realtime", False)),
+        },
+    }
+
+
 def _ru_maxrss() -> int | None:
     """This process's ``ru_maxrss`` (bytes on macOS, KiB on Linux; None on Windows)."""
     try:
@@ -1432,6 +1481,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from tests import guard
     from tests.system.peakmem import cgroup_memory, reset_peak, sample
+    from tests.timing import StallSampler
     from tinyh5.app import build_services, hand_grid_settings
     from tinyh5.core.budget import MemoryBudget
     from tinyh5.core.util import MiB
@@ -1474,8 +1524,10 @@ def main(argv: list[str] | None = None) -> int:
     window.activateWindow()
     panel = window.grid_panel()
     controller = panel.controller
-    dog = EventLoopWatchdog(WATCHDOG_MS, stall_ms=STALL_MS, io=services.io)
+    dog = EventLoopWatchdog(WATCHDOG_MS, stall_ms=STALL_MS, io=services.io, diagnostics=True)
     dog.add_ui_trace(controller.paint_trace.entries)
+    dog.add_ui_trace(services.io.delivery_trace)
+    sampler = StallSampler(dog)  # built on the UI thread: it reads that thread's CPU time
     plot_panel = window.plot_panel()
     dog.add_ui_trace(plot_panel.paint_trace.entries)
     track = PlotTrack(budget, services)
@@ -1580,12 +1632,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         # 3. the steps, under the watchdog (each stall is named by the step it fell in)
         dog.start()
+        sampler.start()
         t_steps = time.perf_counter()
         marks: list[tuple[int, str]] = []
         for name, step in steps:
             marks.append((time.perf_counter_ns(), name))
             yield from step(session)
         result["steps_wall_s"] = round(time.perf_counter() - t_steps, 2)
+        sampler.stop()
         dog.stop()
         rep = dog.report()
 
@@ -1593,22 +1647,7 @@ def main(argv: list[str] | None = None) -> int:
             named = [name for t, name in marks if t <= at_ns]
             return named[-1] if named else "before the steps"
 
-        longest = sorted(rep.stalls, key=lambda st: -st.duration_ms)[:20]
-        result["watchdog"] = {
-            "interval_ms": rep.interval_ms,
-            "ticks": rep.ticks,
-            "p50_ms": round(rep.p50_ms, 2),
-            "p99_ms": round(rep.p99_ms, 2),
-            "p99_corrected_ms": round(rep.p99_corrected_ms, 2),
-            "max_ms": round(rep.max_ms, 2),
-            "max_gap_ms": round(rep.max_gap_ms, 2),
-            "stall_count": dog.stall_count,
-            "stalls": [[round(s.duration_ms, 1), list(s.tasks)[:8]] for s in rep.stalls[:20]],
-            "stalls_longest": [
-                [round(s.duration_ms, 1), step_of(s.at_ns), list(s.tasks)[:8]] for s in longest
-            ],
-            "max_gap_by_step": _gaps_by_step(rep.stalls, step_of),
-        }
+        result["watchdog"] = watchdog_result(rep, dog.stall_count, step_of, sampler)
         result["latency_ms"] = {k: _stats(v) for k, v in session.latency.items()}
         result["open_latency_ms"] = {k: _stats(v) for k, v in session.open_latency.items()}
         result["outcomes"] = session.outcomes
@@ -1633,6 +1672,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def finish() -> None:
         timer.stop()
+        sampler.stop()  # a step cut short left it running
         try:  # a step cut short (a timeout) runs its finally now: step 5 deletes its file
             gen.close()
         except Exception:

@@ -93,6 +93,13 @@ def test_the_session_command_runs_end_to_end(fixtures: FixtureStore, tmp_path: P
     assert result["watchdog"]["stalls_longest"] == sorted(
         result["watchdog"]["stalls_longest"], key=lambda stall: -stall[0]
     )
+    # the stall sampler ran through the steps, real-time on macOS (watchdog_result)
+    sampler = result["watchdog"]["sampler"]
+    assert sampler["wakes"] >= result["steps_wall_s"] * 50, sampler  # every 10 ms, at least half
+    assert sampler["realtime"] is True, sampler
+    for stall in result["watchdog"]["stalls_longest"]:
+        assert len(stall) == 4, stall
+        assert stall[3].startswith("sampler"), stall
     check_session(result, jumps=SHORT_JUMPS)  # the watchdog's limits need the 500-jump window
 
 

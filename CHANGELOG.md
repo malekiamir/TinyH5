@@ -43,6 +43,11 @@ cut, if anything, so nothing is left as a silent gap.
   so far (17 and 21) started on a runner still busy (load 48-55) and missed the 250 ms gap
   limit in stalls such as a 257.9 ms grid paint that otherwise takes at most 3.5 ms. Started
   quiet (CI run 24), it still missed in that paint: the first CJK paint, fixed above.
+- The memory session's stalls say what held them, as the responsiveness tests' do: the garbage
+  collector's passes, the I/O thread's share, how late the stall sampler woke, the UI thread's
+  CPU time and its stack. Its failure message names the longest stall. CI's Windows session
+  missed its gap limit twice with almost no UI work in the stall (CI runs 24 and 26: 682.1 ms
+  in the CSV export, 624.9 ms in the plot's scan of `/table`).
 
 ### Milestone 6: Ship
 
