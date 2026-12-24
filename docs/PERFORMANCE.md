@@ -3173,15 +3173,49 @@ the window built its first plot, the sampler on time. Run again, run 29's Linux 
 palette test and missed R10 once (p99\* 106.6 ms; the UI thread's entries beside the walk, *Left
 open* below).
 
+CI runs 31 and 32 (that change and its merge) had no timing miss on the three systems, so the
+second process has not yet read a long pause. Run 32's memory sessions had largest gaps of
+105.1 ms on macOS, 53.4 ms on Windows and 82.1-108.8 ms on Linux.
+
+## Full datasets are not listed (after CI run 32)
+
+R10's Linux miss in run 29 was not a one-off. In its nine Linux results of runs 26-32 p99\* was
+36.6-106.6 ms, three of them above 90, and it followed the length of the first tile job (80-209
+ms, over 232 ms in the miss), which lists the written chunks so that unwritten ones need no read.
+`/grp/big` has 400,000 chunks, all written: the walk called back into Python 65,536 times, reached
+`MAX_INDEXED_CHUNKS` and gave its list up. Alone it takes 27-30 ms here, on every kind of chunk
+index; beside a busy UI thread each callback gives the GIL away and takes it back.
+
+HDF5 looks one chunk up without a walk (2 µs), and h5py reaches that lookup through
+`read_direct_chunk` with an empty buffer, which reads nothing. Before a grid of more than 25,000
+chunks is listed, 16 chunks spread over it are looked up, the last one included; if all are
+written the dataset counts as full and HDF5 reads every block, as it did after the walk. A wrong
+guess costs time and not values: HDF5 then fills in the unwritten chunks. The lookups take 0.15
+ms, 4.3 ms on the first read of a file. (`get_num_chunks` and `get_chunk_info` walk the whole
+index holding the GIL, 21-41 ms for this many chunks.) A dataset without any storage needs a
+check of its own: HDF5 then leaves the size unset, and every chunk seems written.
+
+| R10 clamped (`taskpolicy -c background`), 4 interleaved runs each | listed | not listed |
+| --- | --- | --- |
+| p99\* | 203.7, 89.2, 146.3, 119.4 ms | 79.5, 85.1, 88.8, 89.1 ms |
+| Largest gap | 263.7, 129.2, 206.2, 155.8 ms | 105.4, 129.3, 120.4, 124.0 ms |
+
+One clamped run without the listing failed on another limit, a later tile job of 76.4 ms against
+75. At full speed two runs each do not tell the two apart (gaps 26.4 and 68.9 ms against 59.6 and
+66.2). What remains is the UI thread's own work and the 256 block reads of the first tile. Linux
+was not measured locally.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
   wait up to the slice (20 ms) there, not about 1 ms as here. The pacer repeats its sleep only
   when it finds the GIL taken on waking, not when the UI thread is in a C++ call at that moment,
-  so a long paint beside R10's walk may still take several slices. CI run 10: R10 passed on
+  so a long paint beside a chunk walk may still take several slices. CI run 10: R10 passed on
   Linux with a largest gap of 94.3 ms and p99\* 39.3 ms (within the strict 100 / 50 ms too), on
   macOS 139.4 / 87.9 ms; Windows 70.8 / 33.2 ms in run 9 (relaxed limits 250 / 100 ms).
-* R10's remaining stall here is the UI's 1 ms per entry beside the walk (24 in the 51.7 ms one).
+* A large dataset with unwritten chunks is still listed by the walk, once per file generation, on
+  its first tile or plot: up to 65,536 callbacks beside the UI thread, as R10's was. No
+  responsiveness scenario covers it now that R10 does not walk.
 * The watchdog's stall attribution does not yet show the pauses, and a task's traced time
   includes its pauses.
 * Windows' coarse sleeps are covered by calibrating against the shortest sleep seen, but were

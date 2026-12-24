@@ -27,6 +27,10 @@ cut, if anything, so nothing is left as a silent gap.
   development Mac). That paint was the macOS memory session's largest stall on CI, one cells
   paint of `/table` taking 235.4-257.9 ms (CI runs 21 and 24; 31-93 ms on the development Mac,
   120.4 ms on CI's Windows runner).
+- Opening a large dataset whose chunks are all written no longer lists them first: 16 chunks are
+  looked up instead, and only a dataset with unwritten ones is listed. For 400,000 chunks the
+  listing called back into Python 65,536 times and was then thrown away, which held the UI
+  thread up (CI's Linux runner: R10 p99* 36.6-106.6 ms in CI runs 26-32, limit 100).
 - Task progress in the status bar comes at most every 250 ms on Windows too: the throttle used
   `time.monotonic`, which steps by 15.6 ms there under Python 3.12, so an update could come one
   step early (234 ms apart; CI run 18).
