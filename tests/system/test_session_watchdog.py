@@ -42,6 +42,7 @@ class FakeSampler:
     wakes: list[tuple[int, float]] = field(default_factory=list)
     stacks: list[tuple[int, int, str]] = field(default_factory=list)
     cpu: list[tuple[int, int]] = field(default_factory=list)
+    read_stacks: bool = False
     realtime: bool = True
 
 
@@ -63,6 +64,7 @@ def test_every_stall_carries_what_the_sampler_saw() -> None:
         wakes=[(950 * MS, 2.0), (1_005 * MS, 3.5)],  # none from 1,950 to 2,010 ms
         stacks=[(960 * MS, 900 * MS, "view.py:399 paintEvent < qt_compat.py:160 exec")],
         cpu=[(895 * MS, 10 * MS), (1_002 * MS, 50 * MS)],
+        read_stacks=True,
     )
 
     def step_of(at_ns: int) -> str:
@@ -83,7 +85,7 @@ def test_every_stall_carries_what_the_sampler_saw() -> None:
         [50.0, "plot 3 columns full-range", ["plot scan /table"], "sampler: no wake-up"],
     ]
     assert w["max_gap_by_step"] == {"jumps": 100.0, "plot 3 columns full-range": 50.0}
-    assert w["sampler"] == {"wakes": 2, "late_max_ms": 3.5, "realtime": True}
+    assert w["sampler"] == {"wakes": 2, "late_max_ms": 3.5, "stacks": True, "realtime": True}
     assert (w["stall_count"], w["ticks"], w["max_gap_ms"], w["p99_corrected_ms"]) == (
         7,
         4_800,
@@ -96,7 +98,7 @@ def test_a_window_without_wake_ups_says_so() -> None:
     stall = FakeStall(at_ns=1_000 * MS, duration_ms=60.0, tasks=())
     w = watchdog_result(FakeReport([stall]), 1, lambda _at: "jumps", FakeSampler(realtime=False))
     assert w["stalls_longest"] == [[60.0, "jumps", [], "sampler: no wake-up"]]
-    assert w["sampler"] == {"wakes": 0, "late_max_ms": None, "realtime": False}
+    assert w["sampler"] == {"wakes": 0, "late_max_ms": None, "stacks": False, "realtime": False}
 
 
 def test_the_summary_names_the_longest_stall_and_what_the_sampler_saw() -> None:

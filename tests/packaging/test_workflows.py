@@ -2154,6 +2154,42 @@ def test_the_settle_wait_never_fails_the_job(ci: dict[str, Any], tmp_path: Path)
     assert sleeps == []
 
 
+CRASH_STEP: Final = "Upload macOS crash reports"
+
+
+@pytest.mark.parametrize(
+    ("job_id", "after"),
+    [("test", "Upload test results"), ("memory", "Upload the session results")],
+)
+def test_a_failed_macos_job_uploads_its_crash_reports(
+    ci: dict[str, Any], job_id: str, after: str
+) -> None:
+    """CI run 27: the memory session's child died of a bus error in a plot paint on macOS, and
+    only its Python stack reached the log. A failed macOS leg of the test and memory jobs
+    uploads ReportCrash's reports right after its results (none written: no artifact, no
+    failure), under a name no other job of the run uses."""
+    names = [item.get("name") for item in job(ci, job_id)["steps"]]
+    assert names.index(CRASH_STEP) == names.index(after) + 1
+    item = step(ci, job_id, CRASH_STEP)
+    assert item["uses"] == "actions/upload-artifact@v7"
+    assert item["with"] == {
+        "name": f"crash-reports-{job_id}-${{{{ matrix.os }}}}",
+        "path": "~/Library/Logs/DiagnosticReports/*.ips",
+        "if-no-files-found": "ignore",
+        "retention-days": 14,
+    }
+    base = Context(PUSH_MAIN).base()
+    for failed, os_name, expected in (
+        (True, "macOS", True),
+        (False, "macOS", False),
+        (True, "Linux", False),
+        (True, "Windows", False),
+    ):
+        functions = {**base["functions"], "failure": lambda failed=failed: failed}
+        context = {**base, "runner": {"os": os_name}, "functions": functions}
+        assert runs(item, context) is expected, (failed, os_name)
+
+
 def test_ci_triggers_unchanged(ci: dict[str, Any]) -> None:
     assert triggers(ci) == {
         "push": {"branches": ["main"]},

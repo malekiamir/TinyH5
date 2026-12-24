@@ -1613,6 +1613,32 @@ def test_the_stall_sampler_names_what_the_ui_thread_ran(qtbot: QtBot) -> None:
     assert max(late) < 75.0, note  # the sampler ran while the UI thread was held
 
 
+def test_a_stall_sampler_without_stacks_reads_none(qtbot: QtBot) -> None:
+    """``StallSampler(dog, stacks=False)``, as the memory session's child runs it (CI run 27):
+    through a 150 ms hold of the UI thread it still wakes and reads the UI thread's CPU time,
+    and it reads no stack, so the stall line ends with the CPU time."""
+    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS)
+    sampler = StallSampler(dog, stacks=False)
+    m = Measurement("sampler without stacks")
+    held: list[weakref.ref[_Local]] = []
+    dog.start()
+    sampler.start()
+    try:
+        qtbot.wait(50)
+        _hold_ui(150, held)
+        qtbot.wait(50)
+    finally:
+        sampler.stop()
+        dog.stop()
+    m.wakes, m.stacks, m.cpu, m.report = sampler.wakes, sampler.stacks, sampler.cpu, dog.report()
+    stall = next((st for st in m.r.stalls if st.duration_ms >= 150), None)
+    assert stall is not None, m.r.stalls
+    line = sampled(m, stall)
+    assert sampler.stacks == [], sampler.stacks
+    assert sampler.read_stacks is False
+    assert re.fullmatch(r"; sampler late max [\d.]+ ms; UI thread CPU \d+ ms of \d+", line), line
+
+
 # =============================================================================================
 # R8 quit during a long call [Q10b]
 # =============================================================================================

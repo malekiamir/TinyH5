@@ -400,10 +400,16 @@ class StallSampler:
     sampler on time names what the UI thread was running. Test-side only: it reads the
     watchdog's last tick (``_last_ns``, one int the UI thread writes). On macOS its thread is
     real-time (``realtime`` true once set), as CI's runner clamps its jobs to ``utility`` QoS,
-    whose timers macOS lets fire tens of milliseconds late (module docstring)."""
+    whose timers macOS lets fire tens of milliseconds late (module docstring).
 
-    def __init__(self, dog: EventLoopWatchdog) -> None:
+    ``stacks=False`` reads no stack, only the wake-ups and the UI thread's CPU time. The memory
+    session's child runs it so (``tests/system/session_main.py``): reading another thread's
+    frames is the one thing the sampler does that can reach a paint's objects (CI run 10), and
+    that child, its sampler reading stacks, crashed once in a plot paint (CI run 27)."""
+
+    def __init__(self, dog: EventLoopWatchdog, *, stacks: bool = True) -> None:
         self._dog = dog
+        self.read_stacks = stacks
         self._ui = threading.get_ident()
         self._ui_cpu = thread_cpu_clock()  # built on the UI thread: it reads that one
         self._stop = threading.Event()
@@ -440,7 +446,8 @@ class StallSampler:
             if used is not None:
                 self.cpu.append((now, used))
             last = self._dog._last_ns
-            if now - last >= SAMPLE_STACK_MS * 1_000_000 and last != read_for:
+            stalled = now - last >= SAMPLE_STACK_MS * 1_000_000
+            if self.read_stacks and stalled and last != read_for:
                 read_for = last
                 self.stacks.append((now, last, _ui_stack(self._ui)))
             # the next wake-up is due one period after this one's work: its own lateness only
