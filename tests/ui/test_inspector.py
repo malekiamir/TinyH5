@@ -492,10 +492,15 @@ def _wrapped_labels(root: QWidget) -> list[QLabel]:
 
 
 def _clipped(root: QWidget) -> list[str]:
-    """Word-wrapped labels under ``root`` given less height than their text needs."""
+    """Word-wrapped labels under ``root`` given less height than their text needs. Showing none
+    counts too: a layout shows new widgets an event-loop pass later, and a check in between
+    found nothing clipped among no labels (CI runs 4 and 32)."""
+    labels = _wrapped_labels(root)
+    if not labels:
+        return ["no word-wrapped label is shown"]
     return [
         f"{lab.text()[-30:]!r}: {lab.height()} < {lab.heightForWidth(lab.width())}"
-        for lab in _wrapped_labels(root)
+        for lab in labels
         if lab.height() < lab.heightForWidth(lab.width())
     ]
 
@@ -512,7 +517,7 @@ def test_wrapped_overview_values_get_their_whole_height(narrow: Env, ci_fixture_
     labels = _wrapped_labels(env.panel.overview)
     hints = [lab for lab in labels if "plugin" in lab.text()]
     info = env.panel.info()
-    assert hints, (  # CI run 4 (macOS) found none once: say what the Overview showed
+    assert hints, (
         [lab.text()[:80] for lab in labels],
         None if info is None else (info.path, getattr(info, "filters", None)),
     )

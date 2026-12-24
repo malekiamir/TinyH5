@@ -70,6 +70,7 @@ import pickle
 import re
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -558,12 +559,19 @@ def test_file_left_open_for_write_by_a_killed_writer(
     path, proc = writer_process
     proc.kill()  # the superblock's "open for write" status flag stays set
     proc.wait(timeout=30)
-    try:
-        h5py.File(path, "r").close()
-    except OSError as exc:
-        flagged = exc
-    else:
-        pytest.skip("HDF5 did not check the superblock status flags here")
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            h5py.File(path, "r").close()
+        except OSError as exc:
+            flagged = exc
+        else:
+            pytest.skip("HDF5 did not check the superblock status flags here")
+        # Windows frees a dead process's file locks some time after it ended (LockFileEx; CI
+        # run 32 still met the lock here)
+        if "unable to lock file" not in str(flagged) or time.monotonic() > deadline:
+            break
+        time.sleep(0.05)
     assert "file is already open for write" in str(flagged)
     err = translate_hdf5_error(flagged, path="/", file_path=str(path))
     assert type(err) is FileOpenError
