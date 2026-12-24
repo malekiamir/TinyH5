@@ -3133,8 +3133,9 @@ the longest stall with them; a local session with them had a largest gap of 50.1
 
 On that change's pull request (CI run 27) the macOS test leg first missed R7 with one 296.0 ms
 stall: the sampler, a real-time thread there, woke up to 261.8 ms late, the UI thread had 25
-ms of CPU in 306 and the I/O thread was busy for 3.4 ms, so the runner had not run the process
-at all. Run again, R7 passed, and the 3-jump session's child died of a bus error instead,
+ms of CPU in 306 and the I/O thread was busy for 3.4 ms. This page first read that as a runner
+that had not run the process at all; the readings do not show it (CI run 29, below). Run again,
+R7 passed, and the 3-jump session's child died of a bus error instead,
 after 5.0 s, in pyqtgraph's `drawPath` of a plot curve (Qt's raster engine, from points the
 path had copied), with the sampler waiting between wake-ups. The child had passed in the first
 attempt and on every earlier macOS run on record, and did not crash here in 35 runs, 20 of
@@ -3145,6 +3146,32 @@ function gave Shiboken a stale wrapper), so the session's sampler reads no stack
 lines keep how late it woke and the UI thread's CPU time, which tell a UI thread waiting for
 the GIL from a paused process. A failed macOS CI job now uploads macOS's crash reports, so a
 repeat comes with its native stack.
+
+CI run 28 (the same pull request without the session's stacks) passed on all three systems. CI
+run 29 (its merge) passed all the memory sessions: largest gap 60.8 ms on Windows, which had
+missed in runs 24 and 26, 112.2 ms on macOS and 119.8-129.9 ms on Linux. So no long Windows
+stall has been read with the new fields yet. R7 missed again on macOS, once more with one long
+stall: 366.3 ms, the sampler up to 287.8 ms late, 39 ms of UI CPU in 379, the I/O thread busy
+for 5.0 ms. Both of R7's stalls came 3.3-3.7 s into the window, and in both the UI thread was in
+a paint of the tree when the sampler next woke (`delegate.py`: a badge's `drawText`, and the
+painter's `restore` in run 27). The sampler needs the GIL to wake, and PySide holds the GIL while
+it draws text, so a UI thread that waits for the system inside such a call gives the same
+readings as a runner that pauses the process. The cause is open: five runs here under
+`taskpolicy -c utility` had largest gaps of 22.6-37.6 ms. A second process now wakes every 10 ms
+as the sampler does (`timing.Heartbeat`) and shares no GIL with the test: late too, the runner
+stood still; on time, only the test's process did. A self-test makes the second case (the UI
+thread asleep for 200 ms with the GIL held) and checks that the line tells it.
+
+CI run 30, the first with that process, ran it in R7 only, and R7 passed on all three systems
+(largest gap 36.8 ms on macOS). On macOS R3 missed instead (p99\* 173.8 ms), with the same
+readings: one 228.8 ms stall, the I/O thread idle, the sampler up to 213.5 ms late, 21 ms of UI
+CPU in 246. The UI thread was in a Python event filter that only looks at the event's type, not
+in a paint, which speaks for a paused runner without showing it. So the stall is not R7's own,
+and every measuring window runs the second process now. P4 missed there too, in its DPR-2 child
+(p99\* 124.9 ms in the first scatter, `/pair`), for a different reason: a 179.8 ms stall while
+the window built its first plot, the sampler on time. Run again, run 29's Linux leg passed the
+palette test and missed R10 once (p99\* 106.6 ms; the UI thread's entries beside the walk, *Left
+open* below).
 
 ## Left open
 

@@ -25,7 +25,8 @@ after it, and stalls list the data grid's ``PaintTrace`` entries that overlap th
 the I/O jobs (M3 8.4 [TS5]). A :class:`StallSampler` thread wakes every 10 ms during the window:
 each stall line adds how late it woke (late too: the process, or the interpreter, did not run)
 and the UI thread's innermost Python frames once the UI had not ticked for 50 ms (on time: what
-the UI was doing).
+the UI was doing). A :class:`Heartbeat`, a second process, wakes the same way: its lateness
+tells a runner that ran nothing from a UI thread that waited while holding the GIL.
 
 The data grid scenarios (M3 8.4) drive the window's Data tab (``Rig.grid()``, a
 :class:`GridDriver`) at the rig's 512 MiB budget. "Filled" is measured by :class:`FillClock`:
@@ -139,6 +140,7 @@ from __future__ import annotations
 import bisect
 import contextlib
 import csv
+import ctypes
 import dataclasses
 import functools
 import gc
@@ -176,7 +178,9 @@ from tests import timing
 from tests.conftest import FixtureStore, NamesFile
 from tests.fakes.browse import SGroup, SWide
 from tests.timing import (
+    Heartbeat,
     StallSampler,
+    beaten,
     cpu_slowdown,
     limit,
     sampled,
@@ -211,7 +215,7 @@ from tinyh5.ui.tree.filter import FilterResult
 from tinyh5.ui.tree.model import BADGE_ROLE, FlatTreeModel, FNode
 from tinyh5.ui.tree.panel import TreePanel
 from tinyh5.ui.tree.view import FlatTreeView
-from tinyh5.ui.watchdog import TEST_INTERVAL_MS, EventLoopWatchdog, WatchdogReport
+from tinyh5.ui.watchdog import TEST_INTERVAL_MS, EventLoopWatchdog, Stall, WatchdogReport
 
 pytestmark = pytest.mark.gui
 
@@ -336,6 +340,8 @@ class Measurement:
     stacks: list[tuple[int, int, str]] = field(default_factory=list)
     #: The UI thread's CPU time (ns) at each wake-up that could read it (``perf_counter_ns``).
     cpu: list[tuple[int, int]] = field(default_factory=list)
+    #: The :class:`Heartbeat` process's wake-ups; ``None`` in a window without one.
+    beats: list[tuple[int, float]] | None = None
 
     @property
     def r(self) -> WatchdogReport:
@@ -359,8 +365,9 @@ def describe(m: Measurement, gap_limit: float, p99_limit: float) -> str:
     for stall in r.stalls[:40]:
         at = (stall.at_ns - m.t0_ns) / 1e9
         tasks = ", ".join(stall.tasks) if stall.tasks else "no I/O task overlapped"
+        beat = "" if m.beats is None else beaten(m.beats, stall)
         lines.append(
-            f"  stall {stall.duration_ms:.1f} ms at +{at:.3f} s: {tasks}{sampled(m, stall)}"
+            f"  stall {stall.duration_ms:.1f} ms at +{at:.3f} s: {tasks}{beat}{sampled(m, stall)}"
         )
     if len(r.stalls) > 40:
         lines.append(f"  ... and {len(r.stalls) - 40} more stalls")
@@ -389,7 +396,8 @@ class Watch:
 
     @contextlib.contextmanager
     def measure(self, name: str, *, min_s: float = MIN_SCENARIO_S) -> Iterator[Measurement]:
-        """Measure the ``with`` block, padded to ``min_s`` seconds and ``MIN_TICKS`` ticks.
+        """Measure the ``with`` block, padded to ``min_s`` seconds and ``MIN_TICKS`` ticks,
+        with a :class:`Heartbeat` process beating beside it.
 
         Before the window the garbage of earlier tests is collected here (the UI thread) and
         what remains is frozen, as ``app.main`` freezes its start-up objects (``freeze_gc``): a
@@ -401,6 +409,8 @@ class Watch:
         m.load_before = load_average()
         gc.collect()
         gc.freeze()
+        beat = Heartbeat()
+        beat.start()
         dog = self.dog
         dog.start()
         self.sampler.start()
@@ -414,7 +424,9 @@ class Watch:
         finally:
             self.sampler.stop()
             dog.stop()
+            beat.stop()
             gc.unfreeze()
+        m.beats = beat.wakes
         m.wakes = self.sampler.wakes
         m.stacks = self.sampler.stacks
         m.cpu = self.sampler.cpu
@@ -1374,7 +1386,10 @@ def test_r6_filter(qtbot: QtBot, icons_theme: IconsTheme, record_property: Any) 
 # R7 deep chain
 # =============================================================================================
 def test_r7_deep_chain(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> None:
-    """Go to the 1,024-level leaf of ``/deep`` (expanding every level) and back."""
+    """Go to the 1,024-level leaf of ``/deep`` (expanding every level) and back. CI's macOS
+    runner stalled once here in runs 27 and 29 (296.0 and 366.3 ms) with the UI thread in a tree
+    paint, 25-39 ms of its CPU and the sampler late by most of the stall: the heartbeat says
+    whether the runner stood still or only this process did."""
     rig = make_rig()
     fid = rig.open(ci_file(fixtures, "wide_group.h5"))
     nav = rig.window.navigation()
@@ -1637,6 +1652,63 @@ def test_a_stall_sampler_without_stacks_reads_none(qtbot: QtBot) -> None:
     assert sampler.stacks == [], sampler.stacks
     assert sampler.read_stacks is False
     assert re.fullmatch(r"; sampler late max [\d.]+ ms; UI thread CPU \d+ ms of \d+", line), line
+
+
+def _sleep_holding_the_gil(ms: int) -> None:
+    """Sleep in C with the GIL held, as a call that waits for the system while it holds it."""
+    if sys.platform == "win32":
+        ctypes.PyDLL("kernel32").Sleep(ms)
+    else:
+        ctypes.PyDLL(None).usleep(ms * 1000)
+
+
+def test_the_heartbeat_tells_a_held_gil_from_a_paused_runner(qtbot: QtBot) -> None:
+    """The UI thread sleeps 200 ms with the GIL held: the sampler comes late by most of it and
+    the UI thread used no CPU, as if the runner had paused the process (R7, CI runs 27 and 29),
+    while the :class:`Heartbeat` process beats on time."""
+    dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS)
+    sampler = StallSampler(dog, stacks=False)
+    beat = Heartbeat()
+    m = Measurement("heartbeat")
+    beat.start()
+    dog.start()
+    sampler.start()
+    m.t0_ns = time.perf_counter_ns()
+    try:
+        qtbot.wait(50)
+        _sleep_holding_the_gil(200)
+        qtbot.wait(50)
+    finally:
+        sampler.stop()
+        dog.stop()
+        beat.stop()
+    m.wakes, m.cpu, m.beats, m.report = sampler.wakes, sampler.cpu, beat.wakes, dog.report()
+    text = f"{describe(m, 250, 100)}; QoS {timing.qos_note()}; real-time {beat.realtime}"
+    stall = next((st for st in m.r.stalls if st.duration_ms >= 200), None)
+    assert stall is not None, text
+    line = beaten(m.beats, stall) + sampled(m, stall)
+    found = re.fullmatch(
+        r"; heartbeat process late max ([\d.]+) ms; sampler late max ([\d.]+) ms"
+        r"; UI thread CPU (\d+) ms of \d+",
+        line,
+    )
+    assert found is not None, text
+    assert line in text
+    beat_late, sampler_late, cpu = (float(x) for x in found.groups())
+    assert sampler_late >= 150.0, text
+    assert cpu < 100, text
+    assert beat_late < 75.0, text  # the sampler's own limit while only the UI thread is held
+
+
+def test_a_stall_the_heartbeat_slept_through_says_so() -> None:
+    """A heartbeat late by the stall, or without a wake-up in it, stood still as well; one after
+    the stall does not count."""
+    stall = Stall(at_ns=1_000_000_000, duration_ms=300.0, tasks=())
+    before, inside, after = 690_000_000, 1_001_000_000, 1_020_000_000
+    assert beaten([(before, 400.0), (inside, 291.0), (after, 500.0)], stall) == (
+        "; heartbeat process late max 291.0 ms"
+    )
+    assert beaten([(before, 0.1), (after, 0.1)], stall) == "; heartbeat process: no wake-up"
 
 
 # =============================================================================================
