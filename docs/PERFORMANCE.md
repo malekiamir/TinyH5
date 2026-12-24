@@ -3157,10 +3157,21 @@ a paint of the tree when the sampler next woke (`delegate.py`: a badge's `drawTe
 painter's `restore` in run 27). The sampler needs the GIL to wake, and PySide holds the GIL while
 it draws text, so a UI thread that waits for the system inside such a call gives the same
 readings as a runner that pauses the process. The cause is open: five runs here under
-`taskpolicy -c utility` had largest gaps of 22.6-37.6 ms. R7 now runs a second process that wakes
-every 10 ms as the sampler does (`timing.Heartbeat`) and shares no GIL with the test: late too,
-the runner stood still; on time, only the test's process did. A self-test makes the second case
-(the UI thread asleep for 200 ms with the GIL held) and checks that the line tells it.
+`taskpolicy -c utility` had largest gaps of 22.6-37.6 ms. A second process now wakes every 10 ms
+as the sampler does (`timing.Heartbeat`) and shares no GIL with the test: late too, the runner
+stood still; on time, only the test's process did. A self-test makes the second case (the UI
+thread asleep for 200 ms with the GIL held) and checks that the line tells it.
+
+CI run 30, the first with that process, ran it in R7 only, and R7 passed on all three systems
+(largest gap 36.8 ms on macOS). On macOS R3 missed instead (p99\* 173.8 ms), with the same
+readings: one 228.8 ms stall, the I/O thread idle, the sampler up to 213.5 ms late, 21 ms of UI
+CPU in 246. The UI thread was in a Python event filter that only looks at the event's type, not
+in a paint, which speaks for a paused runner without showing it. So the stall is not R7's own,
+and every measuring window runs the second process now. P4 missed there too, in its DPR-2 child
+(p99\* 124.9 ms in the first scatter, `/pair`), for a different reason: a 179.8 ms stall while
+the window built its first plot, the sampler on time. Run again, run 29's Linux leg passed the
+palette test and missed R10 once (p99\* 106.6 ms; the UI thread's entries beside the walk, *Left
+open* below).
 
 ## Left open
 

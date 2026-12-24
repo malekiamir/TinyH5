@@ -475,9 +475,9 @@ class Heartbeat:
 
     The sampler needs this process's GIL to wake. So when it is late and the UI thread used
     little CPU, either the runner ran nothing, or the UI thread waited inside a call that holds
-    the GIL (PySide holds it while it draws text); R7's stalls in CI runs 27 and 29 read so.
-    This process shares no GIL with it: late too, the runner stood still; on time, only the
-    process under test did. Its wake-ups compare with this process's because
+    the GIL (PySide holds it while it draws text); R7's stalls in CI runs 27 and 29 and R3's in
+    run 30 read so. This process shares no GIL with it: late too, the runner stood still; on
+    time, only the process under test did. Its wake-ups compare with this process's because
     ``perf_counter_ns`` reads one system-wide clock on each OS. On macOS its thread is
     real-time too (:func:`realtime_thread`): the runner's QoS clamp covers it as well."""
 

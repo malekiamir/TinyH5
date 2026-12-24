@@ -51,9 +51,9 @@ cut, if anything, so nothing is left as a silent gap.
   682.1 ms in the CSV export, 624.9 ms in the plot's scan of `/table`).
 - A failed macOS CI job uploads the crash reports macOS wrote during it, so a test process
   that crashes leaves its native stack (CI run 27's bus error left only its Python one).
-- R7's stall lines say how late a second process woke, which tells a runner that paused
-  everything from a UI thread that waited while it held the GIL: its macOS stalls of 296.0 and
-  366.3 ms (CI runs 27 and 29) read the same either way.
+- The responsiveness tests' stall lines say how late a second process woke, which tells a runner
+  that paused everything from a UI thread that waited while it held the GIL: macOS stalls of
+  296.0 and 366.3 ms in R7 and 228.8 ms in R3 (CI runs 27, 29 and 30) read the same either way.
 
 ### Milestone 6: Ship
 

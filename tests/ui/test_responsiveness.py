@@ -25,8 +25,8 @@ after it, and stalls list the data grid's ``PaintTrace`` entries that overlap th
 the I/O jobs (M3 8.4 [TS5]). A :class:`StallSampler` thread wakes every 10 ms during the window:
 each stall line adds how late it woke (late too: the process, or the interpreter, did not run)
 and the UI thread's innermost Python frames once the UI had not ticked for 50 ms (on time: what
-the UI was doing). R7 also runs a :class:`Heartbeat`, a second process that wakes the same way:
-its lateness tells a runner that ran nothing from a UI thread that waited while holding the GIL.
+the UI was doing). A :class:`Heartbeat`, a second process, wakes the same way: its lateness
+tells a runner that ran nothing from a UI thread that waited while holding the GIL.
 
 The data grid scenarios (M3 8.4) drive the window's Data tab (``Rig.grid()``, a
 :class:`GridDriver`) at the rig's 512 MiB budget. "Filled" is measured by :class:`FillClock`:
@@ -395,11 +395,9 @@ class Watch:
         self.record = record
 
     @contextlib.contextmanager
-    def measure(
-        self, name: str, *, min_s: float = MIN_SCENARIO_S, heartbeat: bool = False
-    ) -> Iterator[Measurement]:
-        """Measure the ``with`` block, padded to ``min_s`` seconds and ``MIN_TICKS`` ticks.
-        With ``heartbeat``, a :class:`Heartbeat` process beats beside the window.
+    def measure(self, name: str, *, min_s: float = MIN_SCENARIO_S) -> Iterator[Measurement]:
+        """Measure the ``with`` block, padded to ``min_s`` seconds and ``MIN_TICKS`` ticks,
+        with a :class:`Heartbeat` process beating beside it.
 
         Before the window the garbage of earlier tests is collected here (the UI thread) and
         what remains is frozen, as ``app.main`` freezes its start-up objects (``freeze_gc``): a
@@ -411,9 +409,8 @@ class Watch:
         m.load_before = load_average()
         gc.collect()
         gc.freeze()
-        beat = Heartbeat() if heartbeat else None
-        if beat is not None:
-            beat.start()
+        beat = Heartbeat()
+        beat.start()
         dog = self.dog
         dog.start()
         self.sampler.start()
@@ -427,10 +424,9 @@ class Watch:
         finally:
             self.sampler.stop()
             dog.stop()
-            if beat is not None:
-                beat.stop()
+            beat.stop()
             gc.unfreeze()
-        m.beats = None if beat is None else beat.wakes
+        m.beats = beat.wakes
         m.wakes = self.sampler.wakes
         m.stacks = self.sampler.stacks
         m.cpu = self.sampler.cpu
@@ -557,8 +553,8 @@ class Rig:
     def budget(self) -> MemoryBudget:
         return self.services.budget
 
-    def measure(self, name: str, *, min_s: float = MIN_SCENARIO_S, heartbeat: bool = False) -> Any:
-        return self.watch.measure(name, min_s=min_s, heartbeat=heartbeat)
+    def measure(self, name: str, *, min_s: float = MIN_SCENARIO_S) -> Any:
+        return self.watch.measure(name, min_s=min_s)
 
     def check(self, m: Measurement, **limits: float) -> None:
         self.watch.check(m, **limits)
@@ -1405,7 +1401,7 @@ def test_r7_deep_chain(make_rig: Callable[..., Rig], fixtures: FixtureStore) -> 
 
     start = view.current_ref()
     assert start is not None
-    with rig.measure("R7 deep chain", heartbeat=True) as m:
+    with rig.measure("R7 deep chain") as m:
         t0 = time.perf_counter()
         nav.go(fid, deep_leaf())
         rig.qtbot.waitUntil(lambda: at(deep_leaf()), timeout=120_000)
