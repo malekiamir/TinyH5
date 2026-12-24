@@ -302,6 +302,9 @@ FD_RESERVE: Final = 64
 #: without a data call; beyond this HDF5 reads them as the fill value itself. Listing takes
 #: 0.36 µs per chunk (24 ms for this many) and keeps 8 bytes per chunk (512 KiB).
 MAX_INDEXED_CHUNKS: Final = 1 << 16
+#: Chunks asked for, spread over a large chunk grid, before its written chunks are listed: all
+#: of them written, the dataset counts as full and is not listed (:func:`_looks_full`).
+_FULL_SAMPLES: Final = 16
 #: Bytes of the file one block of a contiguous dataset of two or more dimensions may span
 #: (:func:`plan_slab_blocks`' ``max_span_bytes``): the 40 × 15 window over 2,048 × 32,768 float64
 #: then reads 32-row blocks (7.75 MiB each) instead of all 2,048 rows, and a 256 × 64 slider tile
@@ -1777,6 +1780,46 @@ class _TooManyChunks(Exception):
     """Stops ``H5Dchunk_iter`` (raised from its callback)."""
 
 
+def _chunk_is_written(dsid: Any, offset: tuple[int, ...]) -> bool:
+    """Whether the chunk at ``offset`` (in elements) holds data, by HDF5's own lookup of one chunk
+    (2 µs, whatever the index), which h5py offers only on the way to reading a raw chunk: it
+    compares the stored size with the size of ``out`` before it reads anything, so an empty
+    ``out`` is refused with that size for a written chunk, while HDF5 fails for one that has no
+    storage. (``get_chunk_info`` and ``get_num_chunks`` walk the whole index holding the GIL,
+    21-41 ms at 400,000 chunks.) Any other outcome counts as not written. Only for a dataset
+    that holds a chunk at all: without any, HDF5 leaves the size unset, and any chunk may seem
+    written."""
+    try:
+        dsid.read_direct_chunk(offset, out=bytearray())
+    except ValueError as exc:
+        return "out buffer" in str(exc)
+    except Exception:
+        return False
+    return False
+
+
+def _looks_full(
+    dsid: Any, grid: tuple[int, ...], chunks: tuple[int, ...], strides: tuple[int, ...]
+) -> bool:
+    """Whether :data:`_FULL_SAMPLES` chunks spread over the grid, the last one included, all hold
+    data. One lies in each equal part of the grid (in C order), at a place that differs from
+    part to part, so that neither an unwritten end nor a regular pattern looks full. A walk that
+    ends at the first chunk then shows that there is one (:func:`_chunk_is_written`)."""
+    total = iprod(grid)
+    for i in range(_FULL_SAMPLES):
+        start, stop = total * i // _FULL_SAMPLES, total * (i + 1) // _FULL_SAMPLES
+        at = total - 1
+        if i < _FULL_SAMPLES - 1:  # a fraction of the part, from the golden ratio
+            at = start + ((stop - start) * (i * 0x9E3779B1 & 0xFFFFFFFF) >> 32)
+        offset = []
+        for stride, chunk in zip(strides, chunks, strict=True):
+            index, at = divmod(at, stride)
+            offset.append(index * chunk)
+        if not _chunk_is_written(dsid, tuple(offset)):
+            return False
+    return dsid.chunk_iter(lambda _stored: True) is True
+
+
 def _list_written(dsid: Any, info: NodeInfo) -> _Written:
     """The chunks of a chunked dataset that hold data; ``None`` when every block is to be read:
     all chunks hold data, more than :data:`MAX_INDEXED_CHUNKS` do, or they cannot be listed
@@ -1785,12 +1828,15 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
     from the stored size when unfiltered (each chunk takes exactly its size), else by
     ``H5Dget_num_chunks``, and listed only when there are few enough; larger grids (and
     snapshots whose stored size was not computed) skip the count, which walks the whole index
-    holding the GIL, and go straight to the listing. The listing is one ``H5Dchunk_iter``
-    walk, stopped after :data:`MAX_INDEXED_CHUNKS` written chunks; every :data:`YIELD_EVERY`
-    chunks it is a safe point of the thread's GIL pacer (:func:`tinyh5.core.gilpace.yield_point`):
-    each callback takes and gives back the GIL, which keeps another thread's wait for it from
-    running out, so without a pause the first tile job, the one that walks (133-228 ms at
-    400,000 chunks on CI's Linux runner), could hold the UI thread off for all of its length."""
+    holding the GIL, and are listed unless they look full (:func:`_looks_full`): a full
+    dataset's listing is thrown away, and after a wrong guess HDF5 only fills in the unwritten
+    chunks itself. The listing is one ``H5Dchunk_iter`` walk, stopped after
+    :data:`MAX_INDEXED_CHUNKS` written chunks; every :data:`YIELD_EVERY` chunks it is a safe
+    point of the thread's GIL pacer (:func:`tinyh5.core.gilpace.yield_point`): each callback
+    takes and gives back the GIL, which keeps another thread's wait for it from running out, so
+    without a pause the first tile job, the one that walks, could hold the UI thread off for all
+    of its length (133-228 ms on CI's Linux runner for 400,000 written chunks, which are no
+    longer listed)."""
     shape, chunks = info.shape, info.chunks
     if not shape or chunks is None:
         return None
@@ -1798,6 +1844,7 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
     total = iprod(grid)
     if total > _MAX_LINEAR:
         return None
+    strides = tuple(iprod(grid[d + 1 :]) for d in range(len(grid)))
     offsets: list[tuple[int, ...]] = []
     append = offsets.append
 
@@ -1823,6 +1870,8 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
                 count = info.storage_bytes // max(1, info.chunk_bytes or 0)
             if count >= total or count > MAX_INDEXED_CHUNKS:
                 return None
+        elif total > _FULL_SAMPLES and _looks_full(dsid, grid, chunks, strides):
+            return None
         dsid.chunk_iter(visit)
     except _TooManyChunks:
         return None
@@ -1831,7 +1880,6 @@ def _list_written(dsid: Any, info: NodeInfo) -> _Written:
         return None
     if len(offsets) >= total:  # every chunk holds data
         return None
-    strides = tuple(iprod(grid[d + 1 :]) for d in range(len(grid)))
     coords = np.array(offsets, dtype=np.int64).reshape(len(offsets), len(grid))
     coords //= np.array(chunks, dtype=np.int64)
     linear = np.sort(coords @ np.array(strides, dtype=np.int64))

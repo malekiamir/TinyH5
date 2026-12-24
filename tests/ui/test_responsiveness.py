@@ -1941,9 +1941,9 @@ def test_r10_many_chunks(make_rig: Callable[..., Rig], many_chunks_file: ChunksF
     and the I/O thread's badge and inspect jobs of that group each stay under 15 ms. Since M3
     the selection also opens the dataset's grid on the Data tab (M3 8.2): its 1-element chunks
     give tiles of 256 rows (3.4), so the open job and a later tile job (a jump to row 200,000)
-    stay under 15 ms too. The first tile job also lists the written chunks once, one
-    ``chunk_iter`` walk stopped after ``MAX_INDEXED_CHUNKS`` (M3 4.1.3 #3: its Python callback
-    yields the GIL [RD9]); it is recorded, not limited, and the watchdog covers it."""
+    stay under 15 ms too. The first tile job also finds out that every chunk is written, by
+    looking up a few of them (until CI run 32 by a ``chunk_iter`` walk of 65,536 chunks, which
+    held the UI thread up); it is recorded, not limited, and the watchdog covers it."""
     rig = make_rig()
     ops = rig.spy_worker()
     sizes: list[StorageSize] = []
@@ -2011,7 +2011,7 @@ def test_r10_many_chunks(make_rig: Callable[..., Rig], many_chunks_file: ChunksF
     )
     assert len(tile_jobs) >= 2  # the first viewport, then the jump
     first = (tile_jobs[0].t_end_ns - tile_jobs[0].t_start_ns) / 1e6
-    rig.watch.record("r10_first_tiles_ms", round(first, 2))  # with the written-chunk listing
+    rig.watch.record("r10_first_tiles_ms", round(first, 2))  # with the chunk lookups
     slow: dict[str, float] = {}  # the longest job of each label (a label can repeat)
     for t in jobs:
         if t is not tile_jobs[0]:

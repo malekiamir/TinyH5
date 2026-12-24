@@ -136,6 +136,7 @@ class _CountingId:
     def __init__(self, dsid: Any) -> None:
         self._dsid = dsid
         self.counts: dict[str, int] = {}
+        self.visited = 0  # chunks that chunk_iter called back with
 
     def __getattr__(self, name: str) -> Any:
         attr = getattr(self._dsid, name)
@@ -144,7 +145,15 @@ class _CountingId:
 
         def counted(*args: Any, **kwargs: Any) -> Any:
             self.counts[name] = self.counts.get(name, 0) + 1
-            return attr(*args, **kwargs)
+            if name != "chunk_iter":
+                return attr(*args, **kwargs)
+            (visit,) = args
+
+            def visiting(stored: Any) -> Any:
+                self.visited += 1
+                return visit(stored)
+
+            return attr(visiting, **kwargs)
 
         return counted
 
@@ -306,11 +315,13 @@ def test_list_written_skips_the_chunk_count_of_large_grids(
             assert written.strides == reference[0]
             assert written.linear.tolist() == reference[1]
     with open_file(chunks_file, budget) as handle:
-        # Every chunk written: the walk stops after MAX_INDEXED_CHUNKS and HDF5 reads them all.
+        # Every chunk written: a few lookups tell, the only walk ends at its first chunk, and
+        # HDF5 reads them all.
         info = slicer.info(handle, "/big")
         proxy = _CountingId(handle.dataset_for_read("/big").id)
         assert slicer_module._list_written(proxy, info) is None
         assert proxy.counts == {"chunk_iter": 1}
+        assert proxy.visited == 1
         # 20 of 100,000 one-element gzip chunks written: listed, the rest read as fill.
         info = slicer.info(handle, "/sparse_gz")
         proxy = _CountingId(handle.dataset_for_read("/sparse_gz").id)
@@ -326,6 +337,91 @@ def test_list_written_skips_the_chunk_count_of_large_grids(
         proxy = _CountingId(handle.dataset_for_read("/small_gz").id)
         assert slicer_module._list_written(proxy, info) is None  # all 100 chunks written
         assert proxy.counts == {"get_num_chunks": 1}
+
+
+def test_a_listing_stops_after_the_most_chunks_worth_listing(
+    chunks_file: Path, budget: MemoryBudget, slicer: Slicer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Not full, so walked; the walk ends at its limit (20 chunks are written).
+    with open_file(chunks_file, budget) as handle:
+        info = slicer.info(handle, "/sparse_gz")
+        for most, listed in ((19, False), (20, True)):
+            monkeypatch.setattr(slicer_module, "MAX_INDEXED_CHUNKS", most)
+            proxy = _CountingId(handle.dataset_for_read("/sparse_gz").id)
+            assert (slicer_module._list_written(proxy, info) is not None) is listed
+            assert proxy.counts == {"chunk_iter": 1}
+            assert proxy.visited == 20
+
+
+#: One case per HDF5 chunk index: file format, maximum shape, creation options.
+CHUNK_INDEXES: dict[str, tuple[str, tuple[int | None, ...] | None, dict[str, Any]]] = {
+    "v1 B-tree": ("earliest", None, {}),
+    "v1 B-tree, gzip": ("earliest", None, {"compression": "gzip"}),
+    "fixed array": ("latest", None, {}),
+    "fixed array, gzip": ("latest", None, {"compression": "gzip"}),
+    "extensible array": ("latest", (None, 25), {}),
+    "v2 B-tree": ("latest", (None, None), {}),
+    "implicit": ("latest", None, {"track_times": False}),
+}
+
+
+@pytest.mark.parametrize("index", CHUNK_INDEXES)
+def test_only_a_full_dataset_skips_its_listing(
+    index: str, tmp_path: Path, budget: MemoryBudget, slicer: Slicer
+) -> None:
+    # 50 × 13 chunks of 3 × 2 elements, the edge chunks partly outside the 149 × 25 dataset.
+    libver, maxshape, options = CHUNK_INDEXES[index]
+    grid, chunks, shape = (50, 13), (3, 2), (149, 25)
+    every = {(i, j) for i in range(grid[0]) for j in range(grid[1])}
+    cases = {
+        "full": every,
+        "no_last": every - {(49, 12)},
+        "first_half": {c for c in every if c[0] < 25},
+        "even_rows": {c for c in every if c[0] % 2 == 0},
+        "odd_chunks": {c for c in every if (c[0] * 13 + c[1]) % 2},
+        "one_column": {c for c in every if c[1] == 0},
+        "empty": set[tuple[int, int]](),
+    }
+    path = tmp_path / "indexes.h5"
+    with h5py.File(path, "w", libver=libver) as f:
+        for name, written in cases.items():
+            if index == "implicit":  # allocated at once: every chunk has storage
+                dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+                dcpl.set_chunk(chunks)
+                dcpl.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)
+                space = h5py.h5s.create_simple(shape)
+                h5py.h5d.create(f.id, name.encode(), h5py.h5t.STD_I32LE, space, dcpl)
+                ds = f[name]
+            else:
+                ds = f.create_dataset(
+                    name, shape=shape, maxshape=maxshape, chunks=chunks, dtype="<i4", **options
+                )
+            for i, j in written:
+                ds[3 * i : 3 * i + 3, 2 * j : 2 * j + 2] = 1
+    before = guarded_calls()
+    with open_file(path, budget) as handle:
+        for name, written in cases.items():
+            has_storage = every if index == "implicit" else written
+            dsid = handle.dataset_for_read(f"/{name}").id
+            if has_storage:  # without any storage HDF5 leaves the size it is asked for unset
+                asked = {
+                    (i, j)
+                    for i, j in every
+                    if slicer_module._chunk_is_written(dsid, (3 * i, 2 * j))
+                }
+                assert asked == has_storage, name
+            # as for a grid too large to be counted on the I/O thread
+            info = replace(slicer.info(handle, f"/{name}"), storage_pending=True)
+            proxy = _CountingId(dsid)
+            listed = slicer_module._list_written(proxy, info)
+            if has_storage == every:
+                assert listed is None
+                assert proxy.visited == 1, name
+            else:
+                assert listed is not None
+                assert listed.linear.tolist() == sorted(13 * i + j for i, j in written)
+                assert proxy.visited == len(written), name
+    assert guarded_calls() == before  # no data was read
 
 
 def test_grid_reads_written_and_unwritten_chunks(
