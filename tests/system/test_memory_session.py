@@ -108,6 +108,8 @@ pytestmark = [pytest.mark.memory, pytest.mark.gui, pytest.mark.slow]
 REPO: Final = Path(__file__).resolve().parents[2]
 #: Longest run of one session (about 25 s here; CI runners are 2-3x slower).
 SESSION_TIMEOUT_S: Final = 600
+#: Tasks of the longest stall that the summary line quotes.
+LONGEST_TASKS: Final = 6
 EXPECT_CAP_ENV: Final = "TINYH5_EXPECT_MEMORY_CAP"
 MALLOC_SWITCH_ENV: Final = "TINYH5_SESSION_MALLOC"
 SEED_ENV: Final = "TINYH5_SESSION_SEED"
@@ -248,13 +250,27 @@ def summary(result: dict[str, Any]) -> str:
         f"{(peaks - baselines) / 1e6:.1f} MB = {(peaks - baselines) / budget:.3f} x budget; "
         f"budget max used {result['budget']['max_used'] / 1e6:.1f} MB; watchdog max gap "
         f"{w.get('max_gap_ms')} ms, p99* {w.get('p99_corrected_ms')} ms, {w.get('stall_count')} "
-        f"stalls; steps {result.get('steps_wall_s')} s, child {result.get('wall_s')} s; swap "
+        f"stalls{longest_brief(w)}; steps {result.get('steps_wall_s')} s, child "
+        f"{result.get('wall_s')} s; swap "
         f"{run.get('before', {}).get('swap_used_mb')} -> {run.get('after', {}).get('swap_used_mb')}"
         f" MB, load {run.get('before', {}).get('load')} -> {run.get('after', {}).get('load')}; "
         f"free disk {run.get('before', {}).get('free_disk_gb')} -> "
         f"{run.get('after', {}).get('free_disk_gb')} GiB; {_export_brief(result)}; "
         f"{_m5b_brief(result)}; cgroup {result.get('cgroup')}"
     )
+
+
+def longest_brief(watchdog: dict[str, Any]) -> str:
+    """The longest stall in a few words (the summary line, so a failure message names it): its
+    step, its first tasks and what the stall sampler saw of it (``session_main.watchdog_result``;
+    CI runs 24 and 26's Windows misses showed the gap and its step only)."""
+    longest = watchdog.get("stalls_longest") or []
+    if not longest:
+        return ""
+    stall = longest[0]
+    tasks = ", ".join(str(task) for task in stall[2][:LONGEST_TASKS]) if len(stall) > 2 else ""
+    seen = f"; {stall[3]}" if len(stall) > 3 else ""
+    return f", the longest {stall[0]} ms in {stall[1]!r} ({tasks or 'no task'}{seen})"
 
 
 def _export_brief(result: dict[str, Any]) -> str:

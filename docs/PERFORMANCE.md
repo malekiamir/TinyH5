@@ -3114,6 +3114,38 @@ line now also gives the UI thread's CPU time over the stall (`timing.thread_cpu_
 `thread_info` on macOS, its CPU clock on Linux, `GetThreadTimes` on Windows), read by the
 sampler at each wake-up.
 
+CI run 26 (the merge of both) passed the macOS memory session for the first time: load 114.7
+at the job's start, 3.8 after 345 s, then a largest gap of 87.4 ms and p99\* 46.5 ms, no cells
+paint over 0.6 ms among its longest stalls. Its Linux test leg missed R5 once (p99\* 161.7 ms;
+passed on a rerun with 21.4 ms, 11.3-12.4 ms in runs 24 and 25), and the new field read that
+stall: 216.6 ms with the UI thread's stack in the event loop and 23 ms of its CPU in 233, the
+I/O thread busy for 203.6 ms with 916 jobs of at most 1.0 ms each, the sampler up to 31.3 ms
+late. The UI thread waited for the GIL behind the burst, although the pacer paused 34 times
+(28.1 ms in all). CI's Windows memory session (experimental) missed in runs 24 and 26: 682.1 ms
+in the CSV export, with the plot's view, coarse and grid jobs on `/series_1e9` overlapping and
+15 ms of UI work, and 624.9 ms in the plot's scan of `/table`, with 1.5 ms. One segment of that
+scan (65,536 rows of three fields, shuffle, zstd and gzip) reads in 18-29 ms here, and h5py
+releases the GIL meanwhile (a thread ticking every millisecond beside it saw at most 1.7 ms
+between ticks), so a read holding the GIL does not explain it. The session now runs the stall
+sampler and the watchdog's diagnostics too, and its summary line (the failure message) names
+the longest stall with them; a local session with them had a largest gap of 50.1 ms and p99\*
+30.7 ms.
+
+On that change's pull request (CI run 27) the macOS test leg first missed R7 with one 296.0 ms
+stall: the sampler, a real-time thread there, woke up to 261.8 ms late, the UI thread had 25
+ms of CPU in 306 and the I/O thread was busy for 3.4 ms, so the runner had not run the process
+at all. Run again, R7 passed, and the 3-jump session's child died of a bus error instead,
+after 5.0 s, in pyqtgraph's `drawPath` of a plot curve (Qt's raster engine, from points the
+path had copied), with the sampler waiting between wake-ups. The child had passed in the first
+attempt and on every earlier macOS run on record, and did not crash here in 35 runs, 20 of
+them with the sampler reading the UI thread's frames on every wake-up (about 450 reads a
+session) and 10 under `taskpolicy -c utility`. Reading another thread's frames is still the
+one thing the sampler does that can reach a paint's objects (CI run 10: a frame kept past its
+function gave Shiboken a stale wrapper), so the session's sampler reads no stack: its stall
+lines keep how late it woke and the UI thread's CPU time, which tell a UI thread waiting for
+the GIL from a paused process. A failed macOS CI job now uploads macOS's crash reports, so a
+repeat comes with its native stack.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may

@@ -43,6 +43,14 @@ cut, if anything, so nothing is left as a silent gap.
   so far (17 and 21) started on a runner still busy (load 48-55) and missed the 250 ms gap
   limit in stalls such as a 257.9 ms grid paint that otherwise takes at most 3.5 ms. Started
   quiet (CI run 24), it still missed in that paint: the first CJK paint, fixed above.
+- The memory session's stalls say what held them, as the responsiveness tests' do: the garbage
+  collector's passes, the I/O thread's share, how late the stall sampler woke and the UI
+  thread's CPU time (not its stack, which the sampler reads there no more after the session
+  crashed once in CI run 27). Its failure message names the longest stall. CI's Windows
+  session missed its gap limit twice with almost no UI work in the stall (CI runs 24 and 26:
+  682.1 ms in the CSV export, 624.9 ms in the plot's scan of `/table`).
+- A failed macOS CI job uploads the crash reports macOS wrote during it, so a test process
+  that crashes leaves its native stack (CI run 27's bus error left only its Python one).
 
 ### Milestone 6: Ship
 
@@ -224,7 +232,7 @@ is public); the release workflow builds and tests all four installers there
   app's disk image measured 41,032,407, 41,033,362 and 41,057,663 bytes in the three builds).
   The start-up and self-test medians above are those of 2026-11-29, measured on an app of the
   same size; `docs/PERFORMANCE.md` dates each part's run.
-- Tests: **1,184 tests in Milestone 6's new test files**, 669 for its code (the workflows 117;
+- Tests: **1,186 tests in Milestone 6's new test files**, 671 for its code (the workflows 119;
   the ship tools, packaging files, runtime hook and icon script 378; the desktop integration 37;
   the measurement and screenshot scripts 52; the self-test 11; the version, About,
   outside-program opener and app icon 44; the documentation checks 27; and 3 that run against a

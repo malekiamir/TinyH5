@@ -196,6 +196,17 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+      # A test process that crashed on macOS (CI run 27: a bus error in a plot paint) leaves its
+      # native stack only in ReportCrash's report; a failed job uploads them, if there are any.
+      - name: Upload macOS crash reports
+        if: failure() && runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: crash-reports-test-${{ matrix.os }}
+          path: ~/Library/Logs/DiagnosticReports/*.ips
+          if-no-files-found: ignore
+          retention-days: 14
+
   # Milestone 4's measurements (contract 8.8, 8.9), on request only and never failing the run:
   # scripts/measure_m4.py generates its measurement files in its work folder (deleted with
   # --clean), measures the first plot, zoom and the frame costs, and uploads its JSON without
@@ -615,4 +626,15 @@ jobs:
             junit-memory-${{ matrix.os }}.xml
             memory-session-*.json
           if-no-files-found: warn
+          retention-days: 14
+
+      # A test process that crashed on macOS (CI run 27: a bus error in a plot paint) leaves its
+      # native stack only in ReportCrash's report; a failed job uploads them, if there are any.
+      - name: Upload macOS crash reports
+        if: failure() && runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: crash-reports-memory-${{ matrix.os }}
+          path: ~/Library/Logs/DiagnosticReports/*.ips
+          if-no-files-found: ignore
           retention-days: 14
