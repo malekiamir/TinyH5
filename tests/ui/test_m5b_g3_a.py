@@ -539,10 +539,15 @@ def test_the_palette_opens_from_text_fields_and_gives_the_focus_back(search_wind
     # a slice field of an N-D dataset (a spin box, or a line edit for a long dimension)
     panel = sw.show(zoo, "/images/stack")
     qtbot.waitUntil(lambda: panel.slicebar is not None, timeout=WAIT_MS)
-    fields = panel.slicebar.findChildren(QAbstractSpinBox) + panel.slicebar.findChildren(QLineEdit)
-    visible = [f for f in fields if f.isVisible()]
-    assert visible, fields
-    _palette_round_trip(qtbot, w, visible[0], "slice field")
+
+    def visible() -> list[QWidget]:
+        bar = panel.slicebar
+        fields = bar.findChildren(QAbstractSpinBox) + bar.findChildren(QLineEdit)
+        return [f for f in fields if f.isVisible()]
+
+    # the layout shows an inserted bar on a later turn of the event loop (CI run 29)
+    qtbot.waitUntil(lambda: bool(visible()), timeout=WAIT_MS)
+    _palette_round_trip(qtbot, w, visible()[0], "slice field")
 
 
 def test_escape_from_the_palette_returns_to_the_breadcrumb_editor(search_window: Any) -> None:

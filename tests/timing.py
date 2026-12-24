@@ -32,6 +32,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import importlib
+import json
 import os
 import platform
 import statistics
@@ -39,7 +40,8 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Protocol
 
 if TYPE_CHECKING:
@@ -367,15 +369,23 @@ def sampled(record: SamplerRecord, stall: Stall) -> str:
     during the stall."""
     end = stall.at_ns
     start = end - int(stall.duration_ms * 1e6)
-    late = [ms for t, ms in record.wakes if start <= t <= end + SAMPLE_MS * 1_000_000]
-    if not late:
+    late = _latest(record.wakes, stall)
+    if late is None:
         return "; sampler: no wake-up"
-    out = f"; sampler late max {max(late):.1f} ms"
+    out = f"; sampler late max {late:.1f} ms"
     out += ui_cpu(record, start, end)
     for t, last, stack in record.stacks:
         if start <= t <= end:
             out += f"; UI at +{(t - last) / 1e6:.0f} ms: {stack}"
     return out
+
+
+def _latest(wakes: Sequence[tuple[int, float]], stall: Stall) -> float | None:
+    """How late (ms) the latest of ``wakes`` came from the start of ``stall`` to one period
+    after its end; ``None`` without a wake-up there."""
+    start = stall.at_ns - int(stall.duration_ms * 1e6)
+    end = stall.at_ns + SAMPLE_MS * 1_000_000
+    return max((ms for t, ms in wakes if start <= t <= end), default=None)
 
 
 def ui_cpu(record: SamplerRecord, start: int, end: int) -> str:
@@ -396,11 +406,12 @@ class StallSampler:
     records how late it is; when the watchdog has not ticked for :data:`SAMPLE_STACK_MS`, it
     reads the UI thread's Python stack once per stall (``sys._current_frames``: the innermost
     :data:`SAMPLE_FRAMES` frames, innermost first). A sampler late by about the stall means the
-    process or the interpreter stood still (the runner paused it, or a thread held the GIL); a
-    sampler on time names what the UI thread was running. Test-side only: it reads the
-    watchdog's last tick (``_last_ns``, one int the UI thread writes). On macOS its thread is
-    real-time (``realtime`` true once set), as CI's runner clamps its jobs to ``utility`` QoS,
-    whose timers macOS lets fire tens of milliseconds late (module docstring).
+    process or the interpreter stood still (the runner paused it, or a thread held the GIL:
+    a :class:`Heartbeat` tells which); a sampler on time names what the UI thread was running.
+    Test-side only: it reads the watchdog's last tick (``_last_ns``, one int the UI thread
+    writes). On macOS its thread is real-time (``realtime`` true once set), as CI's runner
+    clamps its jobs to ``utility`` QoS, whose timers macOS lets fire tens of milliseconds late
+    (module docstring).
 
     ``stacks=False`` reads no stack, only the wake-ups and the UI thread's CPU time. The memory
     session's child runs it so (``tests/system/session_main.py``): reading another thread's
@@ -452,6 +463,99 @@ class StallSampler:
                 self.stacks.append((now, last, _ui_stack(self._ui)))
             # the next wake-up is due one period after this one's work: its own lateness only
             due = time.perf_counter_ns() + period
+
+
+#: How long :class:`Heartbeat` waits for its process to end once told to.
+BEAT_STOP_S: Final = 10.0
+
+
+class Heartbeat:
+    """A second process that wakes every :data:`SAMPLE_MS` while a measuring window runs and
+    records how late, as the :class:`StallSampler`'s thread does in this one.
+
+    The sampler needs this process's GIL to wake. So when it is late and the UI thread used
+    little CPU, either the runner ran nothing, or the UI thread waited inside a call that holds
+    the GIL (PySide holds it while it draws text); R7's stalls in CI runs 27 and 29 read so.
+    This process shares no GIL with it: late too, the runner stood still; on time, only the
+    process under test did. Its wake-ups compare with this process's because
+    ``perf_counter_ns`` reads one system-wide clock on each OS. On macOS its thread is
+    real-time too (:func:`realtime_thread`): the runner's QoS clamp covers it as well."""
+
+    def __init__(self) -> None:
+        self._process: subprocess.Popen[str] | None = None
+        self.wakes: list[tuple[int, float]] = []
+        self.realtime = False
+
+    def start(self) -> None:
+        """Start the process and return once it beats: its start-up is not in the window."""
+        self.wakes = []
+        self._process = subprocess.Popen(
+            [sys.executable, "-c", "from tests.timing import _beat; _beat()"],
+            cwd=Path(__file__).resolve().parents[1],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert self._process.stdout is not None
+        ready = self._process.stdout.readline().split()
+        if ready[:1] != ["ready"]:
+            self._process.kill()
+            self._process.communicate()
+            raise RuntimeError(f"the heartbeat process did not start: {ready}")
+        self.realtime = ready[1] == "True"
+
+    def stop(self) -> None:
+        """End the process (its standard input closes) and take its wake-ups."""
+        process, self._process = self._process, None
+        if process is None:
+            return
+        try:
+            out, _ = process.communicate(timeout=BEAT_STOP_S)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate()
+            raise
+        self.wakes = [(int(t), float(ms)) for t, ms in json.loads(out)]
+
+
+def _beat() -> None:
+    """The :class:`Heartbeat`'s process: beat on a thread until standard input closes (also
+    when the parent dies), then print the wake-ups as JSON."""
+    gc.disable()
+    stop = threading.Event()
+    beating = threading.Event()
+    realtime = False
+    wakes: list[tuple[int, float]] = []
+
+    def run() -> None:
+        nonlocal realtime
+        realtime = realtime_thread(SAMPLE_MS, SAMPLE_COMPUTATION_MS, SAMPLE_CONSTRAINT_MS)
+        beating.set()
+        period = SAMPLE_MS * 1_000_000
+        due = time.perf_counter_ns() + period
+        while not stop.wait(max(0, due - time.perf_counter_ns()) / 1e9):
+            now = time.perf_counter_ns()
+            wakes.append((now, round((now - due) / 1e6, 3)))
+            due = time.perf_counter_ns() + period
+
+    thread = threading.Thread(target=run, name="test-heartbeat", daemon=True)
+    thread.start()
+    beating.wait()
+    sys.stdout.write(f"ready {realtime}\n")
+    sys.stdout.flush()
+    sys.stdin.read()
+    stop.set()
+    thread.join()
+    sys.stdout.write(json.dumps(wakes))
+    sys.stdout.flush()
+
+
+def beaten(wakes: Sequence[tuple[int, float]], stall: Stall) -> str:
+    """How late the :class:`Heartbeat`'s process woke during ``stall``, for its line."""
+    late = _latest(wakes, stall)
+    if late is None:
+        return "; heartbeat process: no wake-up"
+    return f"; heartbeat process late max {late:.1f} ms"
 
 
 def _ui_stack(ident: int) -> str:
