@@ -82,7 +82,12 @@ thread.
   a row with almost no UI work in the stall (CI runs 24 and 26: 682 ms in the CSV export, 625
   ms in the plot's scan of ``/table``); these tell a UI thread that waited for the GIL from a
   process the runner did not run. The sampler is the one thread more: it wakes every 10 ms for
-  a few microseconds of work, as in every responsiveness scenario.
+  a few microseconds of work, as in every responsiveness scenario. Two processes more
+  (``tests.timing.Heartbeat``) run through the steps, too: a real-time one, and an ordinary one
+  it asks every 10 ms, whose late answers tell that processes like this one competed for the CPU
+  (``Heartbeat`` says how to read them). CI's macOS session stalled for 301 ms with the sampler
+  on time and 2 ms of UI CPU (CI run 34): the UI thread waited, or got no CPU. The peaks do not
+  count the two processes (they are read per process); a cgroup's memory does.
 
 Spawn re-imports this module in the worker as ``__mp_main__``: everything that imports Qt,
 NumPy or h5py stays inside :func:`main` (the worker must load no Qt).
@@ -1384,22 +1389,27 @@ def _gaps_by_step(stalls: Iterable[Any], step_of: Callable[[int], str]) -> dict[
 
 
 def watchdog_result(
-    rep: Any, stall_count: int, step_of: Callable[[int], str], sampler: Any
+    rep: Any, stall_count: int, step_of: Callable[[int], str], sampler: Any, beat: Any
 ) -> dict[str, Any]:
     """The JSON's ``watchdog`` from the steps' report ``rep``: its figures, the first 20 stalls
     ``[ms, tasks, seen]`` and the 20 longest ``[ms, step, tasks, seen]``, where ``seen`` is what
     the stall sampler ``sampler`` (a ``tests.timing.StallSampler`` or its record) saw of the
     stall (``tests.timing.sampled``: ``"sampler late max 2.1 ms; UI thread CPU 40 ms of 92"``,
-    then the UI stacks it read, if it read any), the longest stall of each step, and the
-    sampler's wake-up count, latest wake-up, whether it read stacks and whether its thread was
-    real-time."""
-    from tests.timing import sampled
+    then the UI stacks it read, if it read any) and then how late the two processes of ``beat``
+    (a ``tests.timing.Heartbeat`` or its record) were (``"heartbeat process late max 0.3 ms;
+    ordinary process late max 1.2 ms"``), the longest stall of each step, the sampler's wake-up
+    count, latest wake-up, whether it read stacks and whether its thread was real-time, and the
+    same of the two processes."""
+    from tests.timing import answered, beaten, sampled
 
     def seen(stall: Any) -> str:
-        return sampled(sampler, stall).removeprefix("; ")
+        processes = beaten(beat.wakes, stall) + answered(beat.answers, stall)
+        return sampled(sampler, stall).removeprefix("; ") + processes
 
     longest = sorted(rep.stalls, key=lambda st: -st.duration_ms)[:20]
     wakes = [late for _t, late in sampler.wakes]
+    beats = [late for _t, late in beat.wakes]
+    answers = [late for _t, late in beat.answers]
     return {
         "interval_ms": rep.interval_ms,
         "ticks": rep.ticks,
@@ -1419,6 +1429,13 @@ def watchdog_result(
             "late_max_ms": round(max(wakes), 1) if wakes else None,
             "stacks": bool(getattr(sampler, "read_stacks", False)),
             "realtime": bool(getattr(sampler, "realtime", False)),
+        },
+        "heartbeat": {
+            "wakes": len(beats),
+            "late_max_ms": round(max(beats), 1) if beats else None,
+            "realtime": bool(getattr(beat, "realtime", False)),
+            "answers": len(answers),
+            "ordinary_late_max_ms": round(max(answers), 1) if answers else None,
         },
     }
 
@@ -1485,7 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from tests import guard
     from tests.system.peakmem import cgroup_memory, reset_peak, sample
-    from tests.timing import StallSampler
+    from tests.timing import Heartbeat, StallSampler
     from tinyh5.app import build_services, hand_grid_settings
     from tinyh5.core.budget import MemoryBudget
     from tinyh5.core.util import MiB
@@ -1533,6 +1550,7 @@ def main(argv: list[str] | None = None) -> int:
     dog.add_ui_trace(services.io.delivery_trace)
     # built on the UI thread (it reads that thread's CPU time); no stacks (module docstring)
     sampler = StallSampler(dog, stacks=False)
+    beat = Heartbeat()
     plot_panel = window.plot_panel()
     dog.add_ui_trace(plot_panel.paint_trace.entries)
     track = PlotTrack(budget, services)
@@ -1636,6 +1654,7 @@ def main(argv: list[str] | None = None) -> int:
             fixtures=fixtures,
         )
         # 3. the steps, under the watchdog (each stall is named by the step it fell in)
+        beat.start()  # returns once its processes run: their start-up is not in the window
         dog.start()
         sampler.start()
         t_steps = time.perf_counter()
@@ -1646,13 +1665,14 @@ def main(argv: list[str] | None = None) -> int:
         result["steps_wall_s"] = round(time.perf_counter() - t_steps, 2)
         sampler.stop()
         dog.stop()
+        beat.stop()
         rep = dog.report()
 
         def step_of(at_ns: int) -> str:
             named = [name for t, name in marks if t <= at_ns]
             return named[-1] if named else "before the steps"
 
-        result["watchdog"] = watchdog_result(rep, dog.stall_count, step_of, sampler)
+        result["watchdog"] = watchdog_result(rep, dog.stall_count, step_of, sampler, beat)
         result["latency_ms"] = {k: _stats(v) for k, v in session.latency.items()}
         result["open_latency_ms"] = {k: _stats(v) for k, v in session.open_latency.items()}
         result["outcomes"] = session.outcomes
@@ -1678,6 +1698,8 @@ def main(argv: list[str] | None = None) -> int:
     def finish() -> None:
         timer.stop()
         sampler.stop()  # a step cut short left it running
+        with contextlib.suppress(Exception):  # and the heartbeat's processes
+            beat.stop()
         try:  # a step cut short (a timeout) runs its finally now: step 5 deletes its file
             gen.close()
         except Exception:

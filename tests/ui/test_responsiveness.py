@@ -27,8 +27,8 @@ each stall line adds how late it woke (late too: the process, or the interpreter
 and the UI thread's innermost Python frames once the UI had not ticked for 50 ms (on time: what
 the UI was doing). A :class:`Heartbeat`, a second process, wakes the same way: its lateness
 tells a runner that ran nothing from a UI thread that waited while holding the GIL. It also asks
-an ordinary process at each wake-up: late answers tell that threads of the tests' priority got no
-CPU, which a real-time heartbeat does not notice.
+an ordinary process at each wake-up: answers tens of ms late tell that threads of the tests'
+priority competed for the CPU, which a real-time heartbeat does not notice.
 
 The data grid scenarios (M3 8.4) drive the window's Data tab (``Rig.grid()``, a
 :class:`GridDriver`) at the rig's 512 MiB budget. "Filled" is measured by :class:`FillClock`:

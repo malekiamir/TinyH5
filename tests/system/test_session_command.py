@@ -99,10 +99,17 @@ def test_the_session_command_runs_end_to_end(fixtures: FixtureStore, tmp_path: P
     assert sampler["wakes"] >= result["steps_wall_s"] * 50, sampler  # every 10 ms, at least half
     assert sampler["realtime"] is True, sampler
     assert sampler["stacks"] is False, sampler
+    # so did the heartbeat's two processes
+    beat = result["watchdog"]["heartbeat"]
+    assert beat["wakes"] >= result["steps_wall_s"] * 50, beat
+    assert beat["answers"] == beat["wakes"], beat
+    assert beat["realtime"] is True, beat
     for stall in result["watchdog"]["stalls_longest"]:
         assert len(stall) == 4, stall
         assert stall[3].startswith("sampler"), stall
         assert "UI at +" not in stall[3], stall
+        assert "; heartbeat process" in stall[3], stall
+        assert "; ordinary process" in stall[3], stall
     check_session(result, jumps=SHORT_JUMPS)  # the watchdog's limits need the 500-jump window
 
 
