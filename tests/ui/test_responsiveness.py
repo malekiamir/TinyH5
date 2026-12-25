@@ -26,7 +26,9 @@ the I/O jobs (M3 8.4 [TS5]). A :class:`StallSampler` thread wakes every 10 ms du
 each stall line adds how late it woke (late too: the process, or the interpreter, did not run)
 and the UI thread's innermost Python frames once the UI had not ticked for 50 ms (on time: what
 the UI was doing). A :class:`Heartbeat`, a second process, wakes the same way: its lateness
-tells a runner that ran nothing from a UI thread that waited while holding the GIL.
+tells a runner that ran nothing from a UI thread that waited while holding the GIL. It also asks
+an ordinary process at each wake-up: late answers tell that threads of the tests' priority got no
+CPU, which a real-time heartbeat does not notice.
 
 The data grid scenarios (M3 8.4) drive the window's Data tab (``Rig.grid()``, a
 :class:`GridDriver`) at the rig's 512 MiB budget. "Filled" is measured by :class:`FillClock`:
@@ -180,6 +182,7 @@ from tests.fakes.browse import SGroup, SWide
 from tests.timing import (
     Heartbeat,
     StallSampler,
+    answered,
     beaten,
     cpu_slowdown,
     limit,
@@ -342,6 +345,8 @@ class Measurement:
     cpu: list[tuple[int, int]] = field(default_factory=list)
     #: The :class:`Heartbeat` process's wake-ups; ``None`` in a window without one.
     beats: list[tuple[int, float]] | None = None
+    #: How long its ordinary process took to answer each question (``perf_counter_ns``, ms).
+    answers: list[tuple[int, float]] = field(default_factory=list)
 
     @property
     def r(self) -> WatchdogReport:
@@ -365,7 +370,7 @@ def describe(m: Measurement, gap_limit: float, p99_limit: float) -> str:
     for stall in r.stalls[:40]:
         at = (stall.at_ns - m.t0_ns) / 1e9
         tasks = ", ".join(stall.tasks) if stall.tasks else "no I/O task overlapped"
-        beat = "" if m.beats is None else beaten(m.beats, stall)
+        beat = "" if m.beats is None else beaten(m.beats, stall) + answered(m.answers, stall)
         lines.append(
             f"  stall {stall.duration_ms:.1f} ms at +{at:.3f} s: {tasks}{beat}{sampled(m, stall)}"
         )
@@ -427,6 +432,7 @@ class Watch:
             beat.stop()
             gc.unfreeze()
         m.beats = beat.wakes
+        m.answers = beat.answers
         m.wakes = self.sampler.wakes
         m.stacks = self.sampler.stacks
         m.cpu = self.sampler.cpu
@@ -1665,7 +1671,7 @@ def _sleep_holding_the_gil(ms: int) -> None:
 def test_the_heartbeat_tells_a_held_gil_from_a_paused_runner(qtbot: QtBot) -> None:
     """The UI thread sleeps 200 ms with the GIL held: the sampler comes late by most of it and
     the UI thread used no CPU, as if the runner had paused the process (R7, CI runs 27 and 29),
-    while the :class:`Heartbeat` process beats on time."""
+    while the :class:`Heartbeat` process beats on time and its ordinary process answers."""
     dog = EventLoopWatchdog(TEST_INTERVAL_MS, stall_ms=STALL_MS)
     sampler = StallSampler(dog, stacks=False)
     beat = Heartbeat()
@@ -1682,22 +1688,51 @@ def test_the_heartbeat_tells_a_held_gil_from_a_paused_runner(qtbot: QtBot) -> No
         sampler.stop()
         dog.stop()
         beat.stop()
-    m.wakes, m.cpu, m.beats, m.report = sampler.wakes, sampler.cpu, beat.wakes, dog.report()
+    m.wakes, m.cpu, m.report = sampler.wakes, sampler.cpu, dog.report()
+    m.beats, m.answers = beat.wakes, beat.answers
     text = f"{describe(m, 250, 100)}; QoS {timing.qos_note()}; real-time {beat.realtime}"
     stall = next((st for st in m.r.stalls if st.duration_ms >= 200), None)
     assert stall is not None, text
-    line = beaten(m.beats, stall) + sampled(m, stall)
+    line = beaten(m.beats, stall) + answered(m.answers, stall) + sampled(m, stall)
     found = re.fullmatch(
-        r"; heartbeat process late max ([\d.]+) ms; sampler late max ([\d.]+) ms"
-        r"; UI thread CPU (\d+) ms of \d+",
+        r"; heartbeat process late max ([\d.]+) ms; ordinary process late max ([\d.]+) ms"
+        r"; sampler late max ([\d.]+) ms; UI thread CPU (\d+) ms of \d+",
         line,
     )
     assert found is not None, text
     assert line in text
-    beat_late, sampler_late, cpu = (float(x) for x in found.groups())
+    beat_late, ordinary_late, sampler_late, cpu = (float(x) for x in found.groups())
     assert sampler_late >= 150.0, text
     assert cpu < 100, text
     assert beat_late < 75.0, text  # the sampler's own limit while only the UI thread is held
+    assert ordinary_late < 150.0, text  # well under the stall: it did not wait with the UI
+
+
+def test_the_heartbeat_tells_an_ordinary_process_that_got_no_cpu() -> None:
+    """The ordinary process stopped for 200 ms stands for one that gets no CPU: its answers come
+    late, while the heartbeat goes on beating and does not wait for them."""
+    beat = Heartbeat()
+    beat.start()
+    try:
+        time.sleep(0.05)
+        ordinary = psutil.Process(beat.ordinary_pid)
+        ordinary.suspend()
+        time.sleep(0.2)
+        end = time.perf_counter_ns()
+        ordinary.resume()
+        time.sleep(0.05)
+    finally:
+        beat.stop()
+    stall = Stall(at_ns=end, duration_ms=200.0, tasks=())
+    line = beaten(beat.wakes, stall) + answered(beat.answers, stall)
+    found = re.fullmatch(
+        r"; heartbeat process late max ([\d.]+) ms; ordinary process late max ([\d.]+) ms", line
+    )
+    assert found is not None, line
+    beat_late, ordinary_late = (float(x) for x in found.groups())
+    assert ordinary_late >= 150.0, line
+    assert beat_late < 75.0, line
+    assert len(beat.answers) == len(beat.wakes)  # every question was answered in the end
 
 
 def test_a_stall_the_heartbeat_slept_through_says_so() -> None:
@@ -1709,6 +1744,20 @@ def test_a_stall_the_heartbeat_slept_through_says_so() -> None:
         "; heartbeat process late max 291.0 ms"
     )
     assert beaten([(before, 0.1), (after, 0.1)], stall) == "; heartbeat process: no wake-up"
+
+
+def test_an_answer_counts_while_its_question_was_open_in_the_stall() -> None:
+    """Asked before the stall and answered in it, or asked in it and answered later, counts; an
+    exchange that ended before the stall or began after it does not."""
+    stall = Stall(at_ns=1_000_000_000, duration_ms=300.0, tasks=())  # from 700 to 1,000 ms
+    ended, across, inside, later = 100_000_000, 650_000_000, 900_000_000, 1_001_000_000
+    assert answered([(ended, 599.0), (later, 700.0)], stall) == "; ordinary process: no answer"
+    assert answered([(ended, 599.0), (across, 60.0), (later, 700.0)], stall) == (
+        "; ordinary process late max 60.0 ms"
+    )
+    assert answered([(across, 60.0), (inside, 450.0)], stall) == (
+        "; ordinary process late max 450.0 ms"
+    )
 
 
 # =============================================================================================

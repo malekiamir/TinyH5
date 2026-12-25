@@ -3177,6 +3177,18 @@ CI runs 31 and 32 (that change and its merge) had no timing miss on the three sy
 second process has not yet read a long pause. Run 32's memory sessions had largest gaps of
 105.1 ms on macOS, 53.4 ms on Windows and 82.1-108.8 ms on Linux.
 
+CI run 33 had one, on macOS: R3 missed again (p99\* 327.6 ms) with a 387.5 ms stall, the I/O
+thread idle, the sampler up to 242.5 ms late and 18 ms of UI CPU in 407. The second process was
+at most 0.3 ms late. So the runner did not stand still: a thread of the test's process held the
+GIL for some 240 ms and hardly ran. That leaves two causes the reading does not separate, as the
+second process beats on a real-time thread: the holder was blocked in a call, or it got no CPU,
+as the runner clamps its jobs to `utility`. The second process now also asks a third one, of the
+tests' own priority, every 10 ms, and stall lines give its longest wait for the CPU ("ordinary
+process late max"): late too, the holder most likely got no CPU; on time, it was more likely
+blocked. Here, clamped to `utility` beside ten busy processes, the real-time thread was over 40
+ms late once in 273 beats, the ordinary process 60 times in 273 (at most 98.1 ms). A clamped
+process on a Mac with other work waits up to 83 ms, so only waits near the stall's length count.
+
 ## Full datasets are not listed (after CI run 32)
 
 R10's Linux miss in run 29 was not a one-off. In its nine Linux results of runs 26-32 p99\* was
@@ -3202,8 +3214,9 @@ check of its own: HDF5 then leaves the size unset, and every chunk seems written
 
 One clamped run without the listing failed on another limit, a later tile job of 76.4 ms against
 75. At full speed two runs each do not tell the two apart (gaps 26.4 and 68.9 ms against 59.6 and
-66.2). What remains is the UI thread's own work and the 256 block reads of the first tile. Linux
-was not measured locally.
+66.2). What remains is the UI thread's own work and the 256 block reads of the first tile. On CI's
+Linux runner R10 went to p99\* 8.9 ms, a largest gap of 37.1 ms (81.5-161.5 before) and a first
+tile job of 64 ms (run 33, one reading); on Windows to 5.3 and 30.2 ms, on macOS 12.6 and 37.5.
 
 ## Left open
 

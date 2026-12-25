@@ -58,6 +58,9 @@ cut, if anything, so nothing is left as a silent gap.
 - The responsiveness tests' stall lines say how late a second process woke, which tells a runner
   that paused everything from a UI thread that waited while it held the GIL: macOS stalls of
   296.0 and 366.3 ms in R7 and 228.8 ms in R3 (CI runs 27, 29 and 30) read the same either way.
+  They also say how long a third process, of the tests' own priority, waited for the CPU: in CI
+  run 33 the second one was on time through a 387.5 ms stall, which a thread that got no CPU
+  and one blocked while holding the GIL both explain.
 
 ### Milestone 6: Ship
 
