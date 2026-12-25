@@ -485,15 +485,15 @@ class Heartbeat:
     On time was the reading of R3's 387.5 ms in CI run 33: a thread had held the GIL for most of
     it with little CPU, blocked in a call or kept off the CPU, which a real-time thread is not.
     So at each wake-up the heartbeat also asks an ordinary process, a third one (:data:`_ANSWER`),
-    which has the priority the test process has, and ``answers`` holds how long after each
-    question it ran (``perf_counter_ns``, ms). With the CPU free it runs within a few
-    milliseconds, clamped too (at most 3.5 in 2,400 answers here). Tens of milliseconds say that threads of its priority competed for the CPU, and they
-    explain a far longer stall: it needs the CPU once a question, the UI thread over and over (a
-    memory session clamped beside eight busy processes stalled for 290-579 ms with answers 19-75
-    ms late). Answers within a few ms: the CPU was free, and the stalled thread was blocked or
-    waiting. It is asked rather than woken by a timer of its own, which macOS fires tens of
-    milliseconds late under the clamp with the CPU free, and it is a process of its own so that a
-    wait for the CPU cannot hold the heartbeat's GIL."""
+    which has the priority the test process has, and ``answers`` holds how long after each question
+    it ran (``perf_counter_ns``, ms). With the CPU free it runs within a few milliseconds, clamped
+    too (at most 3.5 in 2,400 answers here). Tens of milliseconds say that threads of its priority
+    competed for the CPU, and they explain a far longer stall: it needs the CPU once a question,
+    the UI thread over and over (a memory session clamped beside eight busy processes stalled for
+    290-579 ms with answers 19-75 ms late). Answers within a few ms: the CPU was free, and the
+    stalled thread was blocked or waiting. It is asked rather than woken by a timer of its own,
+    which macOS fires tens of milliseconds late under the clamp with the CPU free, and it is a
+    process of its own so that a wait for the CPU cannot hold the heartbeat's GIL."""
 
     def __init__(self) -> None:
         self._process: subprocess.Popen[str] | None = None
