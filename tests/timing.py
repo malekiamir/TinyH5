@@ -29,6 +29,7 @@ child) makes its thread real-time (:func:`realtime_thread`).
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import gc
 import importlib
@@ -479,16 +480,33 @@ class Heartbeat:
     run 30 read so. This process shares no GIL with it: late too, the runner stood still; on
     time, only the process under test did. Its wake-ups compare with this process's because
     ``perf_counter_ns`` reads one system-wide clock on each OS. On macOS its thread is
-    real-time too (:func:`realtime_thread`): the runner's QoS clamp covers it as well."""
+    real-time too (:func:`realtime_thread`): the runner's QoS clamp covers it as well.
+
+    On time was the reading of R3's 387.5 ms in CI run 33: a thread had held the GIL for most of
+    it with little CPU, blocked in a call or kept off the CPU, which a real-time thread is not.
+    So at each wake-up the heartbeat also asks an ordinary process, a third one (:data:`_ANSWER`),
+    which has the priority the test process has, and ``answers`` holds how long after each question
+    it ran (``perf_counter_ns``, ms). With the CPU free it runs within a few milliseconds, clamped
+    too (at most 3.5 in 2,400 answers here). Tens of milliseconds say that threads of its priority
+    competed for the CPU, and they explain a far longer stall: it needs the CPU once a question,
+    the UI thread over and over (a memory session clamped beside eight busy processes stalled for
+    290-579 ms with answers 19-75 ms late). Answers within a few ms: the CPU was free, and the
+    stalled thread was blocked or waiting. It is asked rather than woken by a timer of its own,
+    which macOS fires tens of milliseconds late under the clamp with the CPU free, and it is a
+    process of its own so that a wait for the CPU cannot hold the heartbeat's GIL."""
 
     def __init__(self) -> None:
         self._process: subprocess.Popen[str] | None = None
         self.wakes: list[tuple[int, float]] = []
+        self.answers: list[tuple[int, float]] = []
         self.realtime = False
+        self.ordinary_pid = 0
 
     def start(self) -> None:
-        """Start the process and return once it beats: its start-up is not in the window."""
+        """Start the processes and return once one beats and the other answers: their start-up
+        is not in the window."""
         self.wakes = []
+        self.answers = []
         self._process = subprocess.Popen(
             [sys.executable, "-c", "from tests.timing import _beat; _beat()"],
             cwd=Path(__file__).resolve().parents[1],
@@ -503,9 +521,10 @@ class Heartbeat:
             self._process.communicate()
             raise RuntimeError(f"the heartbeat process did not start: {ready}")
         self.realtime = ready[1] == "True"
+        self.ordinary_pid = int(ready[2])
 
     def stop(self) -> None:
-        """End the process (its standard input closes) and take its wake-ups."""
+        """End the processes (standard input closes) and take the wake-ups and the answers."""
         process, self._process = self._process, None
         if process is None:
             return
@@ -515,13 +534,42 @@ class Heartbeat:
             process.kill()
             process.communicate()
             raise
-        self.wakes = [(int(t), float(ms)) for t, ms in json.loads(out)]
+        beats = json.loads(out)
+        self.wakes = [(int(t), float(ms)) for t, ms in beats["wakes"]]
+        self.answers = [(int(t), float(ms)) for t, ms in beats["answers"]]
+
+
+#: The ordinary process a :class:`Heartbeat` asks: it notes when it ran for each byte it is sent,
+#: until its standard input closes, then prints those times as JSON. One byte a question: some
+#: thousands fit in a pipe, so a process that gets no CPU does not make the heartbeat wait.
+_ANSWER: Final = """
+import gc, json, os, sys, time
+gc.disable()
+ran = []
+sys.stdout.write(f"{os.getpid()}\\n")
+sys.stdout.flush()
+while asked := os.read(0, 4096):
+    ran += [time.perf_counter_ns()] * len(asked)
+sys.stdout.write(json.dumps(ran))
+"""
 
 
 def _beat() -> None:
-    """The :class:`Heartbeat`'s process: beat on a thread until standard input closes (also
-    when the parent dies), then print the wake-ups as JSON."""
+    """The :class:`Heartbeat`'s process: beat on a thread, asking the ordinary process at each
+    wake-up, until standard input closes (also when the parent dies), then print the wake-ups
+    and the answers as JSON."""
     gc.disable()
+    ordinary = subprocess.Popen(
+        [sys.executable, "-I", "-S", "-c", _ANSWER],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        bufsize=0,
+    )
+    assert ordinary.stdin is not None
+    assert ordinary.stdout is not None
+    questions = ordinary.stdin.fileno()
+    pid = int(ordinary.stdout.readline())
+    asked: list[int] = []
     stop = threading.Event()
     beating = threading.Event()
     realtime = False
@@ -536,17 +584,28 @@ def _beat() -> None:
         while not stop.wait(max(0, due - time.perf_counter_ns()) / 1e9):
             now = time.perf_counter_ns()
             wakes.append((now, round((now - due) / 1e6, 3)))
+            asked.append(time.perf_counter_ns())
+            with contextlib.suppress(OSError):  # it has died: no answers from here on
+                os.write(questions, b".")
             due = time.perf_counter_ns() + period
 
     thread = threading.Thread(target=run, name="test-heartbeat", daemon=True)
     thread.start()
     beating.wait()
-    sys.stdout.write(f"ready {realtime}\n")
+    sys.stdout.write(f"ready {realtime} {pid}\n")
     sys.stdout.flush()
     sys.stdin.read()
     stop.set()
     thread.join()
-    sys.stdout.write(json.dumps(wakes))
+    try:
+        out, _ = ordinary.communicate(timeout=BEAT_STOP_S / 2)
+    except subprocess.TimeoutExpired:
+        ordinary.kill()
+        ordinary.communicate()
+        raise
+    ran = json.loads(out or b"[]")
+    answers = [(t, round((r - t) / 1e6, 3)) for t, r in zip(asked, ran, strict=False)]
+    sys.stdout.write(json.dumps({"wakes": wakes, "answers": answers}))
     sys.stdout.flush()
 
 
@@ -556,6 +615,18 @@ def beaten(wakes: Sequence[tuple[int, float]], stall: Stall) -> str:
     if late is None:
         return "; heartbeat process: no wake-up"
     return f"; heartbeat process late max {late:.1f} ms"
+
+
+def answered(answers: Sequence[tuple[int, float]], stall: Stall) -> str:
+    """How long the :class:`Heartbeat`'s ordinary process took at most to answer a question that
+    was open at some time during ``stall``, for its line."""
+    start = stall.at_ns - int(stall.duration_ms * 1e6)
+    late = max(
+        (ms for t, ms in answers if t <= stall.at_ns and t + ms * 1e6 >= start), default=None
+    )
+    if late is None:
+        return "; ordinary process: no answer"
+    return f"; ordinary process late max {late:.1f} ms"
 
 
 def _ui_stack(ident: int) -> str:

@@ -52,12 +52,17 @@ cut, if anything, so nothing is left as a silent gap.
   thread's CPU time (not its stack, which the sampler reads there no more after the session
   crashed once in CI run 27). Its failure message names the longest stall. CI's Windows
   session missed its gap limit twice with almost no UI work in the stall (CI runs 24 and 26:
-  682.1 ms in the CSV export, 624.9 ms in the plot's scan of `/table`).
+  682.1 ms in the CSV export, 624.9 ms in the plot's scan of `/table`). They also give the
+  readings of the two processes below: CI's macOS session stalled for 301.0 ms with the sampler
+  on time and 2 ms of UI CPU (CI run 34).
 - A failed macOS CI job uploads the crash reports macOS wrote during it, so a test process
   that crashes leaves its native stack (CI run 27's bus error left only its Python one).
 - The responsiveness tests' stall lines say how late a second process woke, which tells a runner
   that paused everything from a UI thread that waited while it held the GIL: macOS stalls of
   296.0 and 366.3 ms in R7 and 228.8 ms in R3 (CI runs 27, 29 and 30) read the same either way.
+  They also say how long a third process, of the tests' own priority, waited for the CPU: in CI
+  run 33 the second one was on time through a 387.5 ms stall, which a thread that got no CPU
+  and one blocked while holding the GIL both explain.
 
 ### Milestone 6: Ship
 

@@ -3177,6 +3177,34 @@ CI runs 31 and 32 (that change and its merge) had no timing miss on the three sy
 second process has not yet read a long pause. Run 32's memory sessions had largest gaps of
 105.1 ms on macOS, 53.4 ms on Windows and 82.1-108.8 ms on Linux.
 
+CI run 33 had one, on macOS: R3 missed again (p99\* 327.6 ms) with a 387.5 ms stall, the I/O
+thread idle, the sampler up to 242.5 ms late and 18 ms of UI CPU in 407. The second process was
+at most 0.3 ms late. So the runner did not stand still: a thread of the test's process held the
+GIL for some 240 ms and hardly ran. That leaves two causes the reading does not separate, as the
+second process beats on a real-time thread: the holder was blocked in a call, or it got no CPU,
+as the runner clamps its jobs to `utility`. The second process now also asks a third one, of the
+tests' own priority, every 10 ms, and stall lines give its longest wait for the CPU ("ordinary
+process late max").
+
+How to read it was measured on the memory session (below), which runs both processes too. On a
+quiet Mac no answer in 4,160 took over 0.7 ms (largest gap 48.1 ms), and with the two processes
+alone, clamped to `utility`, none in 2,400 took over 3.5 ms. Clamped beside eight busy
+processes the session stalled for 290.5-578.7 ms (its six longest), with 46-80 ms of UI CPU in
+each, the real-time process on time, and answers at most 18.6-74.7 ms late. So a wait of tens of
+milliseconds already means that threads of the tests' priority competed for the CPU, and explains
+a stall many times as long: the third process needs the CPU once per answer, the UI thread over
+and over. Only answers within a few milliseconds say that the CPU was free and the thread was
+blocked or waiting.
+
+CI run 34 (PR #7's merge) passed every test leg but the experimental Intel one, and its macOS
+memory session missed its gap limit: one 301.0 ms stall in the 500 jumps, the I/O thread idle and
+2 ms of UI CPU in 304, like R3's, but with the sampler on time (0.2 ms late). The sampler needs
+the GIL, so here nothing held it: the UI thread waited, or got no CPU, as in runs 17 and 21. The
+memory session did not run the two processes; it does now, and its stall lines and summary give
+their readings too. (Its memory peaks are read per process and do not count them; the Linux job's
+768 MiB cap does, 16 and 20 MB here.) CI run 35 (the third process) had no long stall in a
+responsiveness test, so that process has not read one yet.
+
 ## Full datasets are not listed (after CI run 32)
 
 R10's Linux miss in run 29 was not a one-off. In its nine Linux results of runs 26-32 p99\* was
@@ -3202,8 +3230,11 @@ check of its own: HDF5 then leaves the size unset, and every chunk seems written
 
 One clamped run without the listing failed on another limit, a later tile job of 76.4 ms against
 75. At full speed two runs each do not tell the two apart (gaps 26.4 and 68.9 ms against 59.6 and
-66.2). What remains is the UI thread's own work and the 256 block reads of the first tile. Linux
-was not measured locally.
+66.2). What remains is the UI thread's own work and the 256 block reads of the first tile. On CI's
+Linux runner, in runs 33, 34 and 35, R10 had p99\* 8.9, 32.9 and 48.6 ms (36.6-106.6 before),
+largest gaps of 37.1, 63.9 and 88.5 ms (81.5-161.5) and first tile jobs of 64, 85 and 115 ms
+(80-209, over 232 in the miss): better, but the runs vary as much as before, and the last is
+within the old range. On Windows p99\* was 4.0-21.7 ms, on macOS 12.6-18.4.
 
 ## Left open
 

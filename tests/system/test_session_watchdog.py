@@ -46,6 +46,13 @@ class FakeSampler:
     realtime: bool = True
 
 
+@dataclass
+class FakeBeat:
+    wakes: list[tuple[int, float]] = field(default_factory=list)
+    answers: list[tuple[int, float]] = field(default_factory=list)
+    realtime: bool = True
+
+
 #: Twelve tasks, as a stall under ``diagnostics`` lists them: the collector's passes and the
 #: I/O thread's share, eight I/O jobs, then the UI thread's parts.
 TASKS = (
@@ -66,26 +73,39 @@ def test_every_stall_carries_what_the_sampler_saw() -> None:
         cpu=[(895 * MS, 10 * MS), (1_002 * MS, 50 * MS)],
         read_stacks=True,
     )
+    beat = FakeBeat(
+        wakes=[(940 * MS, 0.2), (1_004 * MS, 0.3)],
+        answers=[(940 * MS, 58.0), (1_004 * MS, 0.1)],
+    )
 
     def step_of(at_ns: int) -> str:
         return "jumps" if at_ns < 1_500 * MS else "plot 3 columns full-range"
 
-    w = watchdog_result(FakeReport([short, long]), 7, step_of, sampler)
+    w = watchdog_result(FakeReport([short, long]), 7, step_of, sampler, beat)
 
     seen_long = (
         "sampler late max 3.5 ms; UI thread CPU 40 ms of 107; "
-        "UI at +60 ms: view.py:399 paintEvent < qt_compat.py:160 exec"
+        "UI at +60 ms: view.py:399 paintEvent < qt_compat.py:160 exec; "
+        "heartbeat process late max 0.3 ms; ordinary process late max 58.0 ms"
     )
+    seen_short = "sampler: no wake-up; heartbeat process: no wake-up; ordinary process: no answer"
     assert w["stalls"] == [
-        [50.0, ["plot scan /table"], "sampler: no wake-up"],
+        [50.0, ["plot scan /table"], seen_short],
         [100.0, list(TASKS), seen_long],
     ]
     assert w["stalls_longest"] == [
         [100.0, "jumps", list(TASKS), seen_long],
-        [50.0, "plot 3 columns full-range", ["plot scan /table"], "sampler: no wake-up"],
+        [50.0, "plot 3 columns full-range", ["plot scan /table"], seen_short],
     ]
     assert w["max_gap_by_step"] == {"jumps": 100.0, "plot 3 columns full-range": 50.0}
     assert w["sampler"] == {"wakes": 2, "late_max_ms": 3.5, "stacks": True, "realtime": True}
+    assert w["heartbeat"] == {
+        "wakes": 2,
+        "late_max_ms": 0.3,
+        "realtime": True,
+        "answers": 2,
+        "ordinary_late_max_ms": 58.0,
+    }
     assert (w["stall_count"], w["ticks"], w["max_gap_ms"], w["p99_corrected_ms"]) == (
         7,
         4_800,
@@ -96,8 +116,22 @@ def test_every_stall_carries_what_the_sampler_saw() -> None:
 
 def test_a_window_without_wake_ups_says_so() -> None:
     stall = FakeStall(at_ns=1_000 * MS, duration_ms=60.0, tasks=())
-    w = watchdog_result(FakeReport([stall]), 1, lambda _at: "jumps", FakeSampler(realtime=False))
-    assert w["stalls_longest"] == [[60.0, "jumps", [], "sampler: no wake-up"]]
+    w = watchdog_result(
+        FakeReport([stall]),
+        1,
+        lambda _at: "jumps",
+        FakeSampler(realtime=False),
+        FakeBeat(realtime=False),
+    )
+    seen = "sampler: no wake-up; heartbeat process: no wake-up; ordinary process: no answer"
+    assert w["stalls_longest"] == [[60.0, "jumps", [], seen]]
+    assert w["heartbeat"] == {
+        "wakes": 0,
+        "late_max_ms": None,
+        "realtime": False,
+        "answers": 0,
+        "ordinary_late_max_ms": None,
+    }
     assert w["sampler"] == {"wakes": 0, "late_max_ms": None, "stacks": False, "realtime": False}
 
 
