@@ -3205,6 +3205,56 @@ their readings too. (Its memory peaks are read per process and do not count them
 768 MiB cap does, 16 and 20 MB here.) CI run 35 (the third process) had no long stall in a
 responsiveness test, so that process has not read one yet.
 
+CI run 37 (the third process in the memory session too) passed every required job. Its Linux
+memory session missed twice, by gaps of 439.6 and 288.3 ms in the CSV export with the CPU and the
+GIL free; run again on the same code it had 81.5 and 119.1 ms.
+
+CI run 38 (its merge) is the first run in which the third process read long stalls, and it told
+two causes apart. On macOS it waited 159.1 ms for the CPU in the memory session's one long stall
+(352.6 ms in the jumps, 58 ms of UI CPU in 364), 236.2 ms in G1's (241.0 ms, p99\* 186.0, 1 ms of
+UI CPU in 256) and 28.0 ms beside the tile job of 140.3 ms that failed R10 (limit 75), while the
+real-time process was at most 0.6 ms late: the runner did not give the tests the CPU. (It may have
+run something else or stopped a virtual CPU; the reading is the same.) On Windows the memory
+session stalled for 274.9 and 233.0 ms in the CSV export with answers within 0.1 ms and 62 ms of
+UI CPU in 280 and 16 in 245: the UI thread was blocked. That is the next section. The Windows
+runner was 1.4 times slower than run 34's before the session began (test collection), and its
+session 1.5 times.
+
+Since then a test marked `measured` whose window misses a limit while the third process waits at
+least 15 ms for the CPU is measured once more, from its fixtures up, against the same limits. The
+second reading counts. A miss with the CPU free, any other failure and strict mode
+(`TINYH5_STRICT_TIMING=1`) are never measured again, and every repeat is listed at the end of the
+run with its first reading. It covers the watchdog's limits, R10's job limits and the memory
+session; the scenarios' other limits, such as the time to a filled viewport, still fail at once.
+
+## Settings are written off the UI thread (after CI run 38)
+
+CI's Windows memory session missed its gap limit in runs 24 (682.1 ms), 26 (624.9 ms) and 38
+(274.9 ms, and 233.0 ms beside it), each time in the CSV export or the first plot step. Those two
+of its twelve steps are the ones that change a setting: the tab shown, and on starting an export
+its format, options and folder. `QSettings` writes its file on the thread that changed it, at the
+next event-loop pass, and flushes it to the disk before it renames it into place. The export
+step's two writes come 0.02 and 0.12 s in, among the plot jobs that the stall lines name
+(0.02-0.48 s); the harness's own read of the exported file comes at the end, about 10 s later
+here.
+
+| Settings write on the UI thread, 136-277 writes a run | run 1 | run 2 |
+| --- | --- | --- |
+| Slowest, disk idle | 4.5 ms | 4.4 ms |
+| Slowest, another process writing 1 GB files | 78.8 ms | 41.9 ms |
+
+The medians do not differ (1.7-2.3 ms), and another thread kept running, as in CI's stalls. This
+is the likely cause on Windows and not yet a proven one: no CI run has gone without these writes
+until now. Run 37's Linux stalls fit it too. macOS's do not: the jumps change no setting.
+
+The settings now live in memory and a thread of their own writes changes (`settings_store`), all
+of a burst at once. `QSettings.sync()` would not do there: PySide keeps the GIL while it waits, so
+it stops every thread from any thread. The writer lets Qt deliver the event that `setValue` posts,
+which writes with the GIL released. The open controller also called `sync()` on the UI thread 250
+ms after a file was opened; it now waits for the disk only when the window closes. The test holds
+the settings' lock file from another process for a second: with either form of the defect put back
+the UI thread or every thread stands still for 1.5 s, and without it for at most its 50 ms limit.
+
 ## Full datasets are not listed (after CI run 32)
 
 R10's Linux miss in run 29 was not a one-off. In its nine Linux results of runs 26-32 p99\* was
@@ -3234,7 +3284,8 @@ One clamped run without the listing failed on another limit, a later tile job of
 Linux runner, in runs 33, 34 and 35, R10 had p99\* 8.9, 32.9 and 48.6 ms (36.6-106.6 before),
 largest gaps of 37.1, 63.9 and 88.5 ms (81.5-161.5) and first tile jobs of 64, 85 and 115 ms
 (80-209, over 232 in the miss): better, but the runs vary as much as before, and the last is
-within the old range. On Windows p99\* was 4.0-21.7 ms, on macOS 12.6-18.4.
+within the old range. In runs 37 and 38 p99\* was 4.7 and 10.4 ms there. On Windows it was 4.0-21.7
+ms in runs 33-38, on macOS 12.6-23.0, but for run 38's starved 62.6.
 
 ## Left open
 

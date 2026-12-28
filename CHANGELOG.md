@@ -31,6 +31,11 @@ cut, if anything, so nothing is left as a silent gap.
   looked up instead, and only a dataset with unwritten ones is listed. For 400,000 chunks the
   listing called back into Python 65,536 times and was then thrown away, which held the UI
   thread up (CI's Linux runner: R10 p99* 36.6-106.6 ms in CI runs 26-32, limit 100).
+- Saving a setting no longer holds the window up while the disk is busy: a thread of its own
+  writes the settings file. Until now the UI thread wrote it, flushed to the disk, whenever a
+  setting changed (the tab shown, an export's options), and again 250 ms after a file was opened.
+  Beside a large export that is the likely cause of the freezes of 233.0-682.1 ms in CI's Windows
+  memory session (CI runs 24, 26 and 38).
 - Task progress in the status bar comes at most every 250 ms on Windows too: the throttle used
   `time.monotonic`, which steps by 15.6 ms there under Python 3.12, so an update could come one
   step early (234 ms apart; CI run 18).
@@ -63,6 +68,10 @@ cut, if anything, so nothing is left as a silent gap.
   They also say how long a third process, of the tests' own priority, waited for the CPU: in CI
   run 33 the second one was on time through a 387.5 ms stall, which a thread that got no CPU
   and one blocked while holding the GIL both explain.
+- A timing test that misses a limit while the runner gives the tests no CPU is measured once more
+  against the same limits: the third process waited 15 ms or more for the CPU during the miss
+  (28.0-236.2 ms in CI run 38's three macOS misses, at most 3.5 ms with the CPU free). The second
+  reading counts, every repeat is reported, and any other miss fails at once.
 
 ### Milestone 6: Ship
 
