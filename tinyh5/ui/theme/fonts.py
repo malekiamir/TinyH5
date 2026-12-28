@@ -127,8 +127,8 @@ def warm_fallback_fonts(*fonts: QFont) -> float:
 
     On Windows Qt's list for a script is every installed font that supports it, and Qt opens
     them in turn until one has the character. Until CI run 40 the sample had symbols after
-    Hangul only, so the first "★" after a Latin letter searched again: the likely cause of a
-    cells paint of 119.7 ms in that run's Windows memory session."""
+    Hangul only, which left two fonts to open there (CI run 41): a possible cause of a cells
+    paint of 119.7 ms in run 40's Windows memory session."""
     t0 = time.perf_counter()
     image = QImage(256, 32, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(0)

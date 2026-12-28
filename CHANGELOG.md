@@ -30,8 +30,9 @@ cut, if anything, so nothing is left as a silent gap.
 - Symbols such as `★` and `✓` after Latin or Chinese text no longer search for a font in the
   first paint that shows them: that search too now happens while the main window is built. Qt
   looks for fallback fonts per script, on Windows through every installed font for Latin text,
-  and the start-up sample had symbols after Korean text only. It is the likely cause of a freeze
-  of 151.1 ms in CI's Windows memory session (CI run 40, limit 250).
+  and the start-up sample had symbols after Korean text only. It is a possible cause of a freeze
+  of 151.1 ms in CI's Windows memory session (CI run 40, limit 250): two fonts were left to
+  search there (CI run 41).
 - Opening a large dataset whose chunks are all written no longer lists them first: 16 chunks are
   looked up instead, and only a dataset with unwritten ones is listed. For 400,000 chunks the
   listing called back into Python 65,536 times and was then thrown away, which held the UI

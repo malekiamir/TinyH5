@@ -3282,10 +3282,19 @@ three runs each, drawing after the warm-up:
 | Five notes, every installed font listed for Latin text as on Windows, old sample | 9 | 6.3-12.0 ms |
 | The same, new sample | 0 | 1.2 ms |
 
-The warm-up takes 57.1-60.1 ms (57.6-94.8 with the old sample, so no slower here). The third and fourth rows set the list through
-`setApplicationFallbackFontFamilies` and draw in Courier New. They imitate Windows and do not
-measure it: the test counts the lookups with both samples on every platform and records them, so
-CI's Windows tests give the real numbers.
+The warm-up takes 57.1-60.1 ms (57.6-94.8 with the old sample, so no slower here). The third and
+fourth rows set the list through `setApplicationFallbackFontFamilies` and draw in Courier New:
+they imitate Windows and do not measure it.
+
+The test counts the lookups with both samples on every platform. On CI's Windows runner (CI run
+41, Cascadia Mono, 56 families) the old sample left 2 families to look up, SimSun-ExtB and
+SimSun-ExtG, and the new one none. Drawing the test's symbols took 8.3 and 4.2 ms, the warm-up
+16.7 and 18.8 ms. So the gap is there, but it is far smaller than the imitation suggests: the old
+warm-up had made 77 lookups already. Whether opening two more fonts took most of 119.7 ms is not
+known. The test runs late in its job, when Windows may have read those files before, and the
+memory session starts in a fresh one. Every saved Windows session with the old sample has a cells
+paint of 23.6 ms or more in the jumps (runs 34, 38 and 40); if later runs have none, this was the
+cause.
 
 ## Full datasets are not listed (after CI run 32)
 

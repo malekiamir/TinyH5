@@ -4402,9 +4402,10 @@ def test_the_fallback_warm_up_leaves_no_font_to_look_up(
     """CI run 40: the Windows memory session stalled for 151.1 ms, most of it one paint of
     big_table's notes. Qt lists the fallback fonts per script (on Windows every installed font
     for Latin text) and gives a symbol the script of the text before it, so the old sample,
-    with symbols after Hangul only, left the first "★" after a Latin letter to search. Counted,
+    with symbols after Hangul only, left fonts to search in the first paint of others. Counted,
     not timed: after the warm-up no symbol in any script of the notes makes Qt look up another
-    font. The old sample's counts are recorded beside it (5 on macOS, after Han)."""
+    font. The old sample's counts are recorded beside it (CI run 41: 5 on macOS, 2 on Windows).
+    """
     from tests.ui import plotdriver
 
     seen: dict[str, dict[str, Any]] = {}
