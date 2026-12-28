@@ -1,7 +1,9 @@
 """Typed settings over one INI file (UI thread).
 
 TinyH5 never uses ``QSettings()`` (the native store cannot be redirected on macOS [S13]): the
-one ``QSettings(path, IniFormat)`` lives at ``AppPaths.settings_file``. INI loses types across
+one INI file lives at ``AppPaths.settings_file``, read and written through
+``QSettings(path, IniFormat)`` by :mod:`tinyh5.services.settings_store`, which keeps the values
+in memory and writes changes on a thread of its own. INI loses types across
 processes (``7`` comes back as ``'7'``, ``True`` as ``'true'``, a one-item list as a string and
 an empty list as ``None``) [S14], so every read passes ``type=`` and is validated; a value of
 the wrong type or out of range reads as the default, never raises.
@@ -56,7 +58,6 @@ import logging
 import operator
 import os
 import re
-import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Final, Literal, SupportsIndex, get_args
@@ -78,6 +79,7 @@ from tinyh5.services.preferences import (
     validate_prefetch_screens,
 )
 from tinyh5.services.recent import MAX_RECENT
+from tinyh5.services.settings_store import SettingsStore
 
 __all__ = [
     "BELOW_SIZE_MAX",
@@ -391,22 +393,12 @@ def _widths(values: object, count: int | None) -> list[int] | None:
 
 
 class Settings:
-    """Typed, validating accessors over ``QSettings(str(path), IniFormat)`` (UI thread)."""
+    """Typed, validating accessors over one INI file (UI thread; :mod:`settings_store` writes
+    it)."""
 
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
-        self._qs = QSettings(str(self._path), QSettings.Format.IniFormat)
-        self._initial_status = self._qs.status()
-        if self._initial_status == QSettings.Status.FormatError:
-            # Qt parses what it can of a damaged file, and keys from a broken section can land
-            # under another name; start from defaults instead (a copy of the file is kept).
-            log.warning("settings file %s is damaged; using defaults", self._path)
-            backup = self._path.with_name(self._path.name + ".corrupt")
-            try:
-                shutil.copyfile(self._path, backup)
-            except OSError as exc:
-                log.warning("could not keep a copy of the damaged settings file: %s", exc)
-            self._qs.clear()
+        self._store = SettingsStore(self._path)
 
     @property
     def path(self) -> Path:
@@ -415,23 +407,13 @@ class Settings:
 
     def status_ok(self) -> bool:
         """False when the file was damaged when read (defaults used) or cannot be written."""
-        return (
-            self._initial_status == QSettings.Status.NoError
-            and self._qs.status() != QSettings.Status.AccessError
-        )
+        return self._store.status() == QSettings.Status.NoError
 
     # -- reading helpers -------------------------------------------------------------------
 
     def _read(self, key: str, kind: type) -> object:
-        """``value(key, type=kind)``; None when the key is missing or Qt cannot convert it."""
-        if not self._qs.contains(key):
-            return None
-        try:
-            return self._qs.value(key, None, type=kind)
-        except Exception:
-            # Qt raises TypeError/ValueError when a stored value cannot become ``kind``.
-            log.warning("settings key %s holds a value of the wrong type", key, exc_info=True)
-            return None
+        """The value as ``kind``; None when the key is missing or Qt cannot convert it."""
+        return self._store.value(key, kind)
 
     def _bytes(self, key: str) -> QByteArray | None:
         value = self._read(key, QByteArray)
@@ -466,7 +448,7 @@ class Settings:
         return self._bytes(_K_GEOMETRY)
 
     def set_geometry(self, v: QByteArray) -> None:
-        self._qs.setValue(_K_GEOMETRY, QByteArray(v))
+        self._store.set_value(_K_GEOMETRY, QByteArray(v))
 
     def window_state(self) -> QByteArray | None:
         """``QMainWindow.saveState()`` bytes, ignored unless written with this
@@ -476,22 +458,22 @@ class Settings:
         return self._bytes(_K_STATE)
 
     def set_window_state(self, v: QByteArray) -> None:
-        self._qs.setValue(_K_STATE, QByteArray(v))
-        self._qs.setValue(_K_STATE_VERSION, SETTINGS_VERSION)
+        self._store.set_value(_K_STATE, QByteArray(v))
+        self._store.set_value(_K_STATE_VERSION, SETTINGS_VERSION)
 
     def splitter(self, name: str) -> QByteArray | None:
         """``QSplitter.saveState()`` bytes of the splitter ``name`` (letters, digits, ``_``)."""
         return self._bytes(_splitter_key(name))
 
     def set_splitter(self, name: str, v: QByteArray) -> None:
-        self._qs.setValue(_splitter_key(name), QByteArray(v))
+        self._store.set_value(_splitter_key(name), QByteArray(v))
 
     def panel_visible(self, name: Literal["sidebar", "inspector"]) -> bool:
         """Whether the tree (``sidebar``) or inspector pane is shown; True by default."""
         return self._bool(_panel_key(name), True)
 
     def set_panel_visible(self, name: Literal["sidebar", "inspector"], v: bool) -> None:
-        self._qs.setValue(_panel_key(name), bool(v))
+        self._store.set_value(_panel_key(name), bool(v))
 
     def last_widths(self) -> tuple[int, int]:
         """Last non-zero widths of the tree and inspector panes; (280, 320) by default."""
@@ -502,7 +484,7 @@ class Settings:
 
     def set_last_widths(self, v: tuple[int, int]) -> None:
         tree, inspector = v
-        self._qs.setValue(_K_LAST_WIDTHS, [int(tree), int(inspector)])
+        self._store.set_value(_K_LAST_WIDTHS, [int(tree), int(inspector)])
 
     # -- content ---------------------------------------------------------------------------
 
@@ -514,7 +496,7 @@ class Settings:
         return [v for v in values if isinstance(v, str) and v and "\0" not in v][:MAX_RECENT]
 
     def set_recent(self, paths: Sequence[str]) -> None:
-        self._qs.setValue(_K_RECENT, [str(p) for p in paths][:MAX_RECENT])
+        self._store.set_value(_K_RECENT, [str(p) for p in paths][:MAX_RECENT])
 
     def theme(self) -> Preference:
         """The theme preference; ``"system"`` by default or when the stored value is unknown."""
@@ -528,7 +510,7 @@ class Settings:
     def set_theme(self, v: Preference) -> None:
         if v not in _PREFERENCES:
             raise ValueError(f"unknown theme preference {v!r}")
-        self._qs.setValue(_K_THEME, v)
+        self._store.set_value(_K_THEME, v)
 
     def tree_column_widths(self) -> list[int]:
         """Tree column widths in pixels; empty (the view's defaults) when unset or damaged."""
@@ -538,7 +520,7 @@ class Settings:
         return _widths(values, None) or []
 
     def set_tree_column_widths(self, v: Sequence[int]) -> None:
-        self._qs.setValue(_K_COLUMNS, [int(w) for w in v][:_MAX_COLUMNS])
+        self._store.set_value(_K_COLUMNS, [int(w) for w in v][:_MAX_COLUMNS])
 
     # -- grid and center (Milestone 3) -----------------------------------------------------
 
@@ -552,7 +534,7 @@ class Settings:
         return DEFAULT_FLOAT_FORMAT
 
     def set_float_format(self, v: FloatFormat) -> None:
-        self._qs.setValue(_K_FLOAT_FORMAT, _choice(v, _FLOAT_FORMATS, "float format"))
+        self._store.set_value(_K_FLOAT_FORMAT, _choice(v, _FLOAT_FORMATS, "float format"))
 
     def float_decimals(self) -> int:
         """Decimals of the fixed and scientific float formats, 0..17; 6 by default."""
@@ -562,7 +544,7 @@ class Settings:
         return n
 
     def set_float_decimals(self, v: int) -> None:
-        self._qs.setValue(_K_FLOAT_DECIMALS, _decimals(v))
+        self._store.set_value(_K_FLOAT_DECIMALS, _decimals(v))
 
     def int_format(self) -> IntFormat:
         """How the grid shows integers: ``plain`` (default), ``grouped`` or ``hex``."""
@@ -574,7 +556,7 @@ class Settings:
         return DEFAULT_INT_FORMAT
 
     def set_int_format(self, v: IntFormat) -> None:
-        self._qs.setValue(_K_INT_FORMAT, _choice(v, _INT_FORMATS, "integer format"))
+        self._store.set_value(_K_INT_FORMAT, _choice(v, _INT_FORMATS, "integer format"))
 
     def thousands_separator(self) -> ThousandsSeparator:
         """The name of the separator of grouped integers; ``comma`` by default."""
@@ -590,7 +572,7 @@ class Settings:
         return DEFAULT_THOUSANDS_SEPARATOR
 
     def set_thousands_separator(self, v: ThousandsSeparator) -> None:
-        self._qs.setValue(_K_SEPARATOR, _choice(v, _SEPARATORS, "thousands separator"))
+        self._store.set_value(_K_SEPARATOR, _choice(v, _SEPARATORS, "thousands separator"))
 
     def number_format(self) -> NumberFormat:
         """The grid's number formats as one ``cells.NumberFormat`` (each key validated on its
@@ -614,17 +596,17 @@ class Settings:
         separator = _SEPARATOR_NAMES.get(str(v.separator))
         if separator is None:
             raise ValueError(f"unknown thousands separator {v.separator!r}")
-        self._qs.setValue(_K_FLOAT_FORMAT, float_mode)
-        self._qs.setValue(_K_FLOAT_DECIMALS, decimals)
-        self._qs.setValue(_K_INT_FORMAT, int_mode)
-        self._qs.setValue(_K_SEPARATOR, separator)
+        self._store.set_value(_K_FLOAT_FORMAT, float_mode)
+        self._store.set_value(_K_FLOAT_DECIMALS, decimals)
+        self._store.set_value(_K_INT_FORMAT, int_mode)
+        self._store.set_value(_K_SEPARATOR, separator)
 
     def pin_index(self) -> bool:
         """Whether the grid's index column stays pinned at the left; True by default."""
         return self._bool(_K_PIN_INDEX, DEFAULT_PIN_INDEX)
 
     def set_pin_index(self, v: bool) -> None:
-        self._qs.setValue(_K_PIN_INDEX, bool(v))
+        self._store.set_value(_K_PIN_INDEX, bool(v))
 
     def dataset_tab(self) -> DatasetTab:
         """The center tab shown when a dataset is selected: ``data`` (default), ``plot``,
@@ -640,7 +622,7 @@ class Settings:
         return DEFAULT_DATASET_TAB
 
     def set_dataset_tab(self, v: DatasetTab) -> None:
-        self._qs.setValue(_K_DATASET_TAB, _choice(v, _DATASET_TABS, "dataset tab"))
+        self._store.set_value(_K_DATASET_TAB, _choice(v, _DATASET_TABS, "dataset tab"))
 
     # -- plot (Milestone 4) ----------------------------------------------------------------
 
@@ -663,7 +645,7 @@ class Settings:
 
     def set_density_threshold(self, v: int) -> None:
         n = _in_range(v, DENSITY_THRESHOLD_MIN, DENSITY_THRESHOLD_MAX, "density threshold")
-        self._qs.setValue(_K_DENSITY_THRESHOLD, n)
+        self._store.set_value(_K_DENSITY_THRESHOLD, n)
 
     def hist_bins(self) -> int:
         """Histogram bins: a stored positive count snapped to the nearest
@@ -680,35 +662,35 @@ class Settings:
         n = _integer(v, "histogram bins")
         if n < 1:
             raise ValueError(f"invalid histogram bins {n:,}: not positive")
-        self._qs.setValue(_K_HIST_BINS, snap_hist_bins(n))
+        self._store.set_value(_K_HIST_BINS, snap_hist_bins(n))
 
     def hist_log_y(self) -> bool:
         """A histogram's Log Y (its count axis); False by default."""
         return self._bool(_K_HIST_LOG_Y, DEFAULT_HIST_LOG_Y)
 
     def set_hist_log_y(self, v: bool) -> None:
-        self._qs.setValue(_K_HIST_LOG_Y, bool(v))
+        self._store.set_value(_K_HIST_LOG_Y, bool(v))
 
     def plot_grid_lines(self) -> bool:
         """Whether plots draw grid lines; True by default."""
         return self._bool(_K_GRID_LINES, DEFAULT_PLOT_GRID_LINES)
 
     def set_plot_grid_lines(self, v: bool) -> None:
-        self._qs.setValue(_K_GRID_LINES, bool(v))
+        self._store.set_value(_K_GRID_LINES, bool(v))
 
     def plot_legend(self) -> bool:
         """Whether plots show their legend; True by default."""
         return self._bool(_K_LEGEND, DEFAULT_PLOT_LEGEND)
 
     def set_plot_legend(self, v: bool) -> None:
-        self._qs.setValue(_K_LEGEND, bool(v))
+        self._store.set_value(_K_LEGEND, bool(v))
 
     def data_below(self) -> bool:
         """View > Show Data Below Plot; False by default."""
         return self._bool(_K_DATA_BELOW, DEFAULT_DATA_BELOW)
 
     def set_data_below(self, v: bool) -> None:
-        self._qs.setValue(_K_DATA_BELOW, bool(v))
+        self._store.set_value(_K_DATA_BELOW, bool(v))
 
     def _existing_dir(self, key: str) -> str:
         """The folder stored under ``key`` when it is an absolute path of an existing folder,
@@ -734,7 +716,7 @@ class Settings:
     def set_export_dir(self, v: str) -> None:
         """Store the export folder: an absolute path, or ``""`` to forget it; ``ValueError``
         for anything else. Whether it exists is checked when it is read."""
-        self._qs.setValue(_K_EXPORT_DIR, _export_dir_text(v))
+        self._store.set_value(_K_EXPORT_DIR, _export_dir_text(v))
 
     def cache_cap_bytes(self) -> int:
         """The plot disk cache's cap in bytes: 0 (no disk cache) .. 64 GiB, 1 GiB by
@@ -743,7 +725,7 @@ class Settings:
 
     def set_cache_cap_bytes(self, v: int) -> None:
         n = _in_range(v, 0, CACHE_CAP_MAX_BYTES, "plot cache cap")
-        self._qs.setValue(_K_CACHE_CAP, n)
+        self._store.set_value(_K_CACHE_CAP, n)
 
     def series_panel(self) -> tuple[int, bool]:
         """The plot's series panel: (width in pixels, 160..640, default 240; collapsed,
@@ -762,8 +744,8 @@ class Settings:
         n = _clamp(
             _integer(width, "series panel width"), SERIES_PANEL_WIDTH_MIN, SERIES_PANEL_WIDTH_MAX
         )
-        self._qs.setValue(_K_PANEL_WIDTH, n)
-        self._qs.setValue(_K_PANEL_COLLAPSED, bool(collapsed))
+        self._store.set_value(_K_PANEL_WIDTH, n)
+        self._store.set_value(_K_PANEL_COLLAPSED, bool(collapsed))
 
     def below_sizes(self) -> tuple[int, int]:
         """Heights of the plot and of the data grid under it (Show Data Below Plot): two
@@ -780,7 +762,7 @@ class Settings:
             _clamp(_integer(plot, "plot height"), 1, BELOW_SIZE_MAX),
             _clamp(_integer(grid, "grid height"), 1, BELOW_SIZE_MAX),
         ]
-        self._qs.setValue(_K_BELOW_SIZES, heights)
+        self._store.set_value(_K_BELOW_SIZES, heights)
 
     # -- image, statistics and export (Milestone 5a) ---------------------------------------
 
@@ -797,7 +779,7 @@ class Settings:
         return DEFAULT_IMAGE_COLORMAP
 
     def set_image_colormap(self, v: ImageColormap) -> None:
-        self._qs.setValue(_K_IMAGE_COLORMAP, _choice(v, _IMAGE_COLORMAPS, "image colormap"))
+        self._store.set_value(_K_IMAGE_COLORMAP, _choice(v, _IMAGE_COLORMAPS, "image colormap"))
 
     def image_contrast(self) -> ImageContrast:
         """The contrast an image opens with: ``auto`` (1st-99th percentile, default) or
@@ -810,14 +792,14 @@ class Settings:
     def set_image_contrast(self, v: ImageContrast) -> None:
         """Store ``auto`` or ``minmax``; ``ValueError`` for anything else (Visible Area and
         Custom are not remembered)."""
-        self._qs.setValue(_K_IMAGE_CONTRAST, _choice(v, _IMAGE_CONTRASTS, "image contrast"))
+        self._store.set_value(_K_IMAGE_CONTRAST, _choice(v, _IMAGE_CONTRASTS, "image contrast"))
 
     def image_colorbar(self) -> bool:
         """Whether the Image tab shows its color bar; True by default."""
         return self._bool(_K_IMAGE_COLORBAR, DEFAULT_IMAGE_COLORBAR)
 
     def set_image_colorbar(self, v: bool) -> None:
-        self._qs.setValue(_K_IMAGE_COLORBAR, bool(v))
+        self._store.set_value(_K_IMAGE_COLORBAR, bool(v))
 
     def image_controls(self) -> tuple[int, bool]:
         """The Image tab's side panel: (width in pixels, 160..640, default 220; collapsed,
@@ -838,15 +820,15 @@ class Settings:
             IMAGE_CONTROLS_WIDTH_MIN,
             IMAGE_CONTROLS_WIDTH_MAX,
         )
-        self._qs.setValue(_K_IMAGE_CONTROLS_WIDTH, n)
-        self._qs.setValue(_K_IMAGE_CONTROLS_COLLAPSED, bool(collapsed))
+        self._store.set_value(_K_IMAGE_CONTROLS_WIDTH, n)
+        self._store.set_value(_K_IMAGE_CONTROLS_COLLAPSED, bool(collapsed))
 
     def stats_pane(self) -> bool:
         """View > Show Column Statistics; False by default."""
         return self._bool(_K_STATS_PANE, DEFAULT_STATS_PANE)
 
     def set_stats_pane(self, v: bool) -> None:
-        self._qs.setValue(_K_STATS_PANE, bool(v))
+        self._store.set_value(_K_STATS_PANE, bool(v))
 
     def stats_sizes(self) -> tuple[int, int]:
         """Heights of the data grid and of the statistics pane under it: two plausible
@@ -863,7 +845,7 @@ class Settings:
             _clamp(_integer(grid, "grid height"), 1, BELOW_SIZE_MAX),
             _clamp(_integer(pane, "statistics pane height"), 1, BELOW_SIZE_MAX),
         ]
-        self._qs.setValue(_K_STATS_SIZES, heights)
+        self._store.set_value(_K_STATS_SIZES, heights)
 
     def data_export_dir(self) -> str:
         """The folder of the last data export (``export/dir``) when it still is an existing
@@ -874,7 +856,7 @@ class Settings:
     def set_data_export_dir(self, v: str) -> None:
         """Store the data export folder: an absolute path, or ``""`` to forget it;
         ``ValueError`` for anything else. Whether it exists is checked when it is read."""
-        self._qs.setValue(_K_DATA_EXPORT_DIR, _export_dir_text(v))
+        self._store.set_value(_K_DATA_EXPORT_DIR, _export_dir_text(v))
 
     def export_format(self) -> ExportFileFormat:
         """The data export's format: ``csv`` (default) or ``npy``; the last one chosen."""
@@ -884,21 +866,21 @@ class Settings:
         return DEFAULT_EXPORT_FORMAT
 
     def set_export_format(self, v: ExportFileFormat) -> None:
-        self._qs.setValue(_K_EXPORT_FORMAT, _choice(v, _EXPORT_FORMATS, "export format"))
+        self._store.set_value(_K_EXPORT_FORMAT, _choice(v, _EXPORT_FORMATS, "export format"))
 
     def export_row_numbers(self) -> bool:
         """Whether a CSV export writes the row-number column; True by default."""
         return self._bool(_K_EXPORT_ROW_NUMBERS, DEFAULT_EXPORT_ROW_NUMBERS)
 
     def set_export_row_numbers(self, v: bool) -> None:
-        self._qs.setValue(_K_EXPORT_ROW_NUMBERS, bool(v))
+        self._store.set_value(_K_EXPORT_ROW_NUMBERS, bool(v))
 
     def export_header(self) -> bool:
         """Whether a CSV export writes the column names as its first line; True by default."""
         return self._bool(_K_EXPORT_HEADER, DEFAULT_EXPORT_HEADER)
 
     def set_export_header(self, v: bool) -> None:
-        self._qs.setValue(_K_EXPORT_HEADER, bool(v))
+        self._store.set_value(_K_EXPORT_HEADER, bool(v))
 
     # -- memory, cache folder, prefetch, search and the dialog (Milestone 5b) ---------------
 
@@ -921,7 +903,7 @@ class Settings:
         n = _integer(v, "memory budget")
         if n != 0:
             n = validate_budget(n, sysmem.memory_ceiling_bytes())
-        self._qs.setValue(_K_BUDGET, n)
+        self._store.set_value(_K_BUDGET, n)
 
     def cache_dir(self) -> str:
         """The plot cache's folder chosen on the Cache page: ``""`` (the default folder,
@@ -945,7 +927,7 @@ class Settings:
             problem = cache_dir_problem(text)
             if problem is not None:
                 raise ValueError(problem)
-        self._qs.setValue(_K_CACHE_DIR, text)
+        self._store.set_value(_K_CACHE_DIR, text)
 
     def prefetch_screens(self) -> int:
         """Screens of rows the grid reads ahead in the scroll direction: 0 (off), 1, 2 or 4
@@ -958,21 +940,21 @@ class Settings:
     def set_prefetch_screens(self, v: int) -> None:
         """Store 0, 1, 2 or 4; ``ValueError`` for anything else."""
         n = _integer(v, "prefetch screens")
-        self._qs.setValue(_K_PREFETCH, validate_prefetch_screens(n))
+        self._store.set_value(_K_PREFETCH, validate_prefetch_screens(n))
 
     def search_attr_names(self) -> bool:
         """The Search Results pane's "Match Attribute Names"; False by default."""
         return self._bool(_K_SEARCH_ATTR_NAMES, DEFAULT_SEARCH_ATTR_NAMES)
 
     def set_search_attr_names(self, v: bool) -> None:
-        self._qs.setValue(_K_SEARCH_ATTR_NAMES, bool(v))
+        self._store.set_value(_K_SEARCH_ATTR_NAMES, bool(v))
 
     def search_attr_values(self) -> bool:
         """The Search Results pane's "Match Attribute Text Values"; False by default."""
         return self._bool(_K_SEARCH_ATTR_VALUES, DEFAULT_SEARCH_ATTR_VALUES)
 
     def set_search_attr_values(self, v: bool) -> None:
-        self._qs.setValue(_K_SEARCH_ATTR_VALUES, bool(v))
+        self._store.set_value(_K_SEARCH_ATTR_VALUES, bool(v))
 
     def search_sizes(self) -> tuple[int, int]:
         """Heights of the tree and of the Search Results pane under it in the sidebar: two
@@ -989,7 +971,7 @@ class Settings:
             _clamp(_integer(tree, "tree height"), 1, BELOW_SIZE_MAX),
             _clamp(_integer(results, "search results height"), 1, BELOW_SIZE_MAX),
         ]
-        self._qs.setValue(_K_SEARCH_SIZES, heights)
+        self._store.set_value(_K_SEARCH_SIZES, heights)
 
     def search_shown(self) -> bool:
         """View > Show Search Results; False by default (the pane is hidden until first
@@ -997,7 +979,7 @@ class Settings:
         return self._bool(_K_SEARCH_SHOWN, DEFAULT_SEARCH_SHOWN)
 
     def set_search_shown(self, v: bool) -> None:
-        self._qs.setValue(_K_SEARCH_SHOWN, bool(v))
+        self._store.set_value(_K_SEARCH_SHOWN, bool(v))
 
     def settings_page(self) -> SettingsPage:
         """The Settings dialog's page shown last: ``general`` (default), ``memory``, ``cache``,
@@ -1008,10 +990,11 @@ class Settings:
         return _PAGE_BY_NAME[value]
 
     def set_settings_page(self, v: SettingsPage) -> None:
-        self._qs.setValue(_K_SETTINGS_PAGE, _choice(v, _SETTINGS_PAGES, "settings page"))
+        self._store.set_value(_K_SETTINGS_PAGE, _choice(v, _SETTINGS_PAGES, "settings page"))
 
     def sync(self) -> None:
-        """Write pending changes to disk now (also done by Qt on its own schedule)."""
-        self._qs.sync()
-        if self._qs.status() == QSettings.Status.AccessError:
+        """Wait until the changes are on the disk: for the end of the process only. A change
+        is written soon after it is made without this call, by a thread of its own; the caller
+        of this one stands still meanwhile, at most ``settings_store.SYNC_WAIT_S`` seconds."""
+        if not self._store.sync():
             log.warning("settings could not be written to %s", self._path)

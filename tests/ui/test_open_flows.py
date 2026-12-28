@@ -41,7 +41,6 @@ from tinyh5.services.types import FileOpened, Kind
 from tinyh5.ui.open_flows import (
     DIALOG_TITLE,
     NAME_FILTERS,
-    RECENT_SYNC_MS,
     AppEventFilter,
     local_paths,
 )
@@ -473,6 +472,7 @@ def test_unicode_file_in_a_folder_with_spaces_through_every_entry_point(
     assert {os.path.normcase(e.path) for e in events} == {os.path.normcase(expected)}
     assert events[-1].display_name == UNICODE_NAME
     assert h.recent.paths() == [expected]
+    h.settings.sync()  # the file, not this process's values, is read below
     assert Settings(h.settings.path).recent() == [expected]  # saved at once, round-trips
 
 
@@ -488,6 +488,7 @@ def test_recent_files_are_saved_opened_and_removed(
     h.open(wide)
     assert h.recent.paths() == [wide, zoo]
     assert changes[-1] == [wide, zoo]
+    h.settings.sync()  # the file, not this process's values, is read below
     assert Settings(h.settings.path).recent() == [wide, zoo]
     close_and_wait(h, zoo_id)
     h.opener.open_recent(zoo)
@@ -496,6 +497,7 @@ def test_recent_files_are_saved_opened_and_removed(
     h.opener.remove_recent(wide)
     assert h.recent.paths() == [zoo]
     assert changes[-1] == [zoo]
+    h.settings.sync()  # the file, not this process's values, is read below
     assert Settings(h.settings.path).recent() == [zoo]
 
 
@@ -503,9 +505,9 @@ def test_the_recent_list_is_written_once_per_burst_of_opens(
     harness: Harness, tmp_path: Path
 ) -> None:
     """``settings.sync()`` on every open cost 0.48 s over 400 opens on the UI thread (review
-    conc-4): the open controller syncs once, at most ``RECENT_SYNC_MS`` after the first
-    change, and at once by ``flush()`` (also run by ``close()``). QSettings itself may still
-    write pending changes from the event loop; that is coalesced per event-loop pass."""
+    conc-4), and one 250 ms after a change held every Python thread while the disk was busy: the
+    open controller never syncs while the window lives. The settings write the list off the UI
+    thread; ``flush()`` (also run by ``close()``) waits for it."""
     h = harness
     syncs: list[int] = []
     real_sync = h.settings.sync
@@ -515,8 +517,7 @@ def test_the_recent_list_is_written_once_per_burst_of_opens(
         real_sync()
 
     h.settings.sync = counting_sync  # type: ignore[method-assign]
-    assert RECENT_SYNC_MS <= 500
-    h.opener._sync_timer.setInterval(60_000)  # no write until flush() in this test
+    ini = Path(h.settings.path)
     paths: list[str] = []
     for i in range(5):
         path = tmp_path / f"burst_{i}.h5"
@@ -527,8 +528,15 @@ def test_the_recent_list_is_written_once_per_burst_of_opens(
     for opened in paths:
         wait_ready(h, opened)
     assert len(h.recent.paths()) == 5
-    assert syncs == []  # five opens, no explicit write yet
-    ini = Path(h.settings.path)
+    # written without a sync
+    h.qtbot.waitUntil(
+        lambda: (
+            ini.is_file()
+            and all(os.path.basename(p) in ini.read_text(encoding="utf-8") for p in paths)
+        ),
+        timeout=WAIT_MS,
+    )
+    assert syncs == []
     h.opener.flush()
     assert syncs == [1]
     assert all(os.path.basename(p) in ini.read_text(encoding="utf-8") for p in paths)

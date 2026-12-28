@@ -86,9 +86,6 @@ NAME_FILTERS: Final = (
 )
 #: Closed files remembered for Reopen Closed File (product decision).
 REOPEN_MAX: Final = 20
-#: The recent list is written to disk at most this long after a change, once per burst of
-#: opens: ``settings.sync()`` on every open cost 0.48 s over 400 opens on the UI thread.
-RECENT_SYNC_MS: Final = 250
 
 _DRAG_TYPES: Final = frozenset({QEvent.Type.DragEnter, QEvent.Type.DragMove})
 #: The only event types the application-wide filter looks at (it sees every event).
@@ -291,10 +288,8 @@ class OpenController(QObject):
         self._orphan_timer.setSingleShot(True)
         self._orphan_timer.setInterval(0)
         self._orphan_timer.timeout.connect(self._forget_orphans)
-        self._sync_timer = QTimer(self)
-        self._sync_timer.setSingleShot(True)
-        self._sync_timer.setInterval(RECENT_SYNC_MS)
-        self._sync_timer.timeout.connect(self._sync_settings)
+        #: The recent list changed since the last :meth:`flush`.
+        self._recent_changed = False
         #: Ids that opened, with their path (fileClosed carries only the id).
         self._opened: dict[int, str] = {}
         self._locations: dict[int, str] = {}
@@ -536,18 +531,16 @@ class OpenController(QObject):
             log_override_error(self, "_on_dialog_finished")
 
     def _save_recent(self, paths: list[str]) -> None:
-        self._settings.set_recent(paths)
-        if not self._sync_timer.isActive():  # started, not restarted: written within 250 ms
-            self._sync_timer.start()
+        self._settings.set_recent(paths)  # written soon, off the UI thread
+        self._recent_changed = True
         self.recentChanged.emit(paths)
 
     def flush(self) -> None:
-        """Write a pending recent list to disk now."""
-        if self._sync_timer.isActive():
-            self._sync_settings()
-
-    def _sync_settings(self) -> None:
-        self._sync_timer.stop()
+        """Wait until a changed recent list is on the disk (at the end of the window's life:
+        ``Settings.sync`` keeps the UI thread waiting)."""
+        if not self._recent_changed:
+            return
+        self._recent_changed = False
         try:
             self._settings.sync()
         except Exception:
