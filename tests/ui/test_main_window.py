@@ -4349,3 +4349,78 @@ def test_the_fallback_warm_up_spares_the_first_cjk_paint() -> None:
     cold = _first_cjk_draw("cold")
     warm = _first_cjk_draw("warm")
     assert warm["first_ms"] <= max(cold["first_ms"] / 3.0, 5.0), (cold, warm)
+
+
+#: A fresh process warms the fallback fonts with argv[1] as the sample (the app's own when it
+#: is empty), then draws the texts of standard input in the data font and the window's, and
+#: prints how many font families Qt looked up in each part (its log category
+#: ``qt.text.font.match`` has one line per family it matches and loads).
+_LOOKUP_CHILD = """
+import json, sys, time
+from PySide6.QtCore import QLoggingCategory, QPointF, qInstallMessageHandler
+from PySide6.QtGui import QFontDatabase, QFontInfo, QImage, QPainter
+from PySide6.QtWidgets import QApplication
+app = QApplication(sys.argv[:1])
+from tinyh5.ui.theme import fonts
+texts = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+used = (fonts.data_font(), app.font())
+fonts.FALLBACK_SAMPLE = sys.argv[1] or fonts.FALLBACK_SAMPLE
+looked_up = []
+def handler(mode, context, text):
+    if text.startswith("Family name match pass"):
+        looked_up.append(text.split("'")[1])
+qInstallMessageHandler(handler)
+QLoggingCategory.setFilterRules("qt.text.font.match=true")
+warm_ms = fonts.warm_fallback_fonts(*used)
+warm = list(looked_up)
+looked_up.clear()
+image = QImage(400, 32, QImage.Format.Format_ARGB32_Premultiplied)
+image.fill(0)
+painter = QPainter(image)
+t0 = time.perf_counter()
+for font in used:
+    painter.setFont(font)
+    for text in texts:
+        painter.drawText(QPointF(4.0, 24.0), text)
+after_ms = (time.perf_counter() - t0) * 1000.0
+painter.end()
+print(json.dumps({
+    "data_font": QFontInfo(used[0]).family(), "families": len(QFontDatabase.families()),
+    "warm_lookups": len(warm), "warm_ms": round(warm_ms, 1),
+    "after_lookups": len(looked_up), "after_ms": round(after_ms, 1), "after": looked_up,
+}))
+"""
+#: Each symbol as text of each script of big_table's notes, and Cyrillic.
+_SYMBOL_TEXTS = [before + symbol for before in "aσж語モ한" for symbol in "→★✓€£🌍😀🚀"]
+#: The sample until CI run 40: its symbols follow Hangul only.
+_OLD_SAMPLE = "Ωж 日本語のメモ・東京 中文 한국어 → ★ ✓ € 😀🚀"
+
+
+def test_the_fallback_warm_up_leaves_no_font_to_look_up(
+    record_property: Callable[[str, object], None],
+) -> None:
+    """CI run 40: the Windows memory session stalled for 151.1 ms, most of it one paint of
+    big_table's notes. Qt lists the fallback fonts per script (on Windows every installed font
+    for Latin text) and gives a symbol the script of the text before it, so the old sample,
+    with symbols after Hangul only, left the first "★" after a Latin letter to search. Counted,
+    not timed: after the warm-up no symbol in any script of the notes makes Qt look up another
+    font. The old sample's counts are recorded beside it (5 on macOS, after Han)."""
+    from tests.ui import plotdriver
+
+    seen: dict[str, dict[str, Any]] = {}
+    for name, sample in (("old_sample", _OLD_SAMPLE), ("sample", "")):
+        done = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", _LOOKUP_CHILD, sample],
+            cwd=plotdriver.REPO,
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+            input=json.dumps(_SYMBOL_TEXTS).encode("utf-8"),
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr.decode("utf-8", "replace")[-4000:]
+        seen[name] = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
+        for key, value in seen[name].items():
+            record_property(f"fallback_{name}_{key}", value)
+    assert seen["sample"]["warm_lookups"] > 0, f"Qt logged no lookup at all: {seen}"
+    assert seen["sample"]["after_lookups"] == 0, seen

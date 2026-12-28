@@ -3255,6 +3255,38 @@ ms after a file was opened; it now waits for the disk only when the window close
 the settings' lock file from another process for a second: with either form of the defect put back
 the UI thread or every thread stands still for 1.5 s, and without it for at most its 50 ms limit.
 
+## Symbols after Latin text (after CI run 40)
+
+CI run 40 (the settings merge) passed every memory session. In Windows' the plot and export steps
+had largest gaps of 53.3 and 61.1 ms, but Windows runs that passed before had such gaps too (run
+34: 50.9 and 48.5), so more runs must tell whether the settings write was the cause. Its largest
+gap was another one, 151.1 ms in the jumps: one cells paint of big_table's `/table` took 119.7 ms
+with the GIL held (the sampler 109.5 ms late), the CPU free and 31 ms of UI CPU in 163. The paint
+waited. The same step had cells paints of 23.6 ms in run 34 and 25.5 ms in run 38, and one of
+120.4 ms in run 24, before the main window warmed the fallback fonts.
+
+Qt 6.9's source explains why the warm-up can miss it. Qt keeps a list of fallback fonts per
+script and gives a symbol the script of the text before it. Latin text counts as any script, and
+on Windows that list is every installed font (`QPlatformFontDatabase::fallbacksForFamily`; the
+offscreen platform of the tests and the native one both use it). Qt opens the listed fonts in
+turn until one has the character. The sample had `→ ★ ✓ €` after Hangul only; big_table's notes
+have them after Latin letters.
+
+The sample now has them after Latin and Han text too. In fresh processes on the development Mac,
+three runs each, drawing after the warm-up:
+
+| | families looked up | time |
+| --- | --- | --- |
+| Symbols after each script of the notes, old sample | 5 (after Han, the window's font) | 2.4 ms |
+| The same, new sample | 0 | - |
+| Five notes, every installed font listed for Latin text as on Windows, old sample | 9 | 6.3-12.0 ms |
+| The same, new sample | 0 | 1.2 ms |
+
+The warm-up takes 57.1-60.1 ms (57.6-94.8 with the old sample, so no slower here). The third and fourth rows set the list through
+`setApplicationFallbackFontFamilies` and draw in Courier New. They imitate Windows and do not
+measure it: the test counts the lookups with both samples on every platform and records them, so
+CI's Windows tests give the real numbers.
+
 ## Full datasets are not listed (after CI run 32)
 
 R10's Linux miss in run 29 was not a one-off. In its nine Linux results of runs 26-32 p99\* was
