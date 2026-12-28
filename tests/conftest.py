@@ -69,6 +69,13 @@ from h5py import h5t
 
 from tests import guard, timing
 
+# hooks: a miss of a starved runner is measured once more
+from tests.measure_again import (  # noqa: F401
+    pytest_runtest_makereport,
+    pytest_runtest_protocol,
+    pytest_terminal_summary,
+)
+
 # Qt tests run offscreen unless the developer asks for a platform plugin explicitly (CI sets the
 # same value); set before anything imports Qt.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

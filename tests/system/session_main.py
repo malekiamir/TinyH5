@@ -1397,10 +1397,11 @@ def watchdog_result(
     stall (``tests.timing.sampled``: ``"sampler late max 2.1 ms; UI thread CPU 40 ms of 92"``,
     then the UI stacks it read, if it read any) and then how late the two processes of ``beat``
     (a ``tests.timing.Heartbeat`` or its record) were (``"heartbeat process late max 0.3 ms;
-    ordinary process late max 1.2 ms"``), the longest stall of each step, the sampler's wake-up
+    ordinary process late max 1.2 ms"``), the longest stall of each step, how long that ordinary
+    process waited for the CPU in the longest stall of all, the sampler's wake-up
     count, latest wake-up, whether it read stacks and whether its thread was real-time, and the
     same of the two processes."""
-    from tests.timing import answered, beaten, sampled
+    from tests.timing import answered, beaten, sampled, waited_in
 
     def seen(stall: Any) -> str:
         processes = beaten(beat.wakes, stall) + answered(beat.answers, stall)
@@ -1424,6 +1425,7 @@ def watchdog_result(
             [round(s.duration_ms, 1), step_of(s.at_ns), list(s.tasks), seen(s)] for s in longest
         ],
         "max_gap_by_step": _gaps_by_step(rep.stalls, step_of),
+        "longest_waited_ms": waited_in(beat.answers, longest[0]) if longest else None,
         "sampler": {
             "wakes": len(wakes),
             "late_max_ms": round(max(wakes), 1) if wakes else None,
