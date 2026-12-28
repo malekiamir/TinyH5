@@ -53,6 +53,7 @@ SHORT_JUMPS: Final = 3
 SHORT_EXPORT_ROWS: Final = 1_000_000
 
 
+@pytest.mark.measured
 def test_the_session_command_runs_end_to_end(fixtures: FixtureStore, tmp_path: Path) -> None:
     """The CI jobs' child command (``python -m tests.system.session_main ...``) in the CI
     environment runs every step, writes a complete JSON and passes the session's rule."""

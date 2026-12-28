@@ -88,6 +88,23 @@ class _TimeConstraint(ctypes.Structure):
     ]
 
 
+#: An ordinary process that waits this long for the CPU during a miss: the runner did not give it
+#: to the tests (at most 3.5 ms with the CPU free, 19-75 ms and more beside busy processes; see
+#: :class:`Heartbeat`).
+STARVED_MS: Final = 15.0
+
+
+class TimingMiss(AssertionError):
+    """A window that ran beside a :class:`Heartbeat` missed a limit. ``waited_ms``: how long its
+    ordinary process waited for the CPU during the miss (``None``: not known). A test marked
+    ``measured`` is measured once more when that was :data:`STARVED_MS` or more
+    (``tests/measure_again.py``)."""
+
+    def __init__(self, text: str, waited_ms: float | None) -> None:
+        super().__init__(text)
+        self.waited_ms = waited_ms
+
+
 def strict() -> bool:
     """True when ``TINYH5_STRICT_TIMING=1``: assert the locally measured limits."""
     return os.environ.get(STRICT_ENV, "").strip() == "1"
@@ -617,13 +634,20 @@ def beaten(wakes: Sequence[tuple[int, float]], stall: Stall) -> str:
     return f"; heartbeat process late max {late:.1f} ms"
 
 
+def waited(answers: Sequence[tuple[int, float]], start_ns: int, end_ns: int) -> float | None:
+    """How long (ms) the :class:`Heartbeat`'s ordinary process took at most to answer a question
+    that was open at some time from ``start_ns`` to ``end_ns``; ``None`` without one."""
+    return max((ms for t, ms in answers if t <= end_ns and t + ms * 1e6 >= start_ns), default=None)
+
+
+def waited_in(answers: Sequence[tuple[int, float]], stall: Stall) -> float | None:
+    """:func:`waited` during ``stall``."""
+    return waited(answers, stall.at_ns - int(stall.duration_ms * 1e6), stall.at_ns)
+
+
 def answered(answers: Sequence[tuple[int, float]], stall: Stall) -> str:
-    """How long the :class:`Heartbeat`'s ordinary process took at most to answer a question that
-    was open at some time during ``stall``, for its line."""
-    start = stall.at_ns - int(stall.duration_ms * 1e6)
-    late = max(
-        (ms for t, ms in answers if t <= stall.at_ns and t + ms * 1e6 >= start), default=None
-    )
+    """:func:`waited_in` for the stall's line."""
+    late = waited_in(answers, stall)
     if late is None:
         return "; ordinary process: no answer"
     return f"; ordinary process late max {late:.1f} ms"

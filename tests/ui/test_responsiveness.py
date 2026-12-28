@@ -182,6 +182,7 @@ from tests.fakes.browse import SGroup, SWide
 from tests.timing import (
     Heartbeat,
     StallSampler,
+    TimingMiss,
     answered,
     beaten,
     cpu_slowdown,
@@ -191,6 +192,8 @@ from tests.timing import (
     scenario_p99_ms,
     strict,
     ui_limit,
+    waited,
+    waited_in,
 )
 from tests.ui.conftest import IconsTheme
 from tests.ui.test_tree_model import Rig as TreeRig
@@ -220,7 +223,7 @@ from tinyh5.ui.tree.panel import TreePanel
 from tinyh5.ui.tree.view import FlatTreeView
 from tinyh5.ui.watchdog import TEST_INTERVAL_MS, EventLoopWatchdog, Stall, WatchdogReport
 
-pytestmark = pytest.mark.gui
+pytestmark = [pytest.mark.gui, pytest.mark.measured]
 
 #: Wait for anything behind the I/O thread or the worker (8 General: 10-30 s).
 WAIT_MS: Final = 30_000
@@ -444,7 +447,9 @@ class Watch:
     def check(
         self, m: Measurement, *, max_gap_ms: float | None = None, p99_ms: float | None = None
     ) -> None:
-        """Print and record the report, then assert the 8.3 criteria."""
+        """Print and record the report, then assert the 8.3 criteria. A missed limit is a
+        :class:`TimingMiss` with the ordinary process's wait for the CPU during the longest
+        stall."""
         gap_limit = scenario_max_gap_ms() if max_gap_ms is None else max_gap_ms
         p99_limit = scenario_p99_ms() if p99_ms is None else p99_ms
         text = describe(m, gap_limit, p99_limit)
@@ -466,8 +471,9 @@ class Watch:
             self.record(f"{key}_{prop}", value)
         _append_report(m)
         assert r.ticks >= MIN_TICKS, text
-        assert r.max_gap_ms <= gap_limit, text
-        assert r.p99_corrected_ms <= p99_limit, text
+        if r.max_gap_ms > gap_limit or r.p99_corrected_ms > p99_limit:
+            longest = max(r.stalls, key=lambda stall: stall.duration_ms, default=None)
+            raise TimingMiss(text, None if longest is None else waited_in(m.answers, longest))
 
 
 def _rounded(value: float, digits: int = 0) -> float | None:
@@ -2068,7 +2074,13 @@ def test_r10_many_chunks(make_rig: Callable[..., Rig], many_chunks_file: ChunksF
     for label in (f"grid open {big}", f"grid tiles {big}"):
         rig.watch.record(f"r10_{label.split()[1]}_max_ms", round(slow[label], 2))
     over = {label: ms for label, ms in slow.items() if ms >= ui_limit(15)}
-    assert not over, over
+    if over:
+        waits = [  # of each job over the limit: the miss is the runner's when all of them are
+            waited(m.answers, t.t_start_ns, t.t_end_ns) or 0.0
+            for t in jobs
+            if t is not tile_jobs[0] and (t.t_end_ns - t.t_start_ns) / 1e6 >= ui_limit(15)
+        ]
+        raise TimingMiss(f"R10 jobs over {ui_limit(15):.0f} ms: {over}", min(waits))
     assert rig.internal_errors() == []
 
 

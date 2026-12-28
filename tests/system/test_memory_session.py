@@ -101,9 +101,9 @@ from tests.system.session_main import (
     session_argv,
     session_env,
 )
-from tests.timing import scenario_max_gap_ms, scenario_p99_ms, strict
+from tests.timing import TimingMiss, scenario_max_gap_ms, scenario_p99_ms, strict
 
-pytestmark = [pytest.mark.memory, pytest.mark.gui, pytest.mark.slow]
+pytestmark = [pytest.mark.memory, pytest.mark.gui, pytest.mark.slow, pytest.mark.measured]
 
 REPO: Final = Path(__file__).resolve().parents[2]
 #: Longest run of one session (about 25 s here; CI runners are 2-3x slower).
@@ -346,9 +346,6 @@ def check_session(result: dict[str, Any], *, jumps: int) -> None:
     # MIN_TICKS ticks [S4] (the 500 jumps give about 4,800; a 3-jump run about 230)
     w = result["watchdog"]
     assert w["ticks"] > 0, text
-    if w["ticks"] >= MIN_TICKS:
-        assert w["max_gap_ms"] <= scenario_max_gap_ms(), text
-        assert w["p99_corrected_ms"] <= scenario_p99_ms(), text
     check_plot(result)
     check_m5a(result)
     check_m5b(result)
@@ -360,6 +357,10 @@ def check_session(result: dict[str, Any], *, jumps: int) -> None:
         assert cgroup.get("events", {}).get("oom_kill", 0) == 0, cgroup
         parent = result["runner"].get("parent_cgroup") or {}
         assert parent.get("events", {}).get("oom_kill", 0) == 0, parent
+    # last: a miss of a starved runner is measured again, and hides no other failure
+    missed = w["max_gap_ms"] > scenario_max_gap_ms() or w["p99_corrected_ms"] > scenario_p99_ms()
+    if w["ticks"] >= MIN_TICKS and missed:
+        raise TimingMiss(text, w.get("longest_waited_ms"))
 
 
 def check_plot(result: dict[str, Any]) -> None:
@@ -536,13 +537,16 @@ def check_m5b(result: dict[str, Any]) -> None:
 
 
 def save_artifact(result_path: Path, *, malloc: bool) -> Path | None:
-    """Copy the session JSON to ``TINYH5_SESSION_JSON_DIR`` (CI uploads ``memory-session-*``)."""
+    """Copy the session JSON to ``TINYH5_SESSION_JSON_DIR`` (CI uploads ``memory-session-*``);
+    a session measured again keeps the first one's beside it (``...-first.json``)."""
     target = os.environ.get(JSON_DIR_ENV, "").strip()
     if not target:
         return None
     folder = Path(target)
     folder.mkdir(parents=True, exist_ok=True)
     name = f"memory-session-{sys.platform}-{'malloc' if malloc else 'nomalloc'}.json"
+    if (folder / name).exists():
+        (folder / name).replace(folder / name.replace(".json", "-first.json"))
     shutil.copyfile(result_path, folder / name)
     return folder / name
 
