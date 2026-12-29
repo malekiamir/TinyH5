@@ -63,6 +63,7 @@ from tinyh5.ui.main_window import (
     MainWindow,
 )
 from tinyh5.ui.plot.model import PlotPoint
+from tinyh5.ui.plot.runtime import PlotRuntime
 from tinyh5.ui.statusbar import WORKER_NOTICE, MainStatusBar
 from tinyh5.ui.theme.tokens import DARK, LIGHT
 from tinyh5.ui.tree.panel import TreePanel
@@ -2694,6 +2695,51 @@ def test_the_plot_runtime_starts_after_the_first_show(
     view = panel.view
     assert view is not None
     assert view.accessibleName() == "Plot of uint8"
+
+
+def test_the_tab_order_and_the_menu_follow_the_view_built_after_the_show(
+    qtbot: QtBot,
+    make_main_window: Callable[..., MainWindow],
+    ci_fixture_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Choosing the Plot tab does not build the plot's view (CI runs 30 and 42: one 160-180 ms
+    freeze on macOS). Built last, after the plot's data came, it still gets its place right after
+    the tab bar and turns the Plot menu on."""
+    monkeypatch.setattr(PlotRuntime, "start", lambda _self: None)  # pyqtgraph is late
+    w = make_main_window(plot_ready=False)
+    zoo = open_file(qtbot, w, ci_fixture_path("zoo.h5"))
+    go(qtbot, w, zoo, "/dtypes/uint8")
+    trigger(w, "view.center_plot")
+    panel = w.plot_panel()
+    export = w.registry.action("plot.export_png")
+    assert w.center().page() == "plot"
+    qtbot.waitUntil(
+        lambda: panel.controller.phase == "ready" and not panel.sync_pending(), timeout=WAIT_MS
+    )
+    qtbot.wait(50)  # what the phase changes started has run
+    assert panel.view is None
+    assert not export.isEnabled()
+
+    def after_the_tab_bar() -> QWidget | None:
+        widget = w._center_tabs.nextInFocusChain()
+        while widget is not None and not (
+            widget.focusPolicy() & Qt.FocusPolicy.TabFocus
+            and widget.focusProxy() is None
+            and widget.isVisible()
+        ):
+            widget = widget.nextInFocusChain()
+        return widget
+
+    # both updates are already due: they run before the build, and only the build's own signal
+    # brings them back
+    w._sync_tab_order_soon()
+    w._update_actions_soon()
+    w.plot_runtime().ensure_ready()
+    assert panel.view is None  # one pass later
+    qtbot.waitUntil(lambda: panel.view is not None, timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: after_the_tab_bar() is panel.view, timeout=WAIT_MS)
+    qtbot.waitUntil(export.isEnabled, timeout=WAIT_MS)
 
 
 def test_plot_from_the_keyboard_alone(plot_window: PlotWindow) -> None:

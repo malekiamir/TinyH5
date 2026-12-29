@@ -533,11 +533,58 @@ def test_loading_until_the_runtime_is_ready(make_rig: Callable[..., Rig], zoo: P
     rig.wait_page("loading")  # after LOADING_DELAY_MS, the skeleton of the plot area
     assert rig.panel.view is None
     rig.runtime.ensure_ready()
-    view: Any = rig.panel.view  # built by the runtime's ready
-    assert view is not None
+    assert rig.panel.view is None  # built one pass after the runtime's ready
+    assert rig.panel.sync_pending()
+    rig.wait(lambda: rig.panel.view is not None and not rig.panel.sync_pending())
     rig.wait_page("content")
     assert rig.panel.status_text() == "10 rows · 2 infinite values not drawn"
     assert rig.panel.readout_text() == IDLE_LINE
+
+
+def test_the_view_is_built_in_a_pass_of_its_own(make_rig: Callable[..., Rig], zoo: Path) -> None:
+    """CI runs 30 and 42 on macOS: the first plot's show, the view's build, its layout and its
+    first drawing in one go froze the window for up to 180 ms. Showing a plot builds nothing (nor
+    does the panel's own show); the build draws nothing; the drawing comes a pass later."""
+    rig = make_rig()
+    panel = rig.panel
+    fid = rig.file(zoo)
+    built: list[tuple[bool, int, bool]] = []
+
+    def on_built() -> None:
+        view: Any = panel.view
+        built.append((view is not None, len(view.series_styles()), panel.sync_pending()))
+
+    panel.viewBuilt.connect(on_built)
+    panel.show_dataset(fid, "/dtypes/float64")
+    assert panel.view is None
+    panel.hide()
+    panel.show()
+    assert panel.view is None
+    assert panel.sync_pending()
+    rig.wait_settled()
+    view: Any = panel.view
+    assert built == [(True, 0, True)]  # an empty view, and the drawing still to come
+    assert len(view.series_styles()) == 1
+    assert panel.state.state() == "content"
+    assert view.accessibleName() == "Plot of float64"
+    rig.show(fid, "/dtypes/float32")
+    assert panel.view is view  # built once
+    assert len(built) == 1
+
+
+def test_a_plot_left_before_its_view_was_built(make_rig: Callable[..., Rig], zoo: Path) -> None:
+    rig = make_rig()
+    panel = rig.panel
+    fid = rig.file(zoo)
+    panel.show_dataset(fid, "/dtypes/float64")
+    panel.clear()
+    assert not panel.sync_pending()
+    rig.qtbot.wait(20)
+    assert panel.view is None
+    rig.show(fid, "/dtypes/float32")
+    view: Any = panel.view
+    assert view is not None
+    assert view.accessibleName() == "Plot of float32"
 
 
 # ========================================================================= defaults, picker, state
@@ -1268,8 +1315,6 @@ def _child(table: str, scratch: str) -> int:
     _child_wait(lambda: browse.file_info(fid) is not None)
     panel.show_dataset(fid, "/table", spec=spec(VALUE))
     c = panel.controller
-    view = panel.view
-    assert view is not None
 
     def drawn() -> bool:
         grid = c.grid
@@ -1284,6 +1329,8 @@ def _child(table: str, scratch: str) -> int:
         )
 
     _child_wait(drawn)
+    view = panel.view  # built one pass after the show
+    assert view is not None
 
     def device_grid() -> bool:
         grid = c.grid

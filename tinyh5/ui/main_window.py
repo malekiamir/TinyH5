@@ -1807,6 +1807,9 @@ class MainWindow(QMainWindow):
         # ready before pyqtgraph was would otherwise keep the menu disabled (coalesced: the
         # panel's own slot has run when the update does).
         self._plot_runtime.ready.connect(self._update_actions_soon)
+        # the plot's view is built a pass after its show: the Tab order and the Plot menu follow
+        panel.viewBuilt.connect(self._sync_tab_order_soon)
+        panel.viewBuilt.connect(self._update_actions_soon)
         plots = self._services.plot
         plots.cacheInfo.connect(self._on_cache_info)
         plots.failed.connect(self._on_plot_failed)

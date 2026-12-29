@@ -33,6 +33,11 @@ cut, if anything, so nothing is left as a silent gap.
   and the start-up sample had symbols after Korean text only. It is a possible cause of a freeze
   of 151.1 ms in CI's Windows memory session (CI run 40, limit 250): two fonts were left to
   search there (CI run 41).
+- The first plot of a session freezes the window for a shorter time: the plot's view is built in
+  an event-loop pass of its own, no longer in one go with the tab switch, the layout and the
+  drawing. On the development Mac, slowed down as CI's macOS runner is, the longest freeze went
+  from 60.4 to 43.2 ms in a fresh process (medians of 5). On CI that freeze was 160.7-179.8 ms in
+  three P4 misses on macOS (CI runs 30 and 42, p99* 105.8-124.9 ms, limit 100).
 - Opening a large dataset whose chunks are all written no longer lists them first: 16 chunks are
   looked up instead, and only a dataset with unwritten ones is listed. For 400,000 chunks the
   listing called back into Python 65,536 times and was then thrown away, which held the UI

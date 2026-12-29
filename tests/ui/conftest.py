@@ -488,7 +488,7 @@ PLOT_SETTLED = ("ready", "empty", "error")
 @dataclass
 class PlotWindow(GridWindow):
     """The ``grid_window`` with helpers for the Plot tab (``plot_window``). The window's plot
-    runtime is ready (``make_main_window``), so the ``PlotView`` is built at the first plot."""
+    runtime is ready (``make_main_window``), so the ``PlotView`` is built for the first plot."""
 
     @property
     def plot_panel(self) -> Any:
