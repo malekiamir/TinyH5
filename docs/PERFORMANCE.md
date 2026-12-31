@@ -3255,6 +3255,77 @@ ms after a file was opened; it now waits for the disk only when the window close
 the settings' lock file from another process for a second: with either form of the defect put back
 the UI thread or every thread stands still for 1.5 s, and without it for at most its 50 ms limit.
 
+## Symbols after Latin text (after CI run 40)
+
+CI run 40 (the settings merge) passed every memory session. In Windows' the plot and export steps
+had largest gaps of 53.3 and 61.1 ms, but Windows runs that passed before had such gaps too (run
+34: 50.9 and 48.5), so more runs must tell whether the settings write was the cause. Its largest
+gap was another one, 151.1 ms in the jumps: one cells paint of big_table's `/table` took 119.7 ms
+with the GIL held (the sampler 109.5 ms late), the CPU free and 31 ms of UI CPU in 163. The paint
+waited. The same step had cells paints of 23.6 ms in run 34 and 25.5 ms in run 38, and one of
+120.4 ms in run 24, before the main window warmed the fallback fonts.
+
+Qt 6.9's source explains why the warm-up can miss it. Qt keeps a list of fallback fonts per
+script and gives a symbol the script of the text before it. Latin text counts as any script, and
+on Windows that list is every installed font (`QPlatformFontDatabase::fallbacksForFamily`; the
+offscreen platform of the tests and the native one both use it). Qt opens the listed fonts in
+turn until one has the character. The sample had `→ ★ ✓ €` after Hangul only; big_table's notes
+have them after Latin letters.
+
+The sample now has them after Latin and Han text too. In fresh processes on the development Mac,
+three runs each, drawing after the warm-up:
+
+| | families looked up | time |
+| --- | --- | --- |
+| Symbols after each script of the notes, old sample | 5 (after Han, the window's font) | 2.4 ms |
+| The same, new sample | 0 | - |
+| Five notes, every installed font listed for Latin text as on Windows, old sample | 9 | 6.3-12.0 ms |
+| The same, new sample | 0 | 1.2 ms |
+
+The warm-up takes 57.1-60.1 ms (57.6-94.8 with the old sample, so no slower here). The third and
+fourth rows set the list through `setApplicationFallbackFontFamilies` and draw in Courier New:
+they imitate Windows and do not measure it.
+
+The test counts the lookups with both samples on every platform. On CI's Windows runner (CI run
+41, Cascadia Mono, 56 families) the old sample left 2 families to look up, SimSun-ExtB and
+SimSun-ExtG, and the new one none. Drawing the test's symbols took 8.3 and 4.2 ms, the warm-up
+16.7 and 18.8 ms. So the gap is there, but it is far smaller than the imitation suggests: the old
+warm-up had made 77 lookups already. Whether opening two more fonts took most of 119.7 ms is not
+known. The test runs late in its job, when Windows may have read those files before, and the
+memory session starts in a fresh one. Every saved Windows session with the old sample has a cells
+paint of 23.6 ms or more in the jumps (runs 34, 38 and 40); if later runs have none, this was the
+cause.
+
+## The plot's view is built in a pass of its own (after CI run 42)
+
+P4 missed twice in CI run 42 on macOS, in its DPR-2 child (p99\* 105.8 ms) and, run again, in its
+DPR-1 window (119.9 ms), as it had in the child in run 30 (124.9 ms). Each time the longest stall
+was the first plot opened: 160.7, 174.9 and 179.8 ms. No other process was short of CPU in the
+second, so it was not measured again. The change under test in run 42 (the section above) is not
+the cause: P4's first window had p99\* 20.9-26.1 ms here with the old sample and 19.7-22.5 ms with
+the new one, 5 runs each.
+
+Selecting a dataset and showing its plot fills the inspector (17-19 ms here), opens the grid
+(10 ms), builds the `PlotView` (13-32 ms), switches the page, lays it out and paints it. All of it
+ran without the event loop coming round once. The panel builds the view in a pass of its own now,
+and draws into it one pass later; until then the plot area is in its loading state, as it is
+while pyqtgraph loads.
+
+| Longest gap of the first plot, `taskpolicy -c utility` | before | after |
+| --- | --- | --- |
+| Fresh process, DPR 2, `/pair` (5 runs each) | 60-64, median 60.4 ms | 43-47, median 43.2 ms |
+| P4's window, `/table` (24 runs each, interleaved) | 33.9-60.2, median 52.0 ms | 29.3-58.7, median 37.6 ms |
+
+p99\* of P4's window did not change here (medians 21.7 and 21.4 ms, 16 runs each): a gap this short
+is not what sets it. Building the view beforehand, or only once the plot's data had come, was no
+better (medians 39.8 and 37.7 ms against 37.6, 8 runs each), so the window builds nothing for a
+session without plots.
+
+If the longest gap shrinks by the same share on CI, the two misses in the child would have had
+p99\* of about 61 and 75 ms, but the DPR-1 window of run 42 about 96: two more stalls followed there
+(95.7 and 127.2 ms), beside the density's scan on the I/O thread. So this makes a P4 miss on
+macOS less likely and does not rule it out.
+
 ## Full datasets are not listed (after CI run 32)
 
 R10's Linux miss in run 29 was not a one-off. In its nine Linux results of runs 26-32 p99\* was

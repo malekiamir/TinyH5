@@ -23,8 +23,10 @@ _TNUM = QFont.Tag("tnum")
 _MONO_PROBE: Final = ("0", "W", "i")
 _MONO_EPS: Final = 0.01
 #: Text in scripts the data and UI fonts usually lack (Han, kana, Hangul, symbols, emoji) and
-#: in some they have: :func:`warm_fallback_fonts` draws it once.
-FALLBACK_SAMPLE: Final = "Ωж 日本語のメモ・東京 中文 한국어 → ★ ✓ € 😀🚀"
+#: in some they have: :func:`warm_fallback_fonts` draws it once. Qt lists the fallback fonts per
+#: script and counts a symbol as text of the script before it, so the symbols come once after
+#: Latin (on Windows its list is every installed font), once after Han and once after Hangul.
+FALLBACK_SAMPLE: Final = "a → ★ ✓ € 🌍 Ωж 日本語 → ★ ✓ € のメモ・東京 中文 한국어 → ★ ✓ € 😀🚀"
 
 
 def ui_font() -> QFont:
@@ -121,7 +123,12 @@ def warm_fallback_fonts(*fonts: QFont) -> float:
     runner, where it was the memory session's largest stall (one cells paint of big_table's
     ``/table``, CI runs 21 and 24). The main window pays it while it is built, before it takes
     input. A background thread would not spare the UI thread: PySide holds the GIL while it
-    draws text."""
+    draws text.
+
+    On Windows Qt's list for a script is every installed font that supports it, and Qt opens
+    them in turn until one has the character. Until CI run 40 the sample had symbols after
+    Hangul only, which left two fonts to open there (CI run 41): a possible cause of a cells
+    paint of 119.7 ms in run 40's Windows memory session."""
     t0 = time.perf_counter()
     image = QImage(256, 32, QImage.Format.Format_ARGB32_Premultiplied)
     image.fill(0)

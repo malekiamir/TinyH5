@@ -21,9 +21,12 @@ The panel puts the plot's parts together and keeps them in step with the
   ``plotStatus``.
 
 **pyqtgraph** is imported only inside functions here, and only after the window's
-:class:`~tinyh5.ui.plot.runtime.PlotRuntime` is ready (rule 26): the ``PlotView`` is built at
+:class:`~tinyh5.ui.plot.runtime.PlotRuntime` is ready (rule 26): the ``PlotView`` is built for
 the first show after ``ready``; until then the plot area shows the loading skeleton, and when
-the import failed it shows "Cannot show plots" with the import error as its details.
+the import failed it shows "Cannot show plots" with the import error as its details. The view is
+built in an event-loop pass of its own, one pass after the show, and drawn into one pass later:
+building it takes tens of milliseconds, and in one go with the tab switch, the layout and the
+first drawing it froze the window for up to 180 ms on CI's macOS runner (CI runs 30 and 42).
 
 **What a dataset shows** (``show_dataset``): a given ``PlotSpec`` (the window's Plot, Plot
 Selected, Plot Row), else the session's saved state of the dataset (:class:`PlotState`), else
@@ -645,6 +648,8 @@ class PlotPanel(QWidget):
     showSummaryRequested = Signal()  # noqa: N815
     referenceActivated = Signal(object)  # noqa: N815
     exportFinished = Signal(object)  # noqa: N815
+    #: The ``PlotView`` exists from now on (:attr:`view`); nothing is drawn into it yet.
+    viewBuilt = Signal()  # noqa: N815
 
     def __init__(  # noqa: PLR0917  (the signature is contract 4.4.11's)
         self,
@@ -713,7 +718,7 @@ class PlotPanel(QWidget):
         self.states = PlotState(budget)
         #: The plot's frames (the window registers it with the watchdog and the overlay).
         self.paint_trace: PaintTrace = _PlotTrace(self)
-        #: The plot widget, built at the first show after ``PlotRuntime.ready``.
+        #: The plot widget, built one pass after the first show after ``PlotRuntime.ready``.
         self.view: PlotView | None = None
 
         # -- open-time banners ------------------------------------------------------------
@@ -841,6 +846,10 @@ class PlotPanel(QWidget):
         self._sync_timer = QTimer(self)
         self._sync_timer.setSingleShot(True)
         self._sync_timer.timeout.connect(self._sync_now)
+        #: The view is built in a pass of its own (see the module docstring).
+        self._build_timer = QTimer(self)
+        self._build_timer.setSingleShot(True)
+        self._build_timer.timeout.connect(self._build_view)
 
         # -- wiring ---------------------------------------------------------------------------
         c = self.controller
@@ -907,7 +916,7 @@ class PlotPanel(QWidget):
             return
         self._leave(save=True)
         self._current = key
-        self._ensure_view()
+        self._build_view_soon()
         if self.view is not None:
             self.view.set_dataset(self._dataset_name())
         self.state.show_loading()
@@ -1072,6 +1081,7 @@ class PlotPanel(QWidget):
             self._frame_timer,
             self._refresh_timer,
             self._sync_timer,
+            self._build_timer,
         ):
             timer.stop()
         if self._csv is not None:
@@ -1197,6 +1207,7 @@ class PlotPanel(QWidget):
         self._dismissed.clear()
         self._frames.clear()
         self._sync_timer.stop()
+        self._build_timer.stop()
         self.controller.close()
         self._set_columns((), None)
         self._clear_open_banners()
@@ -1234,11 +1245,26 @@ class PlotPanel(QWidget):
     def _dark(self) -> bool:
         return self._theme.current == "dark"
 
-    def _ensure_view(self) -> None:
-        """Build the ``PlotView`` once pyqtgraph is ready (rule 26: imported here, inside a
-        function, only after ``PlotRuntime.ready``)."""
-        if self.view is not None or not self._runtime.is_ready:
+    def _build_view_soon(self) -> None:
+        """Without a view yet, and with pyqtgraph ready: build it in the next pass of the event
+        loop, so that the window answers between the show, the build and the first drawing."""
+        if self.view is None and self._runtime.is_ready and not self._build_timer.isActive():
+            self._build_timer.start(0)
+
+    @guarded
+    def _build_view(self) -> None:
+        """The build timer's pass: the view and nothing else; what it draws follows in the next
+        pass (:meth:`_sync_now`), after its page is shown and laid out."""
+        if self._current is None or self.view is not None or not self._runtime.is_ready:
             return
+        self.view = self._make_view()
+        self._update_page()
+        self._sync_timer.start(0)
+        self.viewBuilt.emit()
+
+    def _make_view(self) -> PlotView:
+        """The ``PlotView`` in its place in the view host (rule 26: pyqtgraph is imported here,
+        inside a function, only after ``PlotRuntime.ready``)."""
         from tinyh5.ui.plot.view import PlotView  # noqa: PLC0415  (R13: after ready)
 
         view = PlotView(self._plot_theme, self.paint_trace, self._view_host)
@@ -1259,7 +1285,7 @@ class PlotPanel(QWidget):
         view.set_grid_lines(self._settings.plot_grid_lines())
         view.set_legend(self._settings.plot_legend())
         view.set_dataset(self._dataset_name())
-        self.view = view
+        return view
 
     def _dataset_name(self) -> str:
         """The shown dataset's name (a table target's is its group's, 5b rule 64)."""
@@ -1755,15 +1781,16 @@ class PlotPanel(QWidget):
             self._fill_picker()
         self._check_adding(c.phase)
         if c.phase in _ACTIVE:
-            self._ensure_view()
+            self._build_view_soon()  # without a view: another sync follows the build
             self._full_sync()
             self._sync_picker()
         self._update_page()
         self._update_labels()
 
     def sync_pending(self) -> bool:
-        """A phase or chart change is not shown yet (it is, one event-loop pass later)."""
-        return self._sync_timer.isActive()
+        """A phase or chart change is not shown yet (it is, one event-loop pass later), or the
+        view is about to be built."""
+        return self._sync_timer.isActive() or self._build_timer.isActive()
 
     @guarded
     def _on_points(self, series: object) -> None:
@@ -2463,8 +2490,7 @@ class PlotPanel(QWidget):
     def _on_runtime_ready(self) -> None:
         self._runtime_error = None
         if self._current is not None:
-            self._ensure_view()
-            self._full_sync()
+            self._build_view_soon()
             self._sync_picker()
         self._update_page()
         self._update_labels()
@@ -2510,9 +2536,7 @@ class PlotPanel(QWidget):
             super().showEvent(event)
             if not self._side_applied:
                 self._apply_side_sizes()
-            if self._current is not None and self.view is None and self._runtime.is_ready:
-                self._ensure_view()
-                self._full_sync()
-                self._update_page()
+            if self._current is not None:
+                self._build_view_soon()
         except Exception:
             log_override_error(self, "showEvent")

@@ -63,6 +63,7 @@ from tinyh5.ui.main_window import (
     MainWindow,
 )
 from tinyh5.ui.plot.model import PlotPoint
+from tinyh5.ui.plot.runtime import PlotRuntime
 from tinyh5.ui.statusbar import WORKER_NOTICE, MainStatusBar
 from tinyh5.ui.theme.tokens import DARK, LIGHT
 from tinyh5.ui.tree.panel import TreePanel
@@ -2696,6 +2697,51 @@ def test_the_plot_runtime_starts_after_the_first_show(
     assert view.accessibleName() == "Plot of uint8"
 
 
+def test_the_tab_order_and_the_menu_follow_the_view_built_after_the_show(
+    qtbot: QtBot,
+    make_main_window: Callable[..., MainWindow],
+    ci_fixture_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Choosing the Plot tab does not build the plot's view (CI runs 30 and 42: one 160-180 ms
+    freeze on macOS). Built last, after the plot's data came, it still gets its place right after
+    the tab bar and turns the Plot menu on."""
+    monkeypatch.setattr(PlotRuntime, "start", lambda _self: None)  # pyqtgraph is late
+    w = make_main_window(plot_ready=False)
+    zoo = open_file(qtbot, w, ci_fixture_path("zoo.h5"))
+    go(qtbot, w, zoo, "/dtypes/uint8")
+    trigger(w, "view.center_plot")
+    panel = w.plot_panel()
+    export = w.registry.action("plot.export_png")
+    assert w.center().page() == "plot"
+    qtbot.waitUntil(
+        lambda: panel.controller.phase == "ready" and not panel.sync_pending(), timeout=WAIT_MS
+    )
+    qtbot.wait(50)  # what the phase changes started has run
+    assert panel.view is None
+    assert not export.isEnabled()
+
+    def after_the_tab_bar() -> QWidget | None:
+        widget = w._center_tabs.nextInFocusChain()
+        while widget is not None and not (
+            widget.focusPolicy() & Qt.FocusPolicy.TabFocus
+            and widget.focusProxy() is None
+            and widget.isVisible()
+        ):
+            widget = widget.nextInFocusChain()
+        return widget
+
+    # both updates are already due: they run before the build, and only the build's own signal
+    # brings them back
+    w._sync_tab_order_soon()
+    w._update_actions_soon()
+    w.plot_runtime().ensure_ready()
+    assert panel.view is None  # one pass later
+    qtbot.waitUntil(lambda: panel.view is not None, timeout=WAIT_MS)
+    qtbot.waitUntil(lambda: after_the_tab_bar() is panel.view, timeout=WAIT_MS)
+    qtbot.waitUntil(export.isEnabled, timeout=WAIT_MS)
+
+
 def test_plot_from_the_keyboard_alone(plot_window: PlotWindow) -> None:
     """PROMPT 4.5 / WCAG 2.1.1 (6.1, 6.2): plot a column with the Plot shortcut from the
     grid's cells, reach the plot with Focus Center, zoom with its key, select a point with
@@ -4349,3 +4395,79 @@ def test_the_fallback_warm_up_spares_the_first_cjk_paint() -> None:
     cold = _first_cjk_draw("cold")
     warm = _first_cjk_draw("warm")
     assert warm["first_ms"] <= max(cold["first_ms"] / 3.0, 5.0), (cold, warm)
+
+
+#: A fresh process warms the fallback fonts with argv[1] as the sample (the app's own when it
+#: is empty), then draws the texts of standard input in the data font and the window's, and
+#: prints how many font families Qt looked up in each part (its log category
+#: ``qt.text.font.match`` has one line per family it matches and loads).
+_LOOKUP_CHILD = """
+import json, sys, time
+from PySide6.QtCore import QLoggingCategory, QPointF, qInstallMessageHandler
+from PySide6.QtGui import QFontDatabase, QFontInfo, QImage, QPainter
+from PySide6.QtWidgets import QApplication
+app = QApplication(sys.argv[:1])
+from tinyh5.ui.theme import fonts
+texts = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+used = (fonts.data_font(), app.font())
+fonts.FALLBACK_SAMPLE = sys.argv[1] or fonts.FALLBACK_SAMPLE
+looked_up = []
+def handler(mode, context, text):
+    if text.startswith("Family name match pass"):
+        looked_up.append(text.split("'")[1])
+qInstallMessageHandler(handler)
+QLoggingCategory.setFilterRules("qt.text.font.match=true")
+warm_ms = fonts.warm_fallback_fonts(*used)
+warm = list(looked_up)
+looked_up.clear()
+image = QImage(400, 32, QImage.Format.Format_ARGB32_Premultiplied)
+image.fill(0)
+painter = QPainter(image)
+t0 = time.perf_counter()
+for font in used:
+    painter.setFont(font)
+    for text in texts:
+        painter.drawText(QPointF(4.0, 24.0), text)
+after_ms = (time.perf_counter() - t0) * 1000.0
+painter.end()
+print(json.dumps({
+    "data_font": QFontInfo(used[0]).family(), "families": len(QFontDatabase.families()),
+    "warm_lookups": len(warm), "warm_ms": round(warm_ms, 1),
+    "after_lookups": len(looked_up), "after_ms": round(after_ms, 1), "after": looked_up,
+}))
+"""
+#: Each symbol as text of each script of big_table's notes, and Cyrillic.
+_SYMBOL_TEXTS = [before + symbol for before in "aσж語モ한" for symbol in "→★✓€£🌍😀🚀"]
+#: The sample until CI run 40: its symbols follow Hangul only.
+_OLD_SAMPLE = "Ωж 日本語のメモ・東京 中文 한국어 → ★ ✓ € 😀🚀"
+
+
+def test_the_fallback_warm_up_leaves_no_font_to_look_up(
+    record_property: Callable[[str, object], None],
+) -> None:
+    """CI run 40: the Windows memory session stalled for 151.1 ms, most of it one paint of
+    big_table's notes. Qt lists the fallback fonts per script (on Windows every installed font
+    for Latin text) and gives a symbol the script of the text before it, so the old sample,
+    with symbols after Hangul only, left fonts to search in the first paint of others. Counted,
+    not timed: after the warm-up no symbol in any script of the notes makes Qt look up another
+    font. The old sample's counts are recorded beside it (CI run 41: 5 on macOS, 2 on Windows).
+    """
+    from tests.ui import plotdriver
+
+    seen: dict[str, dict[str, Any]] = {}
+    for name, sample in (("old_sample", _OLD_SAMPLE), ("sample", "")):
+        done = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", _LOOKUP_CHILD, sample],
+            cwd=plotdriver.REPO,
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen"},
+            input=json.dumps(_SYMBOL_TEXTS).encode("utf-8"),
+            capture_output=True,
+            timeout=120,
+            check=False,
+        )
+        assert done.returncode == 0, done.stderr.decode("utf-8", "replace")[-4000:]
+        seen[name] = json.loads(done.stdout.decode("utf-8").strip().splitlines()[-1])
+        for key, value in seen[name].items():
+            record_property(f"fallback_{name}_{key}", value)
+    assert seen["sample"]["warm_lookups"] > 0, f"Qt logged no lookup at all: {seen}"
+    assert seen["sample"]["after_lookups"] == 0, seen
