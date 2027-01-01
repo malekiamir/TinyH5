@@ -53,6 +53,12 @@ cut, if anything, so nothing is left as a silent gap.
   could end before the window had had its turn. Now it lasts until then, for at most 4 ms. On
   CI's AMD EPYC 7763 runners, where R5 missed its limit of 100 ms in CI runs 26 and 44 (p99*
   161.7 and 126.1 ms), the worst of 16 runs went from 123.7 to 15.9 ms.
+- Selecting an object no longer freezes the window for as long while its plot is built. The Info
+  panel built all its rows again for each fact that arrived and laid them out once per label;
+  now it keeps the rows it can and lays them out once. Two event filters that saw every
+  event of the whole app now only see the few they are for. On CI's AMD EPYC 7763 runners, where
+  P4 missed its limit of 100 ms in CI run 44 (p99* 101.7 ms), the worst of 24 runs is 47.5 ms,
+  against 118.1 ms on the main of that run.
 - Saving a setting no longer holds the window up while the disk is busy: a thread of its own
   writes the settings file. Until now the UI thread wrote it, flushed to the disk, whenever a
   setting changed (the tab shown, an export's options), and again 250 ms after a file was opened.

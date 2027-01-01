@@ -475,8 +475,23 @@ class FieldsBlock(QWidget):
         self.showAllRequested.emit(("Fields", self._full))
 
 
+def _is_fields(row: OverviewRow) -> bool:
+    """A compound type's members, shown in a :class:`FieldsBlock`."""
+    return row.label == "Fields" and row.mono and "\n" in row.value
+
+
+def _is_plain(row: OverviewRow) -> bool:
+    """A value that one :class:`TokenLabel` shows: no link, no hint, no severity, no block."""
+    return row.link is None and not row.hint and row.severity == "normal" and not _is_fields(row)
+
+
+def _shown(row: OverviewRow) -> str:
+    """The value as its label shows it (:func:`breakable`, :func:`elide_middle`)."""
+    return left_to_right(breakable(elide_middle(row.value))) if row.mono else row.value
+
+
 class OverviewSection(QWidget):
-    """Label | value grid of :class:`OverviewRow`s (rebuilt by :meth:`set_rows`)."""
+    """Label | value grid of :class:`OverviewRow`s (:meth:`set_rows`)."""
 
     linkActivated = Signal(str)  # object path  # noqa: N815
     showAllRequested = Signal(object)  # (title, full text)  # noqa: N815
@@ -488,6 +503,8 @@ class OverviewSection(QWidget):
         self._theme = theme
         self._data_font = data_font
         self._rows: tuple[OverviewRow, ...] = ()
+        self._expanded = True
+        self._labels: list[TokenLabel] = []
         self._values: list[QWidget] = []
         self._grid = QGridLayout(self)
         self._grid.setContentsMargins(0, 0, 0, 0)
@@ -505,19 +522,36 @@ class OverviewSection(QWidget):
         return self._rows
 
     def set_rows(self, rows: Sequence[OverviewRow], *, fields_members: int | None = None) -> None:
-        """Show ``rows`` (replacing the previous ones). ``fields_members`` is the number of
-        top-level members of a compound type: its Fields block starts expanded when it has at
-        most ``FIELDS_EXPANDED_MAX``."""
-        self._rows = tuple(rows)
-        self._clear()
+        """Show ``rows`` instead of the previous ones. Up to the first row that needs a widget of
+        another kind, the rows keep their widgets, and a plain value is replaced in its label;
+        the rows from there on are built anew (new widgets come last in the Tab and the reading
+        order). All of it takes one layout pass. ``fields_members`` is the number of top-level
+        members of a compound type: its Fields block starts expanded when it has at most
+        ``FIELDS_EXPANDED_MAX``."""
+        before, self._rows = self._rows, tuple(rows)
         expanded = fields_members is None or fields_members <= FIELDS_EXPANDED_MAX
-        for i, row in enumerate(self._rows):
-            label = TokenLabel(row.label, self._theme, secondary=True, parent=self)
-            label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-            self._grid.addWidget(label, i, 0, Qt.AlignmentFlag.AlignTop)
-            value = self._value_widget(row, expanded=expanded)
-            self._grid.addWidget(value, i, 1)
-            self._values.append(value)
+        same_fields = expanded == self._expanded
+        self._expanded = expanded
+        if self._rows == before and same_fields:
+            return
+        self._menu_target = None
+        # Every child shown in a visible parent activates the parent's layout: 18 rows were laid
+        # out 36 times. A disabled layout waits, and the rows are laid out once, after the last.
+        self._grid.setEnabled(False)
+        try:
+            self._keep(len(self._rows))
+            for i, row in enumerate(self._rows):
+                if i < len(self._values):
+                    if before[i] == row and (same_fields or not _is_fields(row)):
+                        continue
+                    if self._set_plain(i, before[i], row):
+                        continue
+                    self._keep(i)
+                self._add(i, row)
+        finally:
+            self._grid.setEnabled(True)
+            self._grid.invalidate()
+        self._lay_out()
 
     def value_widget(self, label: str) -> QWidget | None:
         """The value widget of the first row labelled ``label`` (tests and the panel)."""
@@ -537,24 +571,66 @@ class OverviewSection(QWidget):
         return [w for w in self.findChildren(LinkLabel) if w.target != "fields"]
 
     # -- building -------------------------------------------------------------------------------
-    def _clear(self) -> None:
-        self._menu_target = None
-        while self._grid.count():
-            item = self._grid.takeAt(0)
-            widget = item.widget()
-            if widget is not None:  # spacer items have none
+    def _lay_out(self) -> None:
+        """Lay out the rows, then what is around the section, now (as Qt does when it shows a
+        child). Left to the event loop, the rows stood in the section's old height, none at first,
+        until its parents made room in a later pass."""
+        widget: QWidget | None = self
+        while widget is not None and widget.isVisible():
+            layout = widget.layout()
+            if layout is None:
+                return
+            layout.activate()
+            widget = None if widget.isWindow() else widget.parentWidget()
+
+    def _keep(self, count: int) -> None:
+        """Remove the rows after the first ``count``."""
+        while len(self._values) > count:
+            for widget in (self._labels.pop(), self._values.pop()):
+                self._grid.removeWidget(widget)
                 widget.hide()
                 widget.setParent(None)
                 widget.deleteLater()
-        self._values = []
+
+    def _add(self, i: int, row: OverviewRow) -> None:
+        """Build ``row``, the last one so far. Its widgets are shown now: the grid would show
+        them later, when the layout is enabled again."""
+        label = TokenLabel(row.label, self._theme, secondary=True, parent=self)
+        label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self._grid.addWidget(label, i, 0, Qt.AlignmentFlag.AlignTop)
+        label.show()
+        self._labels.append(label)
+        value = self._value_widget(row, expanded=self._expanded)
+        self._grid.addWidget(value, i, 1)
+        value.show()
+        self._values.append(value)
+
+    def _set_plain(self, i: int, old: OverviewRow, row: OverviewRow) -> bool:
+        """Show ``row`` in the widgets of ``old``, row ``i``; False when one of the two needs
+        another kind of widget."""
+        value = self._values[i]
+        if not (_is_plain(old) and _is_plain(row) and old.mono == row.mono):
+            return False
+        if not isinstance(value, TokenLabel):
+            return False
+        self._labels[i].setText(row.label)
+        self._fill(value, row)
+        return True
+
+    def _fill(self, label: TokenLabel, row: OverviewRow) -> None:
+        """``row``'s value in its label: the text shown, copied and read out."""
+        label.setText(_shown(row))
+        label.copy_text = row.full if row.full is not None else row.value
+        label.setAccessibleName(row.label)
+        label.setAccessibleDescription(row.value)
 
     def _value_widget(self, row: OverviewRow, *, expanded: bool) -> QWidget:
-        if row.label == "Fields" and row.mono and "\n" in row.value:
+        if _is_fields(row):
             block = FieldsBlock(row, self._theme, self._data_font, expanded=expanded, parent=self)
             block.showAllRequested.connect(self.showAllRequested)
             return block
         role = severity_role(row.severity) if row.severity != "normal" else None
-        shown = left_to_right(breakable(elide_middle(row.value))) if row.mono else row.value
+        shown = _shown(row)
         main: TokenLabel
         if row.link:
             link = LinkLabel(shown, row.link, self._theme, self)
@@ -566,14 +642,12 @@ class OverviewSection(QWidget):
                 Qt.TextInteractionFlag.TextSelectableByMouse
                 | Qt.TextInteractionFlag.TextSelectableByKeyboard
             )
-        main.copy_text = row.full if row.full is not None else row.value
         main.setWordWrap(True)
         if isinstance(main, LinkLabel):
             main.set_link_font(self._data_font if row.mono else main.font())
         elif row.mono:
             main.setFont(self._data_font)
-        main.setAccessibleName(row.label)
-        main.setAccessibleDescription(row.value)
+        self._fill(main, row)
         main.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         main.customContextMenuRequested.connect(lambda pos, w=main: self._show_menu(w, pos))
         if row.severity == "normal" and not row.hint:

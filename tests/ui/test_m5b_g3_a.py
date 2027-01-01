@@ -1240,9 +1240,9 @@ def test_the_palette_lists_only_what_6_3_enables(search_window: Any) -> None:
 def test_a_second_windows_key_filter_outlives_the_first(
     qtbot: QtBot, make_main_window: Any
 ) -> None:
-    """3.4 #1, 4.4.2: each window installs its ``PaletteShortcutFilter`` on the application and
-    removes it in ``release()``; releasing one window leaves the other's in place, so a text field
-    that takes every ``ShortcutOverride`` still lets the palette's sequence through to it."""
+    """3.4 #1, 4.4.2: each window's ``PaletteShortcutFilter`` follows the focus until its
+    ``release()``; releasing one window leaves the other's in place, so a focused text field that
+    takes every ``ShortcutOverride`` still lets the palette's sequence through to it."""
     from PySide6.QtCore import QEvent
     from PySide6.QtGui import QKeyEvent
 
@@ -1257,6 +1257,9 @@ def test_a_second_windows_key_filter_outlives_the_first(
     second = make_main_window()
     combo = second.registry.action("view.command_palette").shortcut()[0]
     greedy = Greedy(second)
+    greedy.show()
+    second.activateWindow()
+    focus_on(qtbot, greedy)
     first.release()
 
     def override_taken() -> bool:

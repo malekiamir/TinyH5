@@ -15,7 +15,7 @@ from typing import cast
 
 import pytest
 import shiboken6
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget
 from pytestqt.exceptions import TimeoutError as QtTimeoutError
@@ -26,7 +26,12 @@ from tests.fakes.grid import FakeGrid
 from tinyh5.core.budget import DECODED_STRINGS, MemoryBudget
 from tinyh5.core.util import MiB, fmt_bytes
 from tinyh5.services.codegen import snippet_for
-from tinyh5.services.describe import FIELDS_MAX_LINES, display_text, overview_rows
+from tinyh5.services.describe import (
+    FIELDS_MAX_LINES,
+    OverviewRow,
+    display_text,
+    overview_rows,
+)
 from tinyh5.services.errorinfo import plain_error
 from tinyh5.services.gridgeom import GridSelection, SliceSpec
 from tinyh5.services.ports import GridPort
@@ -465,8 +470,6 @@ def test_copy_value_and_breakable_paths(env: Env, zoo: Path) -> None:
 def test_long_path_value_wraps_instead_of_widening(qtbot: QtBot, icons_theme) -> None:
     section = OverviewSection(icons_theme.theme, fallback_data_font())
     qtbot.addWidget(section)
-    from tinyh5.services.describe import OverviewRow
-
     deep = "/" + "/".join(f"level{i:04d}" for i in range(1024))
     section.set_rows([OverviewRow("Path", deep, mono=True)])
     section.resize(400, 200)
@@ -475,6 +478,184 @@ def test_long_path_value_wraps_instead_of_widening(qtbot: QtBot, icons_theme) ->
     assert isinstance(label, TokenLabel)
     assert label.copy_text == deep
     assert label.minimumSizeHint().width() < 400
+
+
+#: Row sets that differ in every kind of value widget: plain, mono, link, hint, severity, block.
+ROW_SETS = {
+    "plain": [
+        OverviewRow("Path", "/a/first/object", mono=True),
+        OverviewRow("Kind", "Dataset"),
+        OverviewRow("Shape", "10 x 10"),
+        OverviewRow("Note", "a longer value that wraps in a narrow panel " * 3),
+    ],
+    "other plain": [
+        OverviewRow("Path", "/b", mono=True),
+        OverviewRow("Kind", "Group"),
+        OverviewRow("Members", "3", full="3 members"),
+    ],
+    "mixed": [
+        OverviewRow("Path", "/c/link", mono=True),
+        OverviewRow("Target", "/a/first/object", mono=True, link="/a/first/object"),
+        OverviewRow("Shape", "10 x 10", hint="converted"),
+        OverviewRow("Filter", "missing", severity="warning", hint="install it"),
+        OverviewRow("Fields", "compound (2 fields)\n  x: int32\n  y: int32", mono=True),
+        OverviewRow("Kind", "Dataset", mono=True),
+    ],
+    "other link": [
+        OverviewRow("Path", "/c/link", mono=True),
+        OverviewRow("Target", "/b", mono=True, link="/b"),
+        OverviewRow("Shape", "10 x 10", hint="converted"),
+        OverviewRow("Parent", "/c", mono=True, link="/c"),
+    ],
+    "none": [],
+}
+
+
+def _looks(section: OverviewSection) -> list[tuple[object, ...]]:
+    """What the section shows, cell by cell: each label's place, text, colours, font and what it
+    copies and reads out."""
+    out: list[tuple[object, ...]] = []
+    for w in section.findChildren(QWidget):
+        if not w.isVisibleTo(section):
+            continue
+        at = w.mapTo(section, w.rect().topLeft()).toTuple(), w.size().toTuple()
+        text = (w.text(), w.copy_text, w.role()) if isinstance(w, TokenLabel) else ()
+        names = (w.accessibleName(), w.accessibleDescription(), w.toolTip())
+        out.append((at, type(w).__name__, text, names, w.font().toString(), w.focusPolicy().name))
+    return sorted(out, key=repr)
+
+
+def _order(section: OverviewSection) -> tuple[list[str], list[str]]:
+    """The section's shown widgets in the order a screen reader takes them (the children's), and
+    those that Tab stops at, in its order."""
+
+    def name(w: QWidget) -> str:
+        return w.text() if isinstance(w, TokenLabel) else w.accessibleName() or type(w).__name__
+
+    read = [name(w) for w in section.findChildren(QWidget) if w.isVisibleTo(section)]
+    stops: list[str] = []
+    w = section.nextInFocusChain()
+    while w is not None and w is not section:
+        tab = bool(w.focusPolicy() & Qt.FocusPolicy.TabFocus)
+        if tab and section.isAncestorOf(w) and w.isVisibleTo(section):
+            stops.append(name(w))
+        w = w.nextInFocusChain()
+    return read, stops
+
+
+@pytest.mark.parametrize("before", ROW_SETS)
+@pytest.mark.parametrize("after", ROW_SETS)
+def test_new_rows_look_as_in_a_new_section(
+    qtbot: QtBot, icons_theme, before: str, after: str
+) -> None:
+    """``set_rows`` keeps what it can of the rows before; nothing of them shows, nor in the order
+    of Tab and of a screen reader."""
+    shown = []
+    for sets in ((before, after), (after,)):
+        section = OverviewSection(icons_theme.theme, fallback_data_font())
+        qtbot.addWidget(section)
+        section.resize(300, 600)
+        section.show()
+        for name in sets:
+            section.set_rows(ROW_SETS[name])
+            QApplication.processEvents()
+        assert list(section.rows()) == ROW_SETS[after]
+        shown.append((_looks(section), _order(section)))
+    assert shown[0] == shown[1]
+    links = [row.link for row in ROW_SETS[after] if row.link is not None]
+    assert len(shown[0][1][1]) >= len(links)  # Tab stops at each link at least
+
+
+def test_rows_that_did_not_change_are_left_alone(qtbot: QtBot, icons_theme) -> None:
+    """The panel sets its rows again for each fact that arrives: often the same ones."""
+    section = OverviewSection(icons_theme.theme, fallback_data_font())
+    qtbot.addWidget(section)
+    section.resize(300, 600)
+    section.show()
+    rows = ROW_SETS["mixed"]
+    section.set_rows(rows, fields_members=2)
+    QApplication.processEvents()
+    widgets = {row.label: section.value_widget(row.label) for row in rows}
+    block = widgets["Fields"]
+    assert isinstance(block, FieldsBlock)
+    block.toggle_button().click()  # the user closes the block
+    for _ in range(3):  # its layout requests, one after the other
+        QApplication.processEvents()
+    with _geometry_events(section) as events:
+        section.set_rows(list(rows), fields_members=2)
+        QApplication.processEvents()
+    assert events == []
+    assert not block.expanded()
+    # one fact more: only its row changes, a plain value in the label it has
+    changed = [dataclasses.replace(r, value="/c/other") if r.label == "Path" else r for r in rows]
+    section.set_rows(changed, fields_members=2)
+    assert {row.label: section.value_widget(row.label) for row in rows} == widgets
+    assert not block.expanded()
+    assert section.copy_value("Path")
+    assert QGuiApplication.clipboard().text() == "/c/other"
+
+
+def test_the_rows_are_laid_out_once(qtbot: QtBot, icons_theme) -> None:
+    """Every child shown in a visible parent activates the parent's layout, so 18 rows were laid
+    out 36 times, 11 moves for each label (P4's freezes on CI's slowest runners)."""
+    section = OverviewSection(icons_theme.theme, fallback_data_font())
+    qtbot.addWidget(section)
+    section.resize(300, 600)
+    section.show()
+    QApplication.processEvents()
+    rows = [OverviewRow(f"Label {i}", f"value {i}", mono=i % 2 == 0) for i in range(18)]
+    with _geometry_events(section) as events:
+        section.set_rows(rows)
+        QApplication.processEvents()
+    assert section.value_widget("Label 17") is not None
+    moves = [name for name in events if name == "Move"]
+    assert 0 < len(moves) <= 2 * 2 * len(rows), len(moves)
+
+
+def test_the_rows_have_their_room_at_once(qtbot: QtBot, icons_theme) -> None:
+    """The section has no height before its first rows, and its parent gives it one. Left to the
+    event loop, that came a pass after the rows were laid out, in no height at all."""
+    host = QWidget()
+    qtbot.addWidget(host)
+    section = OverviewSection(icons_theme.theme, fallback_data_font())
+    layout = QVBoxLayout(host)
+    layout.addWidget(section)
+    layout.addStretch(1)
+    host.resize(300, 600)
+    host.show()
+    QApplication.processEvents()
+    for name in ("plain", "mixed", "other plain"):
+        section.set_rows(ROW_SETS[name])
+        at_once = _looks(section)
+        for _ in range(3):
+            QApplication.processEvents()
+        assert at_once == _looks(section), name
+        assert all(w.height() > 0 for w in section.findChildren(TokenLabel) if w.isVisible())
+
+
+@contextlib.contextmanager
+def _geometry_events(section: OverviewSection) -> Iterator[list[str]]:
+    """The moves, resizes and layout requests of ``section``'s children meanwhile."""
+    seen: list[str] = []
+
+    class Spy(QObject):
+        def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+            kinds = (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.LayoutRequest)
+            ours = isinstance(watched, QWidget) and (
+                section is watched or section.isAncestorOf(watched)
+            )
+            if ours and event.type() in kinds:
+                seen.append(event.type().name)
+            return False
+
+    spy = Spy()
+    app = QApplication.instance()
+    assert app is not None
+    app.installEventFilter(spy)
+    try:
+        yield seen
+    finally:
+        app.removeEventFilter(spy)
 
 
 def _deep_path(levels: int = 1024) -> str:

@@ -1,19 +1,22 @@
 """Opening files: dialog, drops, macOS file-open events, CLI, recent files, the sample file,
 Reopen Closed File (contract 4.15). UI thread only.
 
-:class:`AppEventFilter` is installed on the ``QApplication`` before ``exec()`` [S20]:
+:class:`AppEventFilter` takes what the system sends TinyH5, where it arrives: an event filter on
+the ``QApplication`` would see every event of every object, each a call into Python (up to 3,000
+in one freeze of the window while a plot was built: docs/PERFORMANCE.md).
 
-* drags carrying local-file URLs are accepted on **any** widget of the target window and the
-  drop is consumed, so a ``QLineEdit`` under the cursor (the tree filter) never inserts the path
-  as text; other drags (text, remote URLs) and other windows pass through. ``filesDropped`` is
-  emitted on the next event-loop pass, after the platform's drag-and-drop exchange ended;
-  ``dragActive`` follows the drag over the window (for the welcome page's drop highlight).
-  ``set_target_window`` makes the window a drop target (``setAcceptDrops``): Qt delivers drag
-  events only to widgets that accept drops, walking up from the widget under the cursor;
-* ``QFileOpenEvent`` (macOS Finder "Open With", dock drops) is logged, buffered until the target
-  window exists, then emitted as ``fileOpenEvent`` on the next pass. Cocoa also sends one for
-  each plain command-line argument while the app launches; Qt drops those because
-  ``tinyh5.app.qt_argv`` gives them to ``QApplication``.
+* Drags carrying local-file URLs are accepted **anywhere** on the target window and the drop is
+  consumed, so a ``QLineEdit`` under the cursor (the tree filter) never inserts the path as text;
+  other drags (text, remote URLs) and other windows pass through. The filter is on the window's
+  ``QWindow``: Qt sends each drag event there first, and only then to the widget under the cursor.
+  ``filesDropped`` is emitted on the next event-loop pass, after the platform's drag-and-drop
+  exchange ended; ``dragActive`` follows the drag over the window (for the welcome page's drop
+  highlight);
+* ``QFileOpenEvent`` (macOS Finder "Open With", dock drops) goes to the application object, an
+  :class:`Application`, which hands it on. It is logged, buffered until the target window exists,
+  then emitted as ``fileOpenEvent`` on the next pass [S20]. Cocoa also sends one for each plain
+  command-line argument while the app launches; Qt drops those because ``tinyh5.app.qt_argv``
+  gives them to ``QApplication``.
 
 :class:`OpenController` turns every entry point into ``BrowseService.open_file`` calls:
 
@@ -54,7 +57,13 @@ from typing import Any, Final
 
 import shiboken6
 from PySide6.QtCore import QEvent, QObject, QTimer, Signal
-from PySide6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent, QFileOpenEvent
+from PySide6.QtGui import (
+    QDragEnterEvent,
+    QDragMoveEvent,
+    QDropEvent,
+    QFileOpenEvent,
+    QWindow,
+)
 from PySide6.QtWidgets import QApplication, QFileDialog, QWidget
 
 from tinyh5.services.cli import OpenRequest
@@ -72,6 +81,7 @@ __all__ = [
     "NAME_FILTERS",
     "REOPEN_MAX",
     "AppEventFilter",
+    "Application",
     "OpenController",
     "local_paths",
 ]
@@ -87,17 +97,8 @@ NAME_FILTERS: Final = (
 #: Closed files remembered for Reopen Closed File (product decision).
 REOPEN_MAX: Final = 20
 
+#: The drag events that are accepted when they bring local files.
 _DRAG_TYPES: Final = frozenset({QEvent.Type.DragEnter, QEvent.Type.DragMove})
-#: The only event types the application-wide filter looks at (it sees every event).
-_WATCHED: Final = frozenset(
-    {
-        QEvent.Type.FileOpen,
-        QEvent.Type.DragEnter,
-        QEvent.Type.DragMove,
-        QEvent.Type.DragLeave,
-        QEvent.Type.Drop,
-    }
-)
 
 
 def local_paths(event: QDropEvent) -> list[str]:
@@ -108,8 +109,37 @@ def local_paths(event: QDropEvent) -> list[str]:
     return [url.toLocalFile() for url in mime.urls() if url.isLocalFile() and url.toLocalFile()]
 
 
+class Application(QApplication):
+    """TinyH5's ``QApplication``: gives the file-open events the system sends to it to the newest
+    :class:`AppEventFilter` installed on it."""
+
+    def __init__(self, argv: Sequence[str]) -> None:
+        super().__init__(list(argv))
+        self._takers: list[Callable[[QFileOpenEvent], bool]] = []
+
+    def add_file_open(self, take: Callable[[QFileOpenEvent], bool]) -> None:
+        self._takers.append(take)
+
+    def remove_file_open(self, take: Callable[[QFileOpenEvent], bool]) -> None:
+        if take in self._takers:
+            self._takers.remove(take)
+
+    def event(self, event: QEvent) -> bool:
+        try:
+            if (
+                event.type() == QEvent.Type.FileOpen
+                and isinstance(event, QFileOpenEvent)
+                and self._takers
+                and self._takers[-1](event)
+            ):
+                return True
+        except Exception:
+            log_override_error(self, "event")
+        return super().event(event)
+
+
 class AppEventFilter(QObject):
-    """Application-wide drops and file-open events (install on the ``QApplication``)."""
+    """The target window's drops and the application's file-open events."""
 
     filesDropped = Signal(list)  # noqa: N815  list[str] local paths
     fileOpenEvent = Signal(str)  # noqa: N815  macOS QFileOpenEvent
@@ -118,11 +148,12 @@ class AppEventFilter(QObject):
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._window: QWidget | None = None
+        self._handle: QWindow | None = None
         self._buffered: list[str] = []
         self._drag_active = False
-        self._installed_on: QApplication | None = None
-        # A leave followed at once by an enter on another widget of the window must not flash
-        # the drop highlight off: the "inactive" edge waits for the next event-loop pass.
+        self._installed_on: Application | None = None
+        # A leave followed at once by an enter must not flash the drop highlight off: the
+        # "inactive" edge waits for the next event-loop pass.
         self._leave = QTimer(self)
         self._leave.setSingleShot(True)
         self._leave.setInterval(0)
@@ -130,25 +161,43 @@ class AppEventFilter(QObject):
 
     # ------------------------------------------------------------------ API
     def install(self, app: QApplication | None = None) -> None:
-        """Install the filter on ``app`` (default: the running application)."""
+        """Take ``app``'s file-open events (default: the running application's). Only an
+        :class:`Application` hands them on."""
         target = app if app is not None else QApplication.instance()
-        if isinstance(target, QApplication) and self._installed_on is None:
-            target.installEventFilter(self)
+        if isinstance(target, Application) and self._installed_on is None:
+            target.add_file_open(self._file_open)
             self._installed_on = target
 
     def uninstall(self) -> None:
+        """Take no more events, neither the application's nor the window's."""
         app = self._installed_on
         self._installed_on = None
         if app is not None and shiboken6.isValid(app):
-            app.removeEventFilter(self)
+            app.remove_file_open(self._file_open)
+        window = self.target_window()
+        if window is not None:
+            window.removeEventFilter(self)
+        self._watch(None)
 
     def set_target_window(self, window: QWidget) -> None:
         """Accept drops on ``window`` and its widgets; buffered file-open events are emitted on
         the next event-loop pass (after the caller connected its slots)."""
         self._window = window
         window.setAcceptDrops(True)
+        window.installEventFilter(self)  # its QWindow comes with the first show (WinIdChange)
+        self._watch(window.windowHandle())
         if self._buffered:
             QTimer.singleShot(0, self, self._flush)
+
+    def _watch(self, handle: QWindow | None) -> None:
+        """Filter the events of ``handle``, the target window's ``QWindow`` now."""
+        old, self._handle = self._handle, handle
+        if old is handle:
+            return
+        if old is not None and shiboken6.isValid(old):
+            old.removeEventFilter(self)
+        if handle is not None:
+            handle.installEventFilter(self)
 
     def target_window(self) -> QWidget | None:
         window = self._window
@@ -166,26 +215,21 @@ class AppEventFilter(QObject):
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
         try:
             etype = event.type()
-            if etype not in _WATCHED:
+            window = self.target_window()
+            if obj is window:
+                if etype == QEvent.Type.WinIdChange:
+                    self._watch(window.windowHandle())
                 return False
-            if etype == QEvent.Type.FileOpen and isinstance(event, QFileOpenEvent):
-                return self._file_open(event)
             if etype in _DRAG_TYPES and isinstance(event, QDragEnterEvent | QDragMoveEvent):
-                return self._drag(obj, event, enter=etype == QEvent.Type.DragEnter)
+                return self._drag(event, enter=etype == QEvent.Type.DragEnter)
             if etype == QEvent.Type.Drop and isinstance(event, QDropEvent):
-                return self._drop(obj, event)
-            if etype == QEvent.Type.DragLeave and self._drag_active and self._in_window(obj):
+                return self._drop(event)
+            if etype == QEvent.Type.DragLeave and self._drag_active:
                 self._leave.start()
             return False
         except Exception:
             log_override_error(self, "eventFilter")
             return False
-
-    def _in_window(self, obj: QObject) -> bool:
-        window = self.target_window()
-        if window is None or not isinstance(obj, QWidget):
-            return False
-        return obj is window or obj.window() is window
 
     def _file_open(self, event: QFileOpenEvent) -> bool:
         path = event.file() or event.url().toLocalFile()
@@ -198,8 +242,8 @@ class AppEventFilter(QObject):
             self.fileOpenEvent.emit(path)
         return True
 
-    def _drag(self, obj: QObject, event: QDragMoveEvent, *, enter: bool) -> bool:
-        if not self._in_window(obj) or not local_paths(event):
+    def _drag(self, event: QDragMoveEvent, *, enter: bool) -> bool:
+        if not local_paths(event):
             return False
         event.acceptProposedAction()
         if enter:
@@ -207,9 +251,7 @@ class AppEventFilter(QObject):
             self._set_active(True)
         return True
 
-    def _drop(self, obj: QObject, event: QDropEvent) -> bool:
-        if not self._in_window(obj):
-            return False
+    def _drop(self, event: QDropEvent) -> bool:
         paths = local_paths(event)
         if not paths:
             return False

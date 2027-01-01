@@ -3427,6 +3427,57 @@ of 197 ms. P4 stayed the same: median 79.2 against 82.4 ms and worst 86.3 agains
 ms, and P2 (wheel event to served frame at most 279.9 against 287.7 ms, limit 500) and R10 (p99\*
 46.3 in both) did not change.
 
+## The Info panel is laid out once (after CI run 44)
+
+P4 (density and scatter, DPR 1) missed its limit in the second attempt of CI run 44 (p99\* 101.7
+ms, limit 100) on an AMD EPYC 7763. Its longest gaps come right after an object is selected and
+plotted, one after the other. On that processor the two longest of a run take 97-164 ms, and the
+UI thread computes for 68-104 ms of each: it builds the Info panel's rows, builds the plot's view
+and paints both. The rest is waiting for the GIL beside the plot's scan.
+
+Each suspect taken away, on four EPYC 7763 runners with the two changes above, 32 runs each:
+
+| P4, DPR 1 | p99\* median | p99\* worst | max gap median | UI thread's CPU in the first 600 ms |
+| --- | --- | --- | --- | --- |
+| As it was | 79.5 ms | 111.2 ms | 120.2 ms | 237 ms |
+| No Python event filters on the application | 51.1 ms | 80.8 ms | 75.3 ms | 191 ms |
+| The Info panel's rows not built | 39.5 ms | 50.3 ms | 63.7 ms | 148 ms |
+| The scan started 400 ms later | 56.5 ms | 72.2 ms | 105.2 ms | 268 ms |
+
+Two changes came of it:
+
+* The Info panel keeps its rows. It built all of them again for each fact that arrived; in P4 the
+  18 rows of `/table` were built a second time when the grid opened, with none changed. Now rows
+  that did not change are left alone and a plain value is set in the label it has. From the first
+  row that needs another kind of widget on, the rows are built anew, because new widgets come last
+  in the Tab and the reading order. Meanwhile the grid's layout is off until the last row is in:
+  Qt activates the parent's layout for every child it shows, so 18 rows were laid out 36 times
+  (380 moves of labels), and now once (72 moves). The rows and what is around them are then laid
+  out at once: left to the event loop, they stood in the section's old height for one pass.
+  Leaving only the unchanged rows alone had not shortened the longest gap.
+* No event filter in Python stays on the application any more. Two did, and each saw every event
+  of every object, up to 3,000 in one gap. The command palette's shortcut filter follows the
+  focused text field, the drop filter is on the window's `QWindow`, and file-open events reach
+  `Application.event`. Only the open command palette still has one, until it closes. Without the
+  two, R5 had not changed (above), because its gaps have few events.
+
+The fix, measured the same way on 16 runners, together with the plot's data read after its view
+and the pauses that wait for the UI thread's turn:
+
+| P4, DPR 1 | p99\* median | p99\* worst | over 100 ms | max gap median | max gap worst |
+| --- | --- | --- | --- | --- | --- |
+| EPYC 7763 (24 runs each): CI run 44's main | 87.0 ms | 118.1 ms | 3 | 124.7 ms | 152.0 ms |
+| **fixed** | 42.8 ms | 47.5 ms | 0 | 65.8 ms | 79.7 ms |
+| Others (26 runs each): CI run 44's main | 62.1 ms | 216.4 ms | 4 | 108.9 ms | 276.4 ms |
+| **fixed** | 27.2 ms | 41.1 ms | 0 | 46.3 ms | 71.0 ms |
+
+Without these two changes, only with the other two, p99\* had a median of 73.3 ms and a worst of
+114.1 on an EPYC 7763 (2 of 16 runs over 100), and 46.6 and 78.8 ms on the others (28 runs). The
+DPR 2 windows passed in all 48 runs of the fix (p99\* at most 53.4 ms).
+
+On the development Mac p99\* went from 18.8 to 12.0 ms and the longest gap from 44.9 to 29.8 ms
+(medians of 4).
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
@@ -3436,8 +3487,9 @@ ms, and P2 (wheel event to served frame at most 279.9 against 287.7 ms, limit 50
   10: R10 passed on Linux with a largest gap of 94.3 ms and p99\* 39.3 ms (within the strict 100 /
   50 ms too), on macOS 139.4 / 87.9 ms; Windows 70.8 / 33.2 ms in run 9 (relaxed limits 250 / 100
   ms).
-* P4 on an EPYC 7763 runner is close to its limit (p99\* median 82.4 ms, worst of 6 runs 94.4, limit
-  100) and missed it once (CI run 44). Longer pauses do not help, and the cause is not known.
+* The tests' stall sampler reads the UI thread's stack with `sys._current_frames()`, once per
+  stall. A probe that made this call a few hundred times in a run of P4 hung or crashed in 24 of
+  48 runs on CI's Linux runners, and in none of 48 without it. The app never makes the call.
 * A large dataset with unwritten chunks is still listed by the walk, once per file generation, on
   its first tile or plot: up to 65,536 callbacks beside the UI thread, as R10's was. No
   responsiveness scenario covers it now that R10 does not walk.

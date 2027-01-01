@@ -1082,14 +1082,12 @@ class MainWindow(QMainWindow):
             self,
             sequence=palette_action.shortcut(),
         )
-        #: ⌘K / Ctrl+K from text fields (Linux binds Ctrl+K to DeleteEndOfLine), installed on
-        #: the application while the window lives.
+        #: ⌘K / Ctrl+K from text fields (Linux binds Ctrl+K to DeleteEndOfLine), on the focused
+        #: one while the window lives.
         self._palette_filter = PaletteShortcutFilter(palette_action.shortcut(), self)
-        self._palette_filter_on = False
         app = QApplication.instance()
         if isinstance(app, QApplication):
-            app.installEventFilter(self._palette_filter)
-            self._palette_filter_on = True
+            self._palette_filter.follow_focus(app)
         #: Settings: every value through the applier, applied live by this window (it is the
         #: ``SettingsTargets``); one non-modal dialog, made when first shown.
         self._applier = SettingsApplier(settings, self, self)
@@ -1537,10 +1535,7 @@ class MainWindow(QMainWindow):
         if dialog is not None:
             dialog.release()
             dialog.close()
-        app = QApplication.instance()
-        if self._palette_filter_on and isinstance(app, QApplication):
-            app.removeEventFilter(self._palette_filter)
-        self._palette_filter_on = False
+        self._palette_filter.release()
         plots = self._services.plot
         for signal, slot in (
             (plots.cacheDirChecked, self._applier.cache_dir_checked),

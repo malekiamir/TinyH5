@@ -94,6 +94,7 @@ from tinyh5.services.describe import display_text
 from tinyh5.services.fuzzy import PALETTE_MAX_RESULTS, path_tail
 from tinyh5.services.palette_types import CommandEntry, ObjectEntry, PaletteQuery
 from tinyh5.services.types import Kind
+from tinyh5.ui.errors import guarded
 from tinyh5.ui.palette.sources import (
     CommandSource,
     ObjectHit,
@@ -204,12 +205,40 @@ def _first_combo(sequence: QKeySequence) -> QKeyCombination | None:
 class PaletteShortcutFilter(QObject):
     """Lets the palette's sequence reach the window's shortcut from text fields (3.4 #1, 6.4):
     a ``ShortcutOverride`` matching ``sequence`` sent to a ``QLineEdit`` or a
-    ``QAbstractSpinBox`` is left unaccepted and not delivered. Installed on the application by
-    the window while it lives. UI thread."""
+    ``QAbstractSpinBox`` is left unaccepted and not delivered. The window lets it follow the
+    focus while it lives (:meth:`follow_focus`): keys go to the focused widget, and a filter on
+    the application would see every event of every object. UI thread."""
 
     def __init__(self, sequence: QKeySequence, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._combo = _first_combo(sequence)
+        self._app: QApplication | None = None
+        self._field: QWidget | None = None  #: the focused text field, which it filters
+
+    def follow_focus(self, app: QApplication) -> None:
+        """Filter the focused text field of ``app``, now and whenever the focus moves."""
+        if self._app is None:
+            self._app = app
+            app.focusChanged.connect(self._on_focus_changed)
+            self._on_focus_changed(None, app.focusWidget())
+
+    def release(self) -> None:
+        """Stop following the focus and leave the field."""
+        app, self._app = self._app, None
+        if app is not None and shiboken6.isValid(app):
+            app.focusChanged.disconnect(self._on_focus_changed)
+        self._on_focus_changed(None, None)
+
+    @guarded
+    def _on_focus_changed(self, _old: QWidget | None, now: QWidget | None) -> None:
+        field = now if isinstance(now, QLineEdit | QAbstractSpinBox) else None
+        old, self._field = self._field, field
+        if old is field:
+            return
+        if old is not None and shiboken6.isValid(old):
+            old.removeEventFilter(self)
+        if field is not None:
+            field.installEventFilter(self)
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
         try:
