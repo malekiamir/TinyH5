@@ -3358,14 +3358,51 @@ largest gaps of 37.1, 63.9 and 88.5 ms (81.5-161.5) and first tile jobs of 64, 8
 within the old range. In runs 37 and 38 p99\* was 4.7 and 10.4 ms there. On Windows it was 4.0-21.7
 ms in runs 33-38, on macOS 12.6-23.0, but for run 38's starved 62.6.
 
+## A pause lasts until the UI thread had its turn (after CI run 44)
+
+R5 missed on CI's Linux runner in runs 26 (p99\* 161.7 ms) and 44 (126.1 ms), and was close in run
+41 (90.5 ms). All three ran on an AMD EPYC 7763. Runs 39, 40, 42 and 43, on other processors, had
+6.2-42.3 ms, and the rerun of run 44, on a 7763 again, 27.4. In the stalls the UI thread used 18-23
+ms of CPU in 185-233 ms, the I/O thread was busy, and no other process was short of CPU: the UI
+thread waited for the GIL although the pacer paused 34-36 times.
+
+A timeline of the UI thread's entries on eight Linux runners shows why. Between two ticks the UI
+thread enters Python 10-20 times. A pause of 0.35 ms covers a few of these entries and now and then
+none; the next one then waits for up to a slice.
+
+The variants on the two EPYC 7763 runners, 16 runs each:
+
+| R5 | p99\* median | p99\* worst | max gap worst | burst, median of each runner |
+| --- | --- | --- | --- | --- |
+| As it was | 38.5 ms | 123.7 ms | 178.6 ms | 736, 758 ms |
+| No Python event filters on the application | 52.8 ms | 80.7 ms | 135.7 ms | 737, 737 ms |
+| **A pause lasts until the waiting results are picked up, at most 4 ms** | 14.4 ms | 15.9 ms | 53.3 ms | 738, 753 ms |
+| 5 ms slices | 5.0 ms | 14.1 ms | 58.3 ms | 762, 842 ms |
+| 1 ms pauses | 17.2 ms | 30.4 ms | 85.4 ms | 834, 799 ms |
+
+Taken: the third. 5 ms slices are what made P2 miss in CI run 5. A pause now goes on while a wakeup
+posted for waiting results has not started (`GIL_TURN_NS`); with none waiting it is as short as
+before.
+
+Measured and not taken: a wakeup posted by the pause itself, so that it also waits when no result
+does (a second measurement, 6 runs of each on an EPYC 7763 and 14 on seven other runners). It was
+meant for P4, which missed in the second attempt of CI run 44 (p99\* 101.7 ms) beside one scan job
+of 197 ms. P4 stayed the same: median 79.2 against 82.4 ms and worst 86.3 against 94.4 on the EPYC
+7763, worst 81.6 against 74.1 on the others. In that measurement R5's worst was 15.8 against 149.3
+ms, and P2 (wheel event to served frame at most 279.9 against 287.7 ms, limit 500) and R10 (p99\*
+46.3 in both) did not change.
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
-  wait up to the slice (20 ms) there, not about 1 ms as here. The pacer repeats its sleep only
-  when it finds the GIL taken on waking, not when the UI thread is in a C++ call at that moment,
-  so a long paint beside a chunk walk may still take several slices. CI run 10: R10 passed on
-  Linux with a largest gap of 94.3 ms and p99\* 39.3 ms (within the strict 100 / 50 ms too), on
-  macOS 139.4 / 87.9 ms; Windows 70.8 / 33.2 ms in run 9 (relaxed limits 250 / 100 ms).
+  wait up to the slice (20 ms) there, not about 1 ms as here. With no result waiting, the pacer
+  repeats its sleep only when it finds the GIL taken on waking, not when the UI thread is in a C++
+  call at that moment, so a long paint beside a chunk walk may still take several slices. CI run
+  10: R10 passed on Linux with a largest gap of 94.3 ms and p99\* 39.3 ms (within the strict 100 /
+  50 ms too), on macOS 139.4 / 87.9 ms; Windows 70.8 / 33.2 ms in run 9 (relaxed limits 250 / 100
+  ms).
+* P4 on an EPYC 7763 runner is close to its limit (p99\* median 82.4 ms, worst of 6 runs 94.4, limit
+  100) and missed it once (CI run 44). Longer pauses do not help, and the cause is not known.
 * A large dataset with unwritten chunks is still listed by the walk, once per file generation, on
   its first tile or plot: up to 65,536 callbacks beside the UI thread, as R10's was. No
   responsiveness scenario covers it now that R10 does not walk.
