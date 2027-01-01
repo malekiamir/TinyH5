@@ -1300,7 +1300,7 @@ def test_r5_cached_burst(make_rig: Callable[..., Rig], fixtures: FixtureStore) -
 @contextlib.contextmanager
 def pacer_note(io: Any, m: Measurement) -> Iterator[None]:
     """Note what the I/O thread's GIL pacer gave away during the block (``tinyh5.core.gilpace``:
-    pauses after every 20 ms of work, repeated while the UI thread held the GIL on waking)."""
+    pauses after every 20 ms of work, repeated until the UI thread had its turn)."""
     pacer = io.pacer
     polls, pauses, paused_ns = pacer.polls, pacer.pauses, pacer.paused_ns
     yield
