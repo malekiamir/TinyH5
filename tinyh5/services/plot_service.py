@@ -419,6 +419,11 @@ class PlotService(QObject):
         state of 4.6 otherwise)."""
         return bool(self._worker.available)
 
+    def hold(self) -> contextlib.AbstractContextManager[None]:
+        """The I/O thread starts no job, of any view, until the block ends
+        (:meth:`IoService.hold`)."""
+        return self._io.hold()
+
     # ================================================================== PlotPort: open
     def open(self, request: PlotRequest) -> None:
         """Open the plot of ``request`` (``job_plot_open``, VISIBLE, key ``("plot-open",

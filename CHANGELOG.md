@@ -38,6 +38,12 @@ cut, if anything, so nothing is left as a silent gap.
   drawing. On the development Mac, slowed down as CI's macOS runner is, the longest freeze went
   from 60.4 to 43.2 ms in a fresh process (medians of 5). On CI that freeze was 160.7-179.8 ms in
   three P4 misses on macOS (CI runs 30 and 42, p99* 105.8-124.9 ms, limit 100).
+- The plot's data is read only once its view is built, and the view's code is loaded in the
+  background after the start, no longer by the first plot. Since the view was built in a pass of
+  its own, the read could start first and compete with the build: on CI's Linux runner the
+  longest freeze of the memory session's first plot was 119 ms (CI run 44), against 55-58 ms
+  before. On the development Mac, slowed down as CI's macOS runner is, it went from 49.0 to
+  31.4 ms (medians of 8).
 - Opening a large dataset whose chunks are all written no longer lists them first: 16 chunks are
   looked up instead, and only a dataset with unwritten ones is listed. For 400,000 chunks the
   listing called back into Python 65,536 times and was then thrown away, which held the UI

@@ -38,6 +38,7 @@ import numpy as np
 import psutil
 import pytest
 import shiboken6
+from PySide6.QtCore import QThread
 from PySide6.QtGui import QColor, QGuiApplication
 from PySide6.QtWidgets import QFileDialog, QVBoxLayout, QWidget
 from pytestqt.exceptions import TimeoutError as QtTimeoutError
@@ -570,6 +571,83 @@ def test_the_view_is_built_in_a_pass_of_its_own(make_rig: Callable[..., Rig], zo
     rig.show(fid, "/dtypes/float32")
     assert panel.view is view  # built once
     assert len(built) == 1
+
+
+def test_nothing_is_read_before_the_view_is_built(make_rig: Callable[..., Rig], zoo: Path) -> None:
+    """CI run 44: the plot's data scan started before the view's build and competed with it for
+    the GIL (Linux: the longest freeze of the first plot 55-58 ms before the build had a pass of
+    its own, 119 ms after). From the show to the end of the build the I/O thread starts no job."""
+    rig = make_rig()
+    panel, io = rig.panel, rig.services.io
+    fid = rig.file(zoo)
+    rig.wait(lambda: io.pending_count() == 0 and io.busy() is None)
+    built: list[int] = []
+    make_view = panel._make_view
+
+    def slow_build() -> Any:
+        assert io.held
+        QThread.msleep(50)  # without the GIL: time for a job that waits to start
+        view = make_view()
+        built.append(time.perf_counter_ns())
+        return view
+
+    panel._make_view = slow_build  # type: ignore[method-assign]
+    shown = time.perf_counter_ns()
+    panel.show_dataset(fid, "/dtypes/float64")
+    assert io.held
+    assert io.pending_count() > 0  # the plot's own jobs wait
+    rig.wait_settled()
+    assert not io.held
+    jobs = [t for t in io.trace() if t.t_start_ns >= shown]
+    assert any(t.label.startswith("plot ") for t in jobs)
+    assert min(t.t_start_ns for t in jobs) >= built[0]
+    rig.panel.show_dataset(fid, "/dtypes/float32")
+    assert not io.held  # the view exists: nothing to wait for
+    rig.wait_settled()
+
+
+@pytest.mark.parametrize("how", ["clear", "release", "error"])
+def test_the_hold_ends_with_the_build(
+    make_rig: Callable[..., Rig],
+    zoo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    how: str,
+) -> None:
+    """A plot left or released before its view was built, and a build that fails, let the I/O
+    thread go on: a hold left behind would stop every read of the window."""
+    rig = make_rig()
+    panel, io = rig.panel, rig.services.io
+    fid = rig.file(zoo)
+
+    def broken(_self: PlotPanel) -> Any:
+        raise RuntimeError("simulated: the view cannot be built")
+
+    if how == "error":
+        monkeypatch.setattr(PlotPanel, "_make_view", broken)
+    panel.show_dataset(fid, "/dtypes/float64")
+    assert io.held
+    if how == "error":
+        with caplog.at_level(logging.CRITICAL + 1):  # the simulated error is logged
+            rig.wait(lambda: not io.held)
+    else:
+        getattr(panel, how)()
+    assert not io.held
+    assert panel.view is None
+
+
+def test_the_view_modules_are_imported_with_pyqtgraph(
+    make_rig: Callable[..., Rig], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Left to the first plot, importing (and on a fresh checkout compiling) the view's modules
+    was 18 ms of its 35 ms build. The panel hands their import to the runtime."""
+    events: list[str] = []
+    monkeypatch.setattr(panel_mod, "_import_view", lambda: events.append("import"))
+    rig = make_rig(ready=False)
+    rig.runtime.ready.connect(lambda: events.append("ready"))
+    assert events == []
+    rig.runtime.ensure_ready()
+    assert events == ["import", "ready"]
 
 
 def test_a_plot_left_before_its_view_was_built(make_rig: Callable[..., Rig], zoo: Path) -> None:

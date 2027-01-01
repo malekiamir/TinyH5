@@ -17,6 +17,9 @@ of the import tests nothing once it is imported [R2-72].
   ``SystemExit`` from the import is answered with ``failed``.
 * ``config_fail``: pyqtgraph imports but refuses ``PG_CONFIG``: ``failed`` from both
   ``start()`` and ``ensure_ready()`` (which raises), never ``ready``.
+* ``import_too``: what the plot panel gives ``import_too`` runs on the helper thread after
+  pyqtgraph and before ``ready``: the view's modules are loaded then, and no QObject lives on
+  another thread. ``import_too_fail``: its error is reported as the import's.
 * ``destroyed``: the runtime's parent deleted while the import runs: nothing is emitted, no
   bridge is left registered, the process exits cleanly.
 * ``quit``: the application quits while the import runs: exit code 0 [CR8].
@@ -149,6 +152,33 @@ def test_a_configuration_failure_emits_failed() -> None:
     assert r["live_bridges"] == 0
 
 
+def test_the_view_modules_are_imported_on_the_helper_thread() -> None:
+    r = child_result("import_too")
+    assert r["loaded_before"] == []
+    assert r["threads"] == ["tinyh5-pgimport"]
+    assert r["pyqtgraph_was_imported"] is True
+    assert r["ready"] == 1
+    assert r["failed"] == []
+    assert r["loaded_at_ready"] == [
+        "tinyh5.ui.plot.axes",
+        "tinyh5.ui.plot.items",
+        "tinyh5.ui.plot.view",
+        "tinyh5.ui.plot.viewbox",
+    ]
+    assert r["foreign_qobjects"] == []
+    assert r["view_built"] is True
+
+
+def test_an_error_of_a_further_import_emits_failed() -> None:
+    r = child_result("import_too_fail")
+    assert r["ready"] == 0
+    assert len(r["failed"]) == 2  # start(), then ensure_ready()
+    assert all("simulated: no view" in text for text in r["failed"])
+    assert r["ensure_raised"] == "ImportError"
+    assert r["is_ready"] is False
+    assert r["live_bridges"] == 0
+
+
 def test_deleting_the_runtime_during_the_import_is_safe() -> None:
     r = child_result("destroyed")
     assert r["thread_was_running"] is True
@@ -270,9 +300,9 @@ def case_start() -> dict[str, Any]:
     threads: list[str] = []
     original = rt._import_pyqtgraph
 
-    def spy(key: int, bridge_ref: Any) -> None:
+    def spy(key: int, bridge_ref: Any, *more: Callable[[], object]) -> None:
         threads.append(threading.current_thread().name)
-        original(key, bridge_ref)
+        original(key, bridge_ref, *more)
 
     rt._import_pyqtgraph = spy  # start() looks the target up when it runs
     runtime = rt.PlotRuntime(win)
@@ -389,6 +419,101 @@ def case_ensure_while_importing() -> dict[str, Any]:
         "failed": failed,
         "live_bridges": len(rt._LIVE),
         "pgimport_threads_left": _pgimport_threads(),
+    }
+    holder.deleteLater()
+    _pump(10)
+    del app
+    return result
+
+
+def _view_modules() -> list[str]:
+    names = ("axes", "items", "view", "viewbox")
+    return [m for m in (f"tinyh5.ui.plot.{n}" for n in names) if m in sys.modules]
+
+
+def case_import_too() -> dict[str, Any]:
+    from PySide6.QtCore import QThread
+
+    from tinyh5.ui.plot import panel
+    from tinyh5.ui.plot import runtime as rt
+    from tinyh5.ui.plot.theme import PlotTheme
+    from tinyh5.ui.theme.tokens import LIGHT
+
+    app = _app()
+    win = _painted_window()
+    main = QThread.currentThread()
+    threads: list[str] = []
+    with_pyqtgraph: list[bool] = []
+    runtime = rt.PlotRuntime(win)
+
+    def load() -> None:
+        threads.append(threading.current_thread().name)
+        with_pyqtgraph.append("pyqtgraph" in sys.modules)
+        panel._import_view()
+
+    runtime.import_too(load)
+    at_ready: list[list[str]] = []
+    failed: list[str] = []
+    runtime.ready.connect(lambda: at_ready.append(_view_modules()))
+    runtime.failed.connect(failed.append)
+    before = _view_modules()
+    runtime.start()
+    _loop_until(lambda: bool(at_ready or failed))
+    _loop_until(lambda: _pgimport_threads() == 0, 5_000)
+    foreign = [type(o).__name__ for o in _qobjects() if o.thread() is not main]
+    from tinyh5.ui.grid.controller import PaintTrace
+    from tinyh5.ui.plot.view import PlotView
+
+    view = PlotView(PlotTheme.from_tokens(LIGHT, dark=False), PaintTrace(), win)
+    view.resize(300, 200)
+    view.show()
+    view.grab()
+    result = {
+        "loaded_before": before,
+        "threads": threads,
+        "pyqtgraph_was_imported": all(with_pyqtgraph),
+        "ready": len(at_ready),
+        "failed": failed,
+        "loaded_at_ready": at_ready[0] if at_ready else [],
+        "foreign_qobjects": foreign,
+        "view_built": view.isVisible(),
+    }
+    win.deleteLater()
+    _pump(10)
+    del app
+    return result
+
+
+def case_import_too_fail() -> dict[str, Any]:
+    from PySide6.QtCore import QObject
+
+    from tinyh5.ui.plot import runtime as rt
+
+    app = _app()
+    holder = QObject()
+    runtime = rt.PlotRuntime(holder)
+
+    def load() -> None:
+        raise ImportError("simulated: no view")
+
+    runtime.import_too(load)
+    ready: list[int] = []
+    failed: list[str] = []
+    runtime.ready.connect(lambda: ready.append(1))
+    runtime.failed.connect(failed.append)
+    runtime.start()
+    _loop_until(lambda: bool(ready or failed))
+    raised = None
+    try:
+        runtime.ensure_ready()
+    except ImportError as exc:
+        raised = type(exc).__name__
+    result = {
+        "ready": len(ready),
+        "failed": failed,
+        "ensure_raised": raised,
+        "is_ready": runtime.is_ready,
+        "live_bridges": len(rt._LIVE),
     }
     holder.deleteLater()
     _pump(10)
@@ -645,6 +770,8 @@ CASES: dict[str, Callable[[], dict[str, Any]]] = {
     "fail": case_fail,
     "fail_exit": case_fail_exit,
     "config_fail": case_config_fail,
+    "import_too": case_import_too,
+    "import_too_fail": case_import_too_fail,
     "destroyed": case_destroyed,
     "quit": case_quit,
     "imports": case_imports,
