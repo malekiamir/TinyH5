@@ -1097,6 +1097,11 @@ class FakePlot(QObject):
     def worker_available(self) -> bool:
         return self._worker_available
 
+    def hold(self) -> contextlib.AbstractContextManager[None]:
+        """Logged only: the fake has no I/O thread to hold back."""
+        self._log("hold")
+        return contextlib.nullcontext()
+
     # ------------------------------------------------------------------ scheduling
     def _log(self, op: str, **args: Any) -> None:
         self.requests.append(FakePlotRequest(op, args))

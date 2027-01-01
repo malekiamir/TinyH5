@@ -24,6 +24,7 @@ signals.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Hashable, Iterable, Sequence
+from contextlib import AbstractContextManager
 from typing import Literal, Protocol
 
 from tinyh5.services.export_types import ExportSpec
@@ -395,6 +396,12 @@ class PlotPort(Protocol):
     def worker_available(self) -> bool:
         """Whether the background worker can take scans (flow E and the histogram and density
         state of 4.6 otherwise)."""
+        ...
+
+    def hold(self) -> AbstractContextManager[None]:
+        """The I/O thread starts no job, of any view, until the block ends
+        (``IoService.hold``): for UI work that its jobs would slow down by competing for the GIL.
+        Short: every read of the window waits."""
         ...
 
 

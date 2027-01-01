@@ -27,6 +27,9 @@ the import failed it shows "Cannot show plots" with the import error as its deta
 built in an event-loop pass of its own, one pass after the show, and drawn into one pass later:
 building it takes tens of milliseconds, and in one go with the tab switch, the layout and the
 first drawing it froze the window for up to 180 ms on CI's macOS runner (CI runs 30 and 42).
+From the show to the end of the build the I/O thread is held (``PlotPort.hold``): the plot's scan
+would otherwise start first and compete with the build for the GIL (CI run 44). The view's modules
+are imported by the runtime's helper thread, right after pyqtgraph (:func:`_import_view`).
 
 **What a dataset shows** (``show_dataset``): a given ``PlotSpec`` (the window's Plot, Plot
 Selected, Plot Row), else the session's saved state of the dataset (:class:`PlotState`), else
@@ -587,6 +590,12 @@ def _call_alive(ref: weakref.ref[PlotPanel], method: str, *args: object) -> None
 
 
 # =================================================================================== helpers
+def _import_view() -> None:
+    """The modules :meth:`PlotPanel._make_view` needs (``PlotRuntime.import_too``: on the helper
+    thread, after pyqtgraph)."""
+    import tinyh5.ui.plot.view  # noqa: F401, PLC0415  (R13: inside a function, after pyqtgraph)
+
+
 class _PlotTrace(PaintTrace):
     """The panel's paint trace: every ``"plot"`` frame is also handed to ``on_frame`` (the
     controller's slow-frame rule, 3.6 #11). Holds the panel weakly (no reference cycle through a
@@ -850,6 +859,9 @@ class PlotPanel(QWidget):
         self._build_timer = QTimer(self)
         self._build_timer.setSingleShot(True)
         self._build_timer.timeout.connect(self._build_view)
+        #: The I/O thread's hold while that timer is active (empty otherwise).
+        self._build_hold = contextlib.ExitStack()
+        runtime.import_too(_import_view)
 
         # -- wiring ---------------------------------------------------------------------------
         c = self.controller
@@ -1084,6 +1096,7 @@ class PlotPanel(QWidget):
             self._build_timer,
         ):
             timer.stop()
+        self._build_hold.close()
         if self._csv is not None:
             self._csv = None
             self._plots.cancel_export(self.controller.view_key)
@@ -1208,6 +1221,7 @@ class PlotPanel(QWidget):
         self._frames.clear()
         self._sync_timer.stop()
         self._build_timer.stop()
+        self._build_hold.close()
         self.controller.close()
         self._set_columns((), None)
         self._clear_open_banners()
@@ -1247,18 +1261,21 @@ class PlotPanel(QWidget):
 
     def _build_view_soon(self) -> None:
         """Without a view yet, and with pyqtgraph ready: build it in the next pass of the event
-        loop, so that the window answers between the show, the build and the first drawing."""
+        loop, so that the window answers between the show, the build and the first drawing. The
+        I/O thread starts no job before the view is built."""
         if self.view is None and self._runtime.is_ready and not self._build_timer.isActive():
             self._build_timer.start(0)
+            self._build_hold.enter_context(self._plots.hold())
 
     @guarded
     def _build_view(self) -> None:
         """The build timer's pass: the view and nothing else; what it draws follows in the next
         pass (:meth:`_sync_now`), after its page is shown and laid out."""
-        if self._current is None or self.view is not None or not self._runtime.is_ready:
-            return
-        self.view = self._make_view()
-        self._update_page()
+        with self._build_hold:  # ends the hold, whatever happens here
+            if self._current is None or self.view is not None or not self._runtime.is_ready:
+                return
+            self.view = self._make_view()
+            self._update_page()
         self._sync_timer.start(0)
         self.viewBuilt.emit()
 

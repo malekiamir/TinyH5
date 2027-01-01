@@ -3326,6 +3326,41 @@ p99\* of about 61 and 75 ms, but the DPR-1 window of run 42 about 96: two more s
 (95.7 and 127.2 ms), beside the density's scan on the I/O thread. So this makes a P4 miss on
 macOS less likely and does not rule it out.
 
+## The plot's data is read after its view is built (after CI run 44)
+
+The section above had a side effect. With the build one pass after the show, the I/O thread could
+start the plot's scan before the build and run beside it, and the two competed for the GIL. In
+traced sessions here that happened in none of 10 runs before the change and in 6 of 10 after it.
+The longest gap of the memory session's "plot 3 columns" step on CI (Linux: the first of its two
+sessions; the second, after it, stayed at 44.5-64.2 ms):
+
+| Runner | before | after |
+| --- | --- | --- |
+| Linux | 55.5-57.8 ms (runs 39, 41 and 42), 108.7 on a slow runner (40) | 118.8 ms (run 44), 158.7 on a slow runner (43) |
+| macOS | 89.4 ms (run 40) | 145.2 ms (run 44), on a runner 1.4-1.5 times slower |
+| Windows | 53.3 ms (run 40) | 76.0 ms (run 44), on a runner about 1.4 times slower |
+
+On Linux the UI thread used the same CPU time in both (60 and 63 ms), so the rest was waiting. On
+macOS and Windows the slower runner explains most of the difference. All are within the limit of
+250 ms.
+
+Two changes:
+
+- From the show to the end of the build the panel holds the I/O thread (`PlotPort.hold`, the
+  `IoService.hold` of Close All). Leaving the plot, releasing the panel and a build that fails
+  end the hold too.
+- The view's four modules (`view`, `items`, `axes`, `viewbox`) are imported on the thread that
+  imports pyqtgraph, right after it. The first plot used to import them, and on a fresh checkout,
+  as on CI, to compile them. Installed apps ship compiled modules, so they gain less.
+
+| First plot, fresh process, modules not compiled, `taskpolicy -c utility` (8 runs each) | before | after |
+| --- | --- | --- |
+| Longest gap | 39-51, median 49.0 ms | 26-41, median 31.4 ms |
+| Building the view | 33-38, median 35.5 ms | 10, median 10.2 ms |
+| Runs with the scan beside the build | 6 | 0 |
+| First drawing done, after the show | median 62.8 ms | median 38.4 ms |
+| Plot settled | median 142 ms | median 131 ms |
+
 ## Full datasets are not listed (after CI run 32)
 
 R10's Linux miss in run 29 was not a one-off. In its nine Linux results of runs 26-32 p99\* was
