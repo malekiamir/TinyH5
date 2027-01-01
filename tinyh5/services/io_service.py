@@ -26,7 +26,9 @@ its next safe point (before a queued job, at ``token.check()``, in a chunk walk;
 queued it waits for work, which gives the GIL away by itself). Its jobs give
 the GIL back for a fraction of a microsecond many times a millisecond (h5py's ``H5Idec_ref``),
 which restarts the UI thread's wait for it each time, so CPython never forces a switch; the
-pause hands the GIL over instead (:mod:`tinyh5.core.gilpace`). :meth:`IoService.hold` keeps the
+pause hands the GIL over instead (:mod:`tinyh5.core.gilpace`). While results wait for the UI
+thread it lasts until the UI thread's event loop has come round to them, for at most
+:data:`GIL_TURN_NS`. :meth:`IoService.hold` keeps the
 thread from starting jobs while the UI runs a batch that submits many (Close All).
 
 ``mode="manual"`` starts no thread: :meth:`IoService.run_pending` runs queued jobs on the
@@ -77,6 +79,7 @@ __all__ = [
     "DRAIN_BUDGET_NS",
     "GIL_PAUSE_S",
     "GIL_SLICE_NS",
+    "GIL_TURN_NS",
     "IO_GC_MIN_INTERVAL_S",
     "IO_IDLE_GC_S",
     "IoService",
@@ -104,6 +107,11 @@ GIL_SLICE_NS: Final = 20_000_000
 #: The pause: long enough for a UI thread woken when the GIL is released to be scheduled and
 #: take it (it then keeps it through its pass: the I/O thread waits behind it).
 GIL_PAUSE_S: Final = 0.00025
+#: The pause goes on for at most this long while a wakeup posted for waiting results has not
+#: started: one pass of the UI thread's event loop enters Python 10-20 times, more than one
+#: :data:`GIL_PAUSE_S` covers on a slow machine (R5 on CI runs 26 and 44). A UI thread busy for
+#: longer (a paint) costs the I/O thread at most this much per slice.
+GIL_TURN_NS: Final = 4_000_000
 #: Deliveries (wakeups of the outbox drain) kept for :meth:`IoService.delivery_trace`.
 DELIVERY_TRACE_CAPACITY: Final = 256
 #: The part name of a delivery in :meth:`IoService.delivery_trace` (stalls read "UI I/O
@@ -553,11 +561,19 @@ def _emit(shared: _Shared, bridge_ref: weakref.ref[_Bridge], item: Any) -> None:
         _release(item.value)
 
 
+def _had_a_turn(shared: _Shared) -> bool:
+    """I/O thread, during a GIL pause: no wakeup is waiting for the UI thread (it started the last
+    one, and that one left no results for another), or none will be started any more. Two plain
+    reads, without the lock."""
+    return not shared.wake_posted or shared.closed
+
+
 def _io_loop(shared: _Shared, bridge_ref: weakref.ref[_Bridge]) -> None:
     """Thread target of ``tinyh5-io`` (module level: the thread never holds the service)."""
     ctx: Any = None
     ctx_error: ErrorInfo | None = None
     install(shared.pacer)  # token.check() and the chunk walk pause on this thread
+    shared.pacer.wait_for(functools.partial(_had_a_turn, shared), GIL_TURN_NS)
     try:
         try:
             ctx = shared.context_factory()
@@ -589,6 +605,7 @@ def _io_loop(shared: _Shared, bridge_ref: weakref.ref[_Bridge]) -> None:
                     log.exception("closing the I/O context failed")
         ctx = None
         install(None)
+        shared.pacer.wait_for(None, 0)  # it holds ``shared``, which holds the pacer
 
 
 # ---------------------------------------------------------------------------------- UI side

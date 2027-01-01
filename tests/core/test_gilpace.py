@@ -124,6 +124,57 @@ def test_repeated_pauses_end_after_hold_ns() -> None:
     assert p.paused_ns == 250_000 + 6 * MS
 
 
+def test_a_pause_lasts_until_the_other_thread_had_its_turn() -> None:
+    """R5 on CI runs 26 and 44: one sleep ended while the UI thread was between two entries into
+    Python, in the middle of its pass. The pause goes on until the turn is over."""
+    fake = FakeTime()
+    p = pacer(fake)
+    over_at = 6 * MS
+    p.wait_for(lambda: fake.now >= over_at, 4 * MS)
+    fake.now = 5 * MS
+    assert p.poll() is True
+    assert fake.now == 6 * MS  # four sleeps of 0.25 ms
+    assert (p.polls, p.pauses, p.paused_ns) == (1, 4, MS)
+    fake.now += 5 * MS  # nothing to wait for: one sleep, as without wait_for
+    assert p.poll() is True
+    assert (p.polls, p.pauses) == (2, 5)
+
+
+def test_a_pause_ends_after_turn_ns_at_the_latest() -> None:
+    """A UI thread in a long paint never stops this one for more than ``turn_ns`` per slice."""
+    fake = FakeTime()
+    p = pacer(fake)
+    p.wait_for(lambda: False, 2 * MS)
+    fake.now = 5 * MS
+    assert p.poll() is True
+    assert p.paused_ns == 2 * MS
+    assert p.pauses == 8
+
+
+def test_a_taken_gil_is_waited_for_after_the_turn_and_beyond_turn_ns() -> None:
+    """Both reasons to go on are independent: the turn's end does not end the pause while the GIL
+    is found taken, and ``turn_ns`` does not shorten ``hold_ns``."""
+    fake = FakeTime(sleeps=[250_000, 2 * MS, 2 * MS, 250_000])
+    p = pacer(fake)
+    p.wait_for(lambda: True, MS)
+    fake.now = 5 * MS
+    assert p.poll() is True  # learns the usual length
+    fake.now += 5 * MS
+    assert p.poll() is True
+    assert p.pauses == 1 + 3
+    assert p.paused_ns == 250_000 + 4_250_000
+
+
+def test_wait_for_none_ends_the_waiting() -> None:
+    fake = FakeTime()
+    p = pacer(fake)
+    p.wait_for(lambda: False, 4 * MS)
+    p.wait_for(None, 0)
+    fake.now = 5 * MS
+    assert p.poll() is True
+    assert p.pauses == 1
+
+
 def test_invalid_arguments() -> None:
     with pytest.raises(ValueError, match="slice_ns"):
         GilPacer(0, 0.001)

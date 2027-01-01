@@ -1012,10 +1012,13 @@ MS = 1_000_000
 
 class PaceLog:
     """The I/O thread's pacer on a clock that only jobs move: ``events`` lists the jobs that
-    ran and the pauses taken, in order (each pause lasts its 0.25 ms on that clock)."""
+    ran and the pauses taken, in order (each pause lasts its 0.25 ms on that clock). With
+    ``turn`` each sleep really waits (at most 10 s) until it returns True: the UI thread's event
+    loop then answers within the first sleep."""
 
-    def __init__(self) -> None:
+    def __init__(self, turn: Callable[[], bool] | None = None) -> None:
         self.now = 0
+        self.turn = turn
         self.events: list[str] = []
         self.pacer = GilPacer(5 * MS, 0.00025, clock=self.clock, sleep=self.sleep)
 
@@ -1025,6 +1028,9 @@ class PaceLog:
     def sleep(self, seconds: float) -> None:
         self.events.append("pause")
         self.now += round(seconds * 1e9)
+        end = time.monotonic() + 10
+        while self.turn is not None and not self.turn() and time.monotonic() < end:
+            time.sleep(0.001)
 
     def job(self, name: str, ms: int) -> Any:
         """A job of ``ms`` milliseconds on this clock (a partial of :func:`job_call`)."""
@@ -1082,6 +1088,7 @@ def test_io_thread_pauses_between_jobs_once_it_worked_a_slice(qtbot: QtBot) -> N
     the GIL away); its own pacer is installed on it (token.check pauses there)."""
     log = PaceLog()
     svc = IoService(stand_in(Ctx), check_payloads=True, pacer=log.pacer)
+    log.turn = lambda: not svc._shared.wake_posted
     assert svc.pacer is log.pacer
     col = Collector()
     installed: list[object] = []
@@ -1127,6 +1134,7 @@ def test_an_idle_wait_gives_the_io_thread_a_fresh_slice(qtbot: QtBot) -> None:
 def test_token_check_pauses_inside_a_long_job_on_the_io_thread(qtbot: QtBot) -> None:
     log = PaceLog()
     svc = IoService(stand_in(Ctx), check_payloads=True, pacer=log.pacer)
+    log.turn = lambda: not svc._shared.wake_posted
     col = Collector()
 
     def long_job(c: Ctx, token: CancelToken) -> Any:
@@ -1141,6 +1149,68 @@ def test_token_check_pauses_inside_a_long_job_on_the_io_thread(qtbot: QtBot) -> 
     _spin(qtbot)
     assert log.events == ["part 0", "part 1", "pause", "part 2"]
     assert svc.close()
+
+
+@gui
+def test_a_pause_waits_for_the_event_loop_while_results_wait(qtbot: QtBot) -> None:
+    """R5 on CI runs 26 and 44: beside a burst of cheap jobs the window did not respond for up to
+    217 ms although the thread paused 34 times. With a result waiting for the UI thread a pause
+    lasts until the event loop came round to it or, beside a busy UI thread, for
+    ``GIL_TURN_NS``; with none waiting it is a single sleep."""
+    log = PaceLog()
+    svc = IoService(stand_in(Ctx), check_payloads=True, pacer=log.pacer)
+    col = Collector()
+    checked = threading.Event()
+
+    def long_job(c: Ctx, token: CancelToken) -> Any:
+        log.now += 5 * MS
+        token.check()
+        log.events.append("go on")
+        checked.set()
+        return "done"
+
+    job = functools.partial(job_call, fn=long_job)
+    svc.submit(Priority.VISIBLE, VIEW, job, col)
+    assert checked.wait(10)  # no event loop runs in this test so far: the UI thread is "busy"
+    assert log.events == ["pause", "go on"]  # no result waited
+    log.events.clear()
+    checked.clear()
+    svc.submit(Priority.VISIBLE, VIEW, job, col)
+    assert checked.wait(10)  # the first job's result waits
+    sleeps = io_mod.GIL_TURN_NS // 250_000
+    assert log.events == ["pause"] * sleeps + ["go on"]
+    log.events.clear()
+    log.turn = lambda: not svc._shared.wake_posted
+    svc.submit(Priority.VISIBLE, VIEW, job, col)
+    qtbot.waitUntil(lambda: len(col.outcomes) == 3, timeout=10_000)
+    assert log.events == ["pause", "go on"]  # the event loop ran within the first sleep
+    assert svc.close()
+
+
+@gui
+def test_closing_ends_the_waiting_and_leaves_nothing_behind(qtbot: QtBot) -> None:
+    """A thread that pauses while the service closes does not wait for an event loop that will not
+    come round any more, and the pacer does not keep the service's state alive."""
+    log = PaceLog()
+    svc = IoService(stand_in(Ctx), check_payloads=True, pacer=log.pacer)
+    shared = svc._shared
+    started = threading.Event()
+
+    def until_closed(c: Ctx, token: CancelToken) -> Any:
+        started.set()
+        while not shared.closed:
+            time.sleep(0.001)
+        log.now += 5 * MS
+        token.check()
+        return "done"
+
+    submit_value(svc, "waits", Collector())  # its result waits: no event loop runs here
+    svc.submit(Priority.VISIBLE, VIEW, functools.partial(job_call, fn=until_closed), Collector())
+    assert started.wait(10)
+    assert shared.wake_posted
+    assert svc.close(10)
+    assert log.events == ["pause"]
+    assert log.pacer._had_turn is None
 
 
 @gui

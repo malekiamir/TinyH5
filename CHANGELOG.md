@@ -42,6 +42,11 @@ cut, if anything, so nothing is left as a silent gap.
   looked up instead, and only a dataset with unwritten ones is listed. For 400,000 chunks the
   listing called back into Python 65,536 times and was then thrown away, which held the UI
   thread up (CI's Linux runner: R10 p99* 36.6-106.6 ms in CI runs 26-32, limit 100).
+- The window no longer waits through several pauses of the reading thread beside a burst of small
+  reads. That thread pauses every 20 ms to let the window work, but on a slow processor a pause
+  could end before the window had had its turn. Now it lasts until then, for at most 4 ms. On
+  CI's AMD EPYC 7763 runners, where R5 missed its limit of 100 ms in CI runs 26 and 44 (p99*
+  161.7 and 126.1 ms), the worst of 16 runs went from 123.7 to 15.9 ms.
 - Saving a setting no longer holds the window up while the disk is busy: a thread of its own
   writes the settings file. Until now the UI thread wrote it, flushed to the disk, whenever a
   setting changed (the tab shown, an export's options), and again 250 ms after a file was opened.
