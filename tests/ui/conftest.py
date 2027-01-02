@@ -449,7 +449,9 @@ class GridWindow:
 
     def wait_shown(self, file_id: int, path: str, *, settle: bool = True) -> Any:
         """Wait until the Data tab shows ``path``'s grid opened (the ``"ready"``, ``"empty"`` or
-        ``"error"`` phase) and, with ``settle``, its viewport filled; returns the panel."""
+        ``"error"`` phase) and, with ``settle``, its viewport filled and its slice bar shown
+        (widgets added to a shown layout are shown on the next event-loop pass, which may come
+        after the tiles); returns the panel."""
         window, panel = self.window, self.panel
         c = panel.controller
         self.qtbot.waitUntil(
@@ -459,6 +461,11 @@ class GridWindow:
         self.qtbot.waitUntil(lambda: c.phase not in ("idle", "opening"), timeout=GRID_WAIT_MS)
         if settle and c.phase == "ready":
             self.settle()
+            bar = panel.slicebar
+            if bar is not None:
+                self.qtbot.waitUntil(
+                    lambda: all(x.isVisible() for x in bar.tab_order()), timeout=GRID_WAIT_MS
+                )
         return panel
 
     def show(self, file_id: int, path: str, *, settle: bool = True) -> Any:
