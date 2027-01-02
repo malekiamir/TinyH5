@@ -115,21 +115,24 @@ def _mime(paths: list[str] | None = None, text: str | None = None) -> QMimeData:
 
 
 def drag_and_drop(widget: QWidget, mime: QMimeData) -> tuple[bool, bool]:
-    """DragEnter, DragMove and Drop on ``widget`` (as Qt sends them); returns whether the
-    enter and the drop were accepted."""
-    pos = widget.rect().center()
+    """DragEnter, DragMove and Drop over the middle of ``widget``, sent to its window's
+    ``QWindow`` as Qt sends the platform's; returns whether the enter and the drop were
+    accepted."""
+    handle = widget.window().windowHandle()
+    assert handle is not None
+    pos = widget.mapTo(widget.window(), widget.rect().center())
     action = Qt.DropAction.CopyAction
     button = Qt.MouseButton.LeftButton
     mods = Qt.KeyboardModifier.NoModifier
     enter = QDragEnterEvent(pos, action, mime, button, mods)
     enter.ignore()
-    QApplication.sendEvent(widget, enter)
+    QApplication.sendEvent(handle, enter)
     move = QDragMoveEvent(pos, action, mime, button, mods)
     move.ignore()
-    QApplication.sendEvent(widget, move)
+    QApplication.sendEvent(handle, move)
     drop = QDropEvent(QPointF(pos), action, mime, button, mods)
     drop.ignore()
-    QApplication.sendEvent(widget, drop)
+    QApplication.sendEvent(handle, drop)
     return enter.isAccepted(), drop.isAccepted()
 
 
@@ -254,23 +257,52 @@ def test_drag_leave_clears_the_highlight_on_the_next_pass(
     h = harness
     active: list[bool] = []
     h.app_filter.dragActive.connect(active.append)
-    widget = h.view.viewport()
+    handle = h.window.windowHandle()
+    assert handle is not None
     mime = _mime([str(ci_fixture_path("zoo.h5"))])
     enter = QDragEnterEvent(
-        widget.rect().center(),
+        h.view.viewport().rect().center(),
         Qt.DropAction.CopyAction,
         mime,
         Qt.MouseButton.LeftButton,
         Qt.KeyboardModifier.NoModifier,
     )
-    QApplication.sendEvent(widget, enter)
+    QApplication.sendEvent(handle, enter)
     assert h.app_filter.drag_active
-    # leave one widget and enter another at once: no flash
-    QApplication.sendEvent(widget, QDragLeaveEvent())
-    QApplication.sendEvent(h.panel.filter_edit, enter)  # stops the pending "inactive" edge
+    # leave and enter again at once: no flash
+    QApplication.sendEvent(handle, QDragLeaveEvent())
+    QApplication.sendEvent(handle, enter)  # stops the pending "inactive" edge
     assert active == [True]
-    QApplication.sendEvent(h.panel.filter_edit, QDragLeaveEvent())
+    QApplication.sendEvent(handle, QDragLeaveEvent())
     h.qtbot.waitUntil(lambda: active == [True, False], timeout=WAIT_MS)
+
+
+def test_drops_reach_a_window_that_was_the_target_before_its_first_show(
+    qtbot: QtBot, ci_fixture_path: Callable[[str], Path]
+) -> None:
+    """``MainWindow`` becomes the target while it has no ``QWindow`` yet. New window flags, which
+    make the native window again, keep it one."""
+    window = QWidget()
+    qtbot.addWidget(window)
+    window.resize(300, 200)
+    app_filter = AppEventFilter()
+    dropped: list[list[str]] = []
+    app_filter.filesDropped.connect(dropped.append)
+    app_filter.set_target_window(window)
+    assert window.windowHandle() is None
+    mime = _mime([str(ci_fixture_path("zoo.h5"))])
+    try:
+        window.show()
+        assert drag_and_drop(window, mime) == (True, True)
+        window.setWindowFlags(Qt.WindowType.Tool)
+        window.show()
+        assert drag_and_drop(window, mime) == (True, True)
+        qtbot.waitUntil(lambda: len(dropped) == 2, timeout=WAIT_MS)
+        app_filter.uninstall()
+        assert drag_and_drop(window, mime) == (False, False)
+    finally:
+        app_filter.uninstall()
+        shiboken6.delete(app_filter)
 
 
 def test_local_paths_keeps_only_local_files() -> None:

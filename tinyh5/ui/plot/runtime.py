@@ -17,6 +17,9 @@ How the helper thread reports back (rule 25):
   bridge's key is still in ``_LIVE``: ``_LIVE`` holds a strong reference that the UI thread drops
   under the same lock (when the answer arrives, or when the runtime is destroyed), so the helper
   thread never holds the last reference to the bridge and never emits through a deleted one;
+* after pyqtgraph the thread runs what :meth:`PlotRuntime.import_too` was given: the plot panel's
+  import of its view's modules. Left to the first plot, that import froze the window for its
+  length (with the compiling, on a fresh checkout, 18 ms of a 35 ms build);
 * on the UI thread the bridge's slot applies ``pg.setConfigOptions(**PG_CONFIG)`` and emits
   :attr:`PlotRuntime.ready` (or :attr:`PlotRuntime.failed` with the import error).
 
@@ -47,7 +50,7 @@ import threading
 import time
 import traceback
 import weakref
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from types import MappingProxyType
 from typing import Final
 
@@ -123,8 +126,11 @@ class _Bridge(QObject):
     imported = Signal(object)  # None, or the text of the import error
 
 
-def _import_pyqtgraph(key: int, bridge_ref: weakref.ref[_Bridge]) -> None:
-    """``tinyh5-pgimport``: import pyqtgraph, then report through the bridge.
+def _import_pyqtgraph(
+    key: int, bridge_ref: weakref.ref[_Bridge], *more: Callable[[], object]
+) -> None:
+    """``tinyh5-pgimport``: import pyqtgraph, call ``more`` (further imports that need it), then
+    report through the bridge.
 
     Creates no QObject and touches no widget. The bridge is dereferenced only under ``_LOCK``
     while ``_LIVE`` still holds it (so this thread never drops the last reference) and the local
@@ -132,6 +138,9 @@ def _import_pyqtgraph(key: int, bridge_ref: weakref.ref[_Bridge]) -> None:
     error: str | None = None
     try:
         import pyqtgraph  # noqa: F401, PLC0415  (R13: inside a function, on this thread)
+
+        for load in more:
+            load()
     except BaseException as exc:  # always answered: the Plot tab must not wait forever (4.6)
         error = "".join(traceback.format_exception(exc)).rstrip()
     with _LOCK:
@@ -173,9 +182,17 @@ class PlotRuntime(QObject):
         self._thread: threading.Thread | None = None
         self._warm: Iterator[None] | None = None
         self._warm_timer: QTimer | None = None
+        self._more: list[Callable[[], object]] = []
         self.destroyed.connect(functools.partial(_forget, self._key))
 
     # -- public ------------------------------------------------------------------------------
+    def import_too(self, load: Callable[[], object]) -> None:
+        """``load`` imports modules that need pyqtgraph: it runs right after pyqtgraph's own
+        import, on the same thread, and :attr:`ready` waits for it; its error is reported as the
+        import's is. A module-level function: the helper thread must hold no widget. Call it
+        before :meth:`start`; a runtime that is ready already never calls it."""
+        self._more.append(load)
+
     def start(self) -> None:
         """Start importing pyqtgraph on ``tinyh5-pgimport``; idempotent (a second call, or a
         call after :meth:`ensure_ready`, does nothing). The answer arrives as :attr:`ready`
@@ -214,7 +231,7 @@ class PlotRuntime(QObject):
             _LIVE[self._key] = self._bridge
         thread = threading.Thread(
             target=_import_pyqtgraph,
-            args=(self._key, weakref.ref(self._bridge)),
+            args=(self._key, weakref.ref(self._bridge), *self._more),
             name=PG_IMPORT_THREAD,
             daemon=True,  # quitting during the import exits cleanly [CR8]
         )
@@ -242,6 +259,8 @@ class PlotRuntime(QObject):
         try:
             import pyqtgraph  # noqa: F401, PLC0415  (R13: inside a function)
 
+            for load in self._more:
+                load()
             self._configure()
         except Exception as exc:
             self._fail("".join(traceback.format_exception(exc)).rstrip())

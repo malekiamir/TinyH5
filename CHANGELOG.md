@@ -38,10 +38,27 @@ cut, if anything, so nothing is left as a silent gap.
   drawing. On the development Mac, slowed down as CI's macOS runner is, the longest freeze went
   from 60.4 to 43.2 ms in a fresh process (medians of 5). On CI that freeze was 160.7-179.8 ms in
   three P4 misses on macOS (CI runs 30 and 42, p99* 105.8-124.9 ms, limit 100).
+- The plot's data is read only once its view is built, and the view's code is loaded in the
+  background after the start, no longer by the first plot. Since the view was built in a pass of
+  its own, the read could start first and compete with the build: on CI's Linux runner the
+  longest freeze of the memory session's first plot was 119 ms (CI run 44), against 55-58 ms
+  before. On the development Mac, slowed down as CI's macOS runner is, it went from 49.0 to
+  31.4 ms (medians of 8).
 - Opening a large dataset whose chunks are all written no longer lists them first: 16 chunks are
   looked up instead, and only a dataset with unwritten ones is listed. For 400,000 chunks the
   listing called back into Python 65,536 times and was then thrown away, which held the UI
   thread up (CI's Linux runner: R10 p99* 36.6-106.6 ms in CI runs 26-32, limit 100).
+- The window no longer waits through several pauses of the reading thread beside a burst of small
+  reads. That thread pauses every 20 ms to let the window work, but on a slow processor a pause
+  could end before the window had had its turn. Now it lasts until then, for at most 4 ms. On
+  CI's AMD EPYC 7763 runners, where R5 missed its limit of 100 ms in CI runs 26 and 44 (p99*
+  161.7 and 126.1 ms), the worst of 16 runs went from 123.7 to 15.9 ms.
+- Selecting an object no longer freezes the window for as long while its plot is built. The Info
+  panel built all its rows again for each fact that arrived and laid them out once per label;
+  now it keeps the rows it can and lays them out once. Two event filters that saw every
+  event of the whole app now only see the few they are for. On CI's AMD EPYC 7763 runners, where
+  P4 missed its limit of 100 ms in CI run 44 (p99* 101.7 ms), the worst of 24 runs is 47.5 ms,
+  against 118.1 ms on the main of that run.
 - Saving a setting no longer holds the window up while the disk is busy: a thread of its own
   writes the settings file. Until now the UI thread wrote it, flushed to the disk, whenever a
   setting changed (the tab shown, an export's options), and again 250 ms after a file was opened.

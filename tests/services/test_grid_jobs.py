@@ -381,7 +381,7 @@ from tinyh5.core.util import MiB
 from tinyh5.services.grid_jobs import job_grid_open, job_grid_tiles
 from tinyh5.services.grid_types import TileRequest
 from tinyh5.services.io_context import IoContext, job_open
-from tinyh5.services.requests import CancelToken, Generations
+from tinyh5.services.requests import CancelToken, Continue, Generations
 
 path = sys.argv[1]
 with h5py.File(path, "w") as f:
@@ -408,13 +408,18 @@ estimate = ctx.slicer.vlen_estimate(ctx.handle(1), "/s")
 keys = opened.geometry.tiles((0, 3), (0, 1), opened.spec)
 result = job_grid_tiles(ctx, token, request=TileRequest(
     ("grid", 0), 0, 1, "/s", opened.spec, opened.geometry, tuple(keys)))
+failed = []
+while isinstance(result, Continue):  # a slow computer: the tiles so far, then the rest
+    failed += result.value.failed
+    result = result.next_job(ctx, token)
+failed += result.failed
 print(json.dumps({
     "refused": refused,
     "estimate": estimate,
     "tile_rows": opened.geometry.tile_rows,
     "keys": len(keys),
     "read_scratch": budget.used(READ_SCRATCH),
-    "failed": [f.error.kind for f in result.failed],
+    "failed": [f.error.kind for f in failed],
 }))
 ctx.close_all()
 """

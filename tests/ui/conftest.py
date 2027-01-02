@@ -9,6 +9,7 @@
   never uses it (architecture rule R8).
 * ``settings``: a :class:`~tinyh5.services.settings.Settings` on a fresh INI file.
 * ``app_runtime``: the runtime configuration of ``app.main`` (switch interval), restored after.
+* ``qapp_cls``: pytest-qt's ``qapp`` is an ``Application``, as in ``app.main``.
 * ``icons_theme``: an ``IconSet`` and a light ``ThemeManager`` on the test ``QApplication``;
   application style, palette, tooltip palette and colour-scheme override are restored after
   the test.
@@ -118,6 +119,7 @@ from tests.conftest import FixtureStore, _load_fixturegen_common
 from tinyh5.services.paths import APP_DIR_ENV, AppPaths
 from tinyh5.services.runtime import configure_runtime
 from tinyh5.services.settings import Settings
+from tinyh5.ui.open_flows import Application
 
 #: (class, attribute, is_static) of every modal entry point the guard replaces.
 _MODAL_ENTRY_POINTS: tuple[tuple[type, str, bool], ...] = (
@@ -160,6 +162,12 @@ def _modal_guard(name: str, *, static: bool) -> Any:
         )
 
     return staticmethod(refuse) if static else refuse
+
+
+@pytest.fixture(scope="session")
+def qapp_cls() -> type[QApplication]:
+    """pytest-qt's ``qapp`` is the product's application class."""
+    return Application
 
 
 @pytest.fixture(autouse=True)
@@ -441,7 +449,9 @@ class GridWindow:
 
     def wait_shown(self, file_id: int, path: str, *, settle: bool = True) -> Any:
         """Wait until the Data tab shows ``path``'s grid opened (the ``"ready"``, ``"empty"`` or
-        ``"error"`` phase) and, with ``settle``, its viewport filled; returns the panel."""
+        ``"error"`` phase) and, with ``settle``, its viewport filled and its slice bar shown
+        (widgets added to a shown layout are shown on the next event-loop pass, which may come
+        after the tiles); returns the panel."""
         window, panel = self.window, self.panel
         c = panel.controller
         self.qtbot.waitUntil(
@@ -451,6 +461,11 @@ class GridWindow:
         self.qtbot.waitUntil(lambda: c.phase not in ("idle", "opening"), timeout=GRID_WAIT_MS)
         if settle and c.phase == "ready":
             self.settle()
+            bar = panel.slicebar
+            if bar is not None:
+                self.qtbot.waitUntil(
+                    lambda: all(x.isVisible() for x in bar.tab_order()), timeout=GRID_WAIT_MS
+                )
         return panel
 
     def show(self, file_id: int, path: str, *, settle: bool = True) -> Any:

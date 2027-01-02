@@ -1337,6 +1337,8 @@ def test_ten_billion_rows_and_a_million_columns(make_rig: Callable[..., Rig], hu
 def test_a_slice_change_closes_the_popover(make_rig: Callable[..., Rig], zoo: Path) -> None:
     rig = make_rig()
     panel = rig.show(rig.file(zoo), "/netcdf/temperature")
+    # its cells have no text before the worker has sent the attributes that say how to show them
+    rig.qtbot.waitUntil(lambda: rig.c.cell_flags(0, 0) is not None, timeout=WAIT_MS)
     panel.grid.focus_cells()
     QTest.keyClick(panel.grid.cells, Qt.Key.Key_Space)
     assert panel.popup.isVisible()

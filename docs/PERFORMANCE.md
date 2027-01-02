@@ -3326,6 +3326,41 @@ p99\* of about 61 and 75 ms, but the DPR-1 window of run 42 about 96: two more s
 (95.7 and 127.2 ms), beside the density's scan on the I/O thread. So this makes a P4 miss on
 macOS less likely and does not rule it out.
 
+## The plot's data is read after its view is built (after CI run 44)
+
+The section above had a side effect. With the build one pass after the show, the I/O thread could
+start the plot's scan before the build and run beside it, and the two competed for the GIL. In
+traced sessions here that happened in none of 10 runs before the change and in 6 of 10 after it.
+The longest gap of the memory session's "plot 3 columns" step on CI (Linux: the first of its two
+sessions; the second, after it, stayed at 44.5-64.2 ms):
+
+| Runner | before | after |
+| --- | --- | --- |
+| Linux | 55.5-57.8 ms (runs 39, 41 and 42), 108.7 on a slow runner (40) | 118.8 ms (run 44), 158.7 on a slow runner (43) |
+| macOS | 89.4 ms (run 40) | 145.2 ms (run 44), on a runner 1.4-1.5 times slower |
+| Windows | 53.3 ms (run 40) | 76.0 ms (run 44), on a runner about 1.4 times slower |
+
+On Linux the UI thread used the same CPU time in both (60 and 63 ms), so the rest was waiting. On
+macOS and Windows the slower runner explains most of the difference. All are within the limit of
+250 ms.
+
+Two changes:
+
+- From the show to the end of the build the panel holds the I/O thread (`PlotPort.hold`, the
+  `IoService.hold` of Close All). Leaving the plot, releasing the panel and a build that fails
+  end the hold too.
+- The view's four modules (`view`, `items`, `axes`, `viewbox`) are imported on the thread that
+  imports pyqtgraph, right after it. The first plot used to import them, and on a fresh checkout,
+  as on CI, to compile them. Installed apps ship compiled modules, so they gain less.
+
+| First plot, fresh process, modules not compiled, `taskpolicy -c utility` (8 runs each) | before | after |
+| --- | --- | --- |
+| Longest gap | 39-51, median 49.0 ms | 26-41, median 31.4 ms |
+| Building the view | 33-38, median 35.5 ms | 10, median 10.2 ms |
+| Runs with the scan beside the build | 6 | 0 |
+| First drawing done, after the show | median 62.8 ms | median 38.4 ms |
+| Plot settled | median 142 ms | median 131 ms |
+
 ## Full datasets are not listed (after CI run 32)
 
 R10's Linux miss in run 29 was not a one-off. In its nine Linux results of runs 26-32 p99\* was
@@ -3358,14 +3393,103 @@ largest gaps of 37.1, 63.9 and 88.5 ms (81.5-161.5) and first tile jobs of 64, 8
 within the old range. In runs 37 and 38 p99\* was 4.7 and 10.4 ms there. On Windows it was 4.0-21.7
 ms in runs 33-38, on macOS 12.6-23.0, but for run 38's starved 62.6.
 
+## A pause lasts until the UI thread had its turn (after CI run 44)
+
+R5 missed on CI's Linux runner in runs 26 (p99\* 161.7 ms) and 44 (126.1 ms), and was close in run
+41 (90.5 ms). All three ran on an AMD EPYC 7763. Runs 39, 40, 42 and 43, on other processors, had
+6.2-42.3 ms, and the rerun of run 44, on a 7763 again, 27.4. In the stalls the UI thread used 18-23
+ms of CPU in 185-233 ms, the I/O thread was busy, and no other process was short of CPU: the UI
+thread waited for the GIL although the pacer paused 34-36 times.
+
+A timeline of the UI thread's entries on eight Linux runners shows why. Between two ticks the UI
+thread enters Python 10-20 times. A pause of 0.35 ms covers a few of these entries and now and then
+none; the next one then waits for up to a slice.
+
+The variants on the two EPYC 7763 runners, 16 runs each:
+
+| R5 | p99\* median | p99\* worst | max gap worst | burst, median of each runner |
+| --- | --- | --- | --- | --- |
+| As it was | 38.5 ms | 123.7 ms | 178.6 ms | 736, 758 ms |
+| No Python event filters on the application | 52.8 ms | 80.7 ms | 135.7 ms | 737, 737 ms |
+| **A pause lasts until the waiting results are picked up, at most 4 ms** | 14.4 ms | 15.9 ms | 53.3 ms | 738, 753 ms |
+| 5 ms slices | 5.0 ms | 14.1 ms | 58.3 ms | 762, 842 ms |
+| 1 ms pauses | 17.2 ms | 30.4 ms | 85.4 ms | 834, 799 ms |
+
+Taken: the third. 5 ms slices are what made P2 miss in CI run 5. A pause now goes on while a wakeup
+posted for waiting results has not started (`GIL_TURN_NS`); with none waiting it is as short as
+before.
+
+Measured and not taken: a wakeup posted by the pause itself, so that it also waits when no result
+does (a second measurement, 6 runs of each on an EPYC 7763 and 14 on seven other runners). It was
+meant for P4, which missed in the second attempt of CI run 44 (p99\* 101.7 ms) beside one scan job
+of 197 ms. P4 stayed the same: median 79.2 against 82.4 ms and worst 86.3 against 94.4 on the EPYC
+7763, worst 81.6 against 74.1 on the others. In that measurement R5's worst was 15.8 against 149.3
+ms, and P2 (wheel event to served frame at most 279.9 against 287.7 ms, limit 500) and R10 (p99\*
+46.3 in both) did not change.
+
+## The Info panel is laid out once (after CI run 44)
+
+P4 (density and scatter, DPR 1) missed its limit in the second attempt of CI run 44 (p99\* 101.7
+ms, limit 100) on an AMD EPYC 7763. Its longest gaps come right after an object is selected and
+plotted, one after the other. On that processor the two longest of a run take 97-164 ms, and the
+UI thread computes for 68-104 ms of each: it builds the Info panel's rows, builds the plot's view
+and paints both. The rest is waiting for the GIL beside the plot's scan.
+
+Each suspect taken away, on four EPYC 7763 runners with the two changes above, 32 runs each:
+
+| P4, DPR 1 | p99\* median | p99\* worst | max gap median | UI thread's CPU in the first 600 ms |
+| --- | --- | --- | --- | --- |
+| As it was | 79.5 ms | 111.2 ms | 120.2 ms | 237 ms |
+| No Python event filters on the application | 51.1 ms | 80.8 ms | 75.3 ms | 191 ms |
+| The Info panel's rows not built | 39.5 ms | 50.3 ms | 63.7 ms | 148 ms |
+| The scan started 400 ms later | 56.5 ms | 72.2 ms | 105.2 ms | 268 ms |
+
+Two changes came of it:
+
+* The Info panel keeps its rows. It built all of them again for each fact that arrived; in P4 the
+  18 rows of `/table` were built a second time when the grid opened, with none changed. Now rows
+  that did not change are left alone and a plain value is set in the label it has. From the first
+  row that needs another kind of widget on, the rows are built anew, because new widgets come last
+  in the Tab and the reading order. Meanwhile the grid's layout is off until the last row is in:
+  Qt activates the parent's layout for every child it shows, so 18 rows were laid out 36 times
+  (380 moves of labels), and now once (72 moves). The rows and what is around them are then laid
+  out at once: left to the event loop, they stood in the section's old height for one pass.
+  Leaving only the unchanged rows alone had not shortened the longest gap.
+* No event filter in Python stays on the application any more. Two did, and each saw every event
+  of every object, up to 3,000 in one gap. The command palette's shortcut filter follows the
+  focused text field, the drop filter is on the window's `QWindow`, and file-open events reach
+  `Application.event`. Only the open command palette still has one, until it closes. Without the
+  two, R5 had not changed (above), because its gaps have few events.
+
+The fix, measured the same way on 16 runners, together with the plot's data read after its view
+and the pauses that wait for the UI thread's turn:
+
+| P4, DPR 1 | p99\* median | p99\* worst | over 100 ms | max gap median | max gap worst |
+| --- | --- | --- | --- | --- | --- |
+| EPYC 7763 (24 runs each): CI run 44's main | 87.0 ms | 118.1 ms | 3 | 124.7 ms | 152.0 ms |
+| **fixed** | 42.8 ms | 47.5 ms | 0 | 65.8 ms | 79.7 ms |
+| Others (26 runs each): CI run 44's main | 62.1 ms | 216.4 ms | 4 | 108.9 ms | 276.4 ms |
+| **fixed** | 27.2 ms | 41.1 ms | 0 | 46.3 ms | 71.0 ms |
+
+Without these two changes, only with the other two, p99\* had a median of 73.3 ms and a worst of
+114.1 on an EPYC 7763 (2 of 16 runs over 100), and 46.6 and 78.8 ms on the others (28 runs). The
+DPR 2 windows passed in all 48 runs of the fix (p99\* at most 53.4 ms).
+
+On the development Mac p99\* went from 18.8 to 12.0 ms and the longest gap from 44.9 to 29.8 ms
+(medians of 4).
+
 ## Left open
 
 * Linux: an entry that the UI thread makes while the I/O thread is in the middle of a slice may
-  wait up to the slice (20 ms) there, not about 1 ms as here. The pacer repeats its sleep only
-  when it finds the GIL taken on waking, not when the UI thread is in a C++ call at that moment,
-  so a long paint beside a chunk walk may still take several slices. CI run 10: R10 passed on
-  Linux with a largest gap of 94.3 ms and p99\* 39.3 ms (within the strict 100 / 50 ms too), on
-  macOS 139.4 / 87.9 ms; Windows 70.8 / 33.2 ms in run 9 (relaxed limits 250 / 100 ms).
+  wait up to the slice (20 ms) there, not about 1 ms as here. With no result waiting, the pacer
+  repeats its sleep only when it finds the GIL taken on waking, not when the UI thread is in a C++
+  call at that moment, so a long paint beside a chunk walk may still take several slices. CI run
+  10: R10 passed on Linux with a largest gap of 94.3 ms and p99\* 39.3 ms (within the strict 100 /
+  50 ms too), on macOS 139.4 / 87.9 ms; Windows 70.8 / 33.2 ms in run 9 (relaxed limits 250 / 100
+  ms).
+* The tests' stall sampler reads the UI thread's stack with `sys._current_frames()`, once per
+  stall. A probe that made this call a few hundred times in a run of P4 hung or crashed in 24 of
+  48 runs on CI's Linux runners, and in none of 48 without it. The app never makes the call.
 * A large dataset with unwritten chunks is still listed by the walk, once per file generation, on
   its first tile or plot: up to 65,536 callbacks beside the UI thread, as R10's was. No
   responsiveness scenario covers it now that R10 does not walk.

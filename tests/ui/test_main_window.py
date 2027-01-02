@@ -3892,9 +3892,9 @@ def test_the_command_palette_runs_commands_and_objects_also_from_text_fields(
 ) -> None:
     """3.4, 6.4, 8.2: ⌘K / Ctrl+K opens the in-window palette from the tree, runs a command
     after it closed, opens it from the focused tree filter too (``PaletteShortcutFilter`` on the
-    application: a field that takes every ``ShortcutOverride`` still lets the palette's sequence
+    focused field: one that takes every ``ShortcutOverride`` still lets the palette's sequence
     through) and closes it again; an object pick navigates and focuses the tree; the toolbar's
-    button toggles it. ``release()`` removes the application's filter."""
+    button toggles it. ``release()`` removes the filter from the field."""
     from PySide6.QtCore import QEvent
     from PySide6.QtGui import QKeyEvent
     from PySide6.QtWidgets import QLineEdit
@@ -3950,12 +3950,15 @@ def test_the_command_palette_runs_commands_and_objects_also_from_text_fields(
     qtbot.waitUntil(lambda: not palette.is_open(), timeout=WAIT_MS)
     qtbot.waitUntil(edit.hasFocus, timeout=WAIT_MS)
     greedy = Greedy(w)
+    greedy.show()
     try:
+        focus_on(qtbot, greedy)
         combo = sequence[0]
         override = QKeyEvent(QEvent.Type.ShortcutOverride, combo.key(), combo.keyboardModifiers())
         override.ignore()
         QApplication.sendEvent(greedy, override)
         assert not override.isAccepted()  # the filter let the window's shortcut have it
+        focus_on(qtbot, edit)
         # an object: a loaded name navigates and the tree takes the focus
         QTest.keySequence(edit, sequence)
         qtbot.waitUntil(palette.is_open, timeout=WAIT_MS)
@@ -3983,6 +3986,7 @@ def test_the_command_palette_runs_commands_and_objects_also_from_text_fields(
         qtbot.waitUntil(palette.is_open, timeout=WAIT_MS)
         qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: not palette.is_open(), timeout=WAIT_MS)
+        focus_on(qtbot, greedy)
         w.release()
         override = QKeyEvent(QEvent.Type.ShortcutOverride, combo.key(), combo.keyboardModifiers())
         override.ignore()
@@ -3991,6 +3995,28 @@ def test_the_command_palette_runs_commands_and_objects_also_from_text_fields(
         assert w.palette_objects().lease_bytes == 0
     finally:
         shiboken6.delete(greedy)
+
+
+def test_no_python_event_filter_sees_every_event(main_window: MainWindow) -> None:
+    """An event filter on the application is a call into Python for every event of every object:
+    two of them took a fifth of the UI thread's time while CI's slowest Linux runners showed a
+    plot (P4). The palette's own, while it is open, is the one exception."""
+    from PySide6.QtCore import QEvent
+    from PySide6.QtWidgets import QLabel
+
+    filters: list[str] = []
+
+    def profile(frame: Any, event: str, _arg: object) -> None:
+        if event == "call" and frame.f_code.co_name == "eventFilter":
+            filters.append(frame.f_code.co_qualname)
+
+    label = QLabel("any object", main_window)
+    sys.setprofile(profile)
+    try:
+        QApplication.sendEvent(label, QEvent(QEvent.Type.User))
+    finally:
+        sys.setprofile(None)
+    assert filters == []
 
 
 def context_root(qtbot: QtBot, services: Any) -> Path | None:

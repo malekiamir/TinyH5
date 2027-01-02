@@ -631,7 +631,7 @@ def build_app(args: CliArgs, paths: AppPaths) -> AppParts:
     from tinyh5.ui.actions import install_mac_menu_translator  # noqa: PLC0415
     from tinyh5.ui.crash import CrashHandler  # noqa: PLC0415
     from tinyh5.ui.main_window import MainWindow  # noqa: PLC0415
-    from tinyh5.ui.open_flows import AppEventFilter  # noqa: PLC0415
+    from tinyh5.ui.open_flows import AppEventFilter, Application  # noqa: PLC0415
     from tinyh5.ui.theme.app_icon import app_icon  # noqa: PLC0415
     from tinyh5.ui.theme.fonts import data_font  # noqa: PLC0415
     from tinyh5.ui.theme.icons import IconSet  # noqa: PLC0415
@@ -645,7 +645,7 @@ def build_app(args: CliArgs, paths: AppPaths) -> AppParts:
     existing = QApplication.instance()
     # Qt gets no option: "-platform offscreen a.h5" style arguments are TinyH5's, and parse_cli
     # already consumed them [S17]; the plain arguments stop macOS from opening them again.
-    app = existing if isinstance(existing, QApplication) else QApplication(qt_argv())
+    app = existing if isinstance(existing, QApplication) else Application(qt_argv())
     # M6 3.2, 3.12: Qt has its library paths now; programs started later (the desktop's opener,
     # anything Qt starts itself) must not inherit the bundle's plugin folder
     forgotten = runtime.forget_bundle_qt_environ()
